@@ -316,12 +316,47 @@ describe("durable platform release", () => {
       );
       expect(warn.mock.calls.map(([event]) => event)).toEqual([
         "platform.enqueue.dispatch_incarnation_unavailable",
-        "platform.enqueue.dispatch_state_unavailable",
+        "platform.enqueue.dispatch_incarnation_unavailable",
+        "platform.recovery.dispatch_incarnation_unavailable",
       ]);
       await recoverPlatformJobs({ ...bindings(), DB }, { fixture: handler });
       expect(selectJobs).toHaveBeenLastCalledWith(expect.stringMatching(/^SELECT id FROM platform_jobs/));
       expect(handler).toHaveBeenCalledOnce();
       expect(await env.DB.prepare("SELECT 1 FROM platform_jobs").first()).toBeNull();
+    } finally {
+      warn.mockRestore();
+      clock.mockRestore();
+    }
+  });
+
+  it("skips only malformed publication snapshots and records the healthy deadline", async () => {
+    const intent = { workspaceId: "workspace", kind: "fixture", generation: "1", payload: {} };
+    const bad = { ...intent, key: "bad" };
+    const good = { ...intent, key: "good" };
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    const warn = vi.spyOn(logger, "warn");
+    const send = vi.fn<Queue["send"]>();
+    const configured = { ...bindings(), PLATFORM_QUEUE: { send, sendBatch: vi.fn(), metrics: vi.fn() } };
+    try {
+      await persistPlatformJob(bindings(), bad);
+      await persistPlatformJob(bindings(), good);
+      await env.DB.prepare("UPDATE platform_jobs SET dispatch_incarnation=x'00' WHERE id=?")
+        .bind(platformJobId(bad))
+        .run();
+      const outcomes = await notifyPlatformJobs(configured, [platformJobId(bad), platformJobId(good)]);
+      expect(send).toHaveBeenCalledExactlyOnceWith({ platformJobId: platformJobId(good) }, { delaySeconds: 0 });
+      expect(outcomes.failed).toEqual([]);
+      expect(outcomes.recorded.map(({ id }) => id)).toEqual([platformJobId(good)]);
+      expect(
+        (await env.DB.prepare("SELECT queue_redispatch_at FROM platform_jobs ORDER BY job_key").all()).results,
+      ).toEqual([{ queue_redispatch_at: 0 }, { queue_redispatch_at: now + 300_000 }]);
+      expect(warn).toHaveBeenCalledExactlyOnceWith(
+        "platform.enqueue.dispatch_incarnation_unavailable",
+        "platform",
+        expect.any(String),
+        { skipped: 1 },
+      );
     } finally {
       warn.mockRestore();
       clock.mockRestore();

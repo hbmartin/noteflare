@@ -71,6 +71,7 @@ const LEASE_MS = 5 * 60_000;
 const QUEUE_REDISPATCH_GRACE_MS = 5 * 60_000;
 const QUEUE_DEADLINE_BATCH_SIZE = 10;
 const queueDispatchColumns = "id,generation,created_at,dispatch_incarnation,queue_dispatch_revision";
+const validDispatchIncarnationSql = "typeof(platform_jobs.dispatch_incarnation) IN ('text','null')";
 
 // A cooldown fences only the row snapshot whose deadline write failed.
 const cooldownMatchesJobSql = `j.id=json_extract(c.value,'$.id')
@@ -90,10 +91,6 @@ function hasDispatchIncarnation(row: {
   dispatch_incarnation?: unknown;
 }): row is Pick<QueueDispatchRow, "dispatch_incarnation"> {
   return row.dispatch_incarnation === null || typeof row.dispatch_incarnation === "string";
-}
-
-function requireDispatchIncarnation(row: QueueDispatchRow) {
-  if (!hasDispatchIncarnation(row)) throw new Error("platform_queue_dispatch_incarnation_unavailable");
 }
 
 function dispatchRow(row: QueueDispatchSnapshot): QueueDispatchRow {
@@ -137,8 +134,10 @@ export function platformJobDeadlineSql(
   const active = queueEnabled ? activeCooldownsJson(cooldowns, now) : null;
   const queueDeadline = queueEnabled ? ",queue_redispatch_at" : "";
   const cooldownDeadline = active ? ",coalesce(cooldown.at,0)" : "";
+  const deadline = `max(available_at,coalesce(lease_until,0)${queueDeadline}${cooldownDeadline})`;
   return {
-    deadline: `max(available_at,coalesce(lease_until,0)${queueDeadline}${cooldownDeadline})`,
+    deadline: queueEnabled ? `CASE WHEN ${validDispatchIncarnationSql} THEN ${deadline} END` : deadline,
+    invalidIncarnation: queueEnabled ? `NOT (${validDispatchIncarnationSql})` : null,
     from: active
       ? `platform_jobs LEFT JOIN (${queueCooldownsCte} SELECT job_rowid,at FROM dispatch_cooldowns) cooldown
         ON cooldown.job_rowid=platform_jobs.rowid`
@@ -264,7 +263,6 @@ export async function notifyPlatformJobs(env: Env, ids: readonly string[]) {
     )
       .bind(JSON.stringify(jobIds))
       .all<QueueDispatchDeadline>());
-    rows.forEach(requireDispatchIncarnation);
   } catch {
     logger.warn(
       "platform.enqueue.dispatch_state_unavailable",
@@ -274,7 +272,16 @@ export async function notifyPlatformJobs(env: Env, ids: readonly string[]) {
     return dispatchState;
   }
 
-  const byId = new Map(rows.map((row) => [row.id, row]));
+  const valid = rows.filter(hasDispatchIncarnation);
+  if (valid.length < rows.length) {
+    logger.warn(
+      "platform.enqueue.dispatch_incarnation_unavailable",
+      "platform",
+      "Publication Queue wakes skipped jobs with invalid dispatch incarnations",
+      { skipped: rows.length - valid.length },
+    );
+  }
+  const byId = new Map(valid.map((row) => [row.id, row]));
   const accepted: QueueDispatchDeadlineWrite[] = [];
   for (const id of jobIds) {
     const snapshot = byId.get(id);
@@ -458,11 +465,20 @@ export async function recoverPlatformJobs(
   // Keep SELECT first so the audit wrapper treats the recovery read as read-only.
   const cooldownDue = active ? `AND rowid NOT IN (${queueCooldownsCte} SELECT job_rowid FROM dispatch_cooldowns)` : "";
   const rows = await env.DB.prepare(`SELECT ${queueDispatchColumns},queue_send_failures
-    FROM platform_jobs WHERE ${ready} AND queue_redispatch_at<=?
+    FROM platform_jobs WHERE ${ready} AND queue_redispatch_at<=? AND ${validDispatchIncarnationSql}
     ${cooldownDue} ORDER BY available_at,id LIMIT ?`)
     .bind(now, now, now, ...(active ? [active] : []), batchLimit)
     .all<QueueDispatchRow & { queue_send_failures: number }>();
-  rows.results.forEach(requireDispatchIncarnation);
+  const valid = rows.results.filter(hasDispatchIncarnation);
+  if (valid.length < rows.results.length) {
+    logger.warn(
+      "platform.recovery.dispatch_incarnation_unavailable",
+      "platform",
+      "Queue recovery skipped job snapshots with invalid dispatch incarnations",
+      { skipped: rows.results.length - valid.length },
+    );
+    if (!valid.length) throw new Error("platform_queue_dispatch_incarnation_unavailable");
+  }
   const initialCooldowns = new Map(
     cooldowns.filter(({ at }) => at > now).map((entry) => [queueDispatchSnapshotKey(entry), entry]),
   );
@@ -471,7 +487,7 @@ export async function recoverPlatformJobs(
   let cooldownReadFailed = false;
   // An accepted message may be sent again if D1 cannot record its deadline.
   // The consumer claims only due jobs with no active lease, and the rest of the batch still runs.
-  for (const { queue_send_failures, ...row } of rows.results) {
+  for (const { queue_send_failures, ...row } of valid) {
     if (readLatestCooldowns) {
       let latest: readonly QueueDispatchCooldown[];
       try {
