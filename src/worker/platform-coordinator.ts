@@ -66,10 +66,9 @@ function dispatchIncarnationKey({ id, dispatch_incarnation, created_at }: QueueD
 
 function reportedDispatchFailure(input: unknown): QueueDispatchDeadlineWrite | null {
   if (!input || typeof input !== "object") return null;
-  const { row, redispatchAt, legacyObservedAfterMigration } = input as {
+  const { row, redispatchAt } = input as {
     row?: Partial<QueueDispatchSnapshot>;
     redispatchAt?: unknown;
-    legacyObservedAfterMigration?: unknown;
   };
   const incarnation = row?.dispatch_incarnation ?? null;
   if (
@@ -88,14 +87,14 @@ function reportedDispatchFailure(input: unknown): QueueDispatchDeadlineWrite | n
   return {
     row: { id, generation, created_at, dispatch_incarnation: incarnation, queue_dispatch_revision },
     redispatchAt,
-    ...(row.dispatch_incarnation === null && legacyObservedAfterMigration === true
-      ? { legacyObservedAfterMigration }
-      : {}),
+    // Workers reading the migrated column send null for legacy rows. Earlier Workers omit the field.
+    ...(row.dispatch_incarnation === null ? { legacyObservedAfterMigration: true } : {}),
   };
 }
 
 function trimDispatchCooldowns(
   entries: Map<string, QueueDispatchCooldown>,
+  refreshed: ReadonlySet<string>,
   storedActive: ReadonlySet<string>,
   reported: ReadonlySet<string>,
   now: number,
@@ -103,6 +102,7 @@ function trimDispatchCooldowns(
   const candidates = [...entries].sort(
     ([leftKey, left], [rightKey, right]) =>
       Number(right.legacyObservedAfterMigration === true) - Number(left.legacyObservedAfterMigration === true) ||
+      Number(refreshed.has(rightKey)) - Number(refreshed.has(leftKey)) ||
       Number(storedActive.has(rightKey)) - Number(storedActive.has(leftKey)) ||
       right.at - left.at ||
       leftKey.localeCompare(rightKey),
@@ -312,10 +312,12 @@ export class PlatformCoordinator extends DurableObject<Env> {
         }
         const storedActive = new Set([...entries].filter(([, entry]) => entry.at > now).map(([key]) => key));
         const reported = new Set<string>();
+        const refreshed = new Set<string>();
         for (const { row, redispatchAt, legacyObservedAfterMigration } of failed) {
           const key = queueDispatchSnapshotKey(row);
           if (superseded(row) || checked?.stale.has(key)) continue;
           const prior = entries.get(key);
+          if (prior && !reported.has(key)) refreshed.add(key);
           const attempts = Math.min((prior?.attempts ?? 0) + 1, 7);
           const backoff = Math.min(dispatchCooldownMaxMs, 60_000 * 2 ** (attempts - 1));
           const observed = legacyObservedAfterMigration === true || prior?.legacyObservedAfterMigration === true;
@@ -329,7 +331,7 @@ export class PlatformCoordinator extends DurableObject<Env> {
         }
         if (entries.size > maxDispatchCooldowns) {
           if (!checked) return { candidates: [...entries.values()], evidence: { minimumRevisions, tokenizedIds } };
-          trimDispatchCooldowns(entries, storedActive, reported, now);
+          trimDispatchCooldowns(entries, refreshed, storedActive, reported, now);
         }
         const next = [...entries.values()];
         if (next.length === stored.length && next.every((entry, index) => entry === stored[index])) return true;
@@ -346,12 +348,27 @@ export class PlatformCoordinator extends DurableObject<Env> {
     let due: number | null | undefined;
     try {
       const queueEnabled = Boolean(this.env.PLATFORM_QUEUE);
-      const { deadline, from, bindings } = platformJobDeadlineSql(
+      const { deadline, from, bindings, invalidIncarnation } = platformJobDeadlineSql(
         queueEnabled,
         queueEnabled ? await this.dispatchCooldowns() : [],
       );
-      const statement = this.env.DB.prepare(`SELECT min(${deadline}) due FROM ${from}`);
-      due = await (bindings.length ? statement.bind(...bindings) : statement).first<number>("due");
+      const invalidCount = invalidIncarnation ? `,count(CASE WHEN ${invalidIncarnation} THEN 1 END) invalid_count` : "";
+      const statement = this.env.DB.prepare(`SELECT min(${deadline}) due${invalidCount} FROM ${from}`);
+      const query = bindings.length ? statement.bind(...bindings) : statement;
+      if (invalidIncarnation) {
+        const deadlines = await query.first<{ due: number | null; invalid_count: number }>();
+        due = deadlines?.due ?? null;
+        if (deadlines?.invalid_count) {
+          logger.warn(
+            "platform.recovery.dispatch_incarnation_unavailable",
+            "platform",
+            "Queue recovery excludes jobs with invalid dispatch incarnations from scheduling",
+            { skipped: deadlines.invalid_count },
+          );
+        }
+      } else {
+        due = await query.first<number>("due");
+      }
     } catch {
       logger.warn(
         "platform.maintenance.job_deadline_failed",

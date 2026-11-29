@@ -184,6 +184,84 @@ function queueRecoveryEnv(source: Env, send: Queue["send"], rejectScan: () => bo
   };
 }
 
+it("dispatches past a full batch of malformed jobs and ignores their deadlines", async () => {
+  const now = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+  const warn = vi.spyOn(logger, "warn");
+  const send = vi.fn<Queue["send"]>(async () => queueSendResponse);
+  const configured = queueRecoveryEnv(env as Env, send, () => false);
+  try {
+    await env.DB.batch([
+      ...Array.from({ length: 11 }, (_, index) => recoveryJob(`malformed-${index}`, now - 2)),
+      recoveryJob("healthy", now - 1),
+      env.DB.prepare("UPDATE platform_jobs SET dispatch_incarnation=x'00' WHERE id LIKE 'malformed-%'"),
+    ]);
+    await alarmAt(2, configured);
+    expect(send).toHaveBeenCalledExactlyOnceWith({ platformJobId: "healthy" });
+    expect(warn).toHaveBeenCalledExactlyOnceWith(
+      "platform.recovery.dispatch_incarnation_unavailable",
+      "platform",
+      expect.any(String),
+      { skipped: 11 },
+    );
+    const next = await runInDurableObject(maintenance(), (_instance, state) =>
+      state.storage.get<{ jobRetryAt: number }>("schedule"),
+    );
+    expect(next?.jobRetryAt).toBe(now + 300_000);
+    expect((await alarmAt(10, configured)).alarm).toBe(now + 300_000);
+
+    await env.DB.prepare("DELETE FROM platform_jobs WHERE id='healthy'").run();
+    expect((await alarmAt(10, configured)).alarm).toBeNull();
+    await env.DB.prepare("UPDATE platform_jobs SET dispatch_incarnation='repaired' WHERE id='malformed-0'").run();
+    await alarmAt(2, configured);
+    expect(send.mock.calls.map(([message]) => message)).toEqual([
+      { platformJobId: "healthy" },
+      { platformJobId: "malformed-0" },
+    ]);
+  } finally {
+    warn.mockRestore();
+    clock.mockRestore();
+  }
+});
+
+it.each([false, true])("handles an incomplete Queue recovery projection (mixed: %s)", async (mixed) => {
+  const now = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+  const warn = vi.spyOn(logger, "warn");
+  const send = vi.fn<Queue["send"]>(async () => queueSendResponse);
+  const configured = queueRecoveryEnv(env as Env, send, () => false);
+  const DB = new Proxy(configured.DB, {
+    get(target, property) {
+      if (property === "prepare")
+        return (sql: string) => {
+          const projection = mixed
+            ? "created_at,CASE WHEN id='first' THEN x'00' ELSE dispatch_incarnation END AS dispatch_incarnation,"
+            : "created_at,";
+          return target.prepare(sql.replace("created_at,dispatch_incarnation,", projection));
+        };
+      return Reflect.get(target, property, target);
+    },
+  });
+  try {
+    await env.DB.batch([recoveryJob("first", now - 2), recoveryJob("second", now - 1)]);
+    await alarmAt(2, { ...configured, DB });
+    const schedule = await runInDurableObject(maintenance(), (_instance, state) =>
+      state.storage.get<{ retries?: Record<number, unknown> }>("schedule"),
+    );
+    expect(warn).toHaveBeenCalledWith(
+      "platform.recovery.dispatch_incarnation_unavailable",
+      "platform",
+      expect.any(String),
+      { skipped: mixed ? 1 : 2 },
+    );
+    expect(send.mock.calls.map(([message]) => message)).toEqual(mixed ? [{ platformJobId: "second" }] : []);
+    expect(schedule?.retries?.[2]).toEqual(mixed ? undefined : { attempts: 1, at: now + 60_000 });
+  } finally {
+    warn.mockRestore();
+    clock.mockRestore();
+  }
+});
+
 it.each([
   { name: "inline recovery", nextAlarm: 15_000, followingAlarm: 70_000 },
   {
@@ -734,6 +812,52 @@ describe("Queue dispatch cooldown trimming", () => {
   }
 
   it.each([
+    { state: "expired", oldAt: -1, staleAt: 180_000 },
+    { state: "active", oldAt: 60_000, staleAt: 1_200_000 },
+  ])("keeps a refreshed $state cooldown over a stale incarnation during overflow", async ({ oldAt, staleAt }) => {
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    const held = ids("held", 98);
+    const live = dispatchRow("job");
+    const send = vi.fn<Queue["send"]>(async () => queueSendResponse);
+    const configured = queueRecoveryEnv(env as Env, send, () => false);
+    const { DB, probe } = observeCooldownProbe(configured.DB, true);
+    try {
+      await recoveryJob("job", now - 1).run();
+      await runInDurableObject(maintenance(), async (instance, state) => {
+        const mutable = instance as unknown as { env: Env };
+        const original = mutable.env;
+        mutable.env = { ...original, DB };
+        try {
+          await state.storage.put("queueDispatchCooldowns", [
+            ...held.map((id) => cooldownEntry(id, now + 600_000)),
+            cooldownEntry("job", now + oldAt),
+            cooldownEntry("job", now + staleAt, { dispatch_incarnation: "stale", attempts: 6 }),
+          ]);
+          await instance.recordQueueDispatchFailures([
+            { row: live, redispatchAt: now + 300_000 },
+            { row: dispatchRow("incoming"), redispatchAt: now + 300_000 },
+          ]);
+          const retained = await state.storage.get<QueueDispatchCooldown[]>("queueDispatchCooldowns");
+          expect(probe).toHaveBeenCalledOnce();
+          expect(retained?.map(({ id }) => id)).toEqual([...held, "job", "incoming"]);
+          expect(retained?.find(({ id }) => id === "job")).toEqual({ ...live, at: now + 300_000, attempts: 2 });
+        } finally {
+          mutable.env = original;
+        }
+      });
+      clock.mockReturnValue(now + 299_999);
+      await alarmAt(2, configured);
+      expect(send).not.toHaveBeenCalled();
+      clock.mockReturnValue(now + 300_000);
+      await alarmAt(2, configured);
+      expect(send).toHaveBeenCalledExactlyOnceWith({ platformJobId: "job" });
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it.each([
     { first: 2, verified: true },
     { first: 3, verified: true },
     { first: 2, verified: false },
@@ -744,9 +868,9 @@ describe("Queue dispatch cooldown trimming", () => {
       const now = Date.now();
       const clock = vi.spyOn(Date, "now").mockReturnValue(now);
       const held = ids("held", 99);
+      const { dispatch_incarnation: _token, ...legacyFields } = dispatchRow("job");
       const legacy = (revision: number) => ({
-        ...dispatchRow("job"),
-        dispatch_incarnation: null,
+        ...legacyFields,
         queue_dispatch_revision: revision,
       });
       const deadline = (revision: number) => now + (revision === 3 ? 300_000 : 600_000);
@@ -770,15 +894,15 @@ describe("Queue dispatch cooldown trimming", () => {
               ...held.map((id, index) => cooldownEntry(id, now + 600_000 + index)),
               {
                 ...legacy(first),
-                ...(verified && first === 3 ? { legacyObservedAfterMigration: true } : {}),
+                dispatch_incarnation: null,
+                ...(verified ? { legacyObservedAfterMigration: true } : {}),
                 at: deadline(first),
                 attempts: 1,
               },
             ]);
             await instance.recordQueueDispatchFailures([
               {
-                row: legacy(second),
-                ...(verified && second === 3 ? { legacyObservedAfterMigration: true } : {}),
+                row: { ...legacy(second), ...(verified ? { dispatch_incarnation: null } : {}) },
                 redispatchAt: deadline(second),
               },
               ...(unresolvedConflict
@@ -868,11 +992,10 @@ describe("Queue dispatch cooldown trimming", () => {
       await env.DB.prepare(`CREATE TRIGGER reject_replacement_deadline BEFORE UPDATE OF queue_redispatch_at ON platform_jobs
         WHEN NEW.queue_redispatch_at>0 AND OLD.id='replacement'
         BEGIN SELECT RAISE(ABORT,'fixture_replacement_deadline_failed'); END`).run();
-      const { dispatch_incarnation: _token, ...legacy } = dispatchRow("replacement");
       await runInDurableObject(maintenance(), async (_instance, state) => {
         await state.storage.put("queueDispatchCooldowns", [
           ...held.map((id) => cooldownEntry(id, now + 600_000)),
-          { ...legacy, queue_dispatch_revision: 2, at: now + 600_000, attempts: 1 },
+          cooldownEntry("replacement", now + 600_000, { dispatch_incarnation: null, queue_dispatch_revision: 2 }),
         ]);
       });
       await alarmAt(2, { ...configured, DB });
