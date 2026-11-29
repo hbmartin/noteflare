@@ -7,6 +7,8 @@ import {
   consumePlatformQueue,
   enqueuePlatformJob,
   notifyPlatformJob,
+  notifyPlatformJobs,
+  persistPlatformJob,
   PlatformJobDeferred,
   platformJobId,
   recoverPlatformJobs,
@@ -276,6 +278,56 @@ describe("durable platform release", () => {
     expect(send).toHaveBeenLastCalledWith({ platformJobId: id });
     expect(send).toHaveBeenCalledTimes(2);
   });
+
+  it("preserves wake timing and inline recovery when D1 omits the incarnation column", async () => {
+    const intent = { workspaceId: "workspace", kind: "fixture", key: "page", generation: "1", payload: {} };
+    const id = platformJobId(intent);
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    const warn = vi.spyOn(logger, "warn");
+    const send = vi.fn<Queue["send"]>();
+    const handler = vi.fn(async () => {});
+    const selectJobs = vi.fn();
+    const DB = new Proxy(env.DB, {
+      get(target, property) {
+        if (property === "prepare")
+          return (sql: string) => {
+            if (sql.includes("ORDER BY available_at,id")) selectJobs(sql);
+            return target.prepare(sql.replace("created_at,dispatch_incarnation,", "created_at,"));
+          };
+        return Reflect.get(target, property, target);
+      },
+    });
+    const configured = { ...bindings(), DB, PLATFORM_QUEUE: { send, sendBatch: vi.fn(), metrics: vi.fn() } };
+    try {
+      await persistPlatformJob(bindings(), intent);
+      await env.DB.prepare("UPDATE platform_jobs SET available_at=?,lease_until=? WHERE id=?")
+        .bind(now + 60_000, now + 90_000, id)
+        .run();
+      expect(await notifyPlatformJob(configured, intent)).toBe(true);
+      expect(await notifyPlatformJobs(configured, [id])).toEqual({ failed: [], recorded: [] });
+      clock.mockReturnValue(now + 90_000);
+      await expect(recoverPlatformJobs(configured, {})).rejects.toThrow(
+        "platform_queue_dispatch_incarnation_unavailable",
+      );
+      expect(send).toHaveBeenCalledExactlyOnceWith({ platformJobId: id }, { delaySeconds: 90 });
+      expect(await env.DB.prepare("SELECT queue_redispatch_at FROM platform_jobs").first("queue_redispatch_at")).toBe(
+        0,
+      );
+      expect(warn.mock.calls.map(([event]) => event)).toEqual([
+        "platform.enqueue.dispatch_incarnation_unavailable",
+        "platform.enqueue.dispatch_state_unavailable",
+      ]);
+      await recoverPlatformJobs({ ...bindings(), DB }, { fixture: handler });
+      expect(selectJobs).toHaveBeenLastCalledWith(expect.stringMatching(/^SELECT id FROM platform_jobs/));
+      expect(handler).toHaveBeenCalledOnce();
+      expect(await env.DB.prepare("SELECT 1 FROM platform_jobs").first()).toBeNull();
+    } finally {
+      warn.mockRestore();
+      clock.mockRestore();
+    }
+  });
+
   describe("single-job wakes whose deadline write fails", () => {
     const maintenance = () => env.PLATFORM!.getByName("maintenance");
     const storedCooldowns = () =>
@@ -298,10 +350,12 @@ describe("durable platform release", () => {
     }
 
     it.each([
-      { source: "request", delay: 0 },
+      { source: "request", delay: 0, legacy: false },
+      { source: "request", delay: 0, legacy: true },
       // The first failed attempt backs off two seconds.
-      { source: "consumer", delay: 2_000 },
-    ] as const)("keeps a $source wake's grace period with a coordinator cooldown", async ({ source, delay }) => {
+      { source: "consumer", delay: 2_000, legacy: false },
+      { source: "consumer", delay: 2_000, legacy: true },
+    ])("keeps a $source wake cooldown (legacy: $legacy)", async ({ source, delay, legacy }) => {
       const intent = { workspaceId: "workspace", kind: "fixture", key: "page", generation: "1", payload: {} };
       const id = platformJobId(intent);
       const send = vi.fn().mockResolvedValue({});
@@ -310,8 +364,10 @@ describe("durable platform release", () => {
       const clock = vi.spyOn(Date, "now").mockReturnValue(now);
       try {
         await enqueuePlatformJob(bindings(), intent);
+        if (legacy)
+          await env.DB.prepare("UPDATE platform_jobs SET dispatch_incarnation=NULL WHERE id=?").bind(id).run();
         await env.DB.prepare(`CREATE TRIGGER reject_queue_deadline BEFORE UPDATE OF queue_redispatch_at ON platform_jobs
-          WHEN NEW.queue_redispatch_at > 0 BEGIN SELECT RAISE(ABORT,'fixture_rejected'); END`).run();
+        WHEN NEW.queue_redispatch_at > 0 BEGIN SELECT RAISE(ABORT,'fixture_rejected'); END`).run();
         const woke =
           source === "request"
             ? await notifyPlatformJob(configured, intent)
@@ -334,6 +390,7 @@ describe("durable platform release", () => {
             created_at: row!.created_at,
             dispatch_incarnation: row!.dispatch_incarnation,
             queue_dispatch_revision: row!.queue_dispatch_revision,
+            ...(legacy ? { legacyObservedAfterMigration: true } : {}),
             attempts: 1,
             at,
           },

@@ -10,8 +10,9 @@ import {
   type PlatformHandlers,
   type QueueDispatchCooldown,
   type QueueDispatchDeadlineWrite,
+  type QueueDispatchFailureReport,
   type QueueDispatchOutcomes,
-  type QueueDispatchRow,
+  type QueueDispatchSnapshot,
 } from "./platform-jobs";
 import { handleSemanticJob, sweepSemanticJobs, semanticEnabled, unclaimedSemanticWork } from "./semantic";
 import { processPublicationBuildJob } from "./publication-builder";
@@ -59,13 +60,17 @@ type DispatchCooldownEvidence = {
   tokenizedIds: ReadonlySet<string>;
 };
 
-function dispatchIncarnationKey({ id, dispatch_incarnation }: QueueDispatchRow) {
-  return JSON.stringify([id, dispatch_incarnation]);
+function dispatchIncarnationKey({ id, dispatch_incarnation, created_at }: QueueDispatchSnapshot) {
+  return JSON.stringify(typeof dispatch_incarnation === "string" ? [id, dispatch_incarnation] : [id, null, created_at]);
 }
 
 function reportedDispatchFailure(input: unknown): QueueDispatchDeadlineWrite | null {
   if (!input || typeof input !== "object") return null;
-  const { row, redispatchAt } = input as { row?: Partial<QueueDispatchRow>; redispatchAt?: unknown };
+  const { row, redispatchAt, legacyObservedAfterMigration } = input as {
+    row?: Partial<QueueDispatchSnapshot>;
+    redispatchAt?: unknown;
+    legacyObservedAfterMigration?: unknown;
+  };
   const incarnation = row?.dispatch_incarnation ?? null;
   if (
     !row ||
@@ -83,7 +88,40 @@ function reportedDispatchFailure(input: unknown): QueueDispatchDeadlineWrite | n
   return {
     row: { id, generation, created_at, dispatch_incarnation: incarnation, queue_dispatch_revision },
     redispatchAt,
+    ...(row.dispatch_incarnation === null && legacyObservedAfterMigration === true
+      ? { legacyObservedAfterMigration }
+      : {}),
   };
+}
+
+function trimDispatchCooldowns(
+  entries: Map<string, QueueDispatchCooldown>,
+  storedActive: ReadonlySet<string>,
+  reported: ReadonlySet<string>,
+  now: number,
+) {
+  const candidates = [...entries].sort(
+    ([leftKey, left], [rightKey, right]) =>
+      Number(right.legacyObservedAfterMigration === true) - Number(left.legacyObservedAfterMigration === true) ||
+      Number(storedActive.has(rightKey)) - Number(storedActive.has(leftKey)) ||
+      right.at - left.at ||
+      leftKey.localeCompare(rightKey),
+  );
+  // Keep one preferred active snapshot per job ahead of any additional snapshots.
+  const preferred = new Map<string, string>();
+  for (const [key, entry] of candidates) {
+    if (entry.at > now && !preferred.has(entry.id)) preferred.set(entry.id, key);
+  }
+  const evictionRank = ([key, entry]: [string, QueueDispatchCooldown]) => {
+    if (entry.at <= now) return 0;
+    if (preferred.get(entry.id) !== key) return 1;
+    return reported.has(key) ? 3 : 2;
+  };
+  candidates.sort(
+    (left, right) =>
+      evictionRank(left) - evictionRank(right) || left[1].at - right[1].at || left[0].localeCompare(right[0]),
+  );
+  for (const [key] of candidates.slice(0, entries.size - maxDispatchCooldowns)) entries.delete(key);
 }
 
 export const platformHandlers: PlatformHandlers = {
@@ -111,7 +149,7 @@ export class PlatformCoordinator extends DurableObject<Env> {
     return authorizeAiGeneration(this.env, input);
   }
   // Internal binding RPC only. Single-job wakes report an accepted Queue send whose deadline write failed.
-  async recordQueueDispatchFailures(input: QueueDispatchDeadlineWrite[]) {
+  async recordQueueDispatchFailures(input: QueueDispatchFailureReport[]) {
     if (!this.env.PLATFORM || !this.ctx.id.equals(this.env.PLATFORM.idFromName("maintenance"))) return;
     if (!Array.isArray(input) || input.length > maxReportedDispatchFailures) return;
     const failed = input.map(reportedDispatchFailure).filter((failure) => failure !== null);
@@ -245,58 +283,53 @@ export class PlatformCoordinator extends DurableObject<Env> {
         // Keep evidence from before the probe even if another merge removed those entries.
         const minimumRevisions = new Map(checked?.evidence.minimumRevisions);
         const tokenizedIds = new Set(checked?.evidence.tokenizedIds);
-        const rememberRevision = (row: QueueDispatchRow, revision = row.queue_dispatch_revision) => {
-          if (typeof row.dispatch_incarnation !== "string") return;
-          tokenizedIds.add(row.id);
+        const rememberRevision = (row: QueueDispatchSnapshot, revision = row.queue_dispatch_revision) => {
+          if (typeof row.dispatch_incarnation === "string") tokenizedIds.add(row.id);
           const key = dispatchIncarnationKey(row);
           minimumRevisions.set(key, Math.max(minimumRevisions.get(key) ?? revision, revision));
         };
-        for (const entry of stored) rememberRevision(entry);
-        for (const { row } of failed) rememberRevision(row);
-        const recordedLegacy = new Set<string>();
-        // A successful write advances the revision of the snapshot it wrote.
-        for (const row of recorded) {
-          if (typeof row.dispatch_incarnation === "string") rememberRevision(row, row.queue_dispatch_revision + 1);
-          else recordedLegacy.add(queueDispatchSnapshotKey(row));
+        // A NULL incarnation observed after migration identifies the last legacy row for the job.
+        for (const entry of stored) {
+          if (typeof entry.dispatch_incarnation === "string" || entry.legacyObservedAfterMigration === true)
+            rememberRevision(entry);
         }
-        const superseded = (row: QueueDispatchRow, key: string) => {
-          // A token proves this job ID no longer refers to a pre-migration row.
-          if (typeof row.dispatch_incarnation !== "string") return tokenizedIds.has(row.id) || recordedLegacy.has(key);
-          return (
-            row.queue_dispatch_revision <
-            (minimumRevisions.get(dispatchIncarnationKey(row)) ?? row.queue_dispatch_revision)
-          );
-        };
+        for (const { row, legacyObservedAfterMigration } of failed) {
+          if (typeof row.dispatch_incarnation === "string" || legacyObservedAfterMigration === true)
+            rememberRevision(row);
+        }
+        // A successful write advances the revision of the snapshot it wrote.
+        for (const row of recorded) rememberRevision(row, row.queue_dispatch_revision + 1);
+        const superseded = (row: QueueDispatchSnapshot) =>
+          (typeof row.dispatch_incarnation !== "string" && tokenizedIds.has(row.id)) ||
+          row.queue_dispatch_revision <
+            (minimumRevisions.get(dispatchIncarnationKey(row)) ?? row.queue_dispatch_revision);
 
         const entries = new Map<string, QueueDispatchCooldown>();
         for (const entry of stored) {
           if (entry.at + dispatchCooldownMaxMs <= now) continue;
           const key = queueDispatchSnapshotKey(entry);
-          if (!superseded(entry, key) && !checked?.stale.has(key)) entries.set(key, entry);
+          if (!superseded(entry) && !checked?.stale.has(key)) entries.set(key, entry);
         }
-        const activeIds = new Set([...entries.values()].filter(({ at }) => at > now).map(({ id }) => id));
-        const added = new Set<string>();
-        const conflicts = new Set<string>();
-        for (const { row, redispatchAt } of failed) {
+        const storedActive = new Set([...entries].filter(([, entry]) => entry.at > now).map(([key]) => key));
+        const reported = new Set<string>();
+        for (const { row, redispatchAt, legacyObservedAfterMigration } of failed) {
           const key = queueDispatchSnapshotKey(row);
-          if (superseded(row, key) || checked?.stale.has(key)) continue;
+          if (superseded(row) || checked?.stale.has(key)) continue;
           const prior = entries.get(key);
           const attempts = Math.min((prior?.attempts ?? 0) + 1, 7);
           const backoff = Math.min(dispatchCooldownMaxMs, 60_000 * 2 ** (attempts - 1));
-          if (!prior && activeIds.has(row.id)) conflicts.add(key);
-          entries.set(key, { ...row, attempts, at: Math.max(prior?.at ?? 0, redispatchAt, now + backoff) });
-          added.add(key);
+          const observed = legacyObservedAfterMigration === true || prior?.legacyObservedAfterMigration === true;
+          entries.set(key, {
+            ...row,
+            ...(observed ? { legacyObservedAfterMigration: true } : {}),
+            attempts,
+            at: Math.max(prior?.at ?? 0, redispatchAt, now + backoff),
+          });
+          reported.add(key);
         }
-        const overflow = entries.size - maxDispatchCooldowns;
-        if (overflow > 0) {
+        if (entries.size > maxDispatchCooldowns) {
           if (!checked) return { candidates: [...entries.values()], evidence: { minimumRevisions, tokenizedIds } };
-          // When D1 cannot resolve a conflict, keep the active stored snapshot ahead of the incoming one.
-          const rank = ([key, entry]: [string, QueueDispatchCooldown]) =>
-            entry.at <= now ? 0 : conflicts.has(key) ? 1 : 2;
-          const candidates = [...entries]
-            .filter(([key]) => !added.has(key) || conflicts.has(key))
-            .sort((left, right) => rank(left) - rank(right) || left[1].at - right[1].at);
-          for (const [key] of candidates.slice(0, overflow)) entries.delete(key);
+          trimDispatchCooldowns(entries, storedActive, reported, now);
         }
         const next = [...entries.values()];
         if (next.length === stored.length && next.every((entry, index) => entry === stored[index])) return true;
@@ -393,7 +426,8 @@ export class PlatformCoordinator extends DurableObject<Env> {
                 "Queue recovery stopped before the next send because it could not read dispatch cooldowns",
               );
             }
-            await this.recordDispatchCooldowns(dispatchState);
+            if (dispatchState.failed.length || dispatchState.recorded.length)
+              await this.recordDispatchCooldowns(dispatchState);
             if (cooldownReadFailed) throw new Error("platform_queue_cooldown_read_failed");
             if (queueAttempts > 0 && dispatchState.failed.length === queueAttempts) {
               logger.warn(
