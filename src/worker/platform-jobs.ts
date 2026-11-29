@@ -51,8 +51,17 @@ export type QueueDispatchSnapshot = Omit<QueueDispatchRow, "dispatch_incarnation
   dispatch_incarnation?: QueueDispatchRow["dispatch_incarnation"];
 };
 type QueueDispatchDeadline = QueueDispatchRow & { available_at: number; lease_until: number | null };
-export type QueueDispatchCooldown = QueueDispatchSnapshot & { attempts: number; at: number };
-export type QueueDispatchDeadlineWrite = { row: QueueDispatchRow; redispatchAt: number };
+type QueueDispatchDeadlineRead = Omit<QueueDispatchDeadline, "dispatch_incarnation"> & {
+  dispatch_incarnation?: unknown;
+};
+type LegacyDispatchObservation = { legacyObservedAfterMigration?: true };
+export type QueueDispatchCooldown = QueueDispatchSnapshot &
+  LegacyDispatchObservation & { attempts: number; at: number };
+export type QueueDispatchFailureReport = LegacyDispatchObservation & {
+  row: QueueDispatchSnapshot;
+  redispatchAt: number;
+};
+export type QueueDispatchDeadlineWrite = QueueDispatchFailureReport & { row: QueueDispatchRow };
 export type QueueDispatchOutcomes = {
   failed: QueueDispatchDeadlineWrite[];
   recorded: QueueDispatchRow[];
@@ -77,14 +86,27 @@ const queueCooldownsCte = `WITH dispatch_cooldowns AS MATERIALIZED (
   WHERE ${cooldownMatchesJobSql}
 )`;
 
-function requireDispatchIncarnation({ dispatch_incarnation }: QueueDispatchRow) {
-  if (dispatch_incarnation !== null && typeof dispatch_incarnation !== "string")
-    throw new Error("platform_queue_dispatch_incarnation_unavailable");
+function hasDispatchIncarnation(row: {
+  dispatch_incarnation?: unknown;
+}): row is Pick<QueueDispatchRow, "dispatch_incarnation"> {
+  return row.dispatch_incarnation === null || typeof row.dispatch_incarnation === "string";
+}
+
+function requireDispatchIncarnation(row: QueueDispatchRow) {
+  if (!hasDispatchIncarnation(row)) throw new Error("platform_queue_dispatch_incarnation_unavailable");
 }
 
 function dispatchRow(row: QueueDispatchSnapshot): QueueDispatchRow {
   const { id, generation, created_at, dispatch_incarnation, queue_dispatch_revision } = row;
   return { id, generation, created_at, dispatch_incarnation: dispatch_incarnation ?? null, queue_dispatch_revision };
+}
+
+function dispatchDeadlineWrite(row: QueueDispatchRow, redispatchAt: number): QueueDispatchDeadlineWrite {
+  return {
+    row: dispatchRow(row),
+    redispatchAt,
+    ...(row.dispatch_incarnation === null ? { legacyObservedAfterMigration: true } : {}),
+  };
 }
 
 export function queueDispatchSnapshotKey(row: QueueDispatchSnapshot) {
@@ -183,15 +205,11 @@ export async function notifyPlatformJob(
   const queue = env.PLATFORM_QUEUE;
   if (!queue) return false;
   const id = platformJobId(intent);
-  let row: QueueDispatchDeadline | null | undefined;
+  let row: QueueDispatchDeadlineRead | null | undefined;
   try {
-    const selected = await env.DB.prepare(
-      `SELECT ${queueDispatchColumns},available_at,lease_until FROM platform_jobs WHERE id=?`,
-    )
+    row = await env.DB.prepare(`SELECT ${queueDispatchColumns},available_at,lease_until FROM platform_jobs WHERE id=?`)
       .bind(id)
-      .first<QueueDispatchDeadline>();
-    if (selected) requireDispatchIncarnation(selected);
-    row = selected;
+      .first<QueueDispatchDeadlineRead>();
   } catch {
     logger.warn(
       "platform.enqueue.dispatch_state_unavailable",
@@ -200,6 +218,14 @@ export async function notifyPlatformJob(
     );
   }
   if (row === null) return false;
+  const snapshot = row && hasDispatchIncarnation(row) ? row : undefined;
+  if (row && !snapshot) {
+    logger.warn(
+      "platform.enqueue.dispatch_incarnation_unavailable",
+      "platform",
+      "Queue wake will honor the job's schedule without recording a dispatch deadline",
+    );
+  }
 
   const redispatchAt = await sendDelayedPlatformJob(
     env,
@@ -208,9 +234,9 @@ export async function notifyPlatformJob(
     Math.max(at, row?.available_at ?? 0, row?.lease_until ?? 0),
   );
   if (redispatchAt === null) return false;
-  if (row) {
+  if (snapshot) {
     try {
-      await queueDispatchStatement(env.DB, row, redispatchAt, 0).run();
+      await queueDispatchStatement(env.DB, snapshot, redispatchAt, 0).run();
     } catch {
       logger.warn(
         "platform.enqueue.dispatch_state_failed",
@@ -218,7 +244,7 @@ export async function notifyPlatformJob(
         "Could not record an accepted Queue wake's recovery deadline",
       );
       // The coordinator's cooldown keeps recovery from sending again during the accepted message's grace period.
-      await recordQueueDispatchFailureBestEffort(env, { row: dispatchRow(row), redispatchAt });
+      await recordQueueDispatchFailureBestEffort(env, dispatchDeadlineWrite(snapshot, redispatchAt));
     }
   }
   return true;
@@ -255,7 +281,7 @@ export async function notifyPlatformJobs(env: Env, ids: readonly string[]) {
     if (!snapshot) continue;
     const { available_at, lease_until, ...row } = snapshot;
     const redispatchAt = await sendDelayedPlatformJob(env, queue, id, Math.max(available_at, lease_until ?? 0));
-    if (redispatchAt !== null) accepted.push({ row, redispatchAt });
+    if (redispatchAt !== null) accepted.push(dispatchDeadlineWrite(row, redispatchAt));
   }
   for (let index = 0; index < accepted.length; index += QUEUE_DEADLINE_BATCH_SIZE) {
     const group = accepted.slice(index, index + QUEUE_DEADLINE_BATCH_SIZE);
@@ -416,14 +442,25 @@ export async function recoverPlatformJobs(
 ) {
   const queue = env.PLATFORM_QUEUE;
   const now = Date.now();
-  const active = queue ? activeCooldownsJson(cooldowns, now) : null;
-  const dispatchDue = queue ? "AND queue_redispatch_at<=?" : "";
+  const batchLimit = Math.max(1, Math.min(25, limit));
+  const ready = "available_at<=? AND (lease_until IS NULL OR lease_until<=?)";
+  const dispatchState: QueueDispatchOutcomes = { failed: [], recorded: [] };
+  if (!queue) {
+    const { results: jobs } = await env.DB.prepare(`SELECT id FROM platform_jobs WHERE ${ready}
+      ORDER BY available_at,id LIMIT ?`)
+      .bind(now, now, batchLimit)
+      .all<{ id: string }>();
+    for (const { id } of jobs) await runPlatformJob(env, id, handlers);
+    return { queueAttempts: 0, queueSendFailures: 0, cooldownReadFailed: false, dispatchState };
+  }
+
+  const active = activeCooldownsJson(cooldowns, now);
   // Keep SELECT first so the audit wrapper treats the recovery read as read-only.
   const cooldownDue = active ? `AND rowid NOT IN (${queueCooldownsCte} SELECT job_rowid FROM dispatch_cooldowns)` : "";
   const rows = await env.DB.prepare(`SELECT ${queueDispatchColumns},queue_send_failures
-    FROM platform_jobs WHERE available_at<=? AND (lease_until IS NULL OR lease_until<=?)
-    ${dispatchDue} ${cooldownDue} ORDER BY available_at,id LIMIT ?`)
-    .bind(now, now, ...(queue ? [now] : []), ...(active ? [active] : []), Math.max(1, Math.min(25, limit)))
+    FROM platform_jobs WHERE ${ready} AND queue_redispatch_at<=?
+    ${cooldownDue} ORDER BY available_at,id LIMIT ?`)
+    .bind(now, now, now, ...(active ? [active] : []), batchLimit)
     .all<QueueDispatchRow & { queue_send_failures: number }>();
   rows.results.forEach(requireDispatchIncarnation);
   const initialCooldowns = new Map(
@@ -432,14 +469,9 @@ export async function recoverPlatformJobs(
   let queueAttempts = 0;
   let queueSendFailures = 0;
   let cooldownReadFailed = false;
-  const dispatchState: QueueDispatchOutcomes = { failed: [], recorded: [] };
   // An accepted message may be sent again if D1 cannot record its deadline.
   // The consumer claims only due jobs with no active lease, and the rest of the batch still runs.
   for (const { queue_send_failures, ...row } of rows.results) {
-    if (!queue) {
-      await runPlatformJob(env, row.id, handlers);
-      continue;
-    }
     if (readLatestCooldowns) {
       let latest: readonly QueueDispatchCooldown[];
       try {
@@ -481,7 +513,7 @@ export async function recoverPlatformJobs(
       const result = await queueDispatchStatement(env.DB, row, redispatchAt, failures).run();
       if (result.meta.changes > 0) dispatchState.recorded.push(row);
     } catch {
-      dispatchState.failed.push({ row, redispatchAt });
+      dispatchState.failed.push(dispatchDeadlineWrite(row, redispatchAt));
       logger.warn(
         "platform.recovery.dispatch_state_failed",
         "platform",
