@@ -43,11 +43,15 @@ export type QueueDispatchRow = {
   id: string;
   generation: string;
   created_at: number;
-  dispatch_incarnation?: string | null;
+  dispatch_incarnation: string | null;
   queue_dispatch_revision: number;
 };
+// Older Workers omit the token from RPC reports and persisted cooldowns.
+export type QueueDispatchSnapshot = Omit<QueueDispatchRow, "dispatch_incarnation"> & {
+  dispatch_incarnation?: QueueDispatchRow["dispatch_incarnation"];
+};
 type QueueDispatchDeadline = QueueDispatchRow & { available_at: number; lease_until: number | null };
-export type QueueDispatchCooldown = QueueDispatchRow & { attempts: number; at: number };
+export type QueueDispatchCooldown = QueueDispatchSnapshot & { attempts: number; at: number };
 export type QueueDispatchDeadlineWrite = { row: QueueDispatchRow; redispatchAt: number };
 export type QueueDispatchOutcomes = {
   failed: QueueDispatchDeadlineWrite[];
@@ -73,18 +77,23 @@ const queueCooldownsCte = `WITH dispatch_cooldowns AS MATERIALIZED (
   WHERE ${cooldownMatchesJobSql}
 )`;
 
-function dispatchRow(row: QueueDispatchRow): QueueDispatchRow {
+function requireDispatchIncarnation({ dispatch_incarnation }: QueueDispatchRow) {
+  if (dispatch_incarnation !== null && typeof dispatch_incarnation !== "string")
+    throw new Error("platform_queue_dispatch_incarnation_unavailable");
+}
+
+function dispatchRow(row: QueueDispatchSnapshot): QueueDispatchRow {
   const { id, generation, created_at, dispatch_incarnation, queue_dispatch_revision } = row;
   return { id, generation, created_at, dispatch_incarnation: dispatch_incarnation ?? null, queue_dispatch_revision };
 }
 
-export function queueDispatchSnapshotKey(row: QueueDispatchRow) {
+export function queueDispatchSnapshotKey(row: QueueDispatchSnapshot) {
   const { id, generation, created_at, dispatch_incarnation, queue_dispatch_revision } = row;
   return JSON.stringify([id, generation, created_at, dispatch_incarnation ?? null, queue_dispatch_revision]);
 }
 
 /** Identify stale snapshots even when multiple cooldowns refer to the same job ID. */
-export async function staleDispatchCooldownKeys(database: D1Database, cooldowns: readonly QueueDispatchRow[]) {
+export async function staleDispatchCooldownKeys(database: D1Database, cooldowns: readonly QueueDispatchSnapshot[]) {
   const { results } = await database
     .prepare(`SELECT c.key AS position FROM json_each(?) c CROSS JOIN platform_jobs j WHERE ${cooldownMatchesJobSql}`)
     .bind(JSON.stringify(cooldowns.map(dispatchRow)))
@@ -176,9 +185,13 @@ export async function notifyPlatformJob(
   const id = platformJobId(intent);
   let row: QueueDispatchDeadline | null | undefined;
   try {
-    row = await env.DB.prepare(`SELECT ${queueDispatchColumns},available_at,lease_until FROM platform_jobs WHERE id=?`)
+    const selected = await env.DB.prepare(
+      `SELECT ${queueDispatchColumns},available_at,lease_until FROM platform_jobs WHERE id=?`,
+    )
       .bind(id)
       .first<QueueDispatchDeadline>();
+    if (selected) requireDispatchIncarnation(selected);
+    row = selected;
   } catch {
     logger.warn(
       "platform.enqueue.dispatch_state_unavailable",
@@ -225,6 +238,7 @@ export async function notifyPlatformJobs(env: Env, ids: readonly string[]) {
     )
       .bind(JSON.stringify(jobIds))
       .all<QueueDispatchDeadline>());
+    rows.forEach(requireDispatchIncarnation);
   } catch {
     logger.warn(
       "platform.enqueue.dispatch_state_unavailable",
@@ -288,7 +302,7 @@ function queueDispatchStatement(database: D1Database, row: QueueDispatchRow, red
       row.id,
       row.generation,
       row.created_at,
-      row.dispatch_incarnation ?? null,
+      row.dispatch_incarnation,
       row.queue_dispatch_revision,
     );
 }
@@ -411,6 +425,7 @@ export async function recoverPlatformJobs(
     ${dispatchDue} ${cooldownDue} ORDER BY available_at,id LIMIT ?`)
     .bind(now, now, ...(queue ? [now] : []), ...(active ? [active] : []), Math.max(1, Math.min(25, limit)))
     .all<QueueDispatchRow & { queue_send_failures: number }>();
+  rows.results.forEach(requireDispatchIncarnation);
   const initialCooldowns = new Map(
     cooldowns.filter(({ at }) => at > now).map((entry) => [queueDispatchSnapshotKey(entry), entry]),
   );

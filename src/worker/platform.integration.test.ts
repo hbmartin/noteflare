@@ -7,6 +7,8 @@ import {
   consumePlatformQueue,
   enqueuePlatformJob,
   notifyPlatformJob,
+  notifyPlatformJobs,
+  persistPlatformJob,
   PlatformJobDeferred,
   platformJobId,
   recoverPlatformJobs,
@@ -276,6 +278,40 @@ describe("durable platform release", () => {
     expect(send).toHaveBeenLastCalledWith({ platformJobId: id });
     expect(send).toHaveBeenCalledTimes(2);
   });
+
+  it("uses the dispatch read failure paths when D1 omits the incarnation column", async () => {
+    const intent = { workspaceId: "workspace", kind: "fixture", key: "page", generation: "1", payload: {} };
+    const id = platformJobId(intent);
+    await persistPlatformJob(bindings(), intent);
+    const warn = vi.spyOn(logger, "warn");
+    const send = vi.fn<Queue["send"]>();
+    const DB = new Proxy(env.DB, {
+      get(target, property) {
+        if (property === "prepare")
+          return (sql: string) => target.prepare(sql.replace("created_at,dispatch_incarnation,", "created_at,"));
+        return Reflect.get(target, property, target);
+      },
+    });
+    const configured = { ...bindings(), DB, PLATFORM_QUEUE: { send, sendBatch: vi.fn(), metrics: vi.fn() } };
+    try {
+      expect(await notifyPlatformJob(configured, intent)).toBe(true);
+      expect(await notifyPlatformJobs(configured, [id])).toEqual({ failed: [], recorded: [] });
+      await expect(recoverPlatformJobs(configured, {})).rejects.toThrow(
+        "platform_queue_dispatch_incarnation_unavailable",
+      );
+      expect(send).toHaveBeenCalledExactlyOnceWith({ platformJobId: id }, { delaySeconds: 0 });
+      expect(await env.DB.prepare("SELECT queue_redispatch_at FROM platform_jobs").first("queue_redispatch_at")).toBe(
+        0,
+      );
+      expect(warn.mock.calls.map(([event]) => event)).toEqual([
+        "platform.enqueue.dispatch_state_unavailable",
+        "platform.enqueue.dispatch_state_unavailable",
+      ]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   describe("single-job wakes whose deadline write fails", () => {
     const maintenance = () => env.PLATFORM!.getByName("maintenance");
     const storedCooldowns = () =>

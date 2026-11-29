@@ -11,7 +11,7 @@ import {
   type QueueDispatchCooldown,
   type QueueDispatchDeadlineWrite,
   type QueueDispatchOutcomes,
-  type QueueDispatchRow,
+  type QueueDispatchSnapshot,
 } from "./platform-jobs";
 import { handleSemanticJob, sweepSemanticJobs, semanticEnabled, unclaimedSemanticWork } from "./semantic";
 import { processPublicationBuildJob } from "./publication-builder";
@@ -59,13 +59,13 @@ type DispatchCooldownEvidence = {
   tokenizedIds: ReadonlySet<string>;
 };
 
-function dispatchIncarnationKey({ id, dispatch_incarnation }: QueueDispatchRow) {
+function dispatchIncarnationKey({ id, dispatch_incarnation }: QueueDispatchSnapshot) {
   return JSON.stringify([id, dispatch_incarnation]);
 }
 
 function reportedDispatchFailure(input: unknown): QueueDispatchDeadlineWrite | null {
   if (!input || typeof input !== "object") return null;
-  const { row, redispatchAt } = input as { row?: Partial<QueueDispatchRow>; redispatchAt?: unknown };
+  const { row, redispatchAt } = input as { row?: Partial<QueueDispatchSnapshot>; redispatchAt?: unknown };
   const incarnation = row?.dispatch_incarnation ?? null;
   if (
     !row ||
@@ -111,7 +111,7 @@ export class PlatformCoordinator extends DurableObject<Env> {
     return authorizeAiGeneration(this.env, input);
   }
   // Internal binding RPC only. Single-job wakes report an accepted Queue send whose deadline write failed.
-  async recordQueueDispatchFailures(input: QueueDispatchDeadlineWrite[]) {
+  async recordQueueDispatchFailures(input: { row: QueueDispatchSnapshot; redispatchAt: number }[]) {
     if (!this.env.PLATFORM || !this.ctx.id.equals(this.env.PLATFORM.idFromName("maintenance"))) return;
     if (!Array.isArray(input) || input.length > maxReportedDispatchFailures) return;
     const failed = input.map(reportedDispatchFailure).filter((failure) => failure !== null);
@@ -245,7 +245,7 @@ export class PlatformCoordinator extends DurableObject<Env> {
         // Keep evidence from before the probe even if another merge removed those entries.
         const minimumRevisions = new Map(checked?.evidence.minimumRevisions);
         const tokenizedIds = new Set(checked?.evidence.tokenizedIds);
-        const rememberRevision = (row: QueueDispatchRow, revision = row.queue_dispatch_revision) => {
+        const rememberRevision = (row: QueueDispatchSnapshot, revision = row.queue_dispatch_revision) => {
           if (typeof row.dispatch_incarnation !== "string") return;
           tokenizedIds.add(row.id);
           const key = dispatchIncarnationKey(row);
@@ -259,7 +259,7 @@ export class PlatformCoordinator extends DurableObject<Env> {
           if (typeof row.dispatch_incarnation === "string") rememberRevision(row, row.queue_dispatch_revision + 1);
           else recordedLegacy.add(queueDispatchSnapshotKey(row));
         }
-        const superseded = (row: QueueDispatchRow, key: string) => {
+        const superseded = (row: QueueDispatchSnapshot, key: string) => {
           // A token proves this job ID no longer refers to a pre-migration row.
           if (typeof row.dispatch_incarnation !== "string") return tokenizedIds.has(row.id) || recordedLegacy.has(key);
           return (
@@ -277,24 +277,36 @@ export class PlatformCoordinator extends DurableObject<Env> {
         const activeIds = new Set([...entries.values()].filter(({ at }) => at > now).map(({ id }) => id));
         const added = new Set<string>();
         const conflicts = new Set<string>();
+        const reportedLegacyIds = new Set<string>();
         for (const { row, redispatchAt } of failed) {
           const key = queueDispatchSnapshotKey(row);
           if (superseded(row, key) || checked?.stale.has(key)) continue;
           const prior = entries.get(key);
           const attempts = Math.min((prior?.attempts ?? 0) + 1, 7);
           const backoff = Math.min(dispatchCooldownMaxMs, 60_000 * 2 ** (attempts - 1));
-          if (!prior && activeIds.has(row.id)) conflicts.add(key);
+          if (typeof row.dispatch_incarnation !== "string") reportedLegacyIds.add(row.id);
+          else if (!prior && activeIds.has(row.id)) conflicts.add(key);
           entries.set(key, { ...row, attempts, at: Math.max(prior?.at ?? 0, redispatchAt, now + backoff) });
           added.add(key);
         }
         const overflow = entries.size - maxDispatchCooldowns;
         if (overflow > 0) {
           if (!checked) return { candidates: [...entries.values()], evidence: { minimumRevisions, tokenizedIds } };
-          // When D1 cannot resolve a conflict, keep the active stored snapshot ahead of the incoming one.
-          const rank = ([key, entry]: [string, QueueDispatchCooldown]) =>
-            entry.at <= now ? 0 : conflicts.has(key) ? 1 : 2;
+          // Unresolved legacy snapshots may belong to different rows. Keep both if other entries can be trimmed.
+          const activeLegacyCounts = new Map<string, number>();
+          for (const { id, at } of entries.values()) {
+            if (at > now && reportedLegacyIds.has(id))
+              activeLegacyCounts.set(id, (activeLegacyCounts.get(id) ?? 0) + 1);
+          }
+          const competingLegacy = ({ id, at }: QueueDispatchCooldown) =>
+            at > now && (activeLegacyCounts.get(id) ?? 0) > 1;
+          const rank = ([key, entry]: [string, QueueDispatchCooldown]) => {
+            if (entry.at <= now) return 0;
+            if (conflicts.has(key)) return 1;
+            return competingLegacy(entry) ? 3 : 2;
+          };
           const candidates = [...entries]
-            .filter(([key]) => !added.has(key) || conflicts.has(key))
+            .filter(([key, entry]) => !added.has(key) || conflicts.has(key) || competingLegacy(entry))
             .sort((left, right) => rank(left) - rank(right) || left[1].at - right[1].at);
           for (const [key] of candidates.slice(0, overflow)) entries.delete(key);
         }
@@ -393,7 +405,8 @@ export class PlatformCoordinator extends DurableObject<Env> {
                 "Queue recovery stopped before the next send because it could not read dispatch cooldowns",
               );
             }
-            await this.recordDispatchCooldowns(dispatchState);
+            if (dispatchState.failed.length || dispatchState.recorded.length)
+              await this.recordDispatchCooldowns(dispatchState);
             if (cooldownReadFailed) throw new Error("platform_queue_cooldown_read_failed");
             if (queueAttempts > 0 && dispatchState.failed.length === queueAttempts) {
               logger.warn(

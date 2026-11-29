@@ -711,6 +711,111 @@ describe("Queue dispatch cooldown trimming", () => {
     });
   });
 
+  function observeCooldownProbe(database: D1Database, reject: boolean) {
+    const probe = vi.fn(() => {
+      if (reject) throw new Error("fixture_probe_failed");
+    });
+    const DB = new Proxy(database, {
+      get(target, property) {
+        if (property === "prepare")
+          return (sql: string) => {
+            if (sql.startsWith(cooldownProbe)) probe();
+            return target.prepare(sql);
+          };
+        return Reflect.get(target, property, target);
+      },
+    });
+    return { DB, probe };
+  }
+
+  it.each([
+    { first: 2, rejects: true },
+    { first: 3, rejects: true },
+    { first: 2, rejects: false },
+    { first: 3, rejects: false },
+  ])(
+    "handles competing legacy revisions at capacity (first: $first, probe fails: $rejects)",
+    async ({ first, rejects }) => {
+      const now = Date.now();
+      const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+      const held = ids("held", 99);
+      const legacy = (revision: number) => ({
+        id: "job",
+        generation: "1",
+        created_at: 0,
+        queue_dispatch_revision: revision,
+      });
+      const send = vi.fn<Queue["send"]>(async () => queueSendResponse);
+      const configured = queueRecoveryEnv(env as Env, send, () => false);
+      try {
+        await env.DB.batch([
+          ...held.map((id) => recoveryJob(id, now + 900_000)),
+          recoveryJob("job", now - 1),
+          env.DB.prepare("UPDATE platform_jobs SET dispatch_incarnation=NULL,queue_dispatch_revision=3 WHERE id='job'"),
+        ]);
+        const second = first === 2 ? 3 : 2;
+        await runInDurableObject(env.PLATFORM!.getByName("maintenance"), async (instance, state) => {
+          const mutable = instance as unknown as { env: Env };
+          const original = mutable.env;
+          const { DB, probe } = observeCooldownProbe(original.DB, rejects);
+          mutable.env = { ...original, DB };
+          try {
+            await state.storage.put("queueDispatchCooldowns", [
+              ...held.map((id, index) => cooldownEntry(id, now + 600_000 + index)),
+              { ...legacy(first), at: now + 300_000, attempts: 1 },
+            ]);
+            await instance.recordQueueDispatchFailures([{ row: legacy(second), redispatchAt: now + 300_000 }]);
+            const retained = await state.storage.get<QueueDispatchCooldown[]>("queueDispatchCooldowns");
+            expect(probe).toHaveBeenCalledTimes(1);
+            expect(retained).toHaveLength(100);
+            const revisions = (retained ?? [])
+              .filter(({ id }) => id === "job")
+              .map((row) => row.queue_dispatch_revision);
+            expect(revisions.sort((a, b) => a - b)).toEqual(rejects ? [2, 3] : [3]);
+            expect(retained?.some(({ id }) => id === "held-0")).toBe(!rejects);
+          } finally {
+            mutable.env = original;
+          }
+        });
+        clock.mockReturnValue(now + 299_999);
+        await alarmAt(2, configured);
+        expect(send).not.toHaveBeenCalled();
+        clock.mockReturnValue(now + 300_000);
+        await alarmAt(2, configured);
+        expect(send).toHaveBeenCalledExactlyOnceWith({ platformJobId: "job" });
+      } finally {
+        clock.mockRestore();
+      }
+    },
+  );
+
+  it("uses deadline order as the last resort when all eviction candidates are competing legacy snapshots", async () => {
+    const now = Date.now();
+    const row = { id: "job", generation: "1", created_at: 0 };
+    const stored = Array.from({ length: 100 }, (_, revision) => ({
+      ...row,
+      queue_dispatch_revision: revision,
+      at: now + 600_000 + revision,
+      attempts: 1,
+    }));
+    await runInDurableObject(env.PLATFORM!.getByName("maintenance"), async (instance, state) => {
+      const mutable = instance as unknown as { env: Env };
+      const original = mutable.env;
+      const { DB, probe } = observeCooldownProbe(original.DB, true);
+      mutable.env = { ...original, DB };
+      try {
+        await state.storage.put("queueDispatchCooldowns", stored);
+        await instance.recordQueueDispatchFailures([
+          { row: { ...row, queue_dispatch_revision: 100 }, redispatchAt: now + 300_000 },
+        ]);
+        expect(probe).toHaveBeenCalledTimes(1);
+        expect(await state.storage.get("queueDispatchCooldowns")).toEqual(stored);
+      } finally {
+        mutable.env = original;
+      }
+    });
+  });
+
   it("merges a report saved while an overflow probe is in flight", async () => {
     const now = Date.now();
     const held = ids("held", 98);
@@ -986,6 +1091,54 @@ describe("Queue dispatch cooldown ordering", () => {
         "platform.maintenance.dispatch_cooldowns_failed",
         "platform.maintenance.failed",
       ]);
+    } finally {
+      warn.mockRestore();
+      clock.mockRestore();
+    }
+  });
+
+  it.each([
+    { scenario: "successful empty batch", due: false, events: ["platform.maintenance.job_deadline_failed"] },
+    {
+      scenario: "read failure before the first send",
+      due: true,
+      events: ["platform.maintenance.dispatch_cooldown_read_failed", "platform.maintenance.failed"],
+    },
+  ])("skips the cooldown save for a $scenario", async ({ due, events }) => {
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    const warn = vi.spyOn(logger, "warn");
+    const send = vi.fn<Queue["send"]>(async () => queueSendResponse);
+    try {
+      await recoveryJob("job", due ? now - 1 : now + 60_000).run();
+      await runInDurableObject(maintenance(), async (instance, state) => {
+        const mutable = instance as unknown as { env: Env };
+        const original = mutable.env;
+        mutable.env = queueRecoveryEnv(original, send, () => false);
+        const get = state.storage.get.bind(state.storage);
+        let cooldownReads = 0;
+        const storageGet = vi.spyOn(state.storage, "get").mockImplementation(((
+          key: string | string[],
+          options?: DurableObjectGetOptions,
+        ) => {
+          if (key === "queueDispatchCooldowns" && ++cooldownReads >= 2)
+            return Promise.reject(new Error("fixture_cooldown_storage_unavailable"));
+          return typeof key === "string" ? get(key, options) : get(key, options);
+        }) as typeof state.storage.get);
+        try {
+          await state.storage.put("phase", 2);
+          await instance.alarm();
+          const schedule = await get<{ retries?: Record<number, unknown> }>("schedule");
+          expect(schedule?.retries?.[2]).toEqual(due ? { attempts: 1, at: now + 60_000 } : undefined);
+          expect(cooldownReads).toBe(2);
+        } finally {
+          storageGet.mockRestore();
+          await state.storage.deleteAlarm();
+          mutable.env = original;
+        }
+      });
+      expect(send).not.toHaveBeenCalled();
+      expect(warn.mock.calls.map(([event]) => event)).toEqual(events);
     } finally {
       warn.mockRestore();
       clock.mockRestore();
