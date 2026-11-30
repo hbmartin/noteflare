@@ -60,7 +60,7 @@ describe("D1 migrations", () => {
     );
   });
 
-  it("0119 preserves existing jobs and assigns a token to every newly inserted job", async () => {
+  it("0119 and 0120 preserve existing jobs and order newly assigned tokens", async () => {
     await applyD1Migrations(
       env.DB,
       env.TEST_MIGRATIONS!.filter((migration) => migration.name < "0119"),
@@ -77,7 +77,10 @@ describe("D1 migrations", () => {
     ]);
     const legacy = () => env.DB.prepare("SELECT * FROM platform_jobs WHERE id='legacy'").first();
     const before = await legacy();
-    await applyD1Migrations(env.DB, env.TEST_MIGRATIONS!);
+    await applyD1Migrations(
+      env.DB,
+      env.TEST_MIGRATIONS!.filter((migration) => migration.name < "0120"),
+    );
     expect(await legacy()).toEqual({ ...before, dispatch_incarnation: null });
 
     await env.DB.batch([
@@ -106,6 +109,39 @@ describe("D1 migrations", () => {
     ]);
     expect(await token("site")).toMatch(/^[a-f0-9]{32}$/);
     expect(await token("site")).not.toBe(publication);
+
+    const rows = () => env.DB.prepare("SELECT * FROM platform_jobs ORDER BY id").all();
+    const beforeOrdering = (await rows()).results;
+    await applyD1Migrations(env.DB, env.TEST_MIGRATIONS!);
+    expect((await rows()).results).toEqual(beforeOrdering);
+
+    const insertDirect = () =>
+      env.DB.prepare(`INSERT INTO platform_jobs
+      (id,workspace_id,kind,job_key,generation,payload_json,available_at,created_at,updated_at)
+      VALUES('direct','workspace','fixture','direct','1','{}',0,1,1)`);
+    const recreateSite = () =>
+      env.DB.batch([
+        env.DB.prepare("DELETE FROM platform_jobs WHERE kind='publication'"),
+        env.DB.prepare("UPDATE publications SET generation=generation+1 WHERE id='site'"),
+      ]);
+    await env.DB.batch([env.DB.prepare("DELETE FROM platform_jobs WHERE id='direct'"), insertDirect()]);
+    const orderedDirect = await token("direct");
+    await recreateSite();
+    const orderedPublication = await token("site");
+    await env.DB.prepare("UPDATE publications SET generation=generation+1 WHERE id='site'").run();
+    expect(await token("site")).toBe(orderedPublication);
+    await env.DB.batch([env.DB.prepare("DELETE FROM platform_jobs WHERE id='direct'"), insertDirect()]);
+    await recreateSite();
+    const order = /^v1:([0-9]{19}):[a-f0-9]{32}$/;
+    const tokens = [orderedDirect, orderedPublication, await token("direct"), await token("site")];
+    const sequences = tokens.map((value) => order.exec(value ?? "")?.[1]);
+    expect(sequences).toEqual([1, 2, 3, 4].map((sequence) => String(sequence).padStart(19, "0")));
+    expect(
+      await env.DB.prepare("SELECT created_at,queue_dispatch_revision FROM platform_jobs WHERE id='direct'").first(),
+    ).toEqual({
+      created_at: 1,
+      queue_dispatch_revision: 0,
+    });
   });
 
   it("0091 preserves existing cleanup jobs and their completed target progress", async () => {
