@@ -69,9 +69,9 @@ retain local Yjs state in IndexedDB and resynchronize it; diagrams intentionally
 
 ### Restore metadata and objects
 
-1. Prepare an **empty** replacement D1 database and use the application revision that
-   matches the backup's migration history. Applying migrations before importing
-   would collide with the schema included in the backup.
+1. Prepare an **empty** replacement D1 database. Use the application revision that
+   matches the backup's migration history for schema preparation. Applying migrations
+   before importing would collide with the schema included in the backup.
 
    ```sh
    pnpm wrangler d1 execute DB --env production --remote --file backup.sql
@@ -80,7 +80,8 @@ retain local Yjs state in IndexedDB and resynchronize it; diagrams intentionally
 2. Restore R2 keys without changing them.
 3. Follow [Pause and reset platform Queue recovery](#pause-and-reset-platform-queue-recovery)
    when switching a Queue-enabled installation to the restored database. Point
-   bindings at the restored resources during the pause.
+   bindings at the restored resources during the pause. Keep the Worker revision
+   that supports the Queue recovery reset deployed through release acknowledgement.
 4. Before enabling edits, verify full-text search and fuzzy title search for an
    existing page and after creating or renaming a page. Check attachment
    authorization and current and historical snapshot reads. If you need Worker
@@ -221,9 +222,9 @@ history.
    For Wrangler-managed Workers, deploy with a temporary configuration that sets
    `triggers.crons` to `[]`. Confirm removal, allow 15 minutes for propagation, and
    wait for scheduled invocations already running to finish. The cron also runs
-   digests, reminders, and outbox delivery. The coordinator's own alarm
-   continues polling during the pause. Keep cron disabled through any binding
-   deployment until step 5.
+   digests, reminders, and outbox delivery. The coordinator's own alarm checks
+   for reset and release requests about once a minute. Keep cron disabled through
+   any binding deployment until step 5.
 
 4. Restore D1 or switch to the restored database. Verify its migration history and
    apply pending migrations using the normal upgrade procedure. In the same
@@ -249,6 +250,8 @@ history.
    ```
 
 If you cancel before restoring D1 or switching bindings, release the pause in
-step 5 without requesting a reset. The coordinator retains cooldowns, wake
-deadlines, and retries for the current database. After changing D1, complete the
-reset in step 4 before resuming.
+step 5. If you have yet to request a reset, the coordinator retains cooldowns,
+wake deadlines, and retries for the current database. After requesting a reset,
+wait for it to be applied before releasing. Release leaves the cleared state
+empty until recovery records new state. After changing D1, complete the reset
+in step 4 before resuming.
