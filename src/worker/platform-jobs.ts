@@ -56,37 +56,44 @@ type QueueDispatchDeadlineRead = Omit<QueueDispatchDeadline, "dispatch_incarnati
 };
 type LegacyDispatchObservation = { legacyObservedAfterMigration?: true };
 export type QueueDispatchCooldown = QueueDispatchSnapshot &
-  LegacyDispatchObservation & { attempts: number; at: number };
+  LegacyDispatchObservation & { attempts: number; at: number; tokenlessUntil?: number };
 export type QueueDispatchFailureReport = LegacyDispatchObservation & {
   row: QueueDispatchSnapshot;
   redispatchAt: number;
 };
-export type QueueDispatchDeadlineWrite = QueueDispatchFailureReport & { row: QueueDispatchRow };
+export type QueueDispatchDeadlineWrite = QueueDispatchFailureReport & {
+  row: QueueDispatchRow;
+  tokenlessUntil?: number;
+};
 export type QueueDispatchOutcomes = {
   failed: QueueDispatchDeadlineWrite[];
   recorded: QueueDispatchRow[];
 };
 
 const LEASE_MS = 5 * 60_000;
-const QUEUE_REDISPATCH_GRACE_MS = 5 * 60_000;
+export const QUEUE_REDISPATCH_GRACE_MS = 5 * 60_000;
 const QUEUE_DEADLINE_BATCH_SIZE = 10;
 const preNumberedIncarnationOrder = "0000000000000000000";
 const queueDispatchColumns = "id,generation,created_at,dispatch_incarnation,queue_dispatch_revision";
-const validDispatchIncarnationSql = `(platform_jobs.dispatch_incarnation IS NULL OR
-  (typeof(platform_jobs.dispatch_incarnation)='text' AND platform_jobs.dispatch_incarnation<>''))`;
+const nonemptyDispatchIncarnationSql = (table: string) =>
+  `(typeof(${table}.dispatch_incarnation)='text' AND ${table}.dispatch_incarnation<>'')`;
+const validDispatchIncarnationSql = `(platform_jobs.dispatch_incarnation IS NULL OR ${nonemptyDispatchIncarnationSql("platform_jobs")})`;
 
-// A cooldown fences only the row snapshot whose deadline write failed.
+const cooldownIncarnationMatchesSql = "j.dispatch_incarnation IS json_extract(c.value,'$.dispatch_incarnation')";
+// Old Workers can report the same snapshot fields without having read its token.
 const cooldownMatchesJobSql = `j.id=json_extract(c.value,'$.id')
     AND j.generation=json_extract(c.value,'$.generation')
     AND j.created_at=json_extract(c.value,'$.created_at')
-    AND j.dispatch_incarnation IS json_extract(c.value,'$.dispatch_incarnation')
-    AND j.queue_dispatch_revision=json_extract(c.value,'$.queue_dispatch_revision')`;
+    AND j.queue_dispatch_revision=json_extract(c.value,'$.queue_dispatch_revision')
+    AND ((${cooldownIncarnationMatchesSql})
+      OR (${nonemptyDispatchIncarnationSql("j")} AND json_extract(c.value,'$.tokenlessUntil')>?))`;
 
 // Materialize the small list first and look up each entry by the indexed job ID.
 const queueCooldownsCte = `WITH dispatch_cooldowns AS MATERIALIZED (
-  SELECT j.rowid AS job_rowid,CAST(json_extract(c.value,'$.at') AS INTEGER) AS at
+  SELECT j.rowid AS job_rowid,max(CAST(CASE WHEN ${cooldownIncarnationMatchesSql}
+    THEN json_extract(c.value,'$.at') ELSE json_extract(c.value,'$.tokenlessUntil') END AS INTEGER)) AS at
   FROM json_each(?) c CROSS JOIN platform_jobs j
-  WHERE ${cooldownMatchesJobSql}
+  WHERE ${cooldownMatchesJobSql} GROUP BY j.rowid
 )`;
 
 export function isValidDispatchIncarnation(incarnation: unknown): incarnation is string | null {
@@ -122,19 +129,28 @@ function dispatchDeadlineWrite(row: QueueDispatchRow, redispatchAt: number): Que
   };
 }
 
-export function queueDispatchSnapshotKey(row: QueueDispatchSnapshot) {
+function queueDispatchSnapshotKey(row: QueueDispatchSnapshot) {
   const { id, generation, created_at, dispatch_incarnation, queue_dispatch_revision } = row;
   return JSON.stringify([id, generation, created_at, dispatch_incarnation ?? null, queue_dispatch_revision]);
 }
 
+function isTokenlessDispatchSnapshot(row: QueueDispatchSnapshot & LegacyDispatchObservation) {
+  return typeof row.dispatch_incarnation !== "string" && row.legacyObservedAfterMigration !== true;
+}
+
+export function queueDispatchCooldownKey(row: QueueDispatchSnapshot & LegacyDispatchObservation) {
+  const snapshot = queueDispatchSnapshotKey(row);
+  return isTokenlessDispatchSnapshot(row) ? `${snapshot}:tokenless` : snapshot;
+}
+
 /** Identify stale snapshots even when multiple cooldowns refer to the same job ID. */
-export async function staleDispatchCooldownKeys(database: D1Database, cooldowns: readonly QueueDispatchSnapshot[]) {
+export async function staleDispatchCooldownKeys(database: D1Database, cooldowns: readonly QueueDispatchCooldown[]) {
   const { results } = await database
     .prepare(`SELECT c.key AS position FROM json_each(?) c CROSS JOIN platform_jobs j WHERE ${cooldownMatchesJobSql}`)
-    .bind(JSON.stringify(cooldowns.map(dispatchRow)))
+    .bind(JSON.stringify(cooldowns), Date.now())
     .all<{ position: number }>();
   const live = new Set(results.map(({ position }) => position));
-  return new Set(cooldowns.flatMap((row, position) => (live.has(position) ? [] : [queueDispatchSnapshotKey(row)])));
+  return new Set(cooldowns.flatMap((row, position) => (live.has(position) ? [] : [queueDispatchCooldownKey(row)])));
 }
 
 function activeCooldownsJson(cooldowns: readonly QueueDispatchCooldown[], now: number) {
@@ -158,7 +174,7 @@ export function platformJobDeadlineSql(
       ? `platform_jobs LEFT JOIN (${queueCooldownsCte} SELECT job_rowid,at FROM dispatch_cooldowns) cooldown
         ON cooldown.job_rowid=platform_jobs.rowid`
       : "platform_jobs",
-    bindings: active ? [active] : [],
+    bindings: active ? [active, now] : [],
   };
 }
 
@@ -483,7 +499,7 @@ export async function recoverPlatformJobs(
   const rows = await env.DB.prepare(`SELECT ${queueDispatchColumns},queue_send_failures
     FROM platform_jobs WHERE ${ready} AND queue_redispatch_at<=? AND ${validDispatchIncarnationSql}
     ${cooldownDue} ORDER BY available_at,id LIMIT ?`)
-    .bind(now, now, now, ...(active ? [active] : []), batchLimit)
+    .bind(now, now, now, ...(active ? [active, now] : []), batchLimit)
     .all<QueueDispatchRow & { queue_send_failures: number }>();
   const valid = rows.results.filter(hasDispatchIncarnation);
   if (valid.length < rows.results.length) {
@@ -496,7 +512,9 @@ export async function recoverPlatformJobs(
     if (!valid.length) throw new Error("platform_queue_dispatch_incarnation_unavailable");
   }
   const initialCooldowns = new Map(
-    cooldowns.filter(({ at }) => at > now).map((entry) => [queueDispatchSnapshotKey(entry), entry]),
+    cooldowns
+      .filter((entry) => entry.at > now && !isTokenlessDispatchSnapshot(entry))
+      .map((entry) => [queueDispatchSnapshotKey(entry), entry]),
   );
   let queueAttempts = 0;
   let queueSendFailures = 0;
@@ -519,12 +537,16 @@ export async function recoverPlatformJobs(
         if (entry.id !== row.id || entry.at <= sendAt) return false;
         const key = queueDispatchSnapshotKey(entry);
         if (key === selected) return true;
-        // The coordinator normalizes omitted tokens to NULL. Only an observed NULL proves the row was legacy.
-        const reportIncarnation =
-          entry.dispatch_incarnation === null && !entry.legacyObservedAfterMigration
-            ? undefined
-            : entry.dispatch_incarnation;
-        const reportOrder = dispatchIncarnationOrder(reportIncarnation);
+        if (isTokenlessDispatchSnapshot(entry)) {
+          return (
+            typeof row.dispatch_incarnation === "string" &&
+            (entry.tokenlessUntil ?? 0) > sendAt &&
+            entry.generation === row.generation &&
+            entry.created_at === row.created_at &&
+            entry.queue_dispatch_revision === row.queue_dispatch_revision
+          );
+        }
+        const reportOrder = dispatchIncarnationOrder(entry.dispatch_incarnation);
         if (reportOrder && selectedOrder && reportOrder < selectedOrder) return false;
         // Let the next scan resolve new reports for a later revision or a different incarnation.
         if (

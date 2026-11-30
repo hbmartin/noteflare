@@ -6,7 +6,8 @@ import {
   dispatchIncarnationOrder,
   isValidDispatchIncarnation,
   platformJobDeadlineSql,
-  queueDispatchSnapshotKey,
+  queueDispatchCooldownKey,
+  QUEUE_REDISPATCH_GRACE_MS,
   recoverPlatformJobs,
   staleDispatchCooldownKeys,
   type PlatformHandlers,
@@ -82,7 +83,7 @@ function dispatchIncarnationKey({ id, dispatch_incarnation, created_at }: QueueD
   return JSON.stringify(typeof dispatch_incarnation === "string" ? [id, dispatch_incarnation] : [id, null, created_at]);
 }
 
-function reportedDispatchFailure(input: unknown): QueueDispatchDeadlineWrite | null {
+function reportedDispatchFailure(input: unknown, receivedAt: number): QueueDispatchDeadlineWrite | null {
   if (!input || typeof input !== "object") return null;
   const { row, redispatchAt } = input as {
     row?: Partial<QueueDispatchSnapshot>;
@@ -102,11 +103,13 @@ function reportedDispatchFailure(input: unknown): QueueDispatchDeadlineWrite | n
   )
     return null;
   const { id, generation, created_at, queue_dispatch_revision } = row;
+  const tokenlessUntil = Math.min(redispatchAt, receivedAt + QUEUE_REDISPATCH_GRACE_MS);
   return {
     row: { id, generation, created_at, dispatch_incarnation: incarnation, queue_dispatch_revision },
     redispatchAt,
     // Workers reading the migrated column send null for legacy rows. Earlier Workers omit the field.
     ...(row.dispatch_incarnation === null ? { legacyObservedAfterMigration: true } : {}),
+    ...(row.dispatch_incarnation === undefined && tokenlessUntil > receivedAt ? { tokenlessUntil } : {}),
   };
 }
 
@@ -183,7 +186,7 @@ export class PlatformCoordinator extends DurableObject<Env> {
   private blocksDispatchUpdates(reset: DispatchCooldownReset) {
     return (
       reset.reset_requested !== reset.reset_applied ||
-      this.ctx.storage.kv.get<boolean>(dispatchCooldownResetAppliedKey) === true
+      (reset.pause_ack === 1 && this.ctx.storage.kv.get<boolean>(dispatchCooldownResetAppliedKey) === true)
     );
   }
 
@@ -192,10 +195,11 @@ export class PlatformCoordinator extends DurableObject<Env> {
     if (!this.isMaintenance) return false;
     const reset = this.cooldownReset();
     if (!reset.pause_requested) {
-      if (reset.pause_ack) {
+      if (reset.pause_ack || this.ctx.storage.kv.get<boolean>(dispatchCooldownResetAppliedKey) === true) {
         this.ctx.storage.transactionSync(() => {
           this.ctx.storage.kv.delete(dispatchCooldownResetAppliedKey);
-          this.ctx.storage.sql.exec("UPDATE queue_dispatch_cooldown_reset SET pause_ack=0 WHERE id=1");
+          if (reset.pause_ack)
+            this.ctx.storage.sql.exec("UPDATE queue_dispatch_cooldown_reset SET pause_ack=0 WHERE id=1");
         });
       }
       return false;
@@ -215,6 +219,9 @@ export class PlatformCoordinator extends DurableObject<Env> {
             delete schedule.jobDeadlineRefreshed;
             this.ctx.storage.kv.put("schedule", schedule);
           }
+        } else {
+          // A new pause can arrive before the preceding release alarm runs.
+          this.ctx.storage.kv.delete(dispatchCooldownResetAppliedKey);
         }
         this.ctx.storage.sql.exec(
           "UPDATE queue_dispatch_cooldown_reset SET pause_ack=1,reset_applied=reset_requested WHERE id=1",
@@ -242,7 +249,10 @@ export class PlatformCoordinator extends DurableObject<Env> {
   async recordQueueDispatchFailures(input: QueueDispatchFailureReport[]) {
     if (!this.isMaintenance) return;
     if (!Array.isArray(input) || input.length > maxReportedDispatchFailures) return;
-    const failed = input.map(reportedDispatchFailure).filter((failure) => failure !== null);
+    const receivedAt = Date.now();
+    const failed = input
+      .map((report) => reportedDispatchFailure(report, receivedAt))
+      .filter((failure) => failure !== null);
     if (failed.length) await this.recordDispatchCooldowns({ failed, recorded: [] });
   }
   private async scheduleState(): Promise<MaintenanceSchedule> {
@@ -259,35 +269,34 @@ export class PlatformCoordinator extends DurableObject<Env> {
   async wake(at?: number, jobRetryAt?: number) {
     await this.ctx.blockConcurrencyWhile(async () => {
       const reset = this.isMaintenance ? this.cooldownReset() : undefined;
-      const paused = reset?.pause_requested || reset?.pause_ack;
+      const blocked = reset && this.blocksDispatchUpdates(reset);
+      // A wake can request maintenance even when its timestamps refer to the old database.
+      const requestedAt = blocked ? undefined : at;
       const now = Date.now();
-      let nextAlarm = now + restorePausePollMs;
-      if (!reset || !this.blocksDispatchUpdates(reset)) {
-        const state = await this.scheduleState();
-        const nextWake = Math.max(
-          now + 1000,
-          at !== undefined && Number.isFinite(at) ? at : 0,
-          state.running ? now + 5000 : state.notBefore,
-        );
-        // A request may belong to a phase that has already finished this cycle.
-        const immediate = at === undefined || !Number.isFinite(at) || at <= now;
-        const tracksRetry = jobRetryAt !== undefined && Number.isFinite(jobRetryAt);
-        if (tracksRetry) {
-          state.jobRetryAt = Math.min(state.jobRetryAt ?? Infinity, jobRetryAt);
-          if (state.jobDeadlineRead)
-            state.jobDeadlineRead.wakeAt = Math.min(state.jobDeadlineRead.wakeAt ?? Infinity, jobRetryAt);
-        }
-        const earlierWake =
-          state.wakeAt === null ||
-          nextWake < state.wakeAt ||
-          (nextWake === state.wakeAt && immediate && state.wakeKind !== "immediate");
-        if (earlierWake) {
-          state.wakeAt = nextWake;
-          state.wakeKind = immediate ? "immediate" : "deadline";
-        }
-        if (earlierWake || tracksRetry) await this.ctx.storage.put("schedule", state);
-        if (!paused) nextAlarm = nextWake;
+      const state = await this.scheduleState();
+      const nextWake = Math.max(
+        now + 1000,
+        requestedAt !== undefined && Number.isFinite(requestedAt) ? requestedAt : 0,
+        state.running ? now + 5000 : state.notBefore,
+      );
+      // A request may belong to a phase that has already finished this cycle.
+      const immediate = requestedAt === undefined || !Number.isFinite(requestedAt) || requestedAt <= now;
+      const tracksRetry = !blocked && jobRetryAt !== undefined && Number.isFinite(jobRetryAt);
+      if (tracksRetry) {
+        state.jobRetryAt = Math.min(state.jobRetryAt ?? Infinity, jobRetryAt);
+        if (state.jobDeadlineRead)
+          state.jobDeadlineRead.wakeAt = Math.min(state.jobDeadlineRead.wakeAt ?? Infinity, jobRetryAt);
       }
+      const earlierWake =
+        state.wakeAt === null ||
+        nextWake < state.wakeAt ||
+        (nextWake === state.wakeAt && immediate && state.wakeKind !== "immediate");
+      if (earlierWake) {
+        state.wakeAt = nextWake;
+        state.wakeKind = immediate ? "immediate" : "deadline";
+      }
+      if (earlierWake || tracksRetry) await this.ctx.storage.put("schedule", state);
+      const nextAlarm = reset?.pause_requested ? now + restorePausePollMs : nextWake;
       const current = await this.ctx.storage.getAlarm();
       if (current === null || current > nextAlarm) await this.ctx.storage.setAlarm(nextAlarm);
     });
@@ -414,7 +423,8 @@ export class PlatformCoordinator extends DurableObject<Env> {
         }
         // A successful write advances the revision of the snapshot it wrote.
         for (const row of recorded) rememberRevision(row, row.queue_dispatch_revision + 1);
-        const superseded = (row: QueueDispatchSnapshot) => {
+        const superseded = (row: QueueDispatchSnapshot, tokenlessUntil?: number) => {
+          if ((tokenlessUntil ?? 0) > now) return false;
           const order = dispatchIncarnationOrder(row.dispatch_incarnation);
           return (
             (typeof row.dispatch_incarnation !== "string" && tokenizedIds.has(row.id)) ||
@@ -426,23 +436,24 @@ export class PlatformCoordinator extends DurableObject<Env> {
 
         const entries = new Map<string, QueueDispatchCooldown>();
         for (const entry of retained) {
-          const key = queueDispatchSnapshotKey(entry);
-          if (!superseded(entry) && !checked?.stale.has(key)) entries.set(key, entry);
+          const key = queueDispatchCooldownKey(entry);
+          if (!superseded(entry, entry.tokenlessUntil) && !checked?.stale.has(key)) entries.set(key, entry);
         }
         const storedActive = new Set([...entries].filter(([, entry]) => entry.at > now).map(([key]) => key));
         const reported = new Set<string>();
         const refreshed = new Set<string>();
-        for (const { row, redispatchAt, legacyObservedAfterMigration } of failed) {
-          const key = queueDispatchSnapshotKey(row);
-          if (superseded(row) || checked?.stale.has(key)) continue;
+        for (const { row, redispatchAt, legacyObservedAfterMigration, tokenlessUntil } of failed) {
+          const snapshot = legacyObservedAfterMigration ? { ...row, legacyObservedAfterMigration } : row;
+          const key = queueDispatchCooldownKey(snapshot);
           const prior = entries.get(key);
+          const overlapUntil = Math.max(prior?.tokenlessUntil ?? 0, tokenlessUntil ?? 0);
+          if (superseded(row, overlapUntil) || checked?.stale.has(key)) continue;
           if (prior && !reported.has(key)) refreshed.add(key);
           const attempts = Math.min((prior?.attempts ?? 0) + 1, 7);
           const backoff = Math.min(dispatchCooldownMaxMs, 60_000 * 2 ** (attempts - 1));
-          const observed = legacyObservedAfterMigration === true || prior?.legacyObservedAfterMigration === true;
           entries.set(key, {
-            ...row,
-            ...(observed ? { legacyObservedAfterMigration: true } : {}),
+            ...snapshot,
+            ...(overlapUntil > now ? { tokenlessUntil: overlapUntil } : {}),
             attempts,
             at: Math.max(prior?.at ?? 0, redispatchAt, now + backoff),
           });
