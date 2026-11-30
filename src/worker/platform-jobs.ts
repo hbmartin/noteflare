@@ -54,7 +54,7 @@ type QueueDispatchDeadline = QueueDispatchRow & { available_at: number; lease_un
 type QueueDispatchDeadlineRead = Omit<QueueDispatchDeadline, "dispatch_incarnation"> & {
   dispatch_incarnation?: unknown;
 };
-type LegacyDispatchObservation = { legacyObservedAfterMigration?: true };
+export type LegacyDispatchObservation = { legacyObservedAfterMigration?: true };
 export type QueueDispatchCooldown = QueueDispatchSnapshot &
   LegacyDispatchObservation & { attempts: number; at: number };
 export type QueueDispatchFailureReport = LegacyDispatchObservation & {
