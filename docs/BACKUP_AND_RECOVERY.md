@@ -200,8 +200,8 @@ history.
 
 1. Block application traffic that can write to the target database and pause
    delivery on its platform job queue with `pnpm wrangler queues pause-delivery <queue-name>`.
-   Wait for in-flight requests and queue consumers to finish. Keep the application
-   Worker's scheduled trigger enabled so it can wake the coordinator.
+   Wait for in-flight requests and queue consumers to finish. Leave the application
+   Worker's cron enabled until the coordinator acknowledges the pause.
 2. In [Cloudflare Durable Objects Data Studio](https://developers.cloudflare.com/durable-objects/observability/data-studio/),
    open the target environment's `PlatformCoordinator` namespace. Use the name
    `maintenance` to select the singleton. With Worker Editor access, request a pause
@@ -213,11 +213,19 @@ history.
    FROM queue_dispatch_cooldown_reset WHERE id=1;
    ```
 
-   Wait for `pause_ack=1` before starting an in-place restore or switching bindings.
-   An idle coordinator can take until the next scheduled trigger to acknowledge
-   the pause. Keep using the same coordinator namespace through cutover.
+   Wait for `pause_ack=1`. An idle coordinator can take until the next cron tick
+   to acknowledge the pause. Keep using the same coordinator namespace through cutover.
 
-3. Restore D1 or switch to the restored database. Verify its migration history and
+3. Save the target application Worker's cron expressions, then disable its
+   [Cron Triggers](https://developers.cloudflare.com/workers/configuration/cron-triggers/#remove-a-cron-trigger).
+   For Wrangler-managed Workers, deploy with a temporary configuration that sets
+   `triggers.crons` to `[]`. Confirm removal, allow 15 minutes for propagation, and
+   wait for scheduled invocations already running to finish. The cron also runs
+   digests, reminders, and outbox delivery. The coordinator's own alarm
+   continues polling during the pause. Keep cron disabled through any binding
+   deployment until step 5.
+
+4. Restore D1 or switch to the restored database. Verify its migration history and
    apply pending migrations using the normal upgrade procedure. In the same
    Durable Object, request the cooldown reset.
 
@@ -228,14 +236,19 @@ history.
    ```
 
    Save the returned value. Repeat the status query from step 2 until
-   `reset_applied` equals that value. A paused coordinator checks for changes on a
-   one-minute alarm. The acknowledgement confirms that the cooldown deletion
-   committed.
+   `reset_applied` equals that value. The acknowledgement confirms that the
+   cooldowns, Queue recovery backoffs, and cached job deadlines were cleared.
 
-4. Release the pause and wait for `pause_ack=0` before reopening application traffic
-   and running `pnpm wrangler queues resume-delivery <queue-name>`.
+5. Release the pause and wait for `pause_ack=0`. Restore the saved cron expressions,
+   reopen application traffic, and run
+   `pnpm wrangler queues resume-delivery <queue-name>`.
 
    ```sql
    UPDATE queue_dispatch_cooldown_reset SET pause_requested=0
    WHERE id=1 AND reset_applied=reset_requested;
    ```
+
+If you cancel before restoring D1 or switching bindings, release the pause in
+step 5 without requesting a reset. The coordinator retains cooldowns, wake
+deadlines, and retries for the current database. After changing D1, complete the
+reset in step 4 before resuming.

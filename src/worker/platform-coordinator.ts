@@ -51,6 +51,7 @@ type MaintenanceSchedule = {
 };
 
 const dispatchCooldownKey = "queueDispatchCooldowns";
+const dispatchCooldownResetAppliedKey = "queueDispatchCooldownResetAppliedWhilePaused";
 const dispatchCooldownMaxMs = 3_600_000;
 const restorePausePollMs = 60_000;
 const maxDispatchCooldowns = 100;
@@ -179,17 +180,42 @@ export class PlatformCoordinator extends DurableObject<Env> {
       .one();
   }
 
+  private blocksDispatchUpdates(reset: DispatchCooldownReset) {
+    return (
+      reset.reset_requested !== reset.reset_applied ||
+      this.ctx.storage.kv.get<boolean>(dispatchCooldownResetAppliedKey) === true
+    );
+  }
+
   // Alarms run one at a time, so this boundary acknowledges that the preceding phase has finished.
   private async pauseForCooldownReset() {
     if (!this.isMaintenance) return false;
     const reset = this.cooldownReset();
     if (!reset.pause_requested) {
-      if (reset.pause_ack) this.ctx.storage.sql.exec("UPDATE queue_dispatch_cooldown_reset SET pause_ack=0 WHERE id=1");
+      if (reset.pause_ack) {
+        this.ctx.storage.transactionSync(() => {
+          this.ctx.storage.kv.delete(dispatchCooldownResetAppliedKey);
+          this.ctx.storage.sql.exec("UPDATE queue_dispatch_cooldown_reset SET pause_ack=0 WHERE id=1");
+        });
+      }
       return false;
     }
     if (!reset.pause_ack || reset.reset_requested !== reset.reset_applied) {
       this.ctx.storage.transactionSync(() => {
-        if (reset.reset_requested !== reset.reset_applied) this.ctx.storage.kv.delete(dispatchCooldownKey);
+        if (reset.reset_requested !== reset.reset_applied) {
+          this.ctx.storage.kv.delete(dispatchCooldownKey);
+          this.ctx.storage.kv.put(dispatchCooldownResetAppliedKey, true);
+          const schedule = this.ctx.storage.kv.get<MaintenanceSchedule>("schedule");
+          if (schedule) {
+            delete schedule.retries?.[1];
+            delete schedule.retries?.[2];
+            delete schedule.retries?.scan;
+            delete schedule.jobRetryAt;
+            delete schedule.jobDeadlineRead;
+            delete schedule.jobDeadlineRefreshed;
+            this.ctx.storage.kv.put("schedule", schedule);
+          }
+        }
         this.ctx.storage.sql.exec(
           "UPDATE queue_dispatch_cooldown_reset SET pause_ack=1,reset_applied=reset_requested WHERE id=1",
         );
@@ -232,37 +258,38 @@ export class PlatformCoordinator extends DurableObject<Env> {
   }
   async wake(at?: number, jobRetryAt?: number) {
     await this.ctx.blockConcurrencyWhile(async () => {
-      if (this.isMaintenance && this.cooldownReset().pause_requested) {
-        const next = Date.now() + restorePausePollMs;
-        const current = await this.ctx.storage.getAlarm();
-        if (current === null || current > next) await this.ctx.storage.setAlarm(next);
-        return;
+      const reset = this.isMaintenance ? this.cooldownReset() : undefined;
+      const paused = reset?.pause_requested || reset?.pause_ack;
+      const now = Date.now();
+      let nextAlarm = now + restorePausePollMs;
+      if (!reset || !this.blocksDispatchUpdates(reset)) {
+        const state = await this.scheduleState();
+        const nextWake = Math.max(
+          now + 1000,
+          at !== undefined && Number.isFinite(at) ? at : 0,
+          state.running ? now + 5000 : state.notBefore,
+        );
+        // A request may belong to a phase that has already finished this cycle.
+        const immediate = at === undefined || !Number.isFinite(at) || at <= now;
+        const tracksRetry = jobRetryAt !== undefined && Number.isFinite(jobRetryAt);
+        if (tracksRetry) {
+          state.jobRetryAt = Math.min(state.jobRetryAt ?? Infinity, jobRetryAt);
+          if (state.jobDeadlineRead)
+            state.jobDeadlineRead.wakeAt = Math.min(state.jobDeadlineRead.wakeAt ?? Infinity, jobRetryAt);
+        }
+        const earlierWake =
+          state.wakeAt === null ||
+          nextWake < state.wakeAt ||
+          (nextWake === state.wakeAt && immediate && state.wakeKind !== "immediate");
+        if (earlierWake) {
+          state.wakeAt = nextWake;
+          state.wakeKind = immediate ? "immediate" : "deadline";
+        }
+        if (earlierWake || tracksRetry) await this.ctx.storage.put("schedule", state);
+        if (!paused) nextAlarm = nextWake;
       }
-      const state = await this.scheduleState();
-      const next = Math.max(
-        Date.now() + 1000,
-        at !== undefined && Number.isFinite(at) ? at : 0,
-        state.running ? Date.now() + 5000 : state.notBefore,
-      );
-      // A request may belong to a phase that has already finished this cycle.
-      const immediate = at === undefined || !Number.isFinite(at) || at <= Date.now();
-      const tracksRetry = jobRetryAt !== undefined && Number.isFinite(jobRetryAt);
-      if (tracksRetry) {
-        state.jobRetryAt = Math.min(state.jobRetryAt ?? Infinity, jobRetryAt);
-        if (state.jobDeadlineRead)
-          state.jobDeadlineRead.wakeAt = Math.min(state.jobDeadlineRead.wakeAt ?? Infinity, jobRetryAt);
-      }
-      const earlierWake =
-        state.wakeAt === null ||
-        next < state.wakeAt ||
-        (next === state.wakeAt && immediate && state.wakeKind !== "immediate");
-      if (earlierWake) {
-        state.wakeAt = next;
-        state.wakeKind = immediate ? "immediate" : "deadline";
-      }
-      if (earlierWake || tracksRetry) await this.ctx.storage.put("schedule", state);
       const current = await this.ctx.storage.getAlarm();
-      if (current === null || current > next) await this.ctx.storage.setAlarm(next);
+      if (current === null || current > nextAlarm) await this.ctx.storage.setAlarm(nextAlarm);
     });
   }
   private async maintenance(operation: number | "scan", run: () => Promise<void>) {
@@ -350,7 +377,15 @@ export class PlatformCoordinator extends DurableObject<Env> {
       try {
         const reset = this.isMaintenance ? this.cooldownReset() : undefined;
         const resetApplied = reset?.reset_applied ?? 0;
-        if (reset?.pause_requested || (checked && checked.resetApplied !== resetApplied)) return true;
+        if ((reset && this.blocksDispatchUpdates(reset)) || (checked && checked.resetApplied !== resetApplied)) {
+          logger.warn(
+            "platform.maintenance.dispatch_cooldowns_discarded_for_restore",
+            "platform",
+            "Discarded Queue dispatch outcomes for a D1 restore",
+            { failed: failed.length, recorded: recorded.length },
+          );
+          return true;
+        }
         const stored = await this.dispatchCooldowns();
         const now = Date.now();
         const retained = stored.filter(

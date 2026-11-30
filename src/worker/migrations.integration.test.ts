@@ -173,6 +173,37 @@ describe("D1 migrations", () => {
     expect((await tokens()).results).toEqual(healthy);
   });
 
+  it("0121 rolls back publication writes that need a new job when the counter is missing", async () => {
+    await applyD1Migrations(env.DB, env.TEST_MIGRATIONS!);
+    const insert = (id: string, active: number) =>
+      env.DB.prepare(`INSERT INTO publications
+        (id,workspace_id,space_id,url_key,config_json,active,created_by,created_at,updated_at)
+        VALUES(?,'workspace','workspace-general',?,'{}',?,'owner',1,1)`).bind(id, id, active);
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO workspaces(id,name,created_at) VALUES('workspace','Workspace',1)"),
+      env.DB.prepare(
+        "INSERT INTO user(id,name,email,createdAt,updatedAt) VALUES('owner','Owner','owner@example.test',1,1)",
+      ),
+      insert("active", 1),
+      insert("inactive", 0),
+      env.DB.prepare("DELETE FROM platform_job_dispatch_incarnation_counter"),
+    ]);
+    const publications = () => env.DB.prepare("SELECT * FROM publications ORDER BY id").all();
+    const before = (await publications()).results;
+    await expect(insert("new", 1).run()).rejects.toThrow("platform_job_dispatch_incarnation_counter_missing");
+    await expect(
+      env.DB.prepare(
+        "UPDATE publications SET active=1,needs_build=1,generation=generation+1 WHERE id='inactive'",
+      ).run(),
+    ).rejects.toThrow("platform_job_dispatch_incarnation_counter_missing");
+    expect((await publications()).results).toEqual(before);
+
+    await env.DB.prepare("UPDATE publications SET generation=generation+1 WHERE id='active'").run();
+    expect(
+      (await env.DB.prepare("SELECT job_key,generation FROM platform_jobs WHERE kind='publication'").all()).results,
+    ).toEqual([{ job_key: "active", generation: "2" }]);
+  });
+
   it("repairs only the targeted malformed token in an atomic D1 batch", async () => {
     await applyD1Migrations(env.DB, env.TEST_MIGRATIONS!);
     await env.DB.prepare(`INSERT INTO platform_jobs
