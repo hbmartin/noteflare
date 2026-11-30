@@ -316,7 +316,7 @@ describe("durable platform release", () => {
       );
       expect(warn.mock.calls.map(([event]) => event)).toEqual([
         "platform.enqueue.dispatch_incarnation_unavailable",
-        "platform.enqueue.dispatch_incarnation_unavailable",
+        "platform.enqueue.dispatch_incarnation_skipped",
         "platform.recovery.dispatch_incarnation_unavailable",
       ]);
       await recoverPlatformJobs({ ...bindings(), DB }, { fixture: handler });
@@ -329,7 +329,7 @@ describe("durable platform release", () => {
     }
   });
 
-  it("skips only malformed publication snapshots and records the healthy deadline", async () => {
+  it.each(["x'00'", "''"])("skips a malformed publication token (%s)", async (token) => {
     const intent = { workspaceId: "workspace", kind: "fixture", generation: "1", payload: {} };
     const bad = { ...intent, key: "bad" };
     const good = { ...intent, key: "good" };
@@ -341,7 +341,7 @@ describe("durable platform release", () => {
     try {
       await persistPlatformJob(bindings(), bad);
       await persistPlatformJob(bindings(), good);
-      await env.DB.prepare("UPDATE platform_jobs SET dispatch_incarnation=x'00' WHERE id=?")
+      await env.DB.prepare(`UPDATE platform_jobs SET dispatch_incarnation=${token} WHERE id=?`)
         .bind(platformJobId(bad))
         .run();
       const outcomes = await notifyPlatformJobs(configured, [platformJobId(bad), platformJobId(good)]);
@@ -352,10 +352,45 @@ describe("durable platform release", () => {
         (await env.DB.prepare("SELECT queue_redispatch_at FROM platform_jobs ORDER BY job_key").all()).results,
       ).toEqual([{ queue_redispatch_at: 0 }, { queue_redispatch_at: now + 300_000 }]);
       expect(warn).toHaveBeenCalledExactlyOnceWith(
-        "platform.enqueue.dispatch_incarnation_unavailable",
+        "platform.enqueue.dispatch_incarnation_skipped",
         "platform",
         expect.any(String),
         { skipped: 1 },
+      );
+    } finally {
+      warn.mockRestore();
+      clock.mockRestore();
+    }
+  });
+
+  it("sends a scheduled single-job wake without a deadline write when the token is empty", async () => {
+    const intent = { workspaceId: "workspace", kind: "fixture", key: "empty-token", generation: "1", payload: {} };
+    const id = platformJobId(intent);
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    const warn = vi.spyOn(logger, "warn");
+    const send = vi.fn<Queue["send"]>();
+    try {
+      await persistPlatformJob(bindings(), intent);
+      await env.DB.prepare("UPDATE platform_jobs SET dispatch_incarnation='',available_at=? WHERE id=?")
+        .bind(now + 60_000, id)
+        .run();
+      expect(
+        await notifyPlatformJob(
+          { ...bindings(), PLATFORM_QUEUE: { send, sendBatch: vi.fn(), metrics: vi.fn() } },
+          intent,
+        ),
+      ).toBe(true);
+      expect(send).toHaveBeenCalledExactlyOnceWith({ platformJobId: id }, { delaySeconds: 60 });
+      expect(
+        await env.DB.prepare("SELECT queue_redispatch_at FROM platform_jobs WHERE id=?")
+          .bind(id)
+          .first("queue_redispatch_at"),
+      ).toBe(0);
+      expect(warn).toHaveBeenCalledExactlyOnceWith(
+        "platform.enqueue.dispatch_incarnation_unavailable",
+        "platform",
+        expect.any(String),
       );
     } finally {
       warn.mockRestore();
@@ -455,6 +490,7 @@ describe("durable platform release", () => {
       await maintenance().recordQueueDispatchFailures([
         { row: { ...row, created_at: "0" }, redispatchAt: Date.now() + 300_000 },
         { row: { ...row, dispatch_incarnation: 42 }, redispatchAt: Date.now() + 300_000 },
+        { row: { ...row, dispatch_incarnation: "" }, redispatchAt: Date.now() + 300_000 },
         { row, redispatchAt: Number.NaN },
         { row: { ...row, id: "" }, redispatchAt: Date.now() + 300_000 },
       ] as never);

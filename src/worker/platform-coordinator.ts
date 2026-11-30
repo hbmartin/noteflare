@@ -3,6 +3,8 @@ import { restartablePublicationFailure, publicationNeedsJob } from "./publicatio
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./env";
 import {
+  dispatchIncarnationOrder,
+  isValidDispatchIncarnation,
   platformJobDeadlineSql,
   queueDispatchSnapshotKey,
   recoverPlatformJobs,
@@ -57,6 +59,7 @@ const isSafeInteger = (value: unknown): value is number => Number.isSafeInteger(
 
 type DispatchCooldownEvidence = {
   minimumRevisions: ReadonlyMap<string, number>;
+  latestIncarnationOrders: ReadonlyMap<string, string>;
   tokenizedIds: ReadonlySet<string>;
 };
 
@@ -78,7 +81,7 @@ function reportedDispatchFailure(input: unknown): QueueDispatchDeadlineWrite | n
     !row.id ||
     typeof row.generation !== "string" ||
     !isSafeInteger(row.created_at) ||
-    (incarnation !== null && (typeof incarnation !== "string" || !incarnation)) ||
+    !isValidDispatchIncarnation(incarnation) ||
     !isSafeInteger(row.queue_dispatch_revision) ||
     !isSafeInteger(redispatchAt)
   )
@@ -279,17 +282,21 @@ export class PlatformCoordinator extends DurableObject<Env> {
       // Catch storage errors here so a rejected operation does not escape the lock callback.
       try {
         const stored = await this.dispatchCooldowns();
+        const validStored = stored.filter((entry) => isValidDispatchIncarnation(entry.dispatch_incarnation ?? null));
         const now = Date.now();
         // Keep evidence from before the probe even if another merge removed those entries.
         const minimumRevisions = new Map(checked?.evidence.minimumRevisions);
+        const latestIncarnationOrders = new Map(checked?.evidence.latestIncarnationOrders);
         const tokenizedIds = new Set(checked?.evidence.tokenizedIds);
         const rememberRevision = (row: QueueDispatchSnapshot, revision = row.queue_dispatch_revision) => {
           if (typeof row.dispatch_incarnation === "string") tokenizedIds.add(row.id);
+          const order = dispatchIncarnationOrder(row.dispatch_incarnation);
+          if (order && order > (latestIncarnationOrders.get(row.id) ?? "")) latestIncarnationOrders.set(row.id, order);
           const key = dispatchIncarnationKey(row);
           minimumRevisions.set(key, Math.max(minimumRevisions.get(key) ?? revision, revision));
         };
         // A NULL incarnation observed after migration identifies the last legacy row for the job.
-        for (const entry of stored) {
+        for (const entry of validStored) {
           if (typeof entry.dispatch_incarnation === "string" || entry.legacyObservedAfterMigration === true)
             rememberRevision(entry);
         }
@@ -299,13 +306,18 @@ export class PlatformCoordinator extends DurableObject<Env> {
         }
         // A successful write advances the revision of the snapshot it wrote.
         for (const row of recorded) rememberRevision(row, row.queue_dispatch_revision + 1);
-        const superseded = (row: QueueDispatchSnapshot) =>
-          (typeof row.dispatch_incarnation !== "string" && tokenizedIds.has(row.id)) ||
-          row.queue_dispatch_revision <
-            (minimumRevisions.get(dispatchIncarnationKey(row)) ?? row.queue_dispatch_revision);
+        const superseded = (row: QueueDispatchSnapshot) => {
+          const order = dispatchIncarnationOrder(row.dispatch_incarnation);
+          return (
+            (typeof row.dispatch_incarnation !== "string" && tokenizedIds.has(row.id)) ||
+            Boolean(order && order < (latestIncarnationOrders.get(row.id) ?? order)) ||
+            row.queue_dispatch_revision <
+              (minimumRevisions.get(dispatchIncarnationKey(row)) ?? row.queue_dispatch_revision)
+          );
+        };
 
         const entries = new Map<string, QueueDispatchCooldown>();
-        for (const entry of stored) {
+        for (const entry of validStored) {
           if (entry.at + dispatchCooldownMaxMs <= now) continue;
           const key = queueDispatchSnapshotKey(entry);
           if (!superseded(entry) && !checked?.stale.has(key)) entries.set(key, entry);
@@ -330,7 +342,11 @@ export class PlatformCoordinator extends DurableObject<Env> {
           reported.add(key);
         }
         if (entries.size > maxDispatchCooldowns) {
-          if (!checked) return { candidates: [...entries.values()], evidence: { minimumRevisions, tokenizedIds } };
+          if (!checked)
+            return {
+              candidates: [...entries.values()],
+              evidence: { minimumRevisions, latestIncarnationOrders, tokenizedIds },
+            };
           trimDispatchCooldowns(entries, refreshed, storedActive, reported, now);
         }
         const next = [...entries.values()];
@@ -360,10 +376,10 @@ export class PlatformCoordinator extends DurableObject<Env> {
         due = deadlines?.due ?? null;
         if (deadlines?.invalid_count) {
           logger.warn(
-            "platform.recovery.dispatch_incarnation_unavailable",
+            "platform.recovery.dispatch_incarnation_excluded",
             "platform",
             "Queue recovery excludes jobs with invalid dispatch incarnations from scheduling",
-            { skipped: deadlines.invalid_count },
+            { excluded: deadlines.invalid_count },
           );
         }
       } else {

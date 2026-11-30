@@ -71,7 +71,8 @@ const LEASE_MS = 5 * 60_000;
 const QUEUE_REDISPATCH_GRACE_MS = 5 * 60_000;
 const QUEUE_DEADLINE_BATCH_SIZE = 10;
 const queueDispatchColumns = "id,generation,created_at,dispatch_incarnation,queue_dispatch_revision";
-const validDispatchIncarnationSql = "typeof(platform_jobs.dispatch_incarnation) IN ('text','null')";
+const validDispatchIncarnationSql = `(platform_jobs.dispatch_incarnation IS NULL OR
+  (typeof(platform_jobs.dispatch_incarnation)='text' AND platform_jobs.dispatch_incarnation<>''))`;
 
 // A cooldown fences only the row snapshot whose deadline write failed.
 const cooldownMatchesJobSql = `j.id=json_extract(c.value,'$.id')
@@ -87,10 +88,21 @@ const queueCooldownsCte = `WITH dispatch_cooldowns AS MATERIALIZED (
   WHERE ${cooldownMatchesJobSql}
 )`;
 
+export function isValidDispatchIncarnation(incarnation: unknown): incarnation is string | null {
+  return incarnation === null || (typeof incarnation === "string" && incarnation.length > 0);
+}
+
+export function dispatchIncarnationOrder(incarnation: QueueDispatchSnapshot["dispatch_incarnation"]) {
+  if (!incarnation) return undefined;
+  const match = /^v1:([0-9]{19}):[0-9a-f]{32}$/.exec(incarnation);
+  if (match?.[0] === incarnation && match[1] !== "0000000000000000000") return match[1];
+  return undefined;
+}
+
 function hasDispatchIncarnation(row: {
   dispatch_incarnation?: unknown;
 }): row is Pick<QueueDispatchRow, "dispatch_incarnation"> {
-  return row.dispatch_incarnation === null || typeof row.dispatch_incarnation === "string";
+  return isValidDispatchIncarnation(row.dispatch_incarnation);
 }
 
 function dispatchRow(row: QueueDispatchSnapshot): QueueDispatchRow {
@@ -275,7 +287,7 @@ export async function notifyPlatformJobs(env: Env, ids: readonly string[]) {
   const valid = rows.filter(hasDispatchIncarnation);
   if (valid.length < rows.length) {
     logger.warn(
-      "platform.enqueue.dispatch_incarnation_unavailable",
+      "platform.enqueue.dispatch_incarnation_skipped",
       "platform",
       "Publication Queue wakes skipped jobs with invalid dispatch incarnations",
       { skipped: rows.length - valid.length },
@@ -498,10 +510,13 @@ export async function recoverPlatformJobs(
       }
       const sendAt = Date.now();
       const selected = queueDispatchSnapshotKey(row);
+      const selectedOrder = dispatchIncarnationOrder(row.dispatch_incarnation);
       const fenced = latest.some((entry) => {
         if (entry.id !== row.id || entry.at <= sendAt) return false;
         const key = queueDispatchSnapshotKey(entry);
         if (key === selected) return true;
+        const reportOrder = dispatchIncarnationOrder(entry.dispatch_incarnation);
+        if (reportOrder && selectedOrder && reportOrder < selectedOrder) return false;
         // Let the next scan resolve new reports for a later revision or a different incarnation.
         if (
           typeof row.dispatch_incarnation === "string" &&
