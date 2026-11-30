@@ -112,7 +112,10 @@ describe("D1 migrations", () => {
 
     const rows = () => env.DB.prepare("SELECT * FROM platform_jobs ORDER BY id").all();
     const beforeOrdering = (await rows()).results;
-    await applyD1Migrations(env.DB, env.TEST_MIGRATIONS!);
+    await applyD1Migrations(
+      env.DB,
+      env.TEST_MIGRATIONS!.filter((migration) => migration.name < "0121"),
+    );
     expect((await rows()).results).toEqual(beforeOrdering);
 
     const insertDirect = () =>
@@ -142,6 +145,69 @@ describe("D1 migrations", () => {
       created_at: 1,
       queue_dispatch_revision: 0,
     });
+  });
+
+  it("0121 keeps existing tokens and rejects an insert when the counter is missing", async () => {
+    await applyD1Migrations(
+      env.DB,
+      env.TEST_MIGRATIONS!.filter((migration) => migration.name < "0121"),
+    );
+    const insert = (id: string) =>
+      env.DB.prepare(`INSERT INTO platform_jobs
+        (id,workspace_id,kind,job_key,generation,payload_json,available_at,created_at,updated_at)
+        VALUES(?,'workspace','fixture',?,'1','{}',0,1,1)`).bind(id, id);
+    const tokens = () => env.DB.prepare("SELECT id,dispatch_incarnation FROM platform_jobs ORDER BY id").all();
+    await insert("before").run();
+    const before = (await tokens()).results;
+    await applyD1Migrations(env.DB, env.TEST_MIGRATIONS!);
+    expect((await tokens()).results).toEqual(before);
+
+    await insert("healthy").run();
+    const healthy = (await tokens()).results;
+    expect(healthy[1]).toMatchObject({
+      id: "healthy",
+      dispatch_incarnation: expect.stringMatching(/^v1:0000000000000000002:[0-9a-f]{32}$/),
+    });
+    await env.DB.prepare("DELETE FROM platform_job_dispatch_incarnation_counter").run();
+    await expect(insert("missing-counter").run()).rejects.toThrow("platform_job_dispatch_incarnation_counter_missing");
+    expect((await tokens()).results).toEqual(healthy);
+  });
+
+  it("repairs only the targeted malformed token in an atomic D1 batch", async () => {
+    await applyD1Migrations(env.DB, env.TEST_MIGRATIONS!);
+    await env.DB.prepare(`INSERT INTO platform_jobs
+      (id,workspace_id,kind,job_key,generation,payload_json,available_at,created_at,updated_at,dispatch_incarnation)
+      VALUES('empty','workspace','fixture','empty','1','{}',0,1,1,''),
+            ('blob','workspace','fixture','blob','1','{}',0,1,1,x'00'),
+            ('healthy','workspace','fixture','healthy','1','{}',0,1,1,NULL)`).run();
+    // Use the same statement pair as the production enablement runbook.
+    const invalid = "(typeof(dispatch_incarnation) NOT IN ('text','null') OR dispatch_incarnation='')";
+    const repair = (id: string) =>
+      env.DB.batch([
+        env.DB.prepare(`UPDATE platform_job_dispatch_incarnation_counter SET sequence=sequence+1
+          WHERE id=1 AND EXISTS (SELECT 1 FROM platform_jobs WHERE id=? AND ${invalid})`).bind(id),
+        env.DB.prepare(`UPDATE platform_jobs SET dispatch_incarnation=(
+            SELECT 'v1:'||printf('%019d',sequence)||':'||lower(hex(randomblob(16)))
+            FROM platform_job_dispatch_incarnation_counter WHERE id=1
+          ) WHERE id=? AND ${invalid}
+            AND EXISTS (SELECT 1 FROM platform_job_dispatch_incarnation_counter WHERE id=1)
+          RETURNING id,dispatch_incarnation`).bind(id),
+      ]);
+    const [, empty] = await repair("empty");
+    expect(empty?.results).toEqual([
+      { id: "empty", dispatch_incarnation: expect.stringMatching(/^v1:0000000000000000002:[0-9a-f]{32}$/) },
+    ]);
+    expect(
+      await env.DB.prepare("SELECT typeof(dispatch_incarnation) FROM platform_jobs WHERE id='blob'").first(
+        "typeof(dispatch_incarnation)",
+      ),
+    ).toBe("blob");
+    expect((await repair("empty"))[1]?.results).toEqual([]);
+    expect((await repair("healthy"))[1]?.results).toEqual([]);
+    const [, blob] = await repair("blob");
+    expect(blob?.results).toEqual([
+      { id: "blob", dispatch_incarnation: expect.stringMatching(/^v1:0000000000000000003:[0-9a-f]{32}$/) },
+    ]);
   });
 
   it("0091 preserves existing cleanup jobs and their completed target progress", async () => {

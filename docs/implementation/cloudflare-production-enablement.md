@@ -40,11 +40,44 @@ Apply migration `0116_platform_job_redispatch.sql` before uploading the Worker t
 
 Apply migration `0119_platform_job_dispatch_incarnation.sql` before deploying the Worker that reads job incarnation tokens. Queue-enabled deadline reads and the shared maintenance scan require the column even when the cooldown list is empty. It assigns a token to newly inserted rows, including inserts by older Workers. Existing rows keep their deadlines and can still match legacy cooldowns by exact snapshot. During version overlap, newly inserted rows need a token-bearing report to preserve their grace period when a deadline write fails.
 
-Migration `0120_order_platform_job_dispatch_incarnations.sql` embeds a database sequence in newly assigned tokens. Existing tokens remain valid and older Workers carry the numbered tokens as text. Retain both migrations and the counter during Worker rollback. After a point-in-time D1 restore, clear the maintenance coordinator's Queue cooldowns before resuming dispatch so the restored counter and the retained cooldowns use the same D1 history.
+Migration `0120_order_platform_job_dispatch_incarnations.sql` embeds a database sequence in newly assigned tokens. Existing tokens remain valid and older Workers carry the numbered tokens as text. Migration `0121_require_platform_job_dispatch_incarnation_counter.sql` aborts job inserts with `platform_job_dispatch_incarnation_counter_missing` if the counter row is missing. Retain these migrations and the counter during Worker rollback. Follow the [Queue recovery reset procedure](../BACKUP_AND_RECOVERY.md#pause-and-reset-platform-queue-recovery) for an in-place restore or a cutover to a restored backup.
 
-The coordinator keeps up to 100 cooldowns. A higher numbered incarnation supersedes lower numbered incarnations of the same job. Newer dispatch revisions supersede older ones for the same incarnation token. An explicit null token in a dispatch report establishes a minimum revision for that job ID and creation time because the reporting Worker read the column added in migration `0119`. Reports that omit the column can still match an exact snapshot. A successful deadline write reported by publication maintenance or recovery advances the minimum past the written revision. Request and consumer wakes record successful deadlines directly in D1. On overflow the coordinator drops entries D1 confirms belong to a changed or finished job, then expired entries and extra active snapshots before taking a job's last active cooldown. When the live snapshot is uncertain, including conflicts with an unnumbered token, it favors verified legacy snapshots, exact refreshes of stored snapshots, and previously active snapshots, in that order. If more room is needed, it removes the earliest deadlines among entries that received no report in the merge first. Phase 2 checks the current cooldowns before each Queue send. If a recheck fails, it stops that batch, attempts to save preceding dispatch outcomes, and applies the phase backoff.
+The coordinator keeps up to 100 cooldowns. Within one D1 history, a numbered incarnation supersedes lower-numbered incarnations, pre-0119 nulls, and unnumbered tokens assigned by migration `0119` for the same job. Newer dispatch revisions supersede older ones for the same incarnation token. An explicit null token in a dispatch report establishes a minimum revision for that job ID and creation time because the reporting Worker read the column added in migration `0119`. Reports that omit the column can still match an exact snapshot. A successful deadline write reported by publication maintenance or recovery advances the minimum past the written revision. Request and consumer wakes record successful deadlines directly in D1. On overflow the coordinator drops entries D1 confirms belong to a changed or finished job, then expired entries and extra active snapshots before taking a job's last active cooldown. When the live snapshot is uncertain, including conflicts involving a token outside the migration formats, it favors verified legacy snapshots, exact refreshes of stored snapshots, and previously active snapshots, in that order. If more room is needed, it removes the earliest deadlines among entries that received no report in the merge first. Phase 2 checks the current cooldowns before each Queue send. If a recheck fails, it stops that batch, attempts to save preceding dispatch outcomes, and applies the phase backoff.
 
-Queue recovery and publication dispatch isolate jobs whose stored incarnation is neither nonempty text nor null. The `platform.recovery.dispatch_incarnation_excluded` warning reports the total number of rows excluded from scheduling in `excluded`. The `platform.recovery.dispatch_incarnation_unavailable` and `platform.enqueue.dispatch_incarnation_skipped` warnings report the number of rows skipped in one batch in `skipped`. The single-job `platform.enqueue.dispatch_incarnation_unavailable` warning means the Worker will attempt the scheduled wake without recording a dispatch deadline. After repairing the stored incarnation, wake maintenance to make the job eligible for recovery.
+Queue recovery and publication dispatch isolate jobs whose stored incarnation is neither nonempty text nor null. During upgrade, change scheduler alerts from `platform.recovery.dispatch_incarnation_unavailable` with `skipped` to `platform.recovery.dispatch_incarnation_excluded` with `excluded`, the total number of rows excluded from scheduling. The `platform.recovery.dispatch_incarnation_unavailable` and `platform.enqueue.dispatch_incarnation_skipped` warnings report the number of rows skipped in one batch in `skipped`. The single-job `platform.enqueue.dispatch_incarnation_unavailable` warning means the Worker will attempt the scheduled wake without recording a dispatch deadline.
+
+To repair one malformed incarnation, set `PLATFORM_JOB_ID` to the job's exact ID.
+Use the account ID, the target database ID, and an API token with D1 Write
+permission to submit both statements in one [D1 query batch](https://developers.cloudflare.com/api/resources/d1/subresources/database/methods/query/).
+
+```sh
+jq --arg job "$PLATFORM_JOB_ID" '{batch: map({sql: join(" "), params: [$job]})}' <<'SQL_BATCH' |
+[
+  [
+    "UPDATE platform_job_dispatch_incarnation_counter SET sequence=sequence+1",
+    "WHERE id=1 AND EXISTS (SELECT 1 FROM platform_jobs WHERE id=?",
+    "AND (typeof(dispatch_incarnation) NOT IN ('text','null') OR dispatch_incarnation=''))"
+  ],
+  [
+    "UPDATE platform_jobs SET dispatch_incarnation=(",
+    "SELECT 'v1:'||printf('%019d',sequence)||':'||lower(hex(randomblob(16)))",
+    "FROM platform_job_dispatch_incarnation_counter WHERE id=1)",
+    "WHERE id=? AND (typeof(dispatch_incarnation) NOT IN ('text','null') OR dispatch_incarnation='')",
+    "AND EXISTS (SELECT 1 FROM platform_job_dispatch_incarnation_counter WHERE id=1)",
+    "RETURNING id,dispatch_incarnation"
+  ]
+]
+SQL_BATCH
+curl --fail-with-body --silent --show-error \
+  --header "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+  --json @- "https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT_ID/d1/database/$D1_DATABASE_ID/query"
+```
+
+Confirm the batch succeeded and the second statement returned the requested ID
+and a `v1:` token. If it returned no row, check the ID, its current token, and the
+counter row before taking further action. A job that has already been repaired
+returns no row on retry. After a successful repair, let the next scheduled
+maintenance wake pick up the job.
 
 If cooldown storage returns a catchable error during maintenance, the phase records its usual backoff. A disk-flush failure can reset the Durable Object, in which case Cloudflare handles alarm retries. Rerunning phase 1 sweeps for missing publication intents, so jobs with existing intents may be redispatched before their grace periods if their cooldowns were lost. The owner’s Retry button resets eligible jobs in that workspace and wakes the coordinator. The recovery phase keeps its outage backoff.
 
