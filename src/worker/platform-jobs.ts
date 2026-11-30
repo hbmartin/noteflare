@@ -94,14 +94,10 @@ export function isValidDispatchIncarnation(incarnation: unknown): incarnation is
 }
 
 export function dispatchIncarnationOrder(incarnation: QueueDispatchSnapshot["dispatch_incarnation"]) {
+  if (incarnation === undefined) return undefined;
   // Legacy NULL and 0119 tokens both predate 0120 on the same D1 history.
-  if (
-    incarnation === null ||
-    incarnation === undefined ||
-    (incarnation.length === 32 && /^[0-9a-f]{32}$/.test(incarnation))
-  )
+  if (incarnation === null || (incarnation.length === 32 && /^[0-9a-f]{32}$/.test(incarnation)))
     return preNumberedIncarnationOrder;
-  if (!incarnation) return undefined;
   const match = /^v1:([0-9]{19}):[0-9a-f]{32}$/.exec(incarnation);
   if (match?.[0] === incarnation && match[1] !== preNumberedIncarnationOrder) return match[1];
   return undefined;
@@ -523,7 +519,12 @@ export async function recoverPlatformJobs(
         if (entry.id !== row.id || entry.at <= sendAt) return false;
         const key = queueDispatchSnapshotKey(entry);
         if (key === selected) return true;
-        const reportOrder = dispatchIncarnationOrder(entry.dispatch_incarnation);
+        // The coordinator normalizes omitted tokens to NULL. Only an observed NULL proves the row was legacy.
+        const reportIncarnation =
+          entry.dispatch_incarnation === null && !entry.legacyObservedAfterMigration
+            ? undefined
+            : entry.dispatch_incarnation;
+        const reportOrder = dispatchIncarnationOrder(reportIncarnation);
         if (reportOrder && selectedOrder && reportOrder < selectedOrder) return false;
         // Let the next scan resolve new reports for a later revision or a different incarnation.
         if (
