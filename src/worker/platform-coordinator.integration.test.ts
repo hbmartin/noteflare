@@ -131,6 +131,7 @@ it("accounts for active job leases when choosing the next maintenance deadline",
 });
 
 const fixtureIncarnation = (id: string) => `fixture-${id}`;
+const unnumberedIncarnation = "b".repeat(32);
 const numberedIncarnation = (sequence: number) => `v1:${String(sequence).padStart(19, "0")}:${"a".repeat(32)}`;
 
 function recoveryJob(id: string, due: number, lease: number | null = null, incarnation = fixtureIncarnation(id)) {
@@ -184,6 +185,151 @@ function queueRecoveryEnv(source: Env, send: Queue["send"], rejectScan: () => bo
     PLATFORM_QUEUE: { send, sendBatch: vi.fn(), metrics: vi.fn() },
   };
 }
+
+it("pauses at the alarm boundary and resets cooldowns from the discarded D1 history", async () => {
+  const now = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+  const restored = { ...dispatchRow("restored"), dispatch_incarnation: numberedIncarnation(1) };
+  const discarded = { ...restored, dispatch_incarnation: numberedIncarnation(9), at: now + 900_000, attempts: 1 };
+  const send = vi.fn<Queue["send"]>(async () => queueSendResponse);
+  const configured = queueRecoveryEnv(env as Env, send, () => false);
+  try {
+    await env.DB.batch([
+      recoveryJob(restored.id, now - 1, null, restored.dispatch_incarnation),
+      env.DB.prepare(`CREATE TRIGGER reject_restored_deadline BEFORE UPDATE OF queue_redispatch_at ON platform_jobs
+        WHEN OLD.id='restored' AND NEW.queue_redispatch_at>0
+        BEGIN SELECT RAISE(ABORT,'fixture_restored_deadline_failed'); END`),
+    ]);
+    await runInDurableObject(maintenance(), async (instance, state) => {
+      const schedule = { active: true, running: false, scanning: false, notBefore: now + 5000, wakeAt: null };
+      await state.storage.put({ phase: 2, schedule, queueDispatchCooldowns: [discarded] });
+      const sql = state.storage.sql;
+      const control = () => sql.exec("SELECT * FROM queue_dispatch_cooldown_reset WHERE id=1").one();
+      sql.exec("UPDATE queue_dispatch_cooldown_reset SET pause_requested=1,pause_ack=0 WHERE id=1");
+      try {
+        await state.storage.deleteAlarm();
+        await instance.wake();
+        expect(await state.storage.getAlarm()).toBe(now + 60_000);
+        expect(await state.storage.get("schedule")).toEqual(schedule);
+        await instance.alarm();
+        expect(control()).toMatchObject({ pause_ack: 1, reset_applied: 0 });
+        expect(await state.storage.getAlarm()).toBe(now + 60_000);
+        await instance.recordQueueDispatchFailures([{ row: dispatchRow("during-pause"), redispatchAt: now + 300_000 }]);
+        expect(await state.storage.get("queueDispatchCooldowns")).toEqual([discarded]);
+
+        sql.exec("UPDATE queue_dispatch_cooldown_reset SET reset_requested=reset_applied+1 WHERE id=1 AND pause_ack=1");
+        expect(() => sql.exec("UPDATE queue_dispatch_cooldown_reset SET pause_requested=0 WHERE id=1")).toThrow(
+          /CHECK constraint failed/,
+        );
+        await instance.alarm();
+        expect(control()).toMatchObject({ pause_ack: 1, reset_requested: 1, reset_applied: 1 });
+        expect(await state.storage.get("queueDispatchCooldowns")).toBeUndefined();
+        expect(await state.storage.get("phase")).toBe(2);
+        expect(await state.storage.get("schedule")).toEqual(schedule);
+        sql.exec("UPDATE queue_dispatch_cooldown_reset SET pause_requested=0 WHERE id=1");
+      } finally {
+        await state.storage.deleteAlarm();
+      }
+    });
+    expect(send).not.toHaveBeenCalled();
+    await alarmAt(2, configured);
+    expect(send).toHaveBeenCalledExactlyOnceWith({ platformJobId: restored.id });
+    expect(await storedCooldowns()).toEqual([{ ...restored, at: now + 300_000, attempts: 1 }]);
+    await runInDurableObject(maintenance(), (_instance, state) => {
+      expect(state.storage.sql.exec("SELECT pause_ack FROM queue_dispatch_cooldown_reset").one()).toEqual({
+        pause_ack: 0,
+      });
+    });
+    clock.mockReturnValue(now + 299_999);
+    await alarmAt(2, configured);
+    expect(send).toHaveBeenCalledTimes(1);
+    clock.mockReturnValue(now + 300_000);
+    await alarmAt(2, configured);
+    expect(send).toHaveBeenCalledTimes(2);
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+it("discards the result of an overflow probe that completes after the reset", async () => {
+  const now = Date.now();
+  let signalProbeStarted!: () => void;
+  let finishProbe!: () => void;
+  const probeStarted = new Promise<void>((resolve) => {
+    signalProbeStarted = resolve;
+  });
+  const releaseProbe = new Promise<void>((resolve) => {
+    finishProbe = resolve;
+  });
+  await runInDurableObject(maintenance(), async (instance, state) => {
+    const mutable = instance as unknown as { env: Env };
+    const original = mutable.env;
+    const DB = new Proxy(original.DB, {
+      get(target, property) {
+        if (property !== "prepare") return Reflect.get(target, property, target);
+        return (sql: string) => {
+          if (!sql.startsWith(cooldownProbe)) return target.prepare(sql);
+          return {
+            bind: () => ({
+              all: async () => {
+                signalProbeStarted();
+                await releaseProbe;
+                throw new Error("fixture_probe_failed");
+              },
+            }),
+          };
+        };
+      },
+    });
+    await state.storage.put(
+      "queueDispatchCooldowns",
+      Array.from({ length: 100 }, (_, index) => cooldownEntry(`held-${index}`, now + 600_000)),
+    );
+    mutable.env = { ...original, DB };
+    const discarded = { ...dispatchRow("restored"), dispatch_incarnation: numberedIncarnation(9) };
+    const pending = instance.recordQueueDispatchFailures([{ row: discarded, redispatchAt: now + 300_000 }]);
+    try {
+      await Promise.race([
+        probeStarted,
+        pending.then(() => {
+          throw new Error("Expected the overflow probe to block before the reset");
+        }),
+      ]);
+      state.storage.sql.exec("UPDATE queue_dispatch_cooldown_reset SET pause_requested=1,reset_requested=1 WHERE id=1");
+      await instance.alarm();
+      state.storage.sql.exec("UPDATE queue_dispatch_cooldown_reset SET pause_requested=0 WHERE id=1");
+      const restored = { ...discarded, dispatch_incarnation: numberedIncarnation(1) };
+      await instance.recordQueueDispatchFailures([{ row: restored, redispatchAt: now + 300_000 }]);
+      finishProbe();
+      await pending;
+      expect(await state.storage.get("queueDispatchCooldowns")).toEqual([
+        { ...restored, at: now + 300_000, attempts: 1 },
+      ]);
+    } finally {
+      finishProbe();
+      mutable.env = original;
+      await state.storage.deleteAlarm();
+      await pending;
+    }
+  });
+});
+
+it("stores a report on the first merge after the competing cooldown passes its retention cutoff", async () => {
+  const now = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+  const row = { ...dispatchRow("job"), dispatch_incarnation: numberedIncarnation(2) };
+  try {
+    await runInDurableObject(maintenance(), async (instance, state) => {
+      await state.storage.put("queueDispatchCooldowns", [
+        cooldownEntry(row.id, now - 3_600_000, { dispatch_incarnation: numberedIncarnation(8) }),
+      ]);
+      await instance.recordQueueDispatchFailures([{ row, redispatchAt: now + 300_000 }]);
+      expect(await state.storage.get("queueDispatchCooldowns")).toEqual([{ ...row, at: now + 300_000, attempts: 1 }]);
+    });
+  } finally {
+    clock.mockRestore();
+  }
+});
 
 it("dispatches past a full batch of malformed jobs and ignores their deadlines", async () => {
   const now = Date.now();
@@ -815,7 +961,7 @@ describe("Queue dispatch cooldown trimming", () => {
 
   it.each([
     { state: "expired", oldAt: -1, staleAt: 180_000, staleToken: "stale" },
-    { state: "active", oldAt: 60_000, staleAt: 1_200_000, staleToken: numberedIncarnation(1) },
+    { state: "active", oldAt: 60_000, staleAt: 1_200_000, staleToken: "opaque-override" },
   ])("keeps a refreshed $state cooldown when order is unknown", async ({ oldAt, staleAt, staleToken }) => {
     const now = Date.now();
     const clock = vi.spyOn(Date, "now").mockReturnValue(now);
@@ -859,52 +1005,60 @@ describe("Queue dispatch cooldown trimming", () => {
     }
   });
 
-  it.each([false, true])("keeps the newer numbered incarnation at capacity (late refresh: %s)", async (lateRefresh) => {
-    const now = Date.now();
-    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
-    const held = ids("held", lateRefresh ? 98 : 99);
-    const stale = { ...dispatchRow("job"), dispatch_incarnation: numberedIncarnation(1), queue_dispatch_revision: 9 };
-    const live = { ...dispatchRow("job"), dispatch_incarnation: numberedIncarnation(2) };
-    const send = vi.fn<Queue["send"]>(async () => queueSendResponse);
-    const configured = queueRecoveryEnv(env as Env, send, () => false);
-    const { DB, probe } = observeCooldownProbe(configured.DB, true);
-    const redispatchAt = now + 300_000;
-    try {
-      await recoveryJob("job", now - 1, null, live.dispatch_incarnation).run();
-      await runInDurableObject(maintenance(), async (instance, state) => {
-        const mutable = instance as unknown as { env: Env };
-        const original = mutable.env;
-        mutable.env = { ...original, DB };
-        try {
-          await state.storage.put("queueDispatchCooldowns", [
-            ...held.map((id) => cooldownEntry(id, now + 600_000)),
-            { ...stale, at: lateRefresh ? now - 1 : now + 900_000, attempts: 1 },
-            ...(lateRefresh ? [{ ...live, at: redispatchAt, attempts: 1 }] : []),
-          ]);
-          await instance.recordQueueDispatchFailures([
-            { row: lateRefresh ? stale : live, redispatchAt },
-            // Force a probe even after the obsolete numbered incarnation is removed.
-            { row: { ...dispatchRow("held-0"), dispatch_incarnation: "unresolved" }, redispatchAt },
-            ...(lateRefresh ? [{ row: dispatchRow("incoming"), redispatchAt }] : []),
-          ]);
-          expect(probe).toHaveBeenCalledOnce();
-          const cooldowns = await state.storage.get<QueueDispatchCooldown[]>("queueDispatchCooldowns");
-          expect(cooldowns?.map(({ id }) => id)).toEqual([...held, "job", ...(lateRefresh ? ["incoming"] : [])]);
-          expect(cooldowns?.find(({ id }) => id === "job")).toEqual({ ...live, at: redispatchAt, attempts: 1 });
-        } finally {
-          mutable.env = original;
-        }
-      });
-      clock.mockReturnValue(redispatchAt - 1);
-      await alarmAt(2, configured);
-      expect(send).not.toHaveBeenCalled();
-      clock.mockReturnValue(redispatchAt);
-      await alarmAt(2, configured);
-      expect(send).toHaveBeenCalledExactlyOnceWith({ platformJobId: "job" });
-    } finally {
-      clock.mockRestore();
-    }
-  });
+  it.each([
+    { earlier: "numbered", oldToken: numberedIncarnation(1), lateRefresh: false },
+    { earlier: "numbered", oldToken: numberedIncarnation(1), lateRefresh: true },
+    { earlier: "0119", oldToken: unnumberedIncarnation, lateRefresh: false },
+    { earlier: "0119", oldToken: unnumberedIncarnation, lateRefresh: true },
+  ])(
+    "keeps the newer incarnation at capacity ($earlier prior token, late refresh: $lateRefresh)",
+    async ({ oldToken, lateRefresh }) => {
+      const now = Date.now();
+      const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+      const held = ids("held", lateRefresh ? 98 : 99);
+      const stale = { ...dispatchRow("job"), dispatch_incarnation: oldToken, queue_dispatch_revision: 9 };
+      const live = { ...dispatchRow("job"), dispatch_incarnation: numberedIncarnation(2) };
+      const send = vi.fn<Queue["send"]>(async () => queueSendResponse);
+      const configured = queueRecoveryEnv(env as Env, send, () => false);
+      const { DB, probe } = observeCooldownProbe(configured.DB, true);
+      const redispatchAt = now + 300_000;
+      try {
+        await recoveryJob("job", now - 1, null, live.dispatch_incarnation).run();
+        await runInDurableObject(maintenance(), async (instance, state) => {
+          const mutable = instance as unknown as { env: Env };
+          const original = mutable.env;
+          mutable.env = { ...original, DB };
+          try {
+            await state.storage.put("queueDispatchCooldowns", [
+              ...held.map((id) => cooldownEntry(id, now + 600_000)),
+              { ...stale, at: lateRefresh ? now - 1 : now + 900_000, attempts: 1 },
+              ...(lateRefresh ? [{ ...live, at: redispatchAt, attempts: 1 }] : []),
+            ]);
+            await instance.recordQueueDispatchFailures([
+              { row: lateRefresh ? stale : live, redispatchAt },
+              // Force a probe even after the obsolete incarnation is removed.
+              { row: { ...dispatchRow("held-0"), dispatch_incarnation: "unresolved" }, redispatchAt },
+              ...(lateRefresh ? [{ row: dispatchRow("incoming"), redispatchAt }] : []),
+            ]);
+            expect(probe).toHaveBeenCalledOnce();
+            const cooldowns = await state.storage.get<QueueDispatchCooldown[]>("queueDispatchCooldowns");
+            expect(cooldowns?.map(({ id }) => id)).toEqual([...held, "job", ...(lateRefresh ? ["incoming"] : [])]);
+            expect(cooldowns?.find(({ id }) => id === "job")).toEqual({ ...live, at: redispatchAt, attempts: 1 });
+          } finally {
+            mutable.env = original;
+          }
+        });
+        clock.mockReturnValue(redispatchAt - 1);
+        await alarmAt(2, configured);
+        expect(send).not.toHaveBeenCalled();
+        clock.mockReturnValue(redispatchAt);
+        await alarmAt(2, configured);
+        expect(send).toHaveBeenCalledExactlyOnceWith({ platformJobId: "job" });
+      } finally {
+        clock.mockRestore();
+      }
+    },
+  );
 
   it("removes stored empty tokens before considering legacy reports", async () => {
     const now = Date.now();
@@ -1523,17 +1677,41 @@ describe("Queue dispatch cooldown ordering", () => {
     }
   });
 
-  it.each(["same revision", "newer revision", "older revision", "recreated row", "older token", "newer token"])(
-    "rechecks a cooldown for the %s before a later send in the same batch",
-    async (snapshot) => {
+  it.each([
+    { snapshot: "same revision", skipsSecond: true },
+    { snapshot: "newer revision", skipsSecond: true },
+    { snapshot: "older revision", skipsSecond: false },
+    { snapshot: "recreated row", replacementToken: "replacement", skipsSecond: true },
+    {
+      snapshot: "older numbered token",
+      selectedToken: numberedIncarnation(2),
+      lateToken: numberedIncarnation(1),
+      skipsSecond: false,
+    },
+    {
+      snapshot: "newer numbered token",
+      selectedToken: numberedIncarnation(1),
+      replacementToken: numberedIncarnation(2),
+      skipsSecond: true,
+    },
+    {
+      snapshot: "earlier 0119 token",
+      selectedToken: numberedIncarnation(2),
+      lateToken: unnumberedIncarnation,
+      skipsSecond: false,
+    },
+    { snapshot: "earlier legacy NULL", selectedToken: numberedIncarnation(2), lateToken: null, skipsSecond: false },
+    {
+      snapshot: "0120 replacement of an 0119 token",
+      selectedToken: unnumberedIncarnation,
+      replacementToken: numberedIncarnation(2),
+      skipsSecond: true,
+    },
+  ])(
+    "rechecks a cooldown for the $snapshot before a later send in the same batch",
+    async ({ snapshot, selectedToken, lateToken, replacementToken, skipsSecond }) => {
       const now = Date.now();
       const clock = vi.spyOn(Date, "now").mockReturnValue(now);
-      const selectedToken =
-        snapshot === "older token"
-          ? numberedIncarnation(2)
-          : snapshot === "newer token"
-            ? numberedIncarnation(1)
-            : fixtureIncarnation("second");
       const send = vi.fn<Queue["send"]>(async (message) => {
         const { platformJobId: id } = message as { platformJobId: string };
         if (id === "first") {
@@ -1543,9 +1721,8 @@ describe("Queue dispatch cooldown ordering", () => {
             row.generation = "2";
             row.queue_dispatch_revision = 1;
           }
-          if (snapshot === "older token") row.dispatch_incarnation = numberedIncarnation(1);
-          if (snapshot === "recreated row" || snapshot === "newer token") {
-            const replacementToken = snapshot === "newer token" ? numberedIncarnation(2) : "replacement";
+          if (lateToken !== undefined) row.dispatch_incarnation = lateToken;
+          if (replacementToken) {
             await env.DB.batch([
               env.DB.prepare("DELETE FROM platform_jobs WHERE id='second'"),
               recoveryJob("second", now - 1, null, replacementToken),
@@ -1563,7 +1740,6 @@ describe("Queue dispatch cooldown ordering", () => {
         if (snapshot === "older revision" || snapshot === "recreated row")
           await env.DB.prepare("UPDATE platform_jobs SET generation='2' WHERE id='second'").run();
         await alarmAt(2, configured);
-        const skipsSecond = snapshot !== "older revision" && snapshot !== "older token";
         expect(send.mock.calls.map(([message]) => message)).toEqual(
           skipsSecond ? [{ platformJobId: "first" }] : [{ platformJobId: "first" }, { platformJobId: "second" }],
         );

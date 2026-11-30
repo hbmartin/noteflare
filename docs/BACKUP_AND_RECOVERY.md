@@ -78,7 +78,9 @@ retain local Yjs state in IndexedDB and resynchronize it; diagrams intentionally
    ```
 
 2. Restore R2 keys without changing them.
-3. Point bindings at the restored resources.
+3. Follow [Pause and reset platform Queue recovery](#pause-and-reset-platform-queue-recovery)
+   when switching a Queue-enabled installation to the restored database. Point
+   bindings at the restored resources during the pause.
 4. Before enabling edits, verify full-text search and fuzzy title search for an
    existing page and after creating or renaming a page. Check attachment
    authorization and current and historical snapshot reads. If you need Worker
@@ -188,3 +190,52 @@ After restoration, retain the normal expiry checks and verify scheduled cleanup.
 ## Platform recovery
 
 Back up platform intents, chunk manifests, publication generations, audit archive manifests and key-rotation progress with D1. Preserve private R2 publications and audit archives. Retain every historical encryption key needed by a recoverable backup. Queue replay alone is insufficient: resume from durable intents. Verify archive bytes and a historical ciphertext restore before retiring a key. See [platform recovery and rollback](implementation/cloudflare-platform-release.md#acceptance-and-rollback).
+
+### Pause and reset platform Queue recovery
+
+Use this procedure for D1 Time Travel and for a cutover to a restored backup. D1
+restores the job incarnation counter with the database. The maintenance Durable
+Object has separate storage and can still hold cooldowns from the discarded D1
+history.
+
+1. Block application traffic that can write to the target database and pause
+   delivery on its platform job queue with `pnpm wrangler queues pause-delivery <queue-name>`.
+   Wait for in-flight requests and queue consumers to finish. Keep the application
+   Worker's scheduled trigger enabled so it can wake the coordinator.
+2. In [Cloudflare Durable Objects Data Studio](https://developers.cloudflare.com/durable-objects/observability/data-studio/),
+   open the target environment's `PlatformCoordinator` namespace. Use the name
+   `maintenance` to select the singleton. With Worker Editor access, request a pause
+   and query its status.
+
+   ```sql
+   UPDATE queue_dispatch_cooldown_reset SET pause_requested=1,pause_ack=0 WHERE id=1;
+   SELECT pause_requested,pause_ack,reset_requested,reset_applied
+   FROM queue_dispatch_cooldown_reset WHERE id=1;
+   ```
+
+   Wait for `pause_ack=1` before starting an in-place restore or switching bindings.
+   An idle coordinator can take until the next scheduled trigger to acknowledge
+   the pause. Keep using the same coordinator namespace through cutover.
+
+3. Restore D1 or switch to the restored database. Verify its migration history and
+   apply pending migrations using the normal upgrade procedure. In the same
+   Durable Object, request the cooldown reset.
+
+   ```sql
+   UPDATE queue_dispatch_cooldown_reset SET reset_requested=reset_applied+1
+   WHERE id=1 AND pause_requested=1 AND pause_ack=1 AND reset_requested=reset_applied
+   RETURNING reset_requested;
+   ```
+
+   Save the returned value. Repeat the status query from step 2 until
+   `reset_applied` equals that value. A paused coordinator checks for changes on a
+   one-minute alarm. The acknowledgement confirms that the cooldown deletion
+   committed.
+
+4. Release the pause and wait for `pause_ack=0` before reopening application traffic
+   and running `pnpm wrangler queues resume-delivery <queue-name>`.
+
+   ```sql
+   UPDATE queue_dispatch_cooldown_reset SET pause_requested=0
+   WHERE id=1 AND reset_applied=reset_requested;
+   ```

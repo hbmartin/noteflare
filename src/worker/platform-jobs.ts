@@ -70,6 +70,7 @@ export type QueueDispatchOutcomes = {
 const LEASE_MS = 5 * 60_000;
 const QUEUE_REDISPATCH_GRACE_MS = 5 * 60_000;
 const QUEUE_DEADLINE_BATCH_SIZE = 10;
+const preNumberedIncarnationOrder = "0000000000000000000";
 const queueDispatchColumns = "id,generation,created_at,dispatch_incarnation,queue_dispatch_revision";
 const validDispatchIncarnationSql = `(platform_jobs.dispatch_incarnation IS NULL OR
   (typeof(platform_jobs.dispatch_incarnation)='text' AND platform_jobs.dispatch_incarnation<>''))`;
@@ -93,9 +94,16 @@ export function isValidDispatchIncarnation(incarnation: unknown): incarnation is
 }
 
 export function dispatchIncarnationOrder(incarnation: QueueDispatchSnapshot["dispatch_incarnation"]) {
+  // Legacy NULL and 0119 tokens both predate 0120 on the same D1 history.
+  if (
+    incarnation === null ||
+    incarnation === undefined ||
+    (incarnation.length === 32 && /^[0-9a-f]{32}$/.test(incarnation))
+  )
+    return preNumberedIncarnationOrder;
   if (!incarnation) return undefined;
   const match = /^v1:([0-9]{19}):[0-9a-f]{32}$/.exec(incarnation);
-  if (match?.[0] === incarnation && match[1] !== "0000000000000000000") return match[1];
+  if (match?.[0] === incarnation && match[1] !== preNumberedIncarnationOrder) return match[1];
   return undefined;
 }
 

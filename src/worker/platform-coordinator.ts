@@ -52,6 +52,7 @@ type MaintenanceSchedule = {
 
 const dispatchCooldownKey = "queueDispatchCooldowns";
 const dispatchCooldownMaxMs = 3_600_000;
+const restorePausePollMs = 60_000;
 const maxDispatchCooldowns = 100;
 const maxReportedDispatchFailures = 10;
 
@@ -61,6 +62,19 @@ type DispatchCooldownEvidence = {
   minimumRevisions: ReadonlyMap<string, number>;
   latestIncarnationOrders: ReadonlyMap<string, string>;
   tokenizedIds: ReadonlySet<string>;
+};
+
+type DispatchCooldownReset = {
+  pause_requested: number;
+  pause_ack: number;
+  reset_requested: number;
+  reset_applied: number;
+};
+
+type DispatchCooldownProbe = {
+  candidates: QueueDispatchCooldown[];
+  evidence: DispatchCooldownEvidence;
+  resetApplied: number;
 };
 
 function dispatchIncarnationKey({ id, dispatch_incarnation, created_at }: QueueDispatchSnapshot) {
@@ -138,6 +152,53 @@ export const platformHandlers: PlatformHandlers = {
 // One phase per alarm gets its own CPU/query allowance. D1 intents, rather than
 // this wakeup, remain authoritative if an alarm or queue delivery is lost.
 export class PlatformCoordinator extends DurableObject<Env> {
+  private readonly isMaintenance: boolean;
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    this.isMaintenance = Boolean(env.PLATFORM && ctx.id.equals(env.PLATFORM.idFromName("maintenance")));
+    if (this.isMaintenance) {
+      ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS queue_dispatch_cooldown_reset (
+        id INTEGER PRIMARY KEY CHECK(id=1),
+        pause_requested INTEGER NOT NULL DEFAULT 0 CHECK(pause_requested IN (0,1)),
+        pause_ack INTEGER NOT NULL DEFAULT 0 CHECK(pause_ack IN (0,1)),
+        reset_requested INTEGER NOT NULL DEFAULT 0 CHECK(typeof(reset_requested)='integer' AND reset_requested>=0),
+        reset_applied INTEGER NOT NULL DEFAULT 0 CHECK(typeof(reset_applied)='integer' AND reset_applied>=0),
+        CHECK(reset_applied<=reset_requested),
+        CHECK(pause_requested=1 OR reset_requested=reset_applied)
+      )`);
+      ctx.storage.sql.exec("INSERT OR IGNORE INTO queue_dispatch_cooldown_reset(id) VALUES(1)");
+    }
+  }
+
+  private cooldownReset() {
+    return this.ctx.storage.sql
+      .exec<DispatchCooldownReset>(
+        "SELECT pause_requested,pause_ack,reset_requested,reset_applied FROM queue_dispatch_cooldown_reset WHERE id=1",
+      )
+      .one();
+  }
+
+  // Alarms run one at a time, so this boundary acknowledges that the preceding phase has finished.
+  private async pauseForCooldownReset() {
+    if (!this.isMaintenance) return false;
+    const reset = this.cooldownReset();
+    if (!reset.pause_requested) {
+      if (reset.pause_ack) this.ctx.storage.sql.exec("UPDATE queue_dispatch_cooldown_reset SET pause_ack=0 WHERE id=1");
+      return false;
+    }
+    if (!reset.pause_ack || reset.reset_requested !== reset.reset_applied) {
+      this.ctx.storage.transactionSync(() => {
+        if (reset.reset_requested !== reset.reset_applied) this.ctx.storage.kv.delete(dispatchCooldownKey);
+        this.ctx.storage.sql.exec(
+          "UPDATE queue_dispatch_cooldown_reset SET pause_ack=1,reset_applied=reset_requested WHERE id=1",
+        );
+      });
+    }
+    await this.ctx.storage.setAlarm(Date.now() + restorePausePollMs);
+    return true;
+  }
+
   // Internal binding RPC only: no fetch route exposes this method. Authorization
   // instances are workspace-scoped and never wake maintenance or persist input.
   async authorizeAiGeneration(input: AiGenerationAccessRequest): Promise<AiGenerationAccessResult> {
@@ -153,7 +214,7 @@ export class PlatformCoordinator extends DurableObject<Env> {
   }
   // Internal binding RPC only. Single-job wakes report an accepted Queue send whose deadline write failed.
   async recordQueueDispatchFailures(input: QueueDispatchFailureReport[]) {
-    if (!this.env.PLATFORM || !this.ctx.id.equals(this.env.PLATFORM.idFromName("maintenance"))) return;
+    if (!this.isMaintenance) return;
     if (!Array.isArray(input) || input.length > maxReportedDispatchFailures) return;
     const failed = input.map(reportedDispatchFailure).filter((failure) => failure !== null);
     if (failed.length) await this.recordDispatchCooldowns({ failed, recorded: [] });
@@ -171,6 +232,12 @@ export class PlatformCoordinator extends DurableObject<Env> {
   }
   async wake(at?: number, jobRetryAt?: number) {
     await this.ctx.blockConcurrencyWhile(async () => {
+      if (this.isMaintenance && this.cooldownReset().pause_requested) {
+        const next = Date.now() + restorePausePollMs;
+        const current = await this.ctx.storage.getAlarm();
+        if (current === null || current > next) await this.ctx.storage.setAlarm(next);
+        return;
+      }
       const state = await this.scheduleState();
       const next = Math.max(
         Date.now() + 1000,
@@ -251,7 +318,7 @@ export class PlatformCoordinator extends DurableObject<Env> {
   private async recordDispatchCooldowns(outcomes: QueueDispatchOutcomes) {
     let saved = await this.mergeDispatchCooldowns(outcomes);
     if (typeof saved !== "boolean") {
-      const { candidates, evidence } = saved;
+      const { candidates, evidence, resetApplied } = saved;
       // The probe checks both stored and incoming snapshots without holding the storage lock.
       let stale = new Set<string>();
       try {
@@ -263,7 +330,7 @@ export class PlatformCoordinator extends DurableObject<Env> {
           "Trimming Queue dispatch cooldowns without confirming which jobs have changed",
         );
       }
-      saved = await this.mergeDispatchCooldowns(outcomes, { stale, evidence });
+      saved = await this.mergeDispatchCooldowns(outcomes, { stale, evidence, resetApplied });
     }
     if (saved === true) return;
     logger.warn(
@@ -276,14 +343,20 @@ export class PlatformCoordinator extends DurableObject<Env> {
   }
   private mergeDispatchCooldowns(
     { failed, recorded }: QueueDispatchOutcomes,
-    checked?: { stale: ReadonlySet<string>; evidence: DispatchCooldownEvidence },
-  ): Promise<boolean | { candidates: QueueDispatchCooldown[]; evidence: DispatchCooldownEvidence }> {
+    checked?: Omit<DispatchCooldownProbe, "candidates"> & { stale: ReadonlySet<string> },
+  ): Promise<boolean | DispatchCooldownProbe> {
     return this.ctx.blockConcurrencyWhile(async () => {
       // Catch storage errors here so a rejected operation does not escape the lock callback.
       try {
+        const reset = this.isMaintenance ? this.cooldownReset() : undefined;
+        const resetApplied = reset?.reset_applied ?? 0;
+        if (reset?.pause_requested || (checked && checked.resetApplied !== resetApplied)) return true;
         const stored = await this.dispatchCooldowns();
-        const validStored = stored.filter((entry) => isValidDispatchIncarnation(entry.dispatch_incarnation ?? null));
         const now = Date.now();
+        const retained = stored.filter(
+          (entry) =>
+            entry.at + dispatchCooldownMaxMs > now && isValidDispatchIncarnation(entry.dispatch_incarnation ?? null),
+        );
         // Keep evidence from before the probe even if another merge removed those entries.
         const minimumRevisions = new Map(checked?.evidence.minimumRevisions);
         const latestIncarnationOrders = new Map(checked?.evidence.latestIncarnationOrders);
@@ -296,7 +369,7 @@ export class PlatformCoordinator extends DurableObject<Env> {
           minimumRevisions.set(key, Math.max(minimumRevisions.get(key) ?? revision, revision));
         };
         // A NULL incarnation observed after migration identifies the last legacy row for the job.
-        for (const entry of validStored) {
+        for (const entry of retained) {
           if (typeof entry.dispatch_incarnation === "string" || entry.legacyObservedAfterMigration === true)
             rememberRevision(entry);
         }
@@ -317,8 +390,7 @@ export class PlatformCoordinator extends DurableObject<Env> {
         };
 
         const entries = new Map<string, QueueDispatchCooldown>();
-        for (const entry of validStored) {
-          if (entry.at + dispatchCooldownMaxMs <= now) continue;
+        for (const entry of retained) {
           const key = queueDispatchSnapshotKey(entry);
           if (!superseded(entry) && !checked?.stale.has(key)) entries.set(key, entry);
         }
@@ -346,6 +418,7 @@ export class PlatformCoordinator extends DurableObject<Env> {
             return {
               candidates: [...entries.values()],
               evidence: { minimumRevisions, latestIncarnationOrders, tokenizedIds },
+              resetApplied,
             };
           trimDispatchCooldowns(entries, refreshed, storedActive, reported, now);
         }
@@ -402,6 +475,7 @@ export class PlatformCoordinator extends DurableObject<Env> {
   async alarm() {
     const phase = (await this.ctx.storage.get<number>("phase")) ?? 0;
     const ready = await this.ctx.blockConcurrencyWhile(async () => {
+      if (await this.pauseForCooldownReset()) return false;
       const state = await this.scheduleState();
       if (state.notBefore > Date.now()) {
         await this.ctx.storage.setAlarm(state.notBefore);
