@@ -17,7 +17,8 @@ beforeEach(async () => {
   await env.DB.prepare("DELETE FROM platform_jobs").run();
   await env.DB.prepare("DELETE FROM semantic_dirty").run();
   await runInDurableObject(env.PLATFORM!.getByName("maintenance"), async (_instance, state) => {
-    await state.storage.deleteAll();
+    // Clear scheduler state without dropping the coordinator's SQL tables.
+    await state.storage.delete(["phase", "schedule"]);
     await state.storage.deleteAlarm();
   });
 });

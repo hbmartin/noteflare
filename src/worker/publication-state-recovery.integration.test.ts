@@ -417,7 +417,8 @@ it.each([
         original = mutable.env;
       mutable.env = bindings;
       try {
-        await state.storage.deleteAll();
+        await state.storage.delete("schedule");
+        await state.storage.deleteAlarm();
         await state.storage.put("phase", 10);
         await instance.alarm();
         expect(await state.storage.getAlarm()).toBe(now + 300000);
