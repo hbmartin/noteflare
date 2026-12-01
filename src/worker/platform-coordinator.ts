@@ -160,9 +160,9 @@ function trimDispatchCooldowns(
       !matches?.has(key) && isTokenlessDispatchSnapshot(entry)
         ? storedTokenizedRevisions.get(dispatchCreationKey(entry))
         : undefined;
-    if (storedRevision !== undefined && entry.queue_dispatch_revision < storedRevision) {
+    if (storedRevision !== undefined && entry.queue_dispatch_revision <= storedRevision) {
       // A replacement can reuse the timestamp and restart the revision. Reserve one active overlap per job
-      // while keeping the higher-revision exact cooldown eligible for its ordinary slot.
+      // while keeping the stored exact cooldown eligible for its ordinary slot.
       if ((entry.tokenlessUntil ?? 0) > now && !ambiguousOverlaps.has(entry.id)) ambiguousOverlaps.set(entry.id, key);
     } else if (!preferred.has(entry.id)) {
       preferred.set(entry.id, key);
@@ -490,10 +490,7 @@ export class PlatformCoordinator extends DurableObject<Env> {
         }
         const trimDeadline = (key: string, entry: QueueDispatchCooldown) => {
           const match = matches?.get(key);
-          if (
-            match === "overlap" ||
-            (match === undefined && isTokenlessDispatchSnapshot(entry) && tokenizedIds.has(entry.id))
-          ) {
+          if (match === "overlap" || (match === undefined && isTokenlessDispatchSnapshot(entry))) {
             return entry.tokenlessUntil ?? 0;
           }
           return entry.at;

@@ -1123,12 +1123,19 @@ describe("Queue dispatch cooldown trimming", () => {
   }
 
   it.each([
-    { probe: "succeeds", rejectProbe: false, createdAt: 0, keepPrior: false },
-    { probe: "fails for a reused timestamp", rejectProbe: true, createdAt: 0, keepPrior: true },
-    { probe: "fails for a different timestamp", rejectProbe: true, createdAt: 1, keepPrior: false },
+    { probe: "succeeds", rejectProbe: false, createdAt: 0, priorRevision: 9, keepPrior: false },
+    { probe: "fails for a reused timestamp", rejectProbe: true, createdAt: 0, priorRevision: 9, keepPrior: true },
+    { probe: "fails for a different timestamp", rejectProbe: true, createdAt: 1, priorRevision: 9, keepPrior: false },
+    {
+      probe: "fails for a reused timestamp and revision",
+      rejectProbe: true,
+      createdAt: 0,
+      priorRevision: 0,
+      keepPrior: true,
+    },
   ])(
     "defers Queue recovery for a tokenless replacement when the overflow probe $probe",
-    async ({ rejectProbe, createdAt, keepPrior }) => {
+    async ({ rejectProbe, createdAt, priorRevision, keepPrior }) => {
       const now = Date.now();
       const clock = vi.spyOn(Date, "now").mockReturnValue(now);
       const held = ids("held", 99);
@@ -1136,7 +1143,7 @@ describe("Queue dispatch cooldown trimming", () => {
       const { dispatch_incarnation: _token, ...tokenless } = { ...dispatchRow("live"), created_at: createdAt };
       const prior = cooldownEntry(tokenless.id, now + 600_000, {
         dispatch_incarnation: numberedIncarnation(1),
-        queue_dispatch_revision: 9,
+        queue_dispatch_revision: priorRevision,
       });
       const send = vi.fn<Queue["send"]>(async () => queueSendResponse);
       const configured = queueRecoveryEnv(env as Env, send, () => false);
@@ -1188,13 +1195,17 @@ describe("Queue dispatch cooldown trimming", () => {
     },
   );
 
-  it.each([false, true])(
-    "keeps rev 5 and the ambiguous lower-revision overlap when D1 fails (refreshed: %s)",
-    async (refreshed) => {
+  it.each([
+    { revision: 4, refreshed: false },
+    { revision: 4, refreshed: true },
+    { revision: 5, refreshed: false },
+  ])(
+    "keeps rev 5 through its full deadline alongside an ambiguous rev $revision overlap (refreshed: $refreshed)",
+    async ({ revision, refreshed }) => {
       const now = Date.now();
       const clock = vi.spyOn(Date, "now").mockReturnValue(now);
       const held = ids("held", refreshed ? 98 : 99);
-      const tokenless = { id: "job", generation: "1", created_at: 0, queue_dispatch_revision: 4 };
+      const tokenless = { id: "job", generation: "1", created_at: 0, queue_dispatch_revision: revision };
       const live = cooldownEntry(tokenless.id, now + 500_000, { queue_dispatch_revision: 5 });
       const older = cooldownEntry(tokenless.id, now + 300_000, {
         ...tokenless,
@@ -1223,11 +1234,13 @@ describe("Queue dispatch cooldown trimming", () => {
         ]);
         expect(retained?.filter(({ id }) => id.startsWith("held-")).map(({ id }) => id)).toEqual(held);
         const send = vi.fn<Queue["send"]>(async () => queueSendResponse);
-        await alarmAt(
-          2,
-          queueRecoveryEnv(env as Env, send, () => false),
-        );
+        const configured = queueRecoveryEnv(env as Env, send, () => false);
+        clock.mockReturnValue(live.at - 1);
+        await alarmAt(2, configured);
         expect(send).not.toHaveBeenCalled();
+        clock.mockReturnValue(live.at);
+        await alarmAt(2, configured);
+        expect(send).toHaveBeenCalledExactlyOnceWith({ platformJobId: live.id });
       } finally {
         clock.mockRestore();
       }
@@ -1351,86 +1364,87 @@ describe("Queue dispatch cooldown trimming", () => {
   });
 
   it.each([
-    { rejectProbe: false, newReport: false },
-    { rejectProbe: true, newReport: false },
-    { rejectProbe: true, newReport: true },
+    { proof: "current D1 probe", rejectProbe: false, newReport: false },
+    { proof: "stored explicit null report", rejectProbe: true, newReport: false },
+    { proof: "incoming explicit null report", rejectProbe: true, newReport: true },
+  ])("ranks a verified legacy cooldown by its full deadline ($proof)", async ({ rejectProbe, newReport }) => {
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    const held = ids("held", newReport ? 100 : 99);
+    const legacy = cooldownEntry("legacy", now + (newReport ? 60_000 : 600_000), {
+      dispatch_incarnation: null,
+      ...(rejectProbe ? { legacyObservedAfterMigration: true } : { tokenlessUntil: now - 1 }),
+    });
+    const { DB, probe } = observeCooldownProbe(env.DB, rejectProbe);
+    try {
+      await env.DB.batch([
+        ...[...held, legacy.id, "incoming"].map((id) => recoveryJob(id, now - 1)),
+        env.DB.prepare("UPDATE platform_jobs SET dispatch_incarnation=NULL WHERE id='legacy'"),
+      ]);
+      const retained = await recordAtCapacity(
+        DB,
+        [...held.map((id, index) => cooldownEntry(id, now + 300_000 + index)), ...(newReport ? [] : [legacy])],
+        [
+          newReport
+            ? { row: { ...dispatchRow(legacy.id), dispatch_incarnation: null }, redispatchAt: now - 1 }
+            : { row: dispatchRow("incoming"), redispatchAt: now + 400_000 },
+        ],
+      );
+      expect(probe).toHaveBeenCalledOnce();
+      expect(retained).toHaveLength(100);
+      expect(retained?.map(({ id }) => id)).toEqual([...held.slice(1), legacy.id, ...(newReport ? [] : ["incoming"])]);
+      expect(retained?.find(({ id }) => id === legacy.id)).toEqual(legacy);
+      const send = vi.fn<Queue["send"]>(async () => queueSendResponse);
+      await alarmAt(
+        2,
+        queueRecoveryEnv(env as Env, send, () => false),
+      );
+      expect(send.mock.calls.map(([message]) => message)).toEqual([
+        { platformJobId: held[0] },
+        ...(newReport ? [{ platformJobId: "incoming" }] : []),
+      ]);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it.each([
+    { probeResult: "confirmed overlap", rejectProbe: false, overlapMs: 300_000 },
+    { probeResult: "failed with active overlap", rejectProbe: true, overlapMs: 300_000 },
+    { probeResult: "failed with expired overlap", rejectProbe: true, overlapMs: -1 },
+    { probeResult: "failed with no overlap deadline", rejectProbe: true, overlapMs: null },
   ])(
-    "retains an exact legacy cooldown after its overlap expires (probe fails: $rejectProbe, new report: $newReport)",
-    async ({ rejectProbe, newReport }) => {
+    "evicts an unverified or overlap-only entry before a longer exact cooldown ($probeResult)",
+    async ({ rejectProbe, overlapMs }) => {
       const now = Date.now();
       const clock = vi.spyOn(Date, "now").mockReturnValue(now);
-      const held = ids("held", newReport ? 100 : 99);
-      const legacy = cooldownEntry("legacy", now + (newReport ? 60_000 : 600_000), {
-        dispatch_incarnation: null,
-        tokenlessUntil: now - 1,
-      });
-      const { dispatch_incarnation: _token, ...legacyReport } = dispatchRow(legacy.id);
-      const { DB, probe } = observeCooldownProbe(env.DB, rejectProbe);
       try {
-        await env.DB.batch([
-          ...[...held, legacy.id, "incoming"].map((id) => recoveryJob(id, now - 1)),
-          env.DB.prepare("UPDATE platform_jobs SET dispatch_incarnation=NULL WHERE id='legacy'"),
-        ]);
+        const held = ids("held", 98);
+        await env.DB.batch([...held, "exact", "overlap", "incoming"].map((id) => recoveryJob(id, now - 1)));
+        const { DB, probe } = observeCooldownProbe(env.DB, rejectProbe);
+        const exact = cooldownEntry("exact", now + 1_200_000);
+        const overlap = cooldownEntry("overlap", now + 2_400_000, {
+          dispatch_incarnation: null,
+          ...(overlapMs === null ? {} : { tokenlessUntil: now + overlapMs }),
+        });
         const retained = await recordAtCapacity(
           DB,
-          [...held.map((id, index) => cooldownEntry(id, now + 300_000 + index)), ...(newReport ? [] : [legacy])],
-          [
-            newReport
-              ? { row: legacyReport, redispatchAt: now - 1 }
-              : { row: dispatchRow("incoming"), redispatchAt: now + 400_000 },
-          ],
+          [...held.map((id) => cooldownEntry(id, now + 1_800_000)), exact, overlap],
+          [{ row: dispatchRow("incoming"), redispatchAt: now + 1_200_000 }],
         );
         expect(probe).toHaveBeenCalledOnce();
-        expect(retained).toHaveLength(100);
-        expect(retained?.map(({ id }) => id)).toEqual([
-          ...held.slice(1),
-          legacy.id,
-          ...(newReport ? [] : ["incoming"]),
-        ]);
-        expect(retained?.find(({ id }) => id === legacy.id)).toEqual(legacy);
+        expect(retained?.map(({ id }) => id)).toEqual([...held, exact.id, "incoming"]);
         const send = vi.fn<Queue["send"]>(async () => queueSendResponse);
         await alarmAt(
           2,
           queueRecoveryEnv(env as Env, send, () => false),
         );
-        expect(send.mock.calls.map(([message]) => message)).toEqual([
-          { platformJobId: held[0] },
-          ...(newReport ? [{ platformJobId: "incoming" }] : []),
-        ]);
+        expect(send).toHaveBeenCalledExactlyOnceWith({ platformJobId: overlap.id });
       } finally {
         clock.mockRestore();
       }
     },
   );
-
-  it("evicts an overlap-only match before a longer exact cooldown after a successful probe", async ({
-    onTestFinished,
-  }) => {
-    const now = Date.now();
-    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
-    onTestFinished(() => clock.mockRestore());
-    const held = ids("held", 98);
-    await env.DB.batch([...held, "exact", "overlap", "incoming"].map((id) => recoveryJob(id, now - 1)));
-    const { DB, probe } = observeCooldownProbe(env.DB, false);
-    const exact = cooldownEntry("exact", now + 600_000);
-    const overlap = cooldownEntry("overlap", now + 900_000, {
-      dispatch_incarnation: null,
-      tokenlessUntil: now + 300_000,
-    });
-    const retained = await recordAtCapacity(
-      DB,
-      [...held.map((id) => cooldownEntry(id, now + 800_000)), exact, overlap],
-      [{ row: dispatchRow("incoming"), redispatchAt: now + 600_000 }],
-    );
-    expect(probe).toHaveBeenCalledOnce();
-    expect(retained?.map(({ id }) => id)).toEqual([...held, exact.id, "incoming"]);
-    const send = vi.fn<Queue["send"]>(async () => queueSendResponse);
-    await alarmAt(
-      2,
-      queueRecoveryEnv(env as Env, send, () => false),
-    );
-    expect(send).toHaveBeenCalledExactlyOnceWith({ platformJobId: overlap.id });
-  });
 
   it.each([
     { state: "expired", oldAt: -1, staleAt: 180_000, staleToken: "stale" },
@@ -1631,7 +1645,7 @@ describe("Queue dispatch cooldown trimming", () => {
     },
   );
 
-  it("keeps one legacy cooldown per job when evicting multiple unresolved snapshots", async () => {
+  it("keeps one active overlap per job when evicting multiple unresolved snapshots", async () => {
     const now = Date.now();
     const held = ids("held", 96);
     const duplicates = [
@@ -1639,7 +1653,7 @@ describe("Queue dispatch cooldown trimming", () => {
       cooldownEntry("first", now + 120_000, { dispatch_incarnation: null, created_at: 1 }),
       cooldownEntry("second", now + 180_000, { dispatch_incarnation: null }),
       cooldownEntry("second", now + 240_000, { dispatch_incarnation: null, created_at: 1 }),
-    ];
+    ].map((entry) => ({ ...entry, tokenlessUntil: entry.at }));
     await runInDurableObject(env.PLATFORM!.getByName("maintenance"), async (instance, state) => {
       const mutable = instance as unknown as { env: Env };
       const original = mutable.env;
