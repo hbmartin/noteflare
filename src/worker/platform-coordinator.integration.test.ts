@@ -289,6 +289,97 @@ it("pauses at the alarm boundary and resets cooldowns from the discarded D1 hist
   }
 });
 
+it("re-arms an idle restore pause without starting a maintenance phase", async () => {
+  const now = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+  const stub = maintenance();
+  try {
+    expect(await env.PLATFORM!.getByName("other").wakeForCooldownReset()).toBe(false);
+    expect(await stub.wakeForCooldownReset()).toBe(false);
+    await runInDurableObject(stub, async (_instance, state) => {
+      expect(await state.storage.getAlarm()).toBeNull();
+      await state.storage.put("phase", 2);
+      state.storage.sql.exec("UPDATE queue_dispatch_cooldown_reset SET pause_requested=1 WHERE id=1");
+    });
+
+    expect(await stub.wakeForCooldownReset()).toBe(true);
+    clock.mockReturnValue(now + 500);
+    expect(await stub.wakeForCooldownReset()).toBe(true);
+    await runInDurableObject(stub, async (instance, state) => {
+      const status = () =>
+        state.storage.sql.exec("SELECT pause_ack FROM queue_dispatch_cooldown_reset WHERE id=1").one();
+      try {
+        expect(status()).toEqual({ pause_ack: 0 });
+        expect(await state.storage.getAlarm()).toBe(now + 1000);
+        clock.mockReturnValue(now + 1000);
+        await instance.alarm();
+        expect(status()).toEqual({ pause_ack: 1 });
+        expect(await state.storage.getAlarm()).toBe(now + 61_000);
+        expect(await state.storage.get("phase")).toBe(2);
+        expect(await state.storage.get("schedule")).toBeUndefined();
+      } finally {
+        await state.storage.deleteAlarm();
+      }
+    });
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+it("keeps an acknowledgement alarm when an idle scan finishes after a new pause", async () => {
+  const now = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+  try {
+    await runInDurableObject(maintenance(), async (instance, state) => {
+      const mutable = instance as unknown as { env: Env };
+      const original = mutable.env;
+      const DB = new Proxy(original.DB, {
+        get(target, property) {
+          if (property !== "prepare") return Reflect.get(target, property, target);
+          return (sql: string) => {
+            const statement = target.prepare(sql);
+            if (!sql.startsWith("SELECT min(job_due)")) return statement;
+            return {
+              bind: (...values: unknown[]) => ({
+                async first() {
+                  const deadlines = await statement.bind(...values).first();
+                  state.storage.sql.exec("UPDATE queue_dispatch_cooldown_reset SET pause_requested=1 WHERE id=1");
+                  expect(await instance.wakeForCooldownReset()).toBe(true);
+                  return deadlines;
+                },
+              }),
+            };
+          };
+        },
+      });
+      mutable.env = {
+        ...original,
+        DB,
+        AUDIT_ENABLED: "false",
+        BASIN_ENABLED: "false",
+        SEMANTIC_SEARCH_ENABLED: "false",
+      };
+      const status = () =>
+        state.storage.sql.exec("SELECT pause_ack FROM queue_dispatch_cooldown_reset WHERE id=1").one();
+      try {
+        await state.storage.put("phase", 10);
+        await instance.alarm();
+        expect(status()).toEqual({ pause_ack: 0 });
+        expect(await state.storage.getAlarm()).toBe(now + 1000);
+        clock.mockReturnValue(now + 1000);
+        await instance.alarm();
+        expect(status()).toEqual({ pause_ack: 1 });
+        expect(await state.storage.get("phase")).toBe(0);
+      } finally {
+        await state.storage.deleteAlarm();
+        mutable.env = original;
+      }
+    });
+  } finally {
+    clock.mockRestore();
+  }
+});
+
 it("preserves cooldowns and wake deadlines when a pause is canceled", async () => {
   const now = Date.now();
   const clock = vi.spyOn(Date, "now").mockReturnValue(now);
@@ -1220,10 +1311,15 @@ describe("Queue dispatch cooldown trimming", () => {
         ]);
         const retained = await recordAtCapacity(
           DB,
-          [...held.map((id) => cooldownEntry(id, now + 800_000)), live, ...(refreshed ? [older] : [])],
+          [
+            ...held.map((id, index) => cooldownEntry(id, now + (index === 0 ? 120_000 : 800_000))),
+            live,
+            ...(refreshed ? [older] : []),
+          ],
           [
             { row: tokenless, redispatchAt: now + 300_000 },
             ...(refreshed ? [{ row: dispatchRow("incoming"), redispatchAt: now + 300_000 }] : []),
+            { row: dispatchRow("additional"), redispatchAt: now + 300_000 },
           ],
         );
         expect(probe).toHaveBeenCalledOnce();
@@ -1232,7 +1328,8 @@ describe("Queue dispatch cooldown trimming", () => {
           live,
           { ...older, attempts: refreshed ? 2 : 1, tokenlessUntil: now + 300_000 },
         ]);
-        expect(retained?.filter(({ id }) => id.startsWith("held-")).map(({ id }) => id)).toEqual(held);
+        expect(retained?.filter(({ id }) => id.startsWith("held-")).map(({ id }) => id)).toEqual(held.slice(1));
+        expect(retained?.at(-1)).toEqual(cooldownEntry("additional", now + 300_000));
         const send = vi.fn<Queue["send"]>(async () => queueSendResponse);
         const configured = queueRecoveryEnv(env as Env, send, () => false);
         clock.mockReturnValue(live.at - 1);
@@ -1246,6 +1343,39 @@ describe("Queue dispatch cooldown trimming", () => {
       }
     },
   );
+
+  it.each([5, 6])("keeps a newly reported exact cooldown alongside a stored rev %s overlap", async (revision) => {
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    const held = ids("held", 99).map((id) => cooldownEntry(id, now + 800_000));
+    const live = cooldownEntry("job", now + 500_000, { queue_dispatch_revision: 6 });
+    const overlap = cooldownEntry(live.id, now + 600_000, {
+      queue_dispatch_revision: revision,
+      dispatch_incarnation: null,
+      tokenlessUntil: now + 200_000,
+    });
+    const { DB, probe } = observeCooldownProbe(env.DB, true);
+    try {
+      await env.DB.batch([
+        recoveryJob(live.id, now - 1),
+        env.DB.prepare("UPDATE platform_jobs SET queue_dispatch_revision=6 WHERE id=?").bind(live.id),
+      ]);
+      const retained = await recordAtCapacity(DB, [...held, overlap], [{ row: live, redispatchAt: live.at }]);
+      expect(probe).toHaveBeenCalledOnce();
+      expect(retained).toEqual([...held, overlap, live]);
+
+      const send = vi.fn<Queue["send"]>(async () => queueSendResponse);
+      const configured = queueRecoveryEnv(env as Env, send, () => false);
+      clock.mockReturnValue(now + 200_000);
+      await alarmAt(2, configured);
+      expect(send).not.toHaveBeenCalled();
+      clock.mockReturnValue(live.at);
+      await alarmAt(2, configured);
+      expect(send).toHaveBeenCalledExactlyOnceWith({ platformJobId: live.id });
+    } finally {
+      clock.mockRestore();
+    }
+  });
 
   it("bounds the ambiguity reserve across failed probes and reclaims it on a successful probe", async () => {
     const now = Date.now();
@@ -1279,11 +1409,48 @@ describe("Queue dispatch cooldown trimming", () => {
         at: now + 300_000,
         tokenlessUntil: now + 300_000,
       });
-      const checked = observeCooldownProbe(env.DB, false);
       const refresh = exactCooldown("job-0");
-      const pruned = await recordAtCapacity(checked.DB, second, [{ row: refresh, redispatchAt: refresh.at }]);
+      const refreshOnly = [{ row: refresh, redispatchAt: refresh.at }];
+      clock.mockReturnValue(now + 59_999);
+      const refreshed = (await recordAtCapacity(DB, second, refreshOnly)) ?? [];
+      expect(probe).toHaveBeenCalledTimes(2);
+      expect(refreshed).toEqual([{ ...refresh, attempts: 2 }, ...second.slice(1)]);
+
+      const checked = observeCooldownProbe(env.DB, false);
+      clock.mockReturnValue(now + 60_000);
+      const pruned = await recordAtCapacity(checked.DB, refreshed, refreshOnly);
       expect(checked.probe).toHaveBeenCalledOnce();
-      expect(pruned).toEqual([{ ...refresh, attempts: 2 }, ...exact.slice(1)]);
+      expect(pruned).toEqual([{ ...refresh, attempts: 3 }, ...exact.slice(1)]);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("probes a refresh when an expired exact cooldown no longer qualifies its overlap for the reserve", async () => {
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      const refresh = cooldownEntry("held-0", now + 800_000);
+      const held = [refresh, ...ids("other", 98).map((id) => cooldownEntry(id, now + 800_000))];
+      const exact = cooldownEntry("job", now + 30_000, { queue_dispatch_revision: 5 });
+      const { dispatch_incarnation: _token, ...tokenless } = dispatchRow(exact.id);
+      const overlap = {
+        ...tokenless,
+        dispatch_incarnation: null,
+        at: now + 300_000,
+        attempts: 1,
+        tokenlessUntil: now + 300_000,
+      };
+      const { DB, probe } = observeCooldownProbe(env.DB, true);
+      const stored =
+        (await recordAtCapacity(DB, [...held, exact], [{ row: tokenless, redispatchAt: overlap.at }])) ?? [];
+      expect(stored).toEqual([...held, exact, overlap]);
+      expect(probe).toHaveBeenCalledOnce();
+
+      clock.mockReturnValue(exact.at);
+      const trimmed = await recordAtCapacity(DB, stored, [{ row: refresh, redispatchAt: refresh.at }]);
+      expect(probe).toHaveBeenCalledTimes(2);
+      expect(trimmed).toEqual([{ ...refresh, attempts: 2 }, ...held.slice(1), overlap]);
     } finally {
       clock.mockRestore();
     }

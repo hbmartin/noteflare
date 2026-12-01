@@ -56,6 +56,7 @@ type MaintenanceSchedule = {
 const dispatchCooldownKey = "queueDispatchCooldowns";
 const dispatchCooldownResetAppliedKey = "queueDispatchCooldownResetAppliedWhilePaused";
 const dispatchCooldownMaxMs = 3_600_000;
+const dispatchCooldownProbeIntervalMs = 60_000;
 const restorePausePollMs = 60_000;
 const maxDispatchCooldowns = 100;
 const maxReportedDispatchFailures = 10;
@@ -120,8 +121,8 @@ function reportedDispatchFailure(input: unknown, receivedAt: number): QueueDispa
   };
 }
 
-function trimDispatchCooldowns(
-  entries: Map<string, QueueDispatchCooldown>,
+function dispatchCooldownEvictions(
+  entries: ReadonlyMap<string, QueueDispatchCooldown>,
   refreshed: ReadonlySet<string>,
   storedActive: ReadonlySet<string>,
   reported: ReadonlySet<string>,
@@ -130,14 +131,14 @@ function trimDispatchCooldowns(
   deadline: (key: string, entry: QueueDispatchCooldown) => number,
 ) {
   const tokenizedReports = new Set<string>();
-  const storedTokenizedRevisions = new Map<string, number>();
+  const activeTokenizedRevisions = new Map<string, number>();
   for (const [key, entry] of entries) {
     if (typeof entry.dispatch_incarnation !== "string") continue;
     if (reported.has(key)) tokenizedReports.add(entry.id);
-    if (storedActive.has(key)) {
+    if (deadline(key, entry) > now) {
       const snapshot = dispatchCreationKey(entry);
       const revision = entry.queue_dispatch_revision;
-      storedTokenizedRevisions.set(snapshot, Math.max(storedTokenizedRevisions.get(snapshot) ?? revision, revision));
+      activeTokenizedRevisions.set(snapshot, Math.max(activeTokenizedRevisions.get(snapshot) ?? revision, revision));
     }
   }
   const freshOverlap = (key: string, entry: QueueDispatchCooldown) =>
@@ -156,13 +157,13 @@ function trimDispatchCooldowns(
   const ambiguousOverlaps = new Map<string, string>();
   for (const [key, entry] of candidates) {
     if (deadline(key, entry) <= now) continue;
-    const storedRevision =
+    const tokenizedRevision =
       !matches?.has(key) && isTokenlessDispatchSnapshot(entry)
-        ? storedTokenizedRevisions.get(dispatchCreationKey(entry))
+        ? activeTokenizedRevisions.get(dispatchCreationKey(entry))
         : undefined;
-    if (storedRevision !== undefined && entry.queue_dispatch_revision <= storedRevision) {
+    if (tokenizedRevision !== undefined && entry.queue_dispatch_revision <= tokenizedRevision) {
       // A replacement can reuse the timestamp and restart the revision. Reserve one active overlap per job
-      // while keeping the stored exact cooldown eligible for its ordinary slot.
+      // while keeping the exact cooldown eligible for its ordinary slot.
       if ((entry.tokenlessUntil ?? 0) > now && !ambiguousOverlaps.has(entry.id)) ambiguousOverlaps.set(entry.id, key);
     } else if (!preferred.has(entry.id)) {
       preferred.set(entry.id, key);
@@ -171,7 +172,7 @@ function trimDispatchCooldowns(
   const reserved = new Set([...ambiguousOverlaps.values()].slice(0, maxAmbiguousDispatchCooldowns));
   const evictable = candidates.filter(([key]) => !reserved.has(key));
   const overflow = evictable.length - maxDispatchCooldowns;
-  if (overflow <= 0) return;
+  if (overflow <= 0) return [];
   const evictionRank = ([key, entry]: [string, QueueDispatchCooldown]) => {
     if (deadline(key, entry) <= now) return 0;
     if (preferred.get(entry.id) !== key) return 1;
@@ -183,7 +184,7 @@ function trimDispatchCooldowns(
       deadline(...left) - deadline(...right) ||
       left[0].localeCompare(right[0]),
   );
-  for (const [key] of evictable.slice(0, overflow)) entries.delete(key);
+  return evictable.slice(0, overflow).map(([key]) => key);
 }
 
 export const platformHandlers: PlatformHandlers = {
@@ -198,6 +199,7 @@ export const platformHandlers: PlatformHandlers = {
 // this wakeup, remain authoritative if an alarm or queue delivery is lost.
 export class PlatformCoordinator extends DurableObject<Env> {
   private readonly isMaintenance: boolean;
+  private lastDispatchCooldownProbeAt: number | undefined;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -273,9 +275,19 @@ export class PlatformCoordinator extends DurableObject<Env> {
           "UPDATE queue_dispatch_cooldown_reset SET pause_ack=1,reset_applied=reset_requested WHERE id=1",
         );
       });
+      if (reset.reset_requested !== reset.reset_applied) this.lastDispatchCooldownProbeAt = undefined;
     }
     await this.ctx.storage.setAlarm(Date.now() + restorePausePollMs);
     return true;
+  }
+
+  // The operator helper re-arms the pause check without scheduling normal maintenance.
+  async wakeForCooldownReset() {
+    return this.ctx.blockConcurrencyWhile(async () => {
+      if (!this.isMaintenance || this.cooldownReset().pause_requested !== 1) return false;
+      await this.setEarlierAlarm(Date.now() + 1000);
+      return true;
+    });
   }
 
   // Internal binding RPC only: no fetch route exposes this method. Authorization
@@ -312,6 +324,10 @@ export class PlatformCoordinator extends DurableObject<Env> {
       }
     );
   }
+  private async setEarlierAlarm(at: number) {
+    const current = await this.ctx.storage.getAlarm();
+    if (current === null || current > at) await this.ctx.storage.setAlarm(at);
+  }
   async wake(at?: number, jobRetryAt?: number) {
     await this.ctx.blockConcurrencyWhile(async () => {
       const reset = this.isMaintenance ? this.cooldownReset() : undefined;
@@ -342,9 +358,7 @@ export class PlatformCoordinator extends DurableObject<Env> {
         state.wakeKind = immediate ? "immediate" : "deadline";
       }
       if (earlierWake || tracksRetry) await this.ctx.storage.put("schedule", state);
-      const nextAlarm = reset?.pause_requested ? now + restorePausePollMs : nextWake;
-      const current = await this.ctx.storage.getAlarm();
-      if (current === null || current > nextAlarm) await this.ctx.storage.setAlarm(nextAlarm);
+      await this.setEarlierAlarm(reset?.pause_requested ? now + restorePausePollMs : nextWake);
     });
   }
   private async maintenance(operation: number | "scan", run: () => Promise<void>) {
@@ -523,13 +537,25 @@ export class PlatformCoordinator extends DurableObject<Env> {
           }
         }
         if (entries.size > maxDispatchCooldowns) {
-          if (!checked)
+          const lastProbe = this.lastDispatchCooldownProbeAt;
+          const recentProbe =
+            lastProbe !== undefined && now >= lastProbe && now - lastProbe < dispatchCooldownProbeIntervalMs;
+          const storedKeys = !checked && recentProbe ? new Set(stored.map(queueDispatchCooldownKey)) : undefined;
+          const refreshOnly = storedKeys && [...entries.keys()].every((key) => storedKeys.has(key));
+          const evictions =
+            checked || refreshOnly
+              ? dispatchCooldownEvictions(entries, refreshed, storedActive, reported, now, matches, trimDeadline)
+              : undefined;
+          // A refresh can reuse a recent probe while the active overlaps still fit in the reserve.
+          if (!checked && evictions?.length !== 0) {
+            this.lastDispatchCooldownProbeAt = now;
             return {
               candidates: [...entries.values()],
               evidence: { minimumRevisions, latestIncarnationOrders, tokenizedIds },
               resetApplied,
             };
-          trimDispatchCooldowns(entries, refreshed, storedActive, reported, now, matches, trimDeadline);
+          }
+          for (const key of evictions ?? []) entries.delete(key);
         }
         const next = [...entries.values()];
         if (next.length === stored.length && next.every((entry, index) => entry === stored[index])) return true;
@@ -752,7 +778,8 @@ export class PlatformCoordinator extends DurableObject<Env> {
         phase: 0,
         schedule: { ...state, active: false, running: false, scanning: false, notBefore },
       });
-      if (Number.isFinite(due)) await this.ctx.storage.setAlarm(Math.max(notBefore, due));
+      if (this.isMaintenance && this.cooldownReset().pause_requested === 1) await this.setEarlierAlarm(now + 1000);
+      else if (Number.isFinite(due)) await this.ctx.storage.setAlarm(Math.max(notBefore, due));
       else await this.ctx.storage.deleteAlarm();
     });
   }
