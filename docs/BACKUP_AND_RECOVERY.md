@@ -205,11 +205,16 @@ history.
    Worker's cron enabled until the coordinator acknowledges the pause.
 2. In [Cloudflare Durable Objects Data Studio](https://developers.cloudflare.com/durable-objects/observability/data-studio/),
    open the target environment's `PlatformCoordinator` namespace. Use the name
-   `maintenance` to select the singleton. With Worker Editor access, request a pause
-   and query its status.
+   `maintenance` to select the singleton. With Worker Editor access, request a pause.
 
    ```sql
-   UPDATE queue_dispatch_cooldown_reset SET pause_requested=1,pause_ack=0 WHERE id=1;
+   UPDATE queue_dispatch_cooldown_reset SET pause_requested=1,pause_ack=0
+   WHERE id=1 AND pause_requested=0;
+   ```
+
+   Use this read-only query to check status throughout the restore.
+
+   ```sql
    SELECT pause_requested,pause_ack,reset_requested,reset_applied
    FROM queue_dispatch_cooldown_reset WHERE id=1;
    ```
@@ -236,18 +241,20 @@ history.
    RETURNING reset_requested;
    ```
 
-   Save the returned value. Repeat the status query from step 2 until
+   Save the returned value. Repeat the read-only `SELECT` from step 2 until
    `reset_applied` equals that value. The acknowledgement confirms that the
    cooldowns, Queue recovery backoffs, and cached job deadlines were cleared.
 
-5. Release the pause and wait for `pause_ack=0`. Restore the saved cron expressions,
-   reopen application traffic, and run
-   `pnpm wrangler queues resume-delivery <queue-name>`.
+5. Release the pause.
 
    ```sql
    UPDATE queue_dispatch_cooldown_reset SET pause_requested=0
    WHERE id=1 AND reset_applied=reset_requested;
    ```
+
+   Repeat the read-only `SELECT` from step 2 until `pause_ack=0`. Restore the saved
+   cron expressions, reopen application traffic, and run
+   `pnpm wrangler queues resume-delivery <queue-name>`.
 
 If you cancel before restoring D1 or switching bindings, release the pause in
 step 5. If you have yet to request a reset, the coordinator retains cooldowns,

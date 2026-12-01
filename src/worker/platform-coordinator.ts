@@ -109,8 +109,12 @@ function reportedDispatchFailure(input: unknown, receivedAt: number): QueueDispa
     redispatchAt,
     // Workers reading the migrated column send null for legacy rows. Earlier Workers omit the field.
     ...(row.dispatch_incarnation === null ? { legacyObservedAfterMigration: true } : {}),
-    ...(row.dispatch_incarnation === undefined && tokenlessUntil > receivedAt ? { tokenlessUntil } : {}),
+    ...(row.dispatch_incarnation === undefined ? { tokenlessUntil } : {}),
   };
+}
+
+function dispatchCooldownTrimDeadline(entry: QueueDispatchCooldown, probeFailed: boolean) {
+  return probeFailed ? (entry.tokenlessUntil ?? entry.at) : entry.at;
 }
 
 function trimDispatchCooldowns(
@@ -119,28 +123,41 @@ function trimDispatchCooldowns(
   storedActive: ReadonlySet<string>,
   reported: ReadonlySet<string>,
   now: number,
+  probeFailed: boolean,
 ) {
+  const tokenizedReports = new Set<string>();
+  if (probeFailed) {
+    for (const [key, entry] of entries) {
+      if (typeof entry.dispatch_incarnation === "string" && reported.has(key)) tokenizedReports.add(entry.id);
+    }
+  }
+  const deadline = (entry: QueueDispatchCooldown) => dispatchCooldownTrimDeadline(entry, probeFailed);
+  const freshOverlap = (key: string, entry: QueueDispatchCooldown) =>
+    probeFailed && (entry.tokenlessUntil ?? 0) > now && reported.has(key) && !tokenizedReports.has(entry.id);
   const candidates = [...entries].sort(
     ([leftKey, left], [rightKey, right]) =>
       Number(right.legacyObservedAfterMigration === true) - Number(left.legacyObservedAfterMigration === true) ||
+      Number(freshOverlap(rightKey, right)) - Number(freshOverlap(leftKey, left)) ||
       Number(refreshed.has(rightKey)) - Number(refreshed.has(leftKey)) ||
       Number(storedActive.has(rightKey)) - Number(storedActive.has(leftKey)) ||
-      right.at - left.at ||
+      deadline(right) - deadline(left) ||
       leftKey.localeCompare(rightKey),
   );
   // Keep one preferred active snapshot per job ahead of any additional snapshots.
   const preferred = new Map<string, string>();
   for (const [key, entry] of candidates) {
-    if (entry.at > now && !preferred.has(entry.id)) preferred.set(entry.id, key);
+    if (deadline(entry) > now && !preferred.has(entry.id)) preferred.set(entry.id, key);
   }
   const evictionRank = ([key, entry]: [string, QueueDispatchCooldown]) => {
-    if (entry.at <= now) return 0;
+    if (deadline(entry) <= now) return 0;
     if (preferred.get(entry.id) !== key) return 1;
     return reported.has(key) ? 3 : 2;
   };
   candidates.sort(
     (left, right) =>
-      evictionRank(left) - evictionRank(right) || left[1].at - right[1].at || left[0].localeCompare(right[0]),
+      evictionRank(left) - evictionRank(right) ||
+      deadline(left[1]) - deadline(right[1]) ||
+      left[0].localeCompare(right[0]),
   );
   for (const [key] of candidates.slice(0, entries.size - maxDispatchCooldowns)) entries.delete(key);
 }
@@ -172,6 +189,11 @@ export class PlatformCoordinator extends DurableObject<Env> {
         CHECK(pause_requested=1 OR reset_requested=reset_applied)
       )`);
       ctx.storage.sql.exec("INSERT OR IGNORE INTO queue_dispatch_cooldown_reset(id) VALUES(1)");
+      // Re-running the original pause command must leave an acknowledged pause in place.
+      ctx.storage.sql.exec(`CREATE TRIGGER IF NOT EXISTS queue_dispatch_preserve_pause_ack
+        BEFORE UPDATE OF pause_ack ON queue_dispatch_cooldown_reset
+        WHEN OLD.pause_requested=1 AND NEW.pause_requested=1 AND OLD.pause_ack=1 AND NEW.pause_ack=0
+        BEGIN SELECT RAISE(IGNORE); END`);
     }
   }
 
@@ -356,7 +378,7 @@ export class PlatformCoordinator extends DurableObject<Env> {
     if (typeof saved !== "boolean") {
       const { candidates, evidence, resetApplied } = saved;
       // The probe checks both stored and incoming snapshots without holding the storage lock.
-      let stale = new Set<string>();
+      let stale: ReadonlySet<string> | undefined;
       try {
         stale = await staleDispatchCooldownKeys(this.env.DB, candidates);
       } catch {
@@ -379,7 +401,7 @@ export class PlatformCoordinator extends DurableObject<Env> {
   }
   private mergeDispatchCooldowns(
     { failed, recorded }: QueueDispatchOutcomes,
-    checked?: Omit<DispatchCooldownProbe, "candidates"> & { stale: ReadonlySet<string> },
+    checked?: Omit<DispatchCooldownProbe, "candidates"> & { stale: ReadonlySet<string> | undefined },
   ): Promise<boolean | DispatchCooldownProbe> {
     return this.ctx.blockConcurrencyWhile(async () => {
       // Catch storage errors here so a rejected operation does not escape the lock callback.
@@ -397,6 +419,7 @@ export class PlatformCoordinator extends DurableObject<Env> {
         }
         const stored = await this.dispatchCooldowns();
         const now = Date.now();
+        const probeFailed = checked !== undefined && checked.stale === undefined;
         const retained = stored.filter(
           (entry) =>
             entry.at + dispatchCooldownMaxMs > now && isValidDispatchIncarnation(entry.dispatch_incarnation ?? null),
@@ -437,23 +460,27 @@ export class PlatformCoordinator extends DurableObject<Env> {
         const entries = new Map<string, QueueDispatchCooldown>();
         for (const entry of retained) {
           const key = queueDispatchCooldownKey(entry);
-          if (!superseded(entry, entry.tokenlessUntil) && !checked?.stale.has(key)) entries.set(key, entry);
+          if (!superseded(entry, entry.tokenlessUntil) && !checked?.stale?.has(key)) entries.set(key, entry);
         }
-        const storedActive = new Set([...entries].filter(([, entry]) => entry.at > now).map(([key]) => key));
+        const storedActive = new Set(
+          [...entries]
+            .filter(([, entry]) => dispatchCooldownTrimDeadline(entry, probeFailed) > now)
+            .map(([key]) => key),
+        );
         const reported = new Set<string>();
         const refreshed = new Set<string>();
         for (const { row, redispatchAt, legacyObservedAfterMigration, tokenlessUntil } of failed) {
           const snapshot = legacyObservedAfterMigration ? { ...row, legacyObservedAfterMigration } : row;
           const key = queueDispatchCooldownKey(snapshot);
           const prior = entries.get(key);
-          const overlapUntil = Math.max(prior?.tokenlessUntil ?? 0, tokenlessUntil ?? 0);
-          if (superseded(row, overlapUntil) || checked?.stale.has(key)) continue;
+          const overlapUntil = Math.max(prior?.tokenlessUntil ?? -Infinity, tokenlessUntil ?? -Infinity);
+          if (superseded(row, overlapUntil) || checked?.stale?.has(key)) continue;
           if (prior && !reported.has(key)) refreshed.add(key);
           const attempts = Math.min((prior?.attempts ?? 0) + 1, 7);
           const backoff = Math.min(dispatchCooldownMaxMs, 60_000 * 2 ** (attempts - 1));
           entries.set(key, {
             ...snapshot,
-            ...(overlapUntil > now ? { tokenlessUntil: overlapUntil } : {}),
+            ...(Number.isFinite(overlapUntil) ? { tokenlessUntil: overlapUntil } : {}),
             attempts,
             at: Math.max(prior?.at ?? 0, redispatchAt, now + backoff),
           });
@@ -466,7 +493,7 @@ export class PlatformCoordinator extends DurableObject<Env> {
               evidence: { minimumRevisions, latestIncarnationOrders, tokenizedIds },
               resetApplied,
             };
-          trimDispatchCooldowns(entries, refreshed, storedActive, reported, now);
+          trimDispatchCooldowns(entries, refreshed, storedActive, reported, now, probeFailed);
         }
         const next = [...entries.values()];
         if (next.length === stored.length && next.every((entry, index) => entry === stored[index])) return true;
