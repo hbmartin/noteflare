@@ -59,6 +59,7 @@ const dispatchCooldownMaxMs = 3_600_000;
 const restorePausePollMs = 60_000;
 const maxDispatchCooldowns = 100;
 const maxReportedDispatchFailures = 10;
+const maxAmbiguousDispatchCooldowns = 10;
 
 const isSafeInteger = (value: unknown): value is number => Number.isSafeInteger(value);
 
@@ -125,24 +126,22 @@ function trimDispatchCooldowns(
   storedActive: ReadonlySet<string>,
   reported: ReadonlySet<string>,
   now: number,
-  probeFailed: boolean,
+  matches: ReadonlyMap<string, DispatchCooldownMatch> | undefined,
   deadline: (key: string, entry: QueueDispatchCooldown) => number,
 ) {
   const tokenizedReports = new Set<string>();
   const storedTokenizedRevisions = new Map<string, number>();
-  if (probeFailed) {
-    for (const [key, entry] of entries) {
-      if (typeof entry.dispatch_incarnation !== "string") continue;
-      if (reported.has(key)) tokenizedReports.add(entry.id);
-      if (storedActive.has(key)) {
-        const snapshot = dispatchCreationKey(entry);
-        const revision = entry.queue_dispatch_revision;
-        storedTokenizedRevisions.set(snapshot, Math.max(storedTokenizedRevisions.get(snapshot) ?? revision, revision));
-      }
+  for (const [key, entry] of entries) {
+    if (typeof entry.dispatch_incarnation !== "string") continue;
+    if (reported.has(key)) tokenizedReports.add(entry.id);
+    if (storedActive.has(key)) {
+      const snapshot = dispatchCreationKey(entry);
+      const revision = entry.queue_dispatch_revision;
+      storedTokenizedRevisions.set(snapshot, Math.max(storedTokenizedRevisions.get(snapshot) ?? revision, revision));
     }
   }
   const freshOverlap = (key: string, entry: QueueDispatchCooldown) =>
-    probeFailed && (entry.tokenlessUntil ?? 0) > now && reported.has(key) && !tokenizedReports.has(entry.id);
+    !matches && (entry.tokenlessUntil ?? 0) > now && reported.has(key) && !tokenizedReports.has(entry.id);
   const candidates = [...entries].sort(
     ([leftKey, left], [rightKey, right]) =>
       Number(right.legacyObservedAfterMigration === true) - Number(left.legacyObservedAfterMigration === true) ||
@@ -154,28 +153,37 @@ function trimDispatchCooldowns(
   );
   // Keep one preferred active snapshot per job ahead of any additional snapshots.
   const preferred = new Map<string, string>();
+  const ambiguousOverlaps = new Map<string, string>();
   for (const [key, entry] of candidates) {
-    if (deadline(key, entry) <= now || preferred.has(entry.id)) continue;
-    // A lower-revision tokenless report can describe a replacement with the same timestamp.
-    // Preserve the active exact fence when the probe could not resolve that ambiguity.
+    if (deadline(key, entry) <= now) continue;
     const storedRevision =
-      probeFailed && isTokenlessDispatchSnapshot(entry)
+      !matches?.has(key) && isTokenlessDispatchSnapshot(entry)
         ? storedTokenizedRevisions.get(dispatchCreationKey(entry))
         : undefined;
-    if (storedRevision === undefined || entry.queue_dispatch_revision >= storedRevision) preferred.set(entry.id, key);
+    if (storedRevision !== undefined && entry.queue_dispatch_revision < storedRevision) {
+      // A replacement can reuse the timestamp and restart the revision. Reserve one active overlap per job
+      // while keeping the higher-revision exact cooldown eligible for its ordinary slot.
+      if ((entry.tokenlessUntil ?? 0) > now && !ambiguousOverlaps.has(entry.id)) ambiguousOverlaps.set(entry.id, key);
+    } else if (!preferred.has(entry.id)) {
+      preferred.set(entry.id, key);
+    }
   }
+  const reserved = new Set([...ambiguousOverlaps.values()].slice(0, maxAmbiguousDispatchCooldowns));
+  const evictable = candidates.filter(([key]) => !reserved.has(key));
+  const overflow = evictable.length - maxDispatchCooldowns;
+  if (overflow <= 0) return;
   const evictionRank = ([key, entry]: [string, QueueDispatchCooldown]) => {
     if (deadline(key, entry) <= now) return 0;
     if (preferred.get(entry.id) !== key) return 1;
     return reported.has(key) ? 3 : 2;
   };
-  candidates.sort(
+  evictable.sort(
     (left, right) =>
       evictionRank(left) - evictionRank(right) ||
       deadline(...left) - deadline(...right) ||
       left[0].localeCompare(right[0]),
   );
-  for (const [key] of candidates.slice(0, entries.size - maxDispatchCooldowns)) entries.delete(key);
+  for (const [key] of evictable.slice(0, overflow)) entries.delete(key);
 }
 
 export const platformHandlers: PlatformHandlers = {
@@ -438,7 +446,6 @@ export class PlatformCoordinator extends DurableObject<Env> {
         const stored = await this.dispatchCooldowns();
         const now = Date.now();
         const matches = checked?.matches;
-        const probeFailed = checked !== undefined && matches === undefined;
         const retained = stored.filter(
           (entry) =>
             entry.at + dispatchCooldownMaxMs > now && isValidDispatchIncarnation(entry.dispatch_incarnation ?? null),
@@ -525,7 +532,7 @@ export class PlatformCoordinator extends DurableObject<Env> {
               evidence: { minimumRevisions, latestIncarnationOrders, tokenizedIds },
               resetApplied,
             };
-          trimDispatchCooldowns(entries, refreshed, storedActive, reported, now, probeFailed, trimDeadline);
+          trimDispatchCooldowns(entries, refreshed, storedActive, reported, now, matches, trimDeadline);
         }
         const next = [...entries.values()];
         if (next.length === stored.length && next.every((entry, index) => entry === stored[index])) return true;

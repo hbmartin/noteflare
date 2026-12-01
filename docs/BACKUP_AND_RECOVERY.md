@@ -243,10 +243,20 @@ history.
    RETURNING reset_requested;
    ```
 
-   If the statement returns no row, check the read-only status from step 2
-   before proceeding. Save the returned value and repeat that `SELECT` until
-   `reset_applied` equals it. The acknowledgement confirms that the cooldowns,
-   Queue recovery backoffs, and cached job deadlines were cleared.
+   If the statement returns no row, keep application traffic blocked, Queue
+   delivery paused, and cron disabled. Use the read-only status query from
+   step 2 to choose the next action.
+
+   - If `pause_requested=0`, request the pause again using step 2.
+   - If `pause_ack=0`, keep the pause requested and poll until `pause_ack=1`.
+   - Once the pause is acknowledged, use the existing `reset_requested` as the
+     target if it is greater than `reset_applied`. If the values are equal, retry
+     the reset statement.
+
+   Save the `reset_requested` returned by the statement or read from the pending
+   reset. Repeat the status query until `reset_applied` reaches that value. The
+   acknowledgement confirms that the cooldowns, Queue recovery backoffs, and
+   cached job deadlines were cleared.
 
 5. Release the pause.
 

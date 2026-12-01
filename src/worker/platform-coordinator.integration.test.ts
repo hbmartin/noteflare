@@ -1123,12 +1123,12 @@ describe("Queue dispatch cooldown trimming", () => {
   }
 
   it.each([
-    { probe: "succeeds", rejectProbe: false, createdAt: 0, keepOverlap: true },
-    { probe: "fails for a reused timestamp", rejectProbe: true, createdAt: 0, keepOverlap: false },
-    { probe: "fails for a different timestamp", rejectProbe: true, createdAt: 1, keepOverlap: true },
+    { probe: "succeeds", rejectProbe: false, createdAt: 0, keepPrior: false },
+    { probe: "fails for a reused timestamp", rejectProbe: true, createdAt: 0, keepPrior: true },
+    { probe: "fails for a different timestamp", rejectProbe: true, createdAt: 1, keepPrior: false },
   ])(
-    "trims a same-job tokenless replacement when the probe $probe",
-    async ({ rejectProbe, createdAt, keepOverlap }) => {
+    "defers Queue recovery for a tokenless replacement when the overflow probe $probe",
+    async ({ rejectProbe, createdAt, keepPrior }) => {
       const now = Date.now();
       const clock = vi.spyOn(Date, "now").mockReturnValue(now);
       const held = ids("held", 99);
@@ -1157,30 +1157,31 @@ describe("Queue dispatch cooldown trimming", () => {
           [{ row: tokenless, redispatchAt: now + 900_000 }],
         );
         expect(probe).toHaveBeenCalledOnce();
-        expect(retained).toHaveLength(100);
-        expect(retained?.filter(({ id }) => id === tokenless.id)).toEqual([
-          keepOverlap
-            ? {
-                ...tokenless,
-                dispatch_incarnation: null,
-                attempts: 1,
-                at: now + 900_000,
-                tokenlessUntil: now + 300_000,
-              }
-            : prior,
+        expect(retained).toEqual([
+          ...held.map((id) => cooldownEntry(id, now + 1_200_000)),
+          ...(keepPrior ? [prior] : []),
+          {
+            ...tokenless,
+            dispatch_incarnation: null,
+            attempts: 1,
+            at: now + 900_000,
+            tokenlessUntil: now + 300_000,
+          },
         ]);
 
         clock.mockReturnValue(now + 60_000);
         await alarmAt(2, configured);
-        expect(send).toHaveBeenCalledTimes(keepOverlap ? 0 : 1);
-        const nextDeadline = now + (keepOverlap ? 300_000 : 360_000);
+        expect(send).not.toHaveBeenCalled();
+        const nextDeadline = now + 300_000;
         const schedule = await runInDurableObject(maintenance(), (_instance, state) => state.storage.get("schedule"));
         expect(schedule).toMatchObject({ jobRetryAt: nextDeadline });
         expect((await alarmAt(10, configured)).alarm).toBe(nextDeadline);
+        clock.mockReturnValue(nextDeadline - 1);
+        await alarmAt(2, configured);
+        expect(send).not.toHaveBeenCalled();
         clock.mockReturnValue(nextDeadline);
         await alarmAt(2, configured);
-        expect(send).toHaveBeenCalledTimes(keepOverlap ? 1 : 2);
-        expect(send).toHaveBeenLastCalledWith({ platformJobId: tokenless.id });
+        expect(send).toHaveBeenCalledExactlyOnceWith({ platformJobId: tokenless.id });
       } finally {
         clock.mockRestore();
       }
@@ -1188,7 +1189,7 @@ describe("Queue dispatch cooldown trimming", () => {
   );
 
   it.each([false, true])(
-    "keeps rev 5 over a lower tokenless report when D1 fails (refreshed: %s)",
+    "keeps rev 5 and the ambiguous lower-revision overlap when D1 fails (refreshed: %s)",
     async (refreshed) => {
       const now = Date.now();
       const clock = vi.spyOn(Date, "now").mockReturnValue(now);
@@ -1215,8 +1216,12 @@ describe("Queue dispatch cooldown trimming", () => {
           ],
         );
         expect(probe).toHaveBeenCalledOnce();
-        expect(retained).toHaveLength(100);
-        expect(retained?.filter(({ id }) => id === tokenless.id)).toEqual([live]);
+        expect(retained).toHaveLength(101);
+        expect(retained?.filter(({ id }) => id === tokenless.id)).toEqual([
+          live,
+          { ...older, attempts: refreshed ? 2 : 1, tokenlessUntil: now + 300_000 },
+        ]);
+        expect(retained?.filter(({ id }) => id.startsWith("held-")).map(({ id }) => id)).toEqual(held);
         const send = vi.fn<Queue["send"]>(async () => queueSendResponse);
         await alarmAt(
           2,
@@ -1228,6 +1233,122 @@ describe("Queue dispatch cooldown trimming", () => {
       }
     },
   );
+
+  it("bounds the ambiguity reserve across failed probes and reclaims it on a successful probe", async () => {
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      const jobs = ids("job", 10);
+      const extraJob = "job-10";
+      const allIds = [...jobs, extraJob, ...ids("held", 89)];
+      await env.DB.batch([
+        ...allIds.map((id) => recoveryJob(id, now - 1)),
+        env.DB.prepare("UPDATE platform_jobs SET queue_dispatch_revision=5"),
+      ]);
+      const exactCooldown = (id: string) => cooldownEntry(id, now + 600_000, { queue_dispatch_revision: 5 });
+      const exact = allIds.map(exactCooldown);
+      const overlapReport = (id: string) => ({
+        row: { id, generation: "1", created_at: 0, queue_dispatch_revision: 4 },
+        redispatchAt: now + 300_000,
+      });
+      const extra = overlapReport(extraJob);
+      const { DB, probe } = observeCooldownProbe(env.DB, true);
+      const first = (await recordAtCapacity(DB, exact, jobs.map(overlapReport))) ?? [];
+      expect(first).toHaveLength(110);
+      const second = (await recordAtCapacity(DB, first, [extra])) ?? [];
+      expect(probe).toHaveBeenCalledTimes(2);
+      expect(second).toHaveLength(110);
+      expect(second.filter(({ queue_dispatch_revision }) => queue_dispatch_revision === 5)).toEqual(exact);
+      expect(second).toContainEqual({
+        ...extra.row,
+        dispatch_incarnation: null,
+        attempts: 1,
+        at: now + 300_000,
+        tokenlessUntil: now + 300_000,
+      });
+      const checked = observeCooldownProbe(env.DB, false);
+      const refresh = exactCooldown("job-0");
+      const pruned = await recordAtCapacity(checked.DB, second, [{ row: refresh, redispatchAt: refresh.at }]);
+      expect(checked.probe).toHaveBeenCalledOnce();
+      expect(pruned).toEqual([{ ...refresh, attempts: 2 }, ...exact.slice(1)]);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("keeps the replacement overlap reported after a successful probe started", async () => {
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      const held = ids("held", 99);
+      const job = "replaced";
+      const priorToken = numberedIncarnation(1);
+      const prior = cooldownEntry(job, now + 600_000, {
+        dispatch_incarnation: priorToken,
+        queue_dispatch_revision: 5,
+      });
+      const { dispatch_incarnation: _token, ...tokenless } = dispatchRow(job);
+      await env.DB.batch([
+        ...held.map((id) => recoveryJob(id, now + 1_200_000)),
+        recoveryJob(job, now - 1, null, priorToken),
+        env.DB.prepare("UPDATE platform_jobs SET queue_dispatch_revision=5 WHERE id=?").bind(job),
+      ]);
+      await runInDurableObject(maintenance(), async (instance, state) => {
+        const mutable = instance as unknown as { env: Env };
+        const original = mutable.env;
+        const failed = observeCooldownProbe(original.DB, true);
+        const DB = new Proxy(original.DB, {
+          get(target, property) {
+            if (property !== "prepare") return Reflect.get(target, property, target);
+            return (sql: string) => {
+              const statement = target.prepare(sql);
+              if (!sql.startsWith(cooldownProbe)) return statement;
+              return {
+                bind: (input: string) => ({
+                  all: async () => {
+                    const result = await statement.bind(input).all();
+                    await env.DB.batch([
+                      env.DB.prepare("DELETE FROM platform_jobs WHERE id=?").bind(job),
+                      recoveryJob(job, now - 1, null, numberedIncarnation(2)),
+                    ]);
+                    mutable.env = { ...original, DB: failed.DB };
+                    await instance.recordQueueDispatchFailures([{ row: tokenless, redispatchAt: now + 300_000 }]);
+                    return result;
+                  },
+                }),
+              };
+            };
+          },
+        });
+        mutable.env = { ...original, DB };
+        try {
+          await state.storage.put("queueDispatchCooldowns", [
+            ...held.map((id) => cooldownEntry(id, now + 1_200_000)),
+            prior,
+          ]);
+          const obsolete = { row: dispatchRow("finished"), redispatchAt: now + 300_000 };
+          await instance.recordQueueDispatchFailures([obsolete]);
+        } finally {
+          mutable.env = original;
+        }
+        expect(failed.probe).toHaveBeenCalledOnce();
+      });
+      const retained = await storedCooldowns();
+      expect(retained).toHaveLength(101);
+      expect(retained?.filter(({ id }) => id === job)).toEqual([
+        prior,
+        { ...tokenless, dispatch_incarnation: null, attempts: 1, at: now + 300_000, tokenlessUntil: now + 300_000 },
+      ]);
+      const send = vi.fn<Queue["send"]>(async () => queueSendResponse);
+      await alarmAt(
+        2,
+        queueRecoveryEnv(env as Env, send, () => false),
+      );
+      expect(send).not.toHaveBeenCalled();
+    } finally {
+      clock.mockRestore();
+    }
+  });
 
   it.each([
     { rejectProbe: false, newReport: false },
