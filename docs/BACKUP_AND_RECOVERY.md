@@ -247,8 +247,9 @@ history.
    delivery paused, and cron disabled. Use the read-only status query from
    step 2 to choose the next action.
 
-   - If `pause_requested=0`, request the pause again using step 2.
-   - If `pause_ack=0`, keep the pause requested and poll until `pause_ack=1`.
+   - If `pause_requested=0`, run the pause `UPDATE` from step 2 and re-read status.
+   - If `pause_ack=0`, [re-arm the pause check](#re-arm-the-restore-pause) and poll
+     until `pause_ack=1`.
    - Once the pause is acknowledged, use the existing `reset_requested` as the
      target if it is greater than `reset_applied`. If the values are equal, retry
      the reset statement.
@@ -275,3 +276,38 @@ wake deadlines, and retries for the current database. After requesting a reset,
 wait for it to be applied before releasing. Release leaves the cleared state
 empty until recovery records new state. After changing D1, complete the reset
 in step 4 before resuming.
+
+### Re-arm the restore pause
+
+If the pause is released during a restore, the coordinator can go idle and stop
+checking for pause requests. Keep application traffic blocked, Queue delivery
+paused, and application cron disabled. Run the pause `UPDATE` from step 2 in
+Data Studio, then use the temporary helper to schedule the acknowledgement check.
+The target Worker must include the `wakeForCooldownReset` RPC.
+
+1. Copy [the helper configuration](../scripts/platform-restore-wake.example.jsonc)
+   outside the checkout. Remove its relative `$schema`, set `main` to the absolute
+   path of [the helper Worker](../scripts/platform-restore-wake-worker.mjs), and set
+   `PLATFORM`'s `script_name` and `environment` (if used) to the same deployment
+   selected in Data Studio. Use a private env file outside the checkout with a
+   fresh random `PLATFORM_RESTORE_WAKE_TOKEN` of at least 32 characters.
+2. Start the helper on loopback using Wrangler remote development.
+
+   ```sh
+   pnpm exec wrangler dev --remote --config /absolute/path/restore-wake.jsonc \
+     --env-file /absolute/path/restore-wake.env --ip 127.0.0.1 --port 8789
+   ```
+
+3. In a separate shell, send a `POST` to the helper. Use a private curl config
+   with `header = "Authorization: Bearer <temporary token>"` and the same token
+   from the env file.
+
+   ```sh
+   curl --config /absolute/path/restore-wake-curl.conf --request POST --include \
+     http://127.0.0.1:8789/
+   ```
+
+   A `202` means an alarm is scheduled. If you get `409`, check the selected
+   deployment and confirm `pause_requested=1` in Data Studio before retrying.
+   Wait for `pause_ack=1`, then stop the helper, delete its temporary credential
+   files, and continue step 4.

@@ -1,0 +1,11 @@
+{
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  "name": "noteflare-restore-wake",
+  "main": "platform-restore-wake-worker.mjs",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": false,
+  "preview_urls": false,
+  "durable_objects": {
+    "bindings": [{ "name": "PLATFORM", "class_name": "PlatformCoordinator", "script_name": "noteflare" }],
+  },
+}
