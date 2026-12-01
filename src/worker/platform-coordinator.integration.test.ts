@@ -11,6 +11,7 @@ import {
   platformJobId as jobIdForIntent,
   runPlatformJob,
   type QueueDispatchCooldown,
+  type QueueDispatchFailureReport,
   type QueueDispatchRow,
 } from "./platform-jobs";
 import { logger } from "./observability";
@@ -159,7 +160,7 @@ const cooldownEntry = (
   at,
   ...overrides,
 });
-const cooldownProbe = "SELECT c.key AS position FROM json_each";
+const cooldownProbe = "SELECT c.key AS position,CASE";
 const maintenance = () => env.PLATFORM!.getByName("maintenance");
 const storedCooldowns = () =>
   runInDurableObject(maintenance(), (_instance, state) =>
@@ -1102,109 +1103,213 @@ describe("Queue dispatch cooldown trimming", () => {
     return { DB, probe };
   }
 
-  it.each([false, true])("keeps bounded tokenless deferrals on overflow (probe fails: %s)", async (rejectProbe) => {
-    const now = Date.now();
-    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
-    const held = ids("held", 99);
-    const liveToken = numberedIncarnation(2);
-    const { dispatch_incarnation: _token, ...tokenless } = dispatchRow("live");
-    const send = vi.fn<Queue["send"]>(async () => queueSendResponse);
-    const configured = queueRecoveryEnv(env as Env, send, () => false);
-    const { DB, probe } = observeCooldownProbe(configured.DB, rejectProbe);
-    probe.mockImplementation(() => {
-      clock.mockReturnValue(now + 20_000);
-      if (rejectProbe) throw new Error("fixture_probe_failed");
+  async function recordAtCapacity(
+    DB: D1Database,
+    stored: QueueDispatchCooldown[],
+    reports: QueueDispatchFailureReport[],
+  ) {
+    await runInDurableObject(maintenance(), async (instance, state) => {
+      const mutable = instance as unknown as { env: Env };
+      const original = mutable.env;
+      mutable.env = { ...original, DB };
+      try {
+        await state.storage.put("queueDispatchCooldowns", stored);
+        await instance.recordQueueDispatchFailures(reports);
+      } finally {
+        mutable.env = original;
+      }
     });
-    try {
-      await env.DB.batch([
-        ...held.map((id) => recoveryJob(id, now + 1_200_000)),
-        recoveryJob(tokenless.id, now - 1, null, liveToken),
-      ]);
-      await runInDurableObject(maintenance(), async (instance, state) => {
-        const mutable = instance as unknown as { env: Env };
-        const original = mutable.env;
-        mutable.env = { ...original, DB };
-        try {
-          await state.storage.put("queueDispatchCooldowns", [
-            ...held.map((id) => cooldownEntry(id, now + 1_200_000)),
-            cooldownEntry(tokenless.id, now + 600_000, {
-              dispatch_incarnation: numberedIncarnation(1),
-              queue_dispatch_revision: 9,
-            }),
-          ]);
-          await instance.recordQueueDispatchFailures([{ row: tokenless, redispatchAt: now + 900_000 }]);
-        } finally {
-          mutable.env = original;
-        }
-      });
-      expect(probe).toHaveBeenCalledOnce();
-      const retained = await storedCooldowns();
-      expect(retained).toHaveLength(100);
-      expect(retained?.filter(({ id }) => id === tokenless.id)).toEqual([
-        { ...tokenless, dispatch_incarnation: null, attempts: 1, at: now + 900_000, tokenlessUntil: now + 300_000 },
-      ]);
+    return storedCooldowns();
+  }
 
-      clock.mockReturnValue(now + 60_000);
-      await alarmAt(2, configured);
-      expect(send).not.toHaveBeenCalled();
-      const schedule = await runInDurableObject(maintenance(), (_instance, state) => state.storage.get("schedule"));
-      expect(schedule).toMatchObject({ jobRetryAt: now + 300_000 });
-      expect((await alarmAt(10, configured)).alarm).toBe(now + 300_000);
-      clock.mockReturnValue(now + 300_000);
-      await alarmAt(2, configured);
-      expect(send).toHaveBeenCalledExactlyOnceWith({ platformJobId: tokenless.id });
-    } finally {
-      clock.mockRestore();
-    }
-  });
-
-  it.each([false, true])(
-    "ranks expired tokenless deferrals using the probe result (probe fails: %s)",
-    async (rejectProbe) => {
+  it.each([
+    { probe: "succeeds", rejectProbe: false, createdAt: 0, keepOverlap: true },
+    { probe: "fails for a reused timestamp", rejectProbe: true, createdAt: 0, keepOverlap: false },
+    { probe: "fails for a different timestamp", rejectProbe: true, createdAt: 1, keepOverlap: true },
+  ])(
+    "trims a same-job tokenless replacement when the probe $probe",
+    async ({ rejectProbe, createdAt, keepOverlap }) => {
       const now = Date.now();
       const clock = vi.spyOn(Date, "now").mockReturnValue(now);
       const held = ids("held", 99);
-      const legacy = cooldownEntry("legacy", now + 600_000, { dispatch_incarnation: null, tokenlessUntil: now - 1 });
-      const incoming = cooldownEntry("incoming", now + 400_000);
+      const liveToken = numberedIncarnation(2);
+      const { dispatch_incarnation: _token, ...tokenless } = { ...dispatchRow("live"), created_at: createdAt };
+      const prior = cooldownEntry(tokenless.id, now + 600_000, {
+        dispatch_incarnation: numberedIncarnation(1),
+        queue_dispatch_revision: 9,
+      });
+      const send = vi.fn<Queue["send"]>(async () => queueSendResponse);
+      const configured = queueRecoveryEnv(env as Env, send, () => false);
+      const { DB, probe } = observeCooldownProbe(configured.DB, rejectProbe);
+      probe.mockImplementation(() => {
+        clock.mockReturnValue(now + 20_000);
+        if (rejectProbe) throw new Error("fixture_probe_failed");
+      });
+      try {
+        await env.DB.batch([
+          ...held.map((id) => recoveryJob(id, now + 1_200_000)),
+          recoveryJob(tokenless.id, now - 1, null, liveToken),
+          env.DB.prepare("UPDATE platform_jobs SET created_at=? WHERE id=?").bind(createdAt, tokenless.id),
+        ]);
+        const retained = await recordAtCapacity(
+          DB,
+          [...held.map((id) => cooldownEntry(id, now + 1_200_000)), prior],
+          [{ row: tokenless, redispatchAt: now + 900_000 }],
+        );
+        expect(probe).toHaveBeenCalledOnce();
+        expect(retained).toHaveLength(100);
+        expect(retained?.filter(({ id }) => id === tokenless.id)).toEqual([
+          keepOverlap
+            ? {
+                ...tokenless,
+                dispatch_incarnation: null,
+                attempts: 1,
+                at: now + 900_000,
+                tokenlessUntil: now + 300_000,
+              }
+            : prior,
+        ]);
+
+        clock.mockReturnValue(now + 60_000);
+        await alarmAt(2, configured);
+        expect(send).toHaveBeenCalledTimes(keepOverlap ? 0 : 1);
+        const nextDeadline = now + (keepOverlap ? 300_000 : 360_000);
+        const schedule = await runInDurableObject(maintenance(), (_instance, state) => state.storage.get("schedule"));
+        expect(schedule).toMatchObject({ jobRetryAt: nextDeadline });
+        expect((await alarmAt(10, configured)).alarm).toBe(nextDeadline);
+        clock.mockReturnValue(nextDeadline);
+        await alarmAt(2, configured);
+        expect(send).toHaveBeenCalledTimes(keepOverlap ? 1 : 2);
+        expect(send).toHaveBeenLastCalledWith({ platformJobId: tokenless.id });
+      } finally {
+        clock.mockRestore();
+      }
+    },
+  );
+
+  it.each([false, true])(
+    "keeps rev 5 over a lower tokenless report when D1 fails (refreshed: %s)",
+    async (refreshed) => {
+      const now = Date.now();
+      const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+      const held = ids("held", refreshed ? 98 : 99);
+      const tokenless = { id: "job", generation: "1", created_at: 0, queue_dispatch_revision: 4 };
+      const live = cooldownEntry(tokenless.id, now + 500_000, { queue_dispatch_revision: 5 });
+      const older = cooldownEntry(tokenless.id, now + 300_000, {
+        ...tokenless,
+        dispatch_incarnation: null,
+        tokenlessUntil: now + 180_000,
+      });
+      const { DB, probe } = observeCooldownProbe(env.DB, true);
+      try {
+        await env.DB.batch([
+          recoveryJob(tokenless.id, now - 1),
+          env.DB.prepare("UPDATE platform_jobs SET queue_dispatch_revision=5 WHERE id=?").bind(tokenless.id),
+        ]);
+        const retained = await recordAtCapacity(
+          DB,
+          [...held.map((id) => cooldownEntry(id, now + 800_000)), live, ...(refreshed ? [older] : [])],
+          [
+            { row: tokenless, redispatchAt: now + 300_000 },
+            ...(refreshed ? [{ row: dispatchRow("incoming"), redispatchAt: now + 300_000 }] : []),
+          ],
+        );
+        expect(probe).toHaveBeenCalledOnce();
+        expect(retained).toHaveLength(100);
+        expect(retained?.filter(({ id }) => id === tokenless.id)).toEqual([live]);
+        const send = vi.fn<Queue["send"]>(async () => queueSendResponse);
+        await alarmAt(
+          2,
+          queueRecoveryEnv(env as Env, send, () => false),
+        );
+        expect(send).not.toHaveBeenCalled();
+      } finally {
+        clock.mockRestore();
+      }
+    },
+  );
+
+  it.each([
+    { rejectProbe: false, newReport: false },
+    { rejectProbe: true, newReport: false },
+    { rejectProbe: true, newReport: true },
+  ])(
+    "retains an exact legacy cooldown after its overlap expires (probe fails: $rejectProbe, new report: $newReport)",
+    async ({ rejectProbe, newReport }) => {
+      const now = Date.now();
+      const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+      const held = ids("held", newReport ? 100 : 99);
+      const legacy = cooldownEntry("legacy", now + (newReport ? 60_000 : 600_000), {
+        dispatch_incarnation: null,
+        tokenlessUntil: now - 1,
+      });
+      const { dispatch_incarnation: _token, ...legacyReport } = dispatchRow(legacy.id);
       const { DB, probe } = observeCooldownProbe(env.DB, rejectProbe);
       try {
         await env.DB.batch([
-          ...[...held, legacy.id, incoming.id].map((id) => recoveryJob(id, now - 1)),
+          ...[...held, legacy.id, "incoming"].map((id) => recoveryJob(id, now - 1)),
           env.DB.prepare("UPDATE platform_jobs SET dispatch_incarnation=NULL WHERE id='legacy'"),
         ]);
-        await runInDurableObject(maintenance(), async (instance, state) => {
-          const mutable = instance as unknown as { env: Env };
-          const original = mutable.env;
-          mutable.env = { ...original, DB };
-          try {
-            await state.storage.put("queueDispatchCooldowns", [
-              ...held.map((id, index) => cooldownEntry(id, now + 300_000 + index)),
-              legacy,
-            ]);
-            await instance.recordQueueDispatchFailures([{ row: dispatchRow(incoming.id), redispatchAt: incoming.at }]);
-          } finally {
-            mutable.env = original;
-          }
-        });
-        expect(probe).toHaveBeenCalledOnce();
-        const retained = await storedCooldowns();
-        expect(retained).toHaveLength(100);
-        expect(retained?.map(({ id }) => id)).toEqual(
-          rejectProbe ? [...held, incoming.id] : [...held.slice(1), legacy.id, incoming.id],
+        const retained = await recordAtCapacity(
+          DB,
+          [...held.map((id, index) => cooldownEntry(id, now + 300_000 + index)), ...(newReport ? [] : [legacy])],
+          [
+            newReport
+              ? { row: legacyReport, redispatchAt: now - 1 }
+              : { row: dispatchRow("incoming"), redispatchAt: now + 400_000 },
+          ],
         );
+        expect(probe).toHaveBeenCalledOnce();
+        expect(retained).toHaveLength(100);
+        expect(retained?.map(({ id }) => id)).toEqual([
+          ...held.slice(1),
+          legacy.id,
+          ...(newReport ? [] : ["incoming"]),
+        ]);
+        expect(retained?.find(({ id }) => id === legacy.id)).toEqual(legacy);
         const send = vi.fn<Queue["send"]>(async () => queueSendResponse);
         await alarmAt(
           2,
           queueRecoveryEnv(env as Env, send, () => false),
         );
         expect(send.mock.calls.map(([message]) => message)).toEqual([
-          { platformJobId: rejectProbe ? legacy.id : held[0] },
+          { platformJobId: held[0] },
+          ...(newReport ? [{ platformJobId: "incoming" }] : []),
         ]);
       } finally {
         clock.mockRestore();
       }
     },
   );
+
+  it("evicts an overlap-only match before a longer exact cooldown after a successful probe", async ({
+    onTestFinished,
+  }) => {
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    onTestFinished(() => clock.mockRestore());
+    const held = ids("held", 98);
+    await env.DB.batch([...held, "exact", "overlap", "incoming"].map((id) => recoveryJob(id, now - 1)));
+    const { DB, probe } = observeCooldownProbe(env.DB, false);
+    const exact = cooldownEntry("exact", now + 600_000);
+    const overlap = cooldownEntry("overlap", now + 900_000, {
+      dispatch_incarnation: null,
+      tokenlessUntil: now + 300_000,
+    });
+    const retained = await recordAtCapacity(
+      DB,
+      [...held.map((id) => cooldownEntry(id, now + 800_000)), exact, overlap],
+      [{ row: dispatchRow("incoming"), redispatchAt: now + 600_000 }],
+    );
+    expect(probe).toHaveBeenCalledOnce();
+    expect(retained?.map(({ id }) => id)).toEqual([...held, exact.id, "incoming"]);
+    const send = vi.fn<Queue["send"]>(async () => queueSendResponse);
+    await alarmAt(
+      2,
+      queueRecoveryEnv(env as Env, send, () => false),
+    );
+    expect(send).toHaveBeenCalledExactlyOnceWith({ platformJobId: overlap.id });
+  });
 
   it.each([
     { state: "expired", oldAt: -1, staleAt: 180_000, staleToken: "stale" },
@@ -1520,55 +1625,69 @@ describe("Queue dispatch cooldown trimming", () => {
     }
   });
 
-  it("merges a report saved while an overflow probe is in flight", async ({ onTestFinished }) => {
-    const now = Date.now();
-    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
-    onTestFinished(() => clock.mockRestore());
-    const held = ids("held", 98);
-    await env.DB.batch([...held, "incoming"].map((id) => recoveryJob(id, now - 1)));
-    await runInDurableObject(env.PLATFORM!.getByName("maintenance"), async (instance, state) => {
-      const mutable = instance as unknown as { env: Env };
-      const original = mutable.env;
-      let probes = 0;
-      const DB = new Proxy(original.DB, {
-        get(target, property) {
-          if (property === "prepare")
-            return (sql: string) => {
-              const statement = target.prepare(sql);
-              if (!sql.startsWith(cooldownProbe)) return statement;
-              return {
-                bind: (input: string, readAt: number) => ({
-                  all: async () => {
-                    const result = await statement.bind(input, readAt).all();
-                    probes++;
-                    if (probes === 1)
-                      await instance.recordQueueDispatchFailures([
-                        { row: dispatchRow("held-0"), redispatchAt: now + 600_000 },
-                      ]);
-                    return result;
-                  },
-                }),
-              };
-            };
-          return Reflect.get(target, property, target);
-        },
-      });
-      mutable.env = { ...original, DB };
+  it.each([false, true])(
+    "merges a refreshed report while the probe is in flight (tokenless: %s)",
+    async (tokenless) => {
+      const now = Date.now();
+      const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+      const held = ids("held", 98);
+      const exact = dispatchRow("held-0");
+      const { dispatch_incarnation: _token, ...omitted } = exact;
+      const overlap = tokenless ? { dispatch_incarnation: null, tokenlessUntil: now - 1 } : {};
       try {
-        await state.storage.put(
-          "queueDispatchCooldowns",
-          [...held, "gone-0", "gone-1"].map((id) => cooldownEntry(id, now + 300_000)),
-        );
-        await instance.recordQueueDispatchFailures([{ row: dispatchRow("incoming"), redispatchAt: now + 300_000 }]);
-        const stored = await state.storage.get<QueueDispatchCooldown[]>("queueDispatchCooldowns");
-        expect(probes).toBe(1);
-        expect(stored?.map(({ id }) => id)).toEqual([...held, "incoming"]);
-        expect(stored?.[0]).toEqual(cooldownEntry("held-0", now + 600_000, { attempts: 2 }));
+        await env.DB.batch([...held, "incoming"].map((id) => recoveryJob(id, now - 1)));
+        await runInDurableObject(maintenance(), async (instance, state) => {
+          const mutable = instance as unknown as { env: Env };
+          const original = mutable.env;
+          let probes = 0;
+          const DB = new Proxy(original.DB, {
+            get(target, property) {
+              if (property === "prepare")
+                return (sql: string) => {
+                  const statement = target.prepare(sql);
+                  if (!sql.startsWith(cooldownProbe)) return statement;
+                  return {
+                    bind: (input: string) => ({
+                      all: async () => {
+                        const result = await statement.bind(input).all();
+                        probes++;
+                        if (probes === 1)
+                          await instance.recordQueueDispatchFailures([
+                            { row: tokenless ? omitted : exact, redispatchAt: now + 600_000 },
+                          ]);
+                        return result;
+                      },
+                    }),
+                  };
+                };
+              return Reflect.get(target, property, target);
+            },
+          });
+          mutable.env = { ...original, DB };
+          try {
+            await state.storage.put("queueDispatchCooldowns", [
+              cooldownEntry(exact.id, now + 300_000, overlap),
+              ...[...held.slice(1), "gone-0", "gone-1"].map((id) => cooldownEntry(id, now + 300_000)),
+            ]);
+            await instance.recordQueueDispatchFailures([{ row: dispatchRow("incoming"), redispatchAt: now + 300_000 }]);
+            const stored = await state.storage.get<QueueDispatchCooldown[]>("queueDispatchCooldowns");
+            expect(probes).toBe(1);
+            expect(stored?.map(({ id }) => id)).toEqual([...held, "incoming"]);
+            expect(stored?.[0]).toEqual(
+              cooldownEntry(exact.id, now + 600_000, {
+                attempts: 2,
+                ...(tokenless ? { dispatch_incarnation: null, tokenlessUntil: now + 300_000 } : {}),
+              }),
+            );
+          } finally {
+            mutable.env = original;
+          }
+        });
       } finally {
-        mutable.env = original;
+        clock.mockRestore();
       }
-    });
-  });
+    },
+  );
 });
 
 describe("Queue dispatch cooldown ordering", () => {

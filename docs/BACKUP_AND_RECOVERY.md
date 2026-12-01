@@ -233,7 +233,9 @@ history.
 
 4. Restore D1 or switch to the restored database. Verify its migration history and
    apply pending migrations using the normal upgrade procedure. In the same
-   Durable Object, request the cooldown reset.
+   Durable Object, request the cooldown reset with this separate statement.
+   The coordinator owns `pause_ack` during an active pause. A combined update
+   that clears `pause_ack` while the pause remains active is ignored in full.
 
    ```sql
    UPDATE queue_dispatch_cooldown_reset SET reset_requested=reset_applied+1
@@ -241,9 +243,10 @@ history.
    RETURNING reset_requested;
    ```
 
-   Save the returned value. Repeat the read-only `SELECT` from step 2 until
-   `reset_applied` equals that value. The acknowledgement confirms that the
-   cooldowns, Queue recovery backoffs, and cached job deadlines were cleared.
+   If the statement returns no row, check the read-only status from step 2
+   before proceeding. Save the returned value and repeat that `SELECT` until
+   `reset_applied` equals it. The acknowledgement confirms that the cooldowns,
+   Queue recovery backoffs, and cached job deadlines were cleared.
 
 5. Release the pause.
 
