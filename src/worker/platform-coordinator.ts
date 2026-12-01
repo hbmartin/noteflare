@@ -4,12 +4,14 @@ import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./env";
 import {
   dispatchIncarnationOrder,
+  isTokenlessDispatchSnapshot,
   isValidDispatchIncarnation,
   platformJobDeadlineSql,
   queueDispatchCooldownKey,
   QUEUE_REDISPATCH_GRACE_MS,
   recoverPlatformJobs,
-  staleDispatchCooldownKeys,
+  readDispatchCooldownMatches,
+  type DispatchCooldownMatch,
   type PlatformHandlers,
   type QueueDispatchCooldown,
   type QueueDispatchDeadlineWrite,
@@ -83,6 +85,10 @@ function dispatchIncarnationKey({ id, dispatch_incarnation, created_at }: QueueD
   return JSON.stringify(typeof dispatch_incarnation === "string" ? [id, dispatch_incarnation] : [id, null, created_at]);
 }
 
+function dispatchCreationKey({ id, created_at }: QueueDispatchSnapshot) {
+  return JSON.stringify([id, created_at]);
+}
+
 function reportedDispatchFailure(input: unknown, receivedAt: number): QueueDispatchDeadlineWrite | null {
   if (!input || typeof input !== "object") return null;
   const { row, redispatchAt } = input as {
@@ -113,10 +119,6 @@ function reportedDispatchFailure(input: unknown, receivedAt: number): QueueDispa
   };
 }
 
-function dispatchCooldownTrimDeadline(entry: QueueDispatchCooldown, probeFailed: boolean) {
-  return probeFailed ? (entry.tokenlessUntil ?? entry.at) : entry.at;
-}
-
 function trimDispatchCooldowns(
   entries: Map<string, QueueDispatchCooldown>,
   refreshed: ReadonlySet<string>,
@@ -124,14 +126,21 @@ function trimDispatchCooldowns(
   reported: ReadonlySet<string>,
   now: number,
   probeFailed: boolean,
+  deadline: (key: string, entry: QueueDispatchCooldown) => number,
 ) {
   const tokenizedReports = new Set<string>();
+  const storedTokenizedRevisions = new Map<string, number>();
   if (probeFailed) {
     for (const [key, entry] of entries) {
-      if (typeof entry.dispatch_incarnation === "string" && reported.has(key)) tokenizedReports.add(entry.id);
+      if (typeof entry.dispatch_incarnation !== "string") continue;
+      if (reported.has(key)) tokenizedReports.add(entry.id);
+      if (storedActive.has(key)) {
+        const snapshot = dispatchCreationKey(entry);
+        const revision = entry.queue_dispatch_revision;
+        storedTokenizedRevisions.set(snapshot, Math.max(storedTokenizedRevisions.get(snapshot) ?? revision, revision));
+      }
     }
   }
-  const deadline = (entry: QueueDispatchCooldown) => dispatchCooldownTrimDeadline(entry, probeFailed);
   const freshOverlap = (key: string, entry: QueueDispatchCooldown) =>
     probeFailed && (entry.tokenlessUntil ?? 0) > now && reported.has(key) && !tokenizedReports.has(entry.id);
   const candidates = [...entries].sort(
@@ -140,23 +149,30 @@ function trimDispatchCooldowns(
       Number(freshOverlap(rightKey, right)) - Number(freshOverlap(leftKey, left)) ||
       Number(refreshed.has(rightKey)) - Number(refreshed.has(leftKey)) ||
       Number(storedActive.has(rightKey)) - Number(storedActive.has(leftKey)) ||
-      deadline(right) - deadline(left) ||
+      deadline(rightKey, right) - deadline(leftKey, left) ||
       leftKey.localeCompare(rightKey),
   );
   // Keep one preferred active snapshot per job ahead of any additional snapshots.
   const preferred = new Map<string, string>();
   for (const [key, entry] of candidates) {
-    if (deadline(entry) > now && !preferred.has(entry.id)) preferred.set(entry.id, key);
+    if (deadline(key, entry) <= now || preferred.has(entry.id)) continue;
+    // A lower-revision tokenless report can describe a replacement with the same timestamp.
+    // Preserve the active exact fence when the probe could not resolve that ambiguity.
+    const storedRevision =
+      probeFailed && isTokenlessDispatchSnapshot(entry)
+        ? storedTokenizedRevisions.get(dispatchCreationKey(entry))
+        : undefined;
+    if (storedRevision === undefined || entry.queue_dispatch_revision >= storedRevision) preferred.set(entry.id, key);
   }
   const evictionRank = ([key, entry]: [string, QueueDispatchCooldown]) => {
-    if (deadline(entry) <= now) return 0;
+    if (deadline(key, entry) <= now) return 0;
     if (preferred.get(entry.id) !== key) return 1;
     return reported.has(key) ? 3 : 2;
   };
   candidates.sort(
     (left, right) =>
       evictionRank(left) - evictionRank(right) ||
-      deadline(left[1]) - deadline(right[1]) ||
+      deadline(...left) - deadline(...right) ||
       left[0].localeCompare(right[0]),
   );
   for (const [key] of candidates.slice(0, entries.size - maxDispatchCooldowns)) entries.delete(key);
@@ -378,9 +394,9 @@ export class PlatformCoordinator extends DurableObject<Env> {
     if (typeof saved !== "boolean") {
       const { candidates, evidence, resetApplied } = saved;
       // The probe checks both stored and incoming snapshots without holding the storage lock.
-      let stale: ReadonlySet<string> | undefined;
+      let matches: ReadonlyMap<string, DispatchCooldownMatch> | undefined;
       try {
-        stale = await staleDispatchCooldownKeys(this.env.DB, candidates);
+        matches = await readDispatchCooldownMatches(this.env.DB, candidates);
       } catch {
         logger.warn(
           "platform.maintenance.dispatch_cooldown_check_failed",
@@ -388,7 +404,7 @@ export class PlatformCoordinator extends DurableObject<Env> {
           "Trimming Queue dispatch cooldowns without confirming which jobs have changed",
         );
       }
-      saved = await this.mergeDispatchCooldowns(outcomes, { stale, evidence, resetApplied });
+      saved = await this.mergeDispatchCooldowns(outcomes, { matches, evidence, resetApplied });
     }
     if (saved === true) return;
     logger.warn(
@@ -401,7 +417,9 @@ export class PlatformCoordinator extends DurableObject<Env> {
   }
   private mergeDispatchCooldowns(
     { failed, recorded }: QueueDispatchOutcomes,
-    checked?: Omit<DispatchCooldownProbe, "candidates"> & { stale: ReadonlySet<string> | undefined },
+    checked?: Omit<DispatchCooldownProbe, "candidates"> & {
+      matches: ReadonlyMap<string, DispatchCooldownMatch> | undefined;
+    },
   ): Promise<boolean | DispatchCooldownProbe> {
     return this.ctx.blockConcurrencyWhile(async () => {
       // Catch storage errors here so a rejected operation does not escape the lock callback.
@@ -419,7 +437,8 @@ export class PlatformCoordinator extends DurableObject<Env> {
         }
         const stored = await this.dispatchCooldowns();
         const now = Date.now();
-        const probeFailed = checked !== undefined && checked.stale === undefined;
+        const matches = checked?.matches;
+        const probeFailed = checked !== undefined && matches === undefined;
         const retained = stored.filter(
           (entry) =>
             entry.at + dispatchCooldownMaxMs > now && isValidDispatchIncarnation(entry.dispatch_incarnation ?? null),
@@ -460,12 +479,20 @@ export class PlatformCoordinator extends DurableObject<Env> {
         const entries = new Map<string, QueueDispatchCooldown>();
         for (const entry of retained) {
           const key = queueDispatchCooldownKey(entry);
-          if (!superseded(entry, entry.tokenlessUntil) && !checked?.stale?.has(key)) entries.set(key, entry);
+          if (!superseded(entry, entry.tokenlessUntil) && matches?.get(key) !== "stale") entries.set(key, entry);
         }
+        const trimDeadline = (key: string, entry: QueueDispatchCooldown) => {
+          const match = matches?.get(key);
+          if (
+            match === "overlap" ||
+            (match === undefined && isTokenlessDispatchSnapshot(entry) && tokenizedIds.has(entry.id))
+          ) {
+            return entry.tokenlessUntil ?? 0;
+          }
+          return entry.at;
+        };
         const storedActive = new Set(
-          [...entries]
-            .filter(([, entry]) => dispatchCooldownTrimDeadline(entry, probeFailed) > now)
-            .map(([key]) => key),
+          [...entries].filter(([key, entry]) => trimDeadline(key, entry) > now).map(([key]) => key),
         );
         const reported = new Set<string>();
         const refreshed = new Set<string>();
@@ -474,7 +501,7 @@ export class PlatformCoordinator extends DurableObject<Env> {
           const key = queueDispatchCooldownKey(snapshot);
           const prior = entries.get(key);
           const overlapUntil = Math.max(prior?.tokenlessUntil ?? -Infinity, tokenlessUntil ?? -Infinity);
-          if (superseded(row, overlapUntil) || checked?.stale?.has(key)) continue;
+          if (superseded(row, overlapUntil) || matches?.get(key) === "stale") continue;
           if (prior && !reported.has(key)) refreshed.add(key);
           const attempts = Math.min((prior?.attempts ?? 0) + 1, 7);
           const backoff = Math.min(dispatchCooldownMaxMs, 60_000 * 2 ** (attempts - 1));
@@ -486,6 +513,11 @@ export class PlatformCoordinator extends DurableObject<Env> {
           });
           reported.add(key);
         }
+        if (matches) {
+          for (const [key, entry] of entries) {
+            if (matches.get(key) === "overlap" && trimDeadline(key, entry) <= now) entries.delete(key);
+          }
+        }
         if (entries.size > maxDispatchCooldowns) {
           if (!checked)
             return {
@@ -493,7 +525,7 @@ export class PlatformCoordinator extends DurableObject<Env> {
               evidence: { minimumRevisions, latestIncarnationOrders, tokenizedIds },
               resetApplied,
             };
-          trimDispatchCooldowns(entries, refreshed, storedActive, reported, now, probeFailed);
+          trimDispatchCooldowns(entries, refreshed, storedActive, reported, now, probeFailed, trimDeadline);
         }
         const next = [...entries.values()];
         if (next.length === stored.length && next.every((entry, index) => entry === stored[index])) return true;

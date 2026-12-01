@@ -81,12 +81,15 @@ const validDispatchIncarnationSql = `(platform_jobs.dispatch_incarnation IS NULL
 
 const cooldownIncarnationMatchesSql = "j.dispatch_incarnation IS json_extract(c.value,'$.dispatch_incarnation')";
 // Old Workers can report the same snapshot fields without having read its token.
-const cooldownMatchesJobSql = `j.id=json_extract(c.value,'$.id')
+const cooldownSnapshotMatchesSql = `j.id=json_extract(c.value,'$.id')
     AND j.generation=json_extract(c.value,'$.generation')
     AND j.created_at=json_extract(c.value,'$.created_at')
-    AND j.queue_dispatch_revision=json_extract(c.value,'$.queue_dispatch_revision')
-    AND ((${cooldownIncarnationMatchesSql})
-      OR (${nonemptyDispatchIncarnationSql("j")} AND json_extract(c.value,'$.tokenlessUntil')>?))`;
+    AND j.queue_dispatch_revision=json_extract(c.value,'$.queue_dispatch_revision')`;
+const cooldownCanOverlapSql = `(${nonemptyDispatchIncarnationSql("j")}
+    AND json_extract(c.value,'$.dispatch_incarnation') IS NULL
+    AND json_extract(c.value,'$.legacyObservedAfterMigration') IS NOT 1)`;
+const cooldownMatchesJobSql = `${cooldownSnapshotMatchesSql} AND ((${cooldownIncarnationMatchesSql})
+    OR (${cooldownCanOverlapSql} AND json_extract(c.value,'$.tokenlessUntil')>?))`;
 
 // Materialize the small list first and look up each entry by the indexed job ID.
 const queueCooldownsCte = `WITH dispatch_cooldowns AS MATERIALIZED (
@@ -134,7 +137,7 @@ function queueDispatchSnapshotKey(row: QueueDispatchSnapshot) {
   return JSON.stringify([id, generation, created_at, dispatch_incarnation ?? null, queue_dispatch_revision]);
 }
 
-function isTokenlessDispatchSnapshot(row: QueueDispatchSnapshot & LegacyDispatchObservation) {
+export function isTokenlessDispatchSnapshot(row: QueueDispatchSnapshot & LegacyDispatchObservation) {
   return typeof row.dispatch_incarnation !== "string" && row.legacyObservedAfterMigration !== true;
 }
 
@@ -143,14 +146,20 @@ export function queueDispatchCooldownKey(row: QueueDispatchSnapshot & LegacyDisp
   return isTokenlessDispatchSnapshot(row) ? `${snapshot}:tokenless` : snapshot;
 }
 
-/** Identify stale snapshots even when multiple cooldowns refer to the same job ID. */
-export async function staleDispatchCooldownKeys(database: D1Database, cooldowns: readonly QueueDispatchCooldown[]) {
+export type DispatchCooldownMatch = "exact" | "overlap" | "stale";
+
+export async function readDispatchCooldownMatches(database: D1Database, cooldowns: readonly QueueDispatchCooldown[]) {
+  // Compare identity here so the coordinator can apply the latest deadline after reacquiring its lock.
   const { results } = await database
-    .prepare(`SELECT c.key AS position FROM json_each(?) c CROSS JOIN platform_jobs j WHERE ${cooldownMatchesJobSql}`)
-    .bind(JSON.stringify(cooldowns), Date.now())
-    .all<{ position: number }>();
-  const live = new Set(results.map(({ position }) => position));
-  return new Set(cooldowns.flatMap((row, position) => (live.has(position) ? [] : [queueDispatchCooldownKey(row)])));
+    .prepare(`SELECT c.key AS position,CASE WHEN ${cooldownIncarnationMatchesSql} THEN 'exact' ELSE 'overlap' END AS match_kind
+      FROM json_each(?) c CROSS JOIN platform_jobs j
+      WHERE ${cooldownSnapshotMatchesSql} AND ((${cooldownIncarnationMatchesSql}) OR ${cooldownCanOverlapSql})`)
+    .bind(JSON.stringify(cooldowns))
+    .all<{ position: number; match_kind: Exclude<DispatchCooldownMatch, "stale"> }>();
+  const matches = new Map(results.map(({ position, match_kind }) => [position, match_kind]));
+  return new Map<string, DispatchCooldownMatch>(
+    cooldowns.map((entry, position) => [queueDispatchCooldownKey(entry), matches.get(position) ?? "stale"]),
+  );
 }
 
 function activeCooldownsJson(cooldowns: readonly QueueDispatchCooldown[], now: number) {
