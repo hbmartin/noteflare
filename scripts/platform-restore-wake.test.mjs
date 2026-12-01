@@ -20,3 +20,17 @@ it("authenticates the temporary helper and targets only the maintenance pause RP
   expect(getByName.mock.calls).toEqual([["maintenance"], ["maintenance"]]);
   expect(wakeForCooldownReset.mock.calls).toEqual([[], []]);
 });
+
+it.each([
+  { condition: "missing", target: {} },
+  { condition: "failing", target: { wakeForCooldownReset: vi.fn().mockRejectedValue(new Error("RPC unavailable")) } },
+])("returns an actionable 502 when the pause RPC is $condition", async ({ target }) => {
+  const token = "x".repeat(32);
+  const response = await worker.fetch(
+    new Request("http://127.0.0.1", { method: "POST", headers: { authorization: `Bearer ${token}` } }),
+    { PLATFORM_RESTORE_WAKE_TOKEN: token, PLATFORM: { getByName: () => target } },
+  );
+
+  expect(response.status).toBe(502);
+  expect(await response.text()).toContain("Verify the PLATFORM binding and target Worker version.");
+});

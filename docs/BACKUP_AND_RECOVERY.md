@@ -309,5 +309,8 @@ The target Worker must include the `wakeForCooldownReset` RPC.
 
    A `202` means an alarm is scheduled. If you get `409`, check the selected
    deployment and confirm `pause_requested=1` in Data Studio before retrying.
+   If you get `502`, keep the restore paused. Verify that the `PLATFORM` binding
+   points to the selected deployment and that its Worker includes
+   `wakeForCooldownReset`. Correct the target and retry the request.
    Wait for `pause_ack=1`, then stop the helper, delete its temporary credential
    files, and continue step 4.

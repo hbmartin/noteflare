@@ -1,4 +1,4 @@
-import { applyD1Migrations, env, reset, runInDurableObject } from "cloudflare:test";
+import { applyD1Migrations, env, reset, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Env } from "./env";
 import { enqueuePendingPublications, type Publication } from "./publications";
@@ -290,7 +290,8 @@ it("pauses at the alarm boundary and resets cooldowns from the discarded D1 hist
 });
 
 it("re-arms an idle restore pause without starting a maintenance phase", async () => {
-  const now = Date.now();
+  // Keep the real alarm in the future until the test consumes it explicitly.
+  const now = Date.now() + 3_600_000;
   const clock = vi.spyOn(Date, "now").mockReturnValue(now);
   const stub = maintenance();
   try {
@@ -305,32 +306,34 @@ it("re-arms an idle restore pause without starting a maintenance phase", async (
     expect(await stub.wakeForCooldownReset()).toBe(true);
     clock.mockReturnValue(now + 500);
     expect(await stub.wakeForCooldownReset()).toBe(true);
-    await runInDurableObject(stub, async (instance, state) => {
-      const status = () =>
-        state.storage.sql.exec("SELECT pause_ack FROM queue_dispatch_cooldown_reset WHERE id=1").one();
-      try {
-        expect(status()).toEqual({ pause_ack: 0 });
-        expect(await state.storage.getAlarm()).toBe(now + 1000);
-        clock.mockReturnValue(now + 1000);
-        await instance.alarm();
-        expect(status()).toEqual({ pause_ack: 1 });
-        expect(await state.storage.getAlarm()).toBe(now + 61_000);
-        expect(await state.storage.get("phase")).toBe(2);
-        expect(await state.storage.get("schedule")).toBeUndefined();
-      } finally {
-        await state.storage.deleteAlarm();
-      }
+    await runInDurableObject(stub, async (_instance, state) => {
+      expect(state.storage.sql.exec("SELECT pause_ack FROM queue_dispatch_cooldown_reset WHERE id=1").one()).toEqual({
+        pause_ack: 0,
+      });
+      expect(await state.storage.getAlarm()).toBe(now + 1000);
+    });
+    clock.mockReturnValue(now + 1000);
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    await runInDurableObject(stub, async (_instance, state) => {
+      expect(state.storage.sql.exec("SELECT pause_ack FROM queue_dispatch_cooldown_reset WHERE id=1").one()).toEqual({
+        pause_ack: 1,
+      });
+      expect(await state.storage.getAlarm()).toBe(now + 61_000);
+      expect(await state.storage.get("phase")).toBe(2);
+      expect(await state.storage.get("schedule")).toBeUndefined();
     });
   } finally {
     clock.mockRestore();
+    await runInDurableObject(stub, (_instance, state) => state.storage.deleteAlarm());
   }
 });
 
 it("keeps an acknowledgement alarm when an idle scan finishes after a new pause", async () => {
-  const now = Date.now();
+  const now = Date.now() + 3_600_000;
   const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+  const stub = maintenance();
   try {
-    await runInDurableObject(maintenance(), async (instance, state) => {
+    await runInDurableObject(stub, async (instance, state) => {
       const mutable = instance as unknown as { env: Env };
       const original = mutable.env;
       const DB = new Proxy(original.DB, {
@@ -359,24 +362,28 @@ it("keeps an acknowledgement alarm when an idle scan finishes after a new pause"
         BASIN_ENABLED: "false",
         SEMANTIC_SEARCH_ENABLED: "false",
       };
-      const status = () =>
-        state.storage.sql.exec("SELECT pause_ack FROM queue_dispatch_cooldown_reset WHERE id=1").one();
       try {
         await state.storage.put("phase", 10);
         await instance.alarm();
-        expect(status()).toEqual({ pause_ack: 0 });
+        expect(state.storage.sql.exec("SELECT pause_ack FROM queue_dispatch_cooldown_reset WHERE id=1").one()).toEqual({
+          pause_ack: 0,
+        });
         expect(await state.storage.getAlarm()).toBe(now + 1000);
-        clock.mockReturnValue(now + 1000);
-        await instance.alarm();
-        expect(status()).toEqual({ pause_ack: 1 });
-        expect(await state.storage.get("phase")).toBe(0);
       } finally {
-        await state.storage.deleteAlarm();
         mutable.env = original;
       }
     });
+    clock.mockReturnValue(now + 1000);
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    await runInDurableObject(stub, async (_instance, state) => {
+      expect(state.storage.sql.exec("SELECT pause_ack FROM queue_dispatch_cooldown_reset WHERE id=1").one()).toEqual({
+        pause_ack: 1,
+      });
+      expect(await state.storage.get("phase")).toBe(0);
+    });
   } finally {
     clock.mockRestore();
+    await runInDurableObject(stub, (_instance, state) => state.storage.deleteAlarm());
   }
 });
 
@@ -1451,6 +1458,40 @@ describe("Queue dispatch cooldown trimming", () => {
       const trimmed = await recordAtCapacity(DB, stored, [{ row: refresh, redispatchAt: refresh.at }]);
       expect(probe).toHaveBeenCalledTimes(2);
       expect(trimmed).toEqual([{ ...refresh, attempts: 2 }, ...held.slice(1), overlap]);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("probes an overflow when a report reintroduces a pruned tokenless key", async () => {
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      const held = ids("held", 99);
+      await env.DB.batch([
+        ...[...held, "job"].map((id) => recoveryJob(id, now - 1)),
+        env.DB.prepare("UPDATE platform_jobs SET queue_dispatch_revision=5 WHERE id='job'"),
+      ]);
+      const at = now + 600_000;
+      const exact = [
+        ...held.map((id) => cooldownEntry(id, at)),
+        cooldownEntry("job", at, { queue_dispatch_revision: 5 }),
+      ];
+      const { dispatch_incarnation: _token, ...tokenless } = dispatchRow("job");
+      const overlapRow = { ...tokenless, queue_dispatch_revision: 4 };
+      const failed = observeCooldownProbe(env.DB, true);
+      const stored = (await recordAtCapacity(failed.DB, exact, [{ row: overlapRow, redispatchAt: now + 5000 }])) ?? [];
+      expect(failed.probe).toHaveBeenCalledOnce();
+      expect(stored).toEqual([
+        ...exact,
+        { ...overlapRow, dispatch_incarnation: null, tokenlessUntil: now + 5000, attempts: 1, at: now + 60_000 },
+      ]);
+
+      clock.mockReturnValue(now + 10_000);
+      const checked = observeCooldownProbe(env.DB, false);
+      const trimmed = await recordAtCapacity(checked.DB, stored, [{ row: overlapRow, redispatchAt: at }]);
+      expect(checked.probe).toHaveBeenCalledOnce();
+      expect(trimmed).toEqual(exact);
     } finally {
       clock.mockRestore();
     }

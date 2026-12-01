@@ -9,9 +9,18 @@ export default {
       return new Response("Forbidden", { status: 403 });
     if (request.method !== "POST") return new Response("Use POST", { status: 405 });
 
-    const scheduled = await env.PLATFORM.getByName("maintenance").wakeForCooldownReset();
-    return scheduled
-      ? new Response("Pause check scheduled", { status: 202 })
-      : new Response("Request the pause in Data Studio first", { status: 409 });
+    try {
+      const scheduled = await env.PLATFORM.getByName("maintenance").wakeForCooldownReset();
+      return scheduled
+        ? new Response("Pause check scheduled", { status: 202 })
+        : new Response("Request the pause in Data Studio first", { status: 409 });
+    } catch {
+      return new Response(
+        "Could not schedule the pause check. Verify the PLATFORM binding and target Worker version.",
+        {
+          status: 502,
+        },
+      );
+    }
   },
 };
