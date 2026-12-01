@@ -540,13 +540,12 @@ export class PlatformCoordinator extends DurableObject<Env> {
           const lastProbe = this.lastDispatchCooldownProbeAt;
           const recentProbe =
             lastProbe !== undefined && now >= lastProbe && now - lastProbe < dispatchCooldownProbeIntervalMs;
-          const storedKeys = !checked && recentProbe ? new Set(stored.map(queueDispatchCooldownKey)) : undefined;
-          const refreshOnly = storedKeys && [...entries.keys()].every((key) => storedKeys.has(key));
+          const refreshOnly = !checked && recentProbe && [...reported].every((key) => refreshed.has(key));
           const evictions =
             checked || refreshOnly
               ? dispatchCooldownEvictions(entries, refreshed, storedActive, reported, now, matches, trimDeadline)
               : undefined;
-          // A refresh can reuse a recent probe while the active overlaps still fit in the reserve.
+          // Skip another probe within one minute for a refresh that requires no eviction.
           if (!checked && evictions?.length !== 0) {
             this.lastDispatchCooldownProbeAt = now;
             return {
