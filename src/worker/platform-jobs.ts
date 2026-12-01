@@ -512,9 +512,7 @@ export async function recoverPlatformJobs(
     if (!valid.length) throw new Error("platform_queue_dispatch_incarnation_unavailable");
   }
   const initialCooldowns = new Map(
-    cooldowns
-      .filter((entry) => entry.at > now && !isTokenlessDispatchSnapshot(entry))
-      .map((entry) => [queueDispatchSnapshotKey(entry), entry]),
+    cooldowns.filter((entry) => entry.at > now).map((entry) => [queueDispatchCooldownKey(entry), entry]),
   );
   let queueAttempts = 0;
   let queueSendFailures = 0;
@@ -535,14 +533,19 @@ export async function recoverPlatformJobs(
       const selectedOrder = dispatchIncarnationOrder(row.dispatch_incarnation);
       const fenced = latest.some((entry) => {
         if (entry.id !== row.id || entry.at <= sendAt) return false;
-        const key = queueDispatchSnapshotKey(entry);
-        if (key === selected) return true;
+        if (queueDispatchSnapshotKey(entry) === selected) return true;
+        const initial = initialCooldowns.get(queueDispatchCooldownKey(entry));
+        const changed =
+          entry.at !== initial?.at ||
+          entry.attempts !== initial?.attempts ||
+          entry.tokenlessUntil !== initial?.tokenlessUntil;
         if (isTokenlessDispatchSnapshot(entry)) {
+          if ((entry.tokenlessUntil ?? 0) <= sendAt || entry.created_at !== row.created_at) return false;
+          // A new report for a later revision can mean the selected snapshot changed during this batch.
+          if (changed && entry.queue_dispatch_revision > row.queue_dispatch_revision) return true;
           return (
             typeof row.dispatch_incarnation === "string" &&
-            (entry.tokenlessUntil ?? 0) > sendAt &&
             entry.generation === row.generation &&
-            entry.created_at === row.created_at &&
             entry.queue_dispatch_revision === row.queue_dispatch_revision
           );
         }
@@ -555,8 +558,7 @@ export async function recoverPlatformJobs(
           entry.queue_dispatch_revision <= row.queue_dispatch_revision
         )
           return false;
-        const initial = initialCooldowns.get(key);
-        return entry.at !== initial?.at || entry.attempts !== initial?.attempts;
+        return changed;
       });
       if (fenced) continue;
     }
