@@ -118,7 +118,6 @@ async function main(argv) {
         });
       });
     });
-    console.log(`Bombadil results: ${output}`);
     process.exitCode = signal.aborted ? 1 : run.exitCode;
   } finally {
     process.removeListener("SIGINT", stop);
@@ -129,6 +128,7 @@ async function main(argv) {
 }
 
 export async function runAndWriteBombadilReport({ results = [], ...options }, runScenario, logger = console) {
+  const reportPath = resolve(options.output, "results.json");
   let run;
   let failure;
   let reportError;
@@ -138,7 +138,7 @@ export async function runAndWriteBombadilReport({ results = [], ...options }, ru
     failure = { error };
   } finally {
     try {
-      await writeFile(resolve(options.output, "results.json"), `${JSON.stringify(results, null, 2)}\n`);
+      await writeFile(reportPath, `${JSON.stringify(results, null, 2)}\n`);
     } catch (error) {
       reportError = error;
     }
@@ -151,13 +151,24 @@ export async function runAndWriteBombadilReport({ results = [], ...options }, ru
       { cause },
     );
   }
-  if (failure) throw failure.error;
   if (reportError) throw reportError;
+  const location = `Bombadil results: ${reportPath}`;
+  try {
+    logger.log(location);
+  } catch (error) {
+    const original = failure?.error ?? error;
+    throw new AggregateError(
+      failure ? [failure.error, error] : [error],
+      `${original?.message ?? String(original)}\n${location}`,
+      { cause: error },
+    );
+  }
+  if (failure) throw failure.error;
   return run;
 }
 
 export async function runBombadilScenarios(
-  { scenarios, output, signal, replay, results = [] },
+  { scenarios, output, signal, replay, results = [], verifyTrace = verifyExploration },
   runScenario,
   logger = console,
 ) {
@@ -183,7 +194,7 @@ export async function runBombadilScenarios(
     const result = { scenario, code: violation ? 2 : passed ? 0 : 1, trace };
     if (passed && !replay) {
       try {
-        result.actions = verifyExploration(trace, scenario);
+        result.actions = verifyTrace(trace, scenario);
       } catch (error) {
         result.code = 1;
         result.error = error.message;
@@ -203,7 +214,8 @@ export async function runBombadilScenarios(
       logger.error(`${scenario}: ${violation ? "property violation" : `runner error (${browserCode})`}.`);
     if (cleanupError) logger.error(`${scenario}: ${result.cleanupError}`);
     if (hasTrace) {
-      if (result.code === 1) logger.error(`${scenario}: The trace may be incomplete.`);
+      if (attempt.runError || (outcome && browserCode !== 0 && browserCode !== 2))
+        logger.error(`${scenario}: The trace may be incomplete.`);
       logger.log(`Replay with pnpm test:bombadil --scenario ${scenario} --reproduce ${JSON.stringify(trace)}`);
     }
   }

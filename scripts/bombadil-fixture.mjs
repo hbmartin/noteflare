@@ -81,12 +81,15 @@ export async function closeBombadilFixture(directory, processes, server) {
       );
     }
     if (failures.length === 1) throw failures[0];
-    if (failures.length > 1) throw new AggregateError(failures, failures.map(({ message }) => message).join(". "));
+    if (failures.length > 1) throw new AggregateError(failures, failures.map(({ message }) => message).join("\n"));
     await bounded(rm(directory, { recursive: true, force: true }), 15_000, "bombadil_fixture_removal_timeout");
   } catch (error) {
-    throw new Error(`Bombadil fixture cleanup failed: ${error.message} Fixture directory may remain at ${directory}.`, {
-      cause: error,
-    });
+    throw new Error(
+      `Bombadil fixture cleanup failed:\n${error.message}\nFixture directory may remain at ${directory}.`,
+      {
+        cause: error,
+      },
+    );
   }
 }
 

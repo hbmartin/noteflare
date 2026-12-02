@@ -78,8 +78,10 @@ staged and unstaged changes, and untracked files. Supply `--base`, `--staged`, o
 change set. Combine `--base` with explicit paths to look for deletions against a different branch. Repeat `--suite` to
 limit selection to `unit`, `worker`, `e2e`, `property`, `bombadil`, `mutation`, or `tooling`. The selector prints the
 reason and command for each choice. Explicit paths are relative to the invocation directory and accept absolute paths
-and symlinked paths that resolve inside the checkout. Directories include deleted files. You can name an ignored
-file explicitly. A missing path must match a deletion in the branch, index, or working tree. The selector uses
+and symlinked paths inside the checkout. A tracked symlink keeps its Git name, and an external target is excluded
+from dependency discovery. Directories include deleted files. You can name a case-correct, Git-ignored file explicitly.
+Exact current files work without deletion history. A missing path must match a deletion in the branch, index, or
+working tree. The selector uses
 Vitest's import graph for source and test helpers, and the runtime
 mappings in [test-impact.mjs](tests/tooling/test-impact.mjs) for file-backed fixtures, plugin inputs, and dependencies
 that cross the Worker or browser boundary. Shared auth changes select all Playwright runs. Shared page access, share
@@ -105,10 +107,11 @@ invocation directory. The replay process defaults to five minutes. Use `--replay
 Bombadil reports divergence if it cannot repeat the trace. Exit code 2 indicates a property violation. Interruptions
 and cleanup failures exit 1 and stop scheduling scenarios. Bombadil saves completed outcomes in `results.json`.
 A violation with a trace keeps scenario code 2 if cleanup fails or Ctrl-C interrupts log draining. The runner
-prints a replay command whenever a trace exists and flags potentially incomplete traces from runner errors.
-After a cleanup failure, the affected scenario reports `cleanupError` and any observed `browserCode`. Remaining
-requested scenarios have `skipped: true`. The cleanup error shows where the fixture directory may remain if
-shutdown could not be verified or removal failed.
+prints a replay command whenever a trace exists and flags traces from failed or interrupted capture as potentially
+incomplete. It prints the saved report path even if the run ends with an error. After a cleanup failure, the affected
+scenario reports `cleanupError` and any observed `browserCode`, and remaining requested scenarios have
+`skipped: true`. An interrupted run records the scenarios it attempted. The cleanup error shows where the fixture
+directory may remain if shutdown could not be verified or removal failed.
 
 ```sh
 pnpm test:bombadil --scenario tables --time-limit 3m

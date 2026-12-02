@@ -227,8 +227,8 @@ export function selectRuntime(file, exists, add) {
     add("bombadil", null, `unmapped runtime dependency ${file}`);
   }
   if (!exists && matches(file, "{src,scripts}/**")) {
-    add("unit", null, `removed dependency ${file}`);
-    if (matches(file, "src/{client,shared}/**")) add("property", null, `removed dependency ${file}`);
-    if (matches(file, "src/shared/**")) add("mutation", null, `removed dependency ${file}`);
+    add("unit", null, `unavailable dependency ${file}`);
+    if (matches(file, "src/{client,shared}/**")) add("property", null, `unavailable dependency ${file}`);
+    if (matches(file, "src/shared/**")) add("mutation", null, `unavailable dependency ${file}`);
   }
 }

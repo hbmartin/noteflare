@@ -231,6 +231,7 @@ await test("offers a replay command for a trace after timeout with either cleanu
 await test("writes partial results when an unexpected reporting error escapes the loop", async (t) => {
   const output = mkdtempSync(resolve(tmpdir(), "noteflare-bombadil-partial-"));
   t.after(() => rmSync(output, { recursive: true, force: true }));
+  const announcements = [];
   await assert.rejects(
     runAndWriteBombadilReport(
       { scenarios: ["tables", "documents"], output, replay: true, signal: new AbortController().signal },
@@ -239,7 +240,7 @@ await test("writes partial results when an unexpected reporting error escapes th
         return { outcome: { code: 0, signal: null } };
       },
       {
-        log: () => {},
+        log: (message) => announcements.push(message),
         error: () => {
           throw new Error("Output sink failed.");
         },
@@ -247,10 +248,45 @@ await test("writes partial results when an unexpected reporting error escapes th
     ),
     /Output sink failed/,
   );
-  assert.deepEqual(JSON.parse(readFileSync(resolve(output, "results.json"), "utf8")), [
+  const reportPath = resolve(output, "results.json");
+  assert.deepEqual(announcements, [`Bombadil results: ${reportPath}`]);
+  assert.deepEqual(JSON.parse(readFileSync(reportPath, "utf8")), [
     { scenario: "tables", code: 0, trace: resolve(output, "tables.bin") },
     { scenario: "documents", code: 1, trace: resolve(output, "documents.bin"), error: "Fixture failed." },
   ]);
+});
+
+await test("only warns about incomplete traces when capture failed", async (t) => {
+  const output = mkdtempSync(resolve(tmpdir(), "noteflare-bombadil-capture-"));
+  t.after(() => rmSync(output, { recursive: true, force: true }));
+  for (const mode of ["cleanup", "interrupted", "no actions", "failed exit", "signaled exit"]) {
+    const controller = new AbortController();
+    const messages = [];
+    const warnings = [];
+    const report = await runBombadilScenarios(
+      {
+        output,
+        scenarios: ["tables"],
+        signal: controller.signal,
+        verifyTrace: () => {
+          throw new Error("The trace contains no application action.");
+        },
+      },
+      async (_, trace) => {
+        writeFileSync(trace, "trace");
+        if (mode === "interrupted") controller.abort(new Error("Interrupted after exit."));
+        if (mode === "failed exit") return { outcome: { code: 1, signal: null } };
+        if (mode === "signaled exit") return { outcome: { code: null, signal: "SIGTERM" } };
+        const cleanupError = mode === "cleanup" ? new Error("Fixture cleanup failed.") : undefined;
+        return { outcome: { code: 0, signal: null }, cleanupError };
+      },
+      { log: (message) => messages.push(message), error: (message) => warnings.push(message) },
+    );
+    assert.equal(report.exitCode, 1, mode);
+    assert.equal(warnings.includes("tables: The trace may be incomplete."), mode.endsWith("exit"), mode);
+    if (mode === "no actions") assert.deepEqual(warnings, ["tables: The trace contains no application action."]);
+    assert.match(messages[0], /Replay with pnpm test:bombadil/);
+  }
 });
 
 await test("preserves a successful browser exit or a run error alongside a cleanup failure", async (t) => {
@@ -303,6 +339,14 @@ await test("reports the retained fixture directory when shutdown is unverified",
     assert.match(error.message, /Worker did not close/);
     assert(error.message.includes(directory));
     return true;
+  });
+  await assert.rejects(closeBombadilFixture(directory, { stopAll: async () => false }, server), {
+    message: [
+      "Bombadil fixture cleanup failed:",
+      "Could not verify Bombadil process cleanup.",
+      "Worker shutdown failed: Worker did not close",
+      `Fixture directory may remain at ${directory}.`,
+    ].join("\n"),
   });
   const probeError = new Error("Process probe unavailable");
   await assert.rejects(
