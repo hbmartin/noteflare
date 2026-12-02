@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { createServer } from "vite";
 import { unstable_readConfig } from "wrangler";
-import { createProcessManager, abortable } from "./capacity-process.mjs";
+import { createProcessManager, abortable, bounded } from "./capacity-process.mjs";
 import { bootstrapTestOwner, requestCookies } from "./local-test-owner.mjs";
 
 const root = resolve(import.meta.dirname, "..");
@@ -13,6 +13,8 @@ const host = "127.0.0.1";
 const port = 4175;
 const origin = `http://${host}:${port}`;
 const bootstrapToken = "bombadil-local-bootstrap";
+
+export class BombadilCleanupError extends Error {}
 
 async function makeConfig(directory) {
   const existing = unstable_readConfig(
@@ -65,23 +67,35 @@ export async function withBombadilFixture(scenario, signal, runScenario) {
   const previous = new Map(Object.keys(env).map((name) => [name, process.env[name]]));
   previous.set("CLOUDFLARE_ENV", process.env.CLOUDFLARE_ENV);
   previous.set("NOTES_DEPLOY_OVERRIDES", process.env.NOTES_DEPLOY_OVERRIDES);
+  const setupDeadline = AbortSignal.timeout(180_000);
+  const setup = AbortSignal.any([signal, setupDeadline]);
   let server;
+  let result;
+  let failure;
   async function closeFixture() {
     try {
-      const [browser, worker] = await Promise.allSettled([processes.stopAll(), server?.close()]);
+      // If startup timed out while creating Vite, close it as soon as it resolves.
+      const workerClosed = server?.then(
+        (vite) => vite.close(),
+        () => {},
+      );
+      const [browser, worker] = await Promise.allSettled([
+        processes.stopAll(),
+        bounded(workerClosed, 15_000, "bombadil_worker_shutdown_timeout"),
+      ]);
       if (browser.status === "rejected" || !browser.value)
         throw new Error("Could not verify Bombadil process cleanup.");
       if (worker.status === "rejected") throw worker.reason;
+      await bounded(rm(directory, { recursive: true, force: true }), 15_000, "bombadil_fixture_removal_timeout");
     } finally {
       for (const [name, value] of previous) {
         if (value === undefined) delete process.env[name];
         else process.env[name] = value;
       }
-      await rm(directory, { recursive: true, force: true });
     }
   }
   try {
-    const config = await makeConfig(directory);
+    const config = await abortable(makeConfig(directory), setup);
     await processes.run(
       "bombadil_migrations",
       process.execPath,
@@ -90,22 +104,23 @@ export async function withBombadilFixture(scenario, signal, runScenario) {
         cwd: root,
         env: { ...process.env, CI: "true" },
         stdio: ["ignore", "ignore", "inherit"],
-        signal: AbortSignal.any([signal, AbortSignal.timeout(120_000)]),
+        signal: setup,
       },
     );
     Object.assign(process.env, env);
     delete process.env.CLOUDFLARE_ENV;
     delete process.env.NOTES_DEPLOY_OVERRIDES;
-    signal.throwIfAborted();
-    server = await createServer({
+    setup.throwIfAborted();
+    server = createServer({
       root,
       configFile: resolve(root, "vite.config.ts"),
       server: { host, port, strictPort: true, watch: null },
     });
-    await abortable(server.listen(), signal);
+    const vite = await abortable(server, setup);
+    await abortable(vite.listen(), setup);
     const request = (path, { method = "GET", body, cookie } = {}) =>
       fetch(`${origin}${path}`, {
-        signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
+        signal: AbortSignal.any([setup, AbortSignal.timeout(30_000)]),
         method,
         headers: {
           origin,
@@ -130,10 +145,19 @@ export async function withBombadilFixture(scenario, signal, runScenario) {
       return response.json();
     };
     await seedScenario(api, scenario);
-    return await runScenario({ url: `${origin}/?page=bombadil-${scenario}`, cookies, processes });
-  } finally {
-    await closeFixture();
+    setup.throwIfAborted();
+    result = await runScenario({ url: `${origin}/?page=bombadil-${scenario}`, cookies, processes });
+  } catch (error) {
+    failure = error === setupDeadline.reason ? new Error("Bombadil fixture setup timed out after 180s.") : error;
   }
+  try {
+    await closeFixture();
+  } catch (error) {
+    const cleanup = `Bombadil fixture cleanup failed: ${error.message}`;
+    throw new BombadilCleanupError(failure ? `${failure.message} ${cleanup}` : cleanup, { cause: error });
+  }
+  if (failure) throw failure;
+  return result;
 }
 
 async function seedScenario(api, scenario) {
@@ -159,8 +183,7 @@ async function seedScenario(api, scenario) {
       expectedRevision: page.revision,
       leaseToken: lease.leaseToken,
     });
-    const released = await api(`/api/tables/${id}/lease`, { leaseToken: lease.leaseToken }, "DELETE");
-    if (!released) throw new Error("The task fixture could not release its edit lock.");
+    await api(`/api/tables/${id}/lease`, { leaseToken: lease.leaseToken }, "DELETE");
     return;
   }
   await api(`/api/tables/${id}/authority`);

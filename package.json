@@ -130,6 +130,7 @@
     "@vitejs/plugin-react": "6.1.2",
     "@vitest/coverage-istanbul": "5.0.3",
     "@vitest/coverage-v8": "5.0.3",
+    "cross-spawn": "7.0.6",
     "esbuild": "0.28.2",
     "fallow": "3.32.0",
     "fast-check": "4.11.0",

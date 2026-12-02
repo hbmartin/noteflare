@@ -23,16 +23,17 @@ const runtimeGroups = [
       "phase3-date-mentions",
       "phase4-offline-shell",
       "reconnect-drafts",
+      "upload-cancellation",
+      "writing",
     ],
     bombadil: ["documents"],
   },
   {
     source: [
-      "src/client/{CollaborativeTablePage,TablePage,LinkedTaskTable}.tsx",
+      "src/client/{CollaborativeTablePage,TablePage,TableAuthorityGate,LinkedTableView}.tsx",
       "src/client/{table-*,linked-table-*,cell-drafts}.{ts,tsx}",
       "src/{shared,worker}/table-*.ts",
       "src/shared/formula/**",
-      "src/worker/linked-data.ts",
     ],
     worker: ["table-authority", "table-coverage", "table-filters", "task-authority-linked", "linked-data", "formula"],
     e2e: [
@@ -47,7 +48,7 @@ const runtimeGroups = [
     bombadil: ["tables", "tasks"],
   },
   {
-    source: ["src/client/{TasksView,LinkedTaskTable}.tsx", "src/{shared,worker}/{tasks,task-*}.ts"],
+    source: ["src/client/TasksView.tsx", "src/{shared,worker}/{tasks,task-*}.ts"],
     worker: ["task-authority-linked", "table-authority", "linked-data"],
     e2e: ["workspace", "reconnect-drafts", "linked-table-recovery"],
     bombadil: ["tasks"],
@@ -55,7 +56,7 @@ const runtimeGroups = [
   {
     source: [
       "src/worker/{platform*,publication*,public-*}.ts",
-      "src/shared/{publication*,public-platform}.ts",
+      "src/shared/{publication*,public-response}.ts",
       "src/client/{Platform*,Publication*}.tsx",
     ],
     worker: [
@@ -91,8 +92,8 @@ const runtimeGroups = [
   },
   {
     source: [
-      "src/worker/{auth,security,security-*,access,access-*,realtime-access,password-crypto}.ts",
-      "src/client/{SecurityScreen,AuthScreen,authorization-lifecycle,login-diagnostics}.{ts,tsx}",
+      "src/worker/{auth,security,security-*,access,access-*,page-access,share-access,realtime-access,password-crypto}.ts",
+      "src/client/{SecurityScreen.tsx,authorization-lifecycle.ts}",
     ],
     worker: [
       "authorization",
@@ -104,7 +105,7 @@ const runtimeGroups = [
       "organization",
       "oauth",
     ],
-    e2e: ["security", "notes", "workspace", "public-share-unlock", "reconnect-drafts", "diagnostics"],
+    e2e: null,
     bombadil: bombadilScenarios,
   },
 ];
@@ -141,7 +142,10 @@ const wholeSuite = [
 const matches = (file, glob) => posix.matchesGlob(file, glob);
 const spec = (name) => `tests/e2e/${name}.spec.ts`;
 const integration = (name) => `src/worker/${name}.integration.test.ts`;
+export const importedTestInput = (file) =>
+  matches(file, "{tests/helpers,tests/property}/**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs,json}");
 export const metadataOnly = (file) =>
+  !matches(file, "{plugins/noteflare/**,tests/**}") &&
   matches(
     file,
     "{docs/**,**/*.md,.github/**,.agents/**,.claude/**,skills-lock.json,.gitignore,.oxfmtrc.json,.oxlintrc.json,.fallowrc.json}",
@@ -169,6 +173,10 @@ export function selectRuntime(file, exists, add) {
     if (exists && bombadilScenarios.includes(scenario)) add("bombadil", scenario, file);
     return;
   }
+  if (matches(file, "tests/bombadil/**")) {
+    add("bombadil", null, file);
+    return;
+  }
   if (matches(file, "tests/{e2e,diagnostics}/**")) {
     const fixtures = fixtureGroups.filter(([glob]) => matches(file, glob));
     if (!fixtures.length) add("e2e", null, `unmapped browser fixture ${file}`);
@@ -176,10 +184,31 @@ export function selectRuntime(file, exists, add) {
     return;
   }
 
+  if (matches(file, "tests/**")) {
+    if (file === "tests/fixtures/docx/rich-text.docx") {
+      add("unit", "src/worker/docx.test.ts", file);
+    } else if (!(exists && importedTestInput(file))) {
+      add("unit", null, `unmapped test input ${file}`);
+      add("worker", null, `unmapped test input ${file}`);
+    }
+    return;
+  }
+
+  if (matches(file, "{plugins/noteflare/**,scripts/link-plugin.mjs}"))
+    add("unit", "scripts/link-plugin.test.mjs", file);
+  if (
+    matches(
+      file,
+      "{plugins/noteflare/evals/cases.json,plugins/noteflare/skills/documents/SKILL.md,scripts/evaluate-plugin.mjs}",
+    )
+  )
+    add("unit", "scripts/evaluate-plugin.test.mjs", file);
+
   const groups = runtimeGroups.filter(({ source }) => source.some((glob) => matches(file, glob)));
   for (const group of groups) {
     group.worker.forEach((name) => add("worker", integration(name), file));
-    group.e2e.forEach((name) => add("e2e", spec(name), file));
+    if (group.e2e === null) add("e2e", null, file);
+    else group.e2e.forEach((name) => add("e2e", spec(name), file));
     group.bombadil.forEach((name) => add("bombadil", name, file));
   }
   if (!groups.length && matches(file, "src/{client,worker,shared}/**")) {

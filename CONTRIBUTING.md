@@ -74,13 +74,14 @@ pnpm test:changed --dry-run -- src/shared/tree-model.ts
 `test:changed` combines branch changes since the merge base with `origin/main` (or `main` if the remote ref is absent),
 staged and unstaged changes, and untracked files. Supply `--base`, `--staged`, or explicit paths after `--` to choose the
 change set. Repeat `--suite` to limit selection to `unit`, `worker`, `e2e`, `property`, `bombadil`, or `mutation`. The
-selector prints the reason and command for each choice. It uses Vitest's import graph and the runtime mappings in
-[test-impact.mjs](tests/tooling/test-impact.mjs) for dependencies that cross the Worker or browser boundary. Shared
-configuration, migrations, and unknown runtime dependencies can select a whole suite. Update the mapping when a new
-runtime dependency needs more precise selection. Selections run against the current checkout. With `--dry-run`, the
-selector discovers tests without executing them.
+selector prints the reason and command for each choice. Explicit paths are relative to the directory you invoked it
+from. The selector uses Vitest's import graph for source and test helpers, and the runtime mappings in
+[test-impact.mjs](tests/tooling/test-impact.mjs) for file-backed fixtures, plugin inputs, and dependencies that cross
+the Worker or browser boundary. Shared auth changes select all Playwright runs. Unknown shared test inputs select
+the unit and Worker suites. Selections run against the current checkout. Use `--dry-run` to preview them.
 
-**fast-check** runs 500 generated cases per property. Set `FAST_CHECK_NUM_RUNS=5000` for a longer run. To replay a
+**fast-check** runs 500 generated cases per property. Set `FAST_CHECK_NUM_RUNS=5000` for a longer run. Each property
+has a 30-second test timeout. Pass `--testTimeout=60000` to `pnpm test:property` to give longer runs more time. To replay a
 counterexample, select the original file and test name and pass the seed and shrink path printed by fast-check.
 Vitest writes its results to `coverage/property/results.json`.
 
@@ -90,14 +91,16 @@ FAST_CHECK_SEED=42 FAST_CHECK_PATH=9:2 pnpm test:property tests/property/tree-mo
 
 **Bombadil** uses the native binaries bundled for Apple silicon and Linux x64/arm64. Install Chromium once with
 `pnpm exec playwright install chromium`, or set `CHROME` to a compatible Chrome executable. Each scenario uses a fresh
-authenticated Worker fixture on `127.0.0.1:4175`. The default budget is 60 seconds per scenario. Results and binary traces
-are under `coverage/bombadil/`. Replays use the same scenario and recreate its fixture. Bombadil reports divergence if it
-cannot repeat the trace. Exit code 2 indicates a property violation. Other failures indicate startup, exploration, or
-replay errors.
+authenticated Worker fixture on `127.0.0.1:4175`. The default exploration budget is 60 seconds per scenario, with
+up to 30 extra seconds for the browser process to start and exit. Results and binary traces are under
+`coverage/bombadil/`. Replays use the same scenario and recreate its fixture. Relative trace paths resolve from the
+invocation directory. The replay process defaults to five minutes. Use `--replay-timeout` for longer traces.
+Bombadil reports divergence if it cannot repeat the trace. Exit code 2 indicates a property violation. Other failures
+indicate startup, exploration, replay, or cleanup errors.
 
 ```sh
 pnpm test:bombadil --scenario tables --time-limit 3m
-pnpm test:bombadil --scenario tables --reproduce <trace-file>
+pnpm test:bombadil --scenario tables --reproduce <trace-file> --replay-timeout 10m
 pnpm exec bombadil browser inspect <trace-file>
 ```
 
@@ -107,7 +110,7 @@ miss observable behavior.
 
 ```sh
 pnpm test:mutation --mutate src/shared/bytes.ts
-node --test tests/tooling/test-changed.test.mjs
+node --test "tests/tooling/*.test.mjs"
 ```
 
 ## Plugin verification
