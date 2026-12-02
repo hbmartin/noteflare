@@ -14,8 +14,6 @@ const port = 4175;
 const origin = `http://${host}:${port}`;
 const bootstrapToken = "bombadil-local-bootstrap";
 
-export class BombadilCleanupError extends Error {}
-
 async function makeConfig(directory) {
   const existing = unstable_readConfig(
     { config: resolve(root, "wrangler.jsonc"), env: "notes-checks-e2e" },
@@ -54,6 +52,27 @@ async function makeConfig(directory) {
   return path;
 }
 
+export async function closeBombadilFixture(directory, processes, server) {
+  try {
+    // If startup timed out while creating Vite, close it as soon as it resolves.
+    const workerClosed = server?.then(
+      (vite) => vite.close(),
+      () => {},
+    );
+    const [browser, worker] = await Promise.allSettled([
+      processes.stopAll(),
+      bounded(workerClosed, 15_000, "bombadil_worker_shutdown_timeout"),
+    ]);
+    if (browser.status === "rejected" || !browser.value) throw new Error("Could not verify Bombadil process cleanup.");
+    if (worker.status === "rejected") throw worker.reason;
+    await bounded(rm(directory, { recursive: true, force: true }), 15_000, "bombadil_fixture_removal_timeout");
+  } catch (error) {
+    throw new Error(`Bombadil fixture cleanup failed: ${error.message} Fixture directory may remain at ${directory}.`, {
+      cause: error,
+    });
+  }
+}
+
 export async function withBombadilFixture(scenario, signal, runScenario) {
   await mkdir(localState, { recursive: true });
   const directory = await mkdtemp(resolve(localState, "bombadil-"));
@@ -70,30 +89,8 @@ export async function withBombadilFixture(scenario, signal, runScenario) {
   const setupDeadline = AbortSignal.timeout(180_000);
   const setup = AbortSignal.any([signal, setupDeadline]);
   let server;
-  let result;
-  let failure;
-  async function closeFixture() {
-    try {
-      // If startup timed out while creating Vite, close it as soon as it resolves.
-      const workerClosed = server?.then(
-        (vite) => vite.close(),
-        () => {},
-      );
-      const [browser, worker] = await Promise.allSettled([
-        processes.stopAll(),
-        bounded(workerClosed, 15_000, "bombadil_worker_shutdown_timeout"),
-      ]);
-      if (browser.status === "rejected" || !browser.value)
-        throw new Error("Could not verify Bombadil process cleanup.");
-      if (worker.status === "rejected") throw worker.reason;
-      await bounded(rm(directory, { recursive: true, force: true }), 15_000, "bombadil_fixture_removal_timeout");
-    } finally {
-      for (const [name, value] of previous) {
-        if (value === undefined) delete process.env[name];
-        else process.env[name] = value;
-      }
-    }
-  }
+  let outcome;
+  let runError;
   try {
     const config = await abortable(makeConfig(directory), setup);
     await processes.run(
@@ -146,18 +143,22 @@ export async function withBombadilFixture(scenario, signal, runScenario) {
     };
     await seedScenario(api, scenario);
     setup.throwIfAborted();
-    result = await runScenario({ url: `${origin}/?page=bombadil-${scenario}`, cookies, processes });
+    outcome = await runScenario({ url: `${origin}/?page=bombadil-${scenario}`, cookies, processes });
   } catch (error) {
-    failure = error === setupDeadline.reason ? new Error("Bombadil fixture setup timed out after 180s.") : error;
+    runError = error === setupDeadline.reason ? new Error("Bombadil fixture setup timed out after 180s.") : error;
   }
   try {
-    await closeFixture();
-  } catch (error) {
-    const cleanup = `Bombadil fixture cleanup failed: ${error.message}`;
-    throw new BombadilCleanupError(failure ? `${failure.message} ${cleanup}` : cleanup, { cause: error });
+    await closeBombadilFixture(directory, processes, server);
+  } catch (cleanupError) {
+    return { outcome, runError, cleanupError };
+  } finally {
+    for (const [name, value] of previous) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
   }
-  if (failure) throw failure;
-  return result;
+  if (runError) throw runError;
+  return { outcome };
 }
 
 async function seedScenario(api, scenario) {

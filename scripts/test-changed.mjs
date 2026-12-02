@@ -33,17 +33,53 @@ function diffPaths(output) {
   return paths;
 }
 
+function revisionFor(root, candidates = ["origin/main", "main"]) {
+  for (const candidate of candidates) {
+    try {
+      return git(root, ["rev-parse", "--verify", "--end-of-options", `${candidate}^{commit}`]).trim();
+    } catch {
+      // Try the next ref when this one is unavailable.
+    }
+  }
+  return undefined;
+}
+
+function historicalPaths(root) {
+  const head = revisionFor(root, ["HEAD"]);
+  if (!head) return [];
+  const mainRevision = revisionFor(root);
+  const revisions = new Set([head]);
+  if (mainRevision) {
+    try {
+      revisions.add(git(root, ["merge-base", mainRevision, head]).trim());
+    } catch (error) {
+      if (error.status !== 1) throw error;
+      // Explicit paths also work in checkouts without a common ancestor.
+    }
+  }
+  return [...revisions].flatMap((revision) => tokens(git(root, ["ls-tree", "-r", "--name-only", "-z", revision])));
+}
+
 export function changedPaths(root, { base, staged, paths, cwd = root } = {}) {
   if (paths?.length) {
     const all = tokens(git(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]));
+    let historical;
     return [
       ...new Set(
         paths.flatMap((path) => {
           const name = slash(relative(root, resolve(cwd, path)));
           if (name === ".." || name.startsWith("../") || isAbsolute(name))
             throw new Error(`Path is outside the checkout: ${path}`);
-          const selected = name ? all.filter((entry) => entry === name || entry.startsWith(`${name}/`)) : all;
-          return selected.length ? selected : [name];
+          const match = (entry) => !name || entry === name || entry.startsWith(`${name}/`);
+          const selected = all.filter(match);
+          if (selected.length) return selected;
+          historical ??= historicalPaths(root);
+          const deleted = historical.filter(match);
+          if (deleted.length) return deleted;
+          throw new Error(
+            `No tracked, untracked, or recently deleted file matches "${path}" from ${cwd}. ` +
+              "Use a path relative to the invocation directory or an absolute path in this checkout.",
+          );
         }),
       ),
     ].sort(compare);
@@ -51,15 +87,7 @@ export function changedPaths(root, { base, staged, paths, cwd = root } = {}) {
   const diff = (...args) => diffPaths(git(root, ["diff", "--name-status", "-z", "--find-renames", ...args, "--"]));
   const index = diff("--cached");
   if (staged) return [...new Set(index)].sort(compare);
-  let revision;
-  for (const candidate of base === undefined ? ["origin/main", "main"] : [base]) {
-    try {
-      revision = git(root, ["rev-parse", "--verify", "--end-of-options", `${candidate}^{commit}`]).trim();
-      break;
-    } catch {
-      // Try the local main ref when there is no remote-tracking main.
-    }
-  }
+  const revision = revisionFor(root, base === undefined ? undefined : [base]);
   if (!revision) throw new Error(`Cannot resolve ${base ?? "origin/main or main"}. Supply --base or explicit paths.`);
   const mergeBase = git(root, ["merge-base", revision, "HEAD"]).trim();
   const untracked = tokens(git(root, ["ls-files", "-z", "--others", "--exclude-standard"]));
@@ -140,6 +168,8 @@ export function commandsFor(lane, { all, targets }) {
       return [["test:worker", ...files]];
     case "property":
       return [["test:property", ...files]];
+    case "tooling":
+      return [["test:tooling"]];
     case "mutation":
       return [["test:mutation", ...(files.length ? ["--mutate", files.join(",")] : [])]];
     case "bombadil":

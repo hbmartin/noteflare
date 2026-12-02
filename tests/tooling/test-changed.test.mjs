@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { test } from "node:test";
@@ -44,6 +44,41 @@ await test("collects committed, staged, unstaged, untracked, deleted, and rename
     "new name.ts",
   ]);
   assert.throws(() => changedPaths(temporary, { paths: ["../outside.ts"] }), /outside the checkout/);
+});
+
+await test("recognizes explicit deletions in HEAD and the merge base and rejects unknown paths", (t) => {
+  const temporary = mkdtempSync(resolve(tmpdir(), "noteflare-explicit-paths-"));
+  t.after(() => rmSync(temporary, { recursive: true, force: true }));
+  const git = (...args) => execFileSync("git", args, { cwd: temporary, stdio: "pipe" });
+  const cwd = resolve(temporary, "nested");
+  mkdirSync(cwd);
+  const write = (name) => writeFileSync(resolve(cwd, name), name);
+  git("init", "-b", "main");
+  git("config", "user.email", "tests@example.test");
+  git("config", "user.name", "Selector Test");
+  write("committed-delete.ts");
+  write("kept.ts");
+  git("add", ".");
+  git("commit", "-m", "base");
+  git("checkout", "-b", "feature");
+  write("staged-delete.ts");
+  git("add", "nested/staged-delete.ts");
+  git("rm", "nested/committed-delete.ts");
+  git("commit", "-m", "feature changes");
+  git("rm", "nested/staged-delete.ts");
+  write("untracked.ts");
+
+  assert.deepEqual(
+    changedPaths(temporary, { cwd, paths: ["committed-delete.ts", "staged-delete.ts", "untracked.ts"] }),
+    ["nested/committed-delete.ts", "nested/staged-delete.ts", "nested/untracked.ts"],
+  );
+  assert.deepEqual(changedPaths(temporary, { cwd, paths: [resolve(cwd, "kept.ts")] }), ["nested/kept.ts"]);
+  for (const path of ["typo.ts", "nested/kept.ts"])
+    assert.throws(() => changedPaths(temporary, { cwd, paths: [path] }), {
+      message:
+        `No tracked, untracked, or recently deleted file matches "${path}" from ${cwd}. ` +
+        "Use a path relative to the invocation directory or an absolute path in this checkout.",
+    });
 });
 
 await test("combines Vitest dependencies with explicit browser and Worker impacts", async () => {
@@ -122,11 +157,73 @@ await test("traces shared helpers and maps fixtures read from disk", async () =>
 });
 
 await test("falls back for unknown test inputs and removed helpers", async () => {
-  for (const path of ["tests/helpers/removed.ts", "tests/fixtures/new.bin", "tests/tooling/test-impact.mjs"]) {
+  for (const path of ["tests/helpers/removed.ts", "tests/fixtures/new.bin"]) {
     const selection = await selectTests(root, [path], undefined, noImports);
     assert.deepEqual(commandsFor("unit", selection.get("unit")), [["test:unit"]]);
     assert.deepEqual(commandsFor("worker", selection.get("worker")), [["test:worker"]]);
     assert.deepEqual(commandsFor("e2e", selection.get("e2e")), []);
+  }
+});
+
+await test("selects the full known Worker impact of shared route dependencies", async () => {
+  for (const path of ["src/worker/page-access.ts", "src/worker/share-access.ts", "src/shared/public-response.ts"]) {
+    const selection = await selectTests(root, [path], ["worker", "e2e", "bombadil"], (_, lane) => {
+      assert.notEqual(lane, "worker", "full Worker impact should bypass import discovery");
+      return [];
+    });
+    assert.deepEqual(commandsFor("worker", selection.get("worker")), [["test:worker"]]);
+    if (path.endsWith("public-response.ts")) {
+      assert.equal(selection.get("e2e").all, false);
+      assert(selection.get("e2e").targets.has("tests/e2e/public-share-unlock.spec.ts"));
+      assert.deepEqual(commandsFor("bombadil", selection.get("bombadil")), []);
+    } else {
+      assert(selection.get("e2e").all);
+      assert.deepEqual(commandsFor("bombadil", selection.get("bombadil")), [
+        ["test:bombadil", "--scenario", "documents", "--scenario", "tables", "--scenario", "tasks"],
+      ]);
+    }
+  }
+});
+
+await test("selects property coverage for deleted helpers and file-backed inputs", async (t) => {
+  const temporary = mkdtempSync(resolve(tmpdir(), "noteflare-property-inputs-"));
+  t.after(() => rmSync(temporary, { recursive: true, force: true }));
+  mkdirSync(resolve(temporary, "tests/property"), { recursive: true });
+  writeFileSync(resolve(temporary, "tests/property/cases.json"), "[]");
+  writeFileSync(resolve(temporary, "tests/property/cases.bin"), "fixtures");
+  writeFileSync(resolve(temporary, "tests/property/helper.ts"), "export const fixture = 1;");
+  writeFileSync(resolve(temporary, "tests/property/consumer.test.ts"), "");
+
+  for (const path of ["removed.ts", "cases.json", "cases.bin"]) {
+    const selection = await selectTests(temporary, [`tests/property/${path}`], undefined, noImports);
+    assert.deepEqual(commandsFor("property", selection.get("property")), [["test:property"]]);
+    for (const lane of ["unit", "worker"]) assert.deepEqual(commandsFor(lane, selection.get(lane)), []);
+  }
+  const consumer = "tests/property/consumer.test.ts";
+  for (const path of ["tests/property/helper.ts", consumer]) {
+    const selection = await selectTests(temporary, [path], ["property"], (_, lane, dependencies) => {
+      assert.equal(lane, "property");
+      assert.deepEqual(dependencies, [path]);
+      return path === consumer ? [] : [consumer];
+    });
+    assert.deepEqual(commandsFor("property", selection.get("property")), [["test:property", consumer]]);
+  }
+});
+
+await test("runs the tooling lane for tooling tests and scripts alongside any independently mapped suites", async () => {
+  const cases = [
+    ["tests/tooling/test-bombadil.test.mjs"],
+    ["tests/tooling/test-impact.mjs"],
+    ["tests/tooling/mutation-targets.mjs", "test:mutation"],
+    ["scripts/test-changed.mjs"],
+    ["scripts/test-bombadil.mjs", "test:bombadil"],
+    ["scripts/bombadil-fixture.mjs", "test:bombadil"],
+    ["scripts/capacity-process.mjs", "test:bombadil"],
+  ];
+  for (const [path, other] of cases) {
+    const selection = await selectTests(root, [path], undefined, noImports);
+    const selected = [...selection].flatMap(([lane, entry]) => commandsFor(lane, entry));
+    assert.deepEqual(selected, other ? [[other], ["test:tooling"]] : [["test:tooling"]], path);
   }
 });
 
