@@ -186,11 +186,11 @@ export async function runBombadilScenarios(
     } catch (runError) {
       attempt = { runError };
     }
-    const { outcome, cleanupError } = attempt;
+    const { outcome, runError, cleanupError } = attempt;
     const browserCode = outcome?.code;
     const hasTrace = existsSync(trace);
     const violation = browserCode === 2 && hasTrace;
-    const passed = browserCode === 0 && !cleanupError && !signal.aborted;
+    const passed = browserCode === 0 && !runError && !cleanupError && !signal.aborted;
     const result = { scenario, code: violation ? 2 : passed ? 0 : 1, trace };
     if (passed && !replay) {
       try {
@@ -200,26 +200,27 @@ export async function runBombadilScenarios(
         result.error = error.message;
       }
     }
-    if (attempt.runError) result.error = attempt.runError.message;
-    if (signal.aborted && browserCode === 0) result.error = signal.reason?.message ?? String(signal.reason);
+    if (runError) result.error = runError.message;
+    if (signal.aborted && browserCode === 0 && !result.error)
+      result.error = signal.reason?.message ?? String(signal.reason);
     if (cleanupError) {
       cleanupFailed = true;
       result.cleanupError = cleanupError.message;
     }
-    if (outcome && (cleanupError || signal.aborted)) result.browserCode = browserCode;
+    if (outcome && (runError || cleanupError || signal.aborted)) result.browserCode = browserCode;
     results.push(result);
 
     if (result.error) logger.error(`${scenario}: ${result.error}`);
-    else if (outcome && browserCode !== 0)
+    if (outcome && browserCode !== 0)
       logger.error(`${scenario}: ${violation ? "property violation" : `runner error (${browserCode})`}.`);
     if (cleanupError) logger.error(`${scenario}: ${result.cleanupError}`);
     if (hasTrace) {
-      if (attempt.runError || (outcome && browserCode !== 0 && browserCode !== 2))
-        logger.error(`${scenario}: The trace may be incomplete.`);
+      if (browserCode !== 0 && browserCode !== 2) logger.error(`${scenario}: The trace may be incomplete.`);
       logger.log(`Replay with pnpm test:bombadil --scenario ${scenario} --reproduce ${JSON.stringify(trace)}`);
     }
   }
-  const failed = signal.aborted || cleanupFailed || results.some(({ code }) => code === 1);
+  const failed =
+    signal.aborted || cleanupFailed || results.some(({ code, error }) => code === 1 || error !== undefined);
   return { results, cleanupFailed, exitCode: failed ? 1 : results.some(({ code }) => code === 2) ? 2 : 0 };
 }
 
@@ -241,9 +242,13 @@ export async function waitForBrowser(browser, { signal, timeoutMs, mode, redact 
     try {
       await abortable(drained, AbortSignal.any([signal, grace]));
     } catch (error) {
-      if (error !== grace.reason && error !== signal.reason) throw error;
+      if (error !== grace.reason && error !== signal.reason)
+        return {
+          outcome,
+          runError: new Error(`Could not forward Bombadil output: ${error.message}`, { cause: error }),
+        };
     }
-    return outcome;
+    return { outcome };
   } finally {
     output.close();
     errors.close();

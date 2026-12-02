@@ -109,8 +109,7 @@ export async function withBombadilFixture(scenario, signal, runScenario) {
   const setupDeadline = AbortSignal.timeout(180_000);
   const setup = AbortSignal.any([signal, setupDeadline]);
   let server;
-  let outcome;
-  let runError;
+  let attempt;
   try {
     const config = await abortable(makeConfig(directory), setup);
     await processes.run(
@@ -163,22 +162,23 @@ export async function withBombadilFixture(scenario, signal, runScenario) {
     };
     await seedScenario(api, scenario);
     setup.throwIfAborted();
-    outcome = await runScenario({ url: `${origin}/?page=bombadil-${scenario}`, cookies, processes });
+    attempt = await runScenario({ url: `${origin}/?page=bombadil-${scenario}`, cookies, processes });
   } catch (error) {
-    runError = error === setupDeadline.reason ? new Error("Bombadil fixture setup timed out after 180s.") : error;
+    attempt = {
+      runError: error === setupDeadline.reason ? new Error("Bombadil fixture setup timed out after 180s.") : error,
+    };
   }
   try {
     await closeBombadilFixture(directory, processes, server);
   } catch (cleanupError) {
-    return { outcome, runError, cleanupError };
+    return { ...attempt, cleanupError };
   } finally {
     for (const [name, value] of previous) {
       if (value === undefined) delete process.env[name];
       else process.env[name] = value;
     }
   }
-  if (runError) throw runError;
-  return { outcome };
+  return attempt;
 }
 
 async function seedScenario(api, scenario) {

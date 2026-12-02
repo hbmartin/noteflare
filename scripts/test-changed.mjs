@@ -17,13 +17,42 @@ const git = (cwd, args) =>
   execFileSync("git", args, { cwd, encoding: "utf8", maxBuffer: 16 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] });
 const slash = (path) => path.split(sep).join("/");
 const tokens = (output) => output.split("\0").slice(0, -1);
-const fileExists = (path) => statSync(path, { throwIfNoEntry: false })?.isFile() ?? false;
 /** @param {string} left @param {string} right */
 const compare = (left, right) => (left < right ? -1 : left > right ? 1 : 0);
 const usage = "Usage: pnpm test:changed [--suite name] [--dry-run] [--staged | [--base ref] [-- paths...]]";
 const outside = (name) => name === ".." || name.startsWith("../") || isAbsolute(name);
 const gitMetadata = (name) => name.split("/").some((part) => part.toLowerCase() === ".git");
 const missingPath = (error) => ["ENOENT", "ENOTDIR"].includes(error.code);
+
+function entryStatus(path) {
+  try {
+    return lstatSync(path, { throwIfNoEntry: false });
+  } catch (error) {
+    if (!missingPath(error)) throw error;
+    return undefined;
+  }
+}
+
+function fileExists(path) {
+  try {
+    return statSync(path, { throwIfNoEntry: false })?.isFile() ?? false;
+  } catch (error) {
+    if (!missingPath(error)) throw error;
+    return false;
+  }
+}
+
+function matchingSpelling(names, name) {
+  if (names.has(name)) return name;
+  const normalized = name.normalize();
+  let match;
+  for (const candidate of names) {
+    if (candidate.normalize() !== normalized) continue;
+    if (match !== undefined) return undefined;
+    match = candidate;
+  }
+  return match;
+}
 
 function diffPaths(output) {
   const fields = tokens(output);
@@ -47,12 +76,12 @@ function revisionFor(root, candidates = ["origin/main", "main"]) {
   return undefined;
 }
 
-function canonicalPath(path, realpath = realpathSync) {
+function canonicalPath(path) {
   const suffix = [];
   let ancestor = path;
   for (;;) {
     try {
-      return resolve(realpath(ancestor), ...suffix.toReversed());
+      return resolve(realpathSync.native(ancestor), ...suffix.toReversed());
     } catch (error) {
       const parent = dirname(ancestor);
       if (parent === ancestor || !missingPath(error)) throw error;
@@ -63,17 +92,38 @@ function canonicalPath(path, realpath = realpathSync) {
 }
 
 function checkoutParent(checkout, directory, input) {
-  const parent = canonicalPath(directory);
-  if (parent === directory) return parent;
-  // Walking up the alias distinguishes entering the checkout from leaving it through a directory link.
-  let outsideBelow = false;
-  for (let ancestor = directory; dirname(ancestor) !== ancestor; ancestor = dirname(ancestor)) {
-    const name = slash(relative(checkout, ancestor === directory ? parent : canonicalPath(ancestor)));
-    if (gitMetadata(name)) throw new Error(`Path refers to Git metadata: ${input}`);
-    if (outside(name)) outsideBelow = true;
-    else if (outsideBelow) throw new Error(`Path is outside the checkout: ${input}`);
+  const ancestors = [];
+  for (let ancestor = directory; ; ancestor = dirname(ancestor)) {
+    ancestors.push(ancestor);
+    if (dirname(ancestor) === ancestor) break;
   }
-  return parent;
+  const spellings = [];
+  let inside = false;
+  let parent;
+  // An ancestor can alias the checkout. Once inside, every directory must stay inside.
+  for (const ancestor of ancestors.toReversed()) {
+    const physical = canonicalPath(ancestor);
+    const name = slash(relative(checkout, physical));
+    const leaf = basename(ancestor);
+    if (inside && outside(name)) throw new Error(`Path is outside the checkout: ${input}`);
+    if ((!outside(name) && gitMetadata(name)) || (inside && gitMetadata(leaf)))
+      throw new Error(`Path refers to Git metadata: ${input}`);
+    if (inside) spellings.push([parent, leaf]);
+    inside = !outside(name);
+    parent = physical;
+  }
+  return { parent, inside, spellings };
+}
+
+function checkedSpelling(parent, leaf, input) {
+  if (!leaf || !entryStatus(resolve(parent, leaf))) return leaf;
+  const spelling = matchingSpelling(new Set(readdirSync(parent)), leaf);
+  if (spelling !== undefined) return spelling;
+  throw new Error(`Path case does not match the checkout: ${input}`);
+}
+
+function gitHistoryError(message, cause) {
+  return new Error(`${message}\n${cause.stderr?.trim() || cause.message}`, { cause });
 }
 
 function explicitPathBase(root, base) {
@@ -85,8 +135,7 @@ function explicitPathBase(root, base) {
     try {
       mergeBase = git(root, ["merge-base", revision, head]).trim();
     } catch (error) {
-      if (error.status !== 1)
-        throw new Error("Could not read Git history to resolve the merge base.", { cause: error });
+      if (error.status !== 1) throw gitHistoryError("Could not read Git history to resolve the merge base.", error);
     }
   }
   if (base !== undefined && !mergeBase) throw new Error(`--base ${base} has no merge base with HEAD.`);
@@ -100,11 +149,7 @@ function explicitDeletions(root, { head, mergeBase }) {
   try {
     return [...(head ? deleted("--cached", head) : []), ...deleted(), ...(mergeBase ? deleted(mergeBase, head) : [])];
   } catch (error) {
-    throw new Error(
-      "Could not read Git deletion history for the requested paths. Make the required Git objects available, " +
-        "or name existing files individually.",
-      { cause: error },
-    );
+    throw gitHistoryError("Could not read Git deletion history for the requested paths.", error);
   }
 }
 
@@ -118,11 +163,38 @@ function gitIgnored(root, file) {
   }
 }
 
+function nestedRepositoryFile(checkout, file, gitlinks) {
+  for (let directory = dirname(file); relative(checkout, directory); directory = dirname(directory)) {
+    const name = slash(relative(checkout, directory));
+    if (matchingSpelling(gitlinks, name) !== undefined) return true;
+    const marker = entryStatus(resolve(directory, ".git"));
+    if (marker?.isDirectory() || marker?.isFile()) {
+      const root = git(directory, ["rev-parse", "--show-toplevel"]).trim();
+      if (!relative(directory, realpathSync.native(root))) return true;
+    }
+  }
+  return false;
+}
+
+function historyMatches(candidates, name) {
+  if (!name) return candidates;
+  const depth = name.split("/").length;
+  const prefixes = new Set(candidates.map((entry) => entry.split("/", depth).join("/")));
+  const prefix = matchingSpelling(prefixes, name);
+  return prefix === undefined ? [] : candidates.filter((entry) => entry === prefix || entry.startsWith(`${prefix}/`));
+}
+
 export function changedPaths(root, { base, staged, paths, cwd = root } = {}) {
   if (paths?.length) {
-    const checkout = realpathSync(root);
-    const invocation = realpathSync(cwd);
-    const tracked = new Set(tokens(git(root, ["ls-files", "-z", "--cached"])));
+    const checkout = realpathSync.native(root);
+    const invocation = realpathSync.native(cwd);
+    const tracked = new Set();
+    const gitlinks = new Set();
+    for (const record of tokens(git(root, ["ls-files", "-z", "--stage"]))) {
+      const name = record.slice(record.indexOf("\t") + 1);
+      tracked.add(name);
+      if (record.startsWith("160000 ")) gitlinks.add(name);
+    }
     const current = new Set([...tracked, ...tokens(git(root, ["ls-files", "-z", "--others", "--exclude-standard"]))]);
     let history = base === undefined ? undefined : explicitPathBase(root, base);
     let candidates;
@@ -130,38 +202,45 @@ export function changedPaths(root, { base, staged, paths, cwd = root } = {}) {
       ...new Set(
         paths.flatMap((path) => {
           const absolute = resolve(invocation, path);
-          const parent = checkoutParent(checkout, dirname(absolute), path);
+          const { parent, inside, spellings } = checkoutParent(checkout, dirname(absolute), path);
           const leaf = basename(absolute);
           const entryPath = resolve(parent, leaf);
           const entryName = slash(relative(checkout, entryPath));
-          const lexicalName = slash(relative(checkout, absolute));
-          if (gitMetadata(lexicalName) || gitMetadata(entryName))
-            throw new Error(`Path refers to Git metadata: ${path}`);
-          const entryStat = lstatSync(entryPath, { throwIfNoEntry: false });
-          if (
-            canonicalPath(parent, realpathSync.native) !== parent ||
-            (entryStat?.isSymbolicLink() && !readdirSync(parent).includes(leaf))
-          ) {
-            throw new Error(`Path case does not match the checkout: ${path}`);
-          }
+          if (inside && gitMetadata(leaf)) throw new Error(`Path refers to Git metadata: ${path}`);
+          const entryStat = entryStatus(entryPath);
+          const validateSpelling = () => {
+            for (const [directory, part] of spellings) checkedSpelling(directory, part, path);
+            return inside ? checkedSpelling(parent, leaf, path) : leaf;
+          };
           // The index owns the name of the final entry, including a symlink with an unavailable target.
-          if (tracked.has(entryName) && !entryStat?.isDirectory()) return [entryName];
+          const indexed = matchingSpelling(tracked, entryName);
+          if (indexed !== undefined && !entryStat?.isDirectory()) {
+            validateSpelling();
+            return [indexed];
+          }
           const physicalPath = canonicalPath(entryPath);
           const name = slash(relative(checkout, physicalPath));
-          if (gitMetadata(name)) throw new Error(`Path refers to Git metadata: ${path}`);
           if (outside(name)) throw new Error(`Path is outside the checkout: ${path}`);
-          if (canonicalPath(physicalPath, realpathSync.native) !== physicalPath)
-            throw new Error(`Path case does not match the checkout: ${path}`);
+          if (gitMetadata(name)) throw new Error(`Path refers to Git metadata: ${path}`);
+          const spelling = validateSpelling();
           if (!entryStat?.isDirectory()) {
-            if (current.has(entryName)) return [entryName];
-            if (current.has(name)) return [name];
+            const listed = matchingSpelling(current, entryName);
+            if (listed !== undefined) return [listed];
+            const namedPath = inside ? resolve(parent, spelling) : physicalPath;
+            const named = slash(relative(checkout, namedPath));
+            if (
+              entryStat &&
+              fileExists(physicalPath) &&
+              (nestedRepositoryFile(checkout, namedPath, gitlinks) || gitIgnored(root, named))
+            )
+              return [named];
+            const target = matchingSpelling(current, name);
+            if (target !== undefined) return [target];
           }
-          if (entryStat?.isFile() && gitIgnored(root, name)) return [name];
 
           history ??= explicitPathBase(root, base);
           candidates ??= [...new Set([...current, ...explicitDeletions(root, history)])];
-          const match = (entry) => !name || entry === name || entry.startsWith(`${name}/`);
-          const selected = candidates.filter(match);
+          const selected = historyMatches(candidates, name);
           if (selected.length) return selected;
           const hint = history.mergeBase ? "" : " Supply --base <ref> to look for committed deletions.";
           throw new Error(
@@ -182,15 +261,15 @@ export function changedPaths(root, { base, staged, paths, cwd = root } = {}) {
   return [...new Set([...diff(mergeBase, "HEAD"), ...index, ...diff(), ...untracked])].sort(compare);
 }
 
-function checkoutFile(checkout, file) {
+function checkoutFileName(checkout, file) {
   try {
-    const physicalPath = realpathSync(resolve(checkout, file));
+    const physicalPath = realpathSync.native(resolve(checkout, file));
     const name = slash(relative(checkout, physicalPath));
-    return !outside(name) && !gitMetadata(name) && fileExists(physicalPath);
+    if (!outside(name) && !gitMetadata(name) && fileExists(physicalPath)) return name;
   } catch (error) {
     if (!missingPath(error) && !["ELOOP", "EACCES", "EPERM"].includes(error.code)) throw error;
-    return false;
   }
+  return undefined;
 }
 
 const vitestConfigs = {
@@ -215,30 +294,32 @@ async function relatedTests(root, lane, files) {
 }
 
 export async function selectTests(root, paths, selected = suites, findRelated = relatedTests) {
-  const checkout = realpathSync(root);
+  const checkout = realpathSync.native(root);
   const plan = new Map(selected.map((lane) => [lane, { all: false, targets: new Set(), reasons: new Set() }]));
   const add = (lane, target, reason) => {
     const entry = plan.get(lane);
-    if (!entry || (target && lane !== "bombadil" && !checkoutFile(checkout, target))) return;
+    if (!entry || (target && lane !== "bombadil" && !checkoutFileName(checkout, target))) return;
     entry.reasons.add(reason);
     if (target) entry.targets.add(target);
     else entry.all = true;
   };
-  const dependencies = [];
+  const dependencies = new Set();
   for (const file of paths) {
     if (metadataOnly(file)) continue;
-    const exists = checkoutFile(checkout, file);
-    selectRuntime(file, exists, add);
-    if (exists && (/^(src|scripts)\//.test(file) || importedTestInput(file))) dependencies.push(file);
+    const resolved = checkoutFileName(checkout, file);
+    selectRuntime(file, resolved !== undefined, add);
+    if (resolved && [file, resolved].some((name) => /^(src|scripts)\//.test(name) || importedTestInput(name)))
+      dependencies.add(resolved);
     for (const target of mutationTargets) {
       if (file === target.source || file === target.test) add("mutation", target.source, file);
     }
   }
+  const inputs = [...dependencies];
   for (const lane of Object.keys(vitestConfigs)) {
-    if (!plan.has(lane) || plan.get(lane).all || !dependencies.length) continue;
+    if (!plan.has(lane) || plan.get(lane).all || !inputs.length) continue;
     try {
-      const files = await findRelated(root, lane, dependencies);
-      const reason = `Vitest import graph for ${dependencies.join(", ")}`;
+      const files = await findRelated(checkout, lane, inputs);
+      const reason = `Vitest import graph for ${inputs.join(", ")}`;
       if (lane === "mutation") {
         const tests = new Set(files);
         for (const target of mutationTargets) if (tests.has(target.test)) add(lane, target.source, reason);
