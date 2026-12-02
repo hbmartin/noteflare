@@ -134,7 +134,10 @@ const wholeSuite = [
   ["{vitest.worker.config.ts,src/worker/worker-test.d.ts}", ["worker"]],
   ["{vitest.property.config.ts,tests/property/parameters.ts}", ["property"]],
   ["{vitest.mutation.config.ts,stryker.config.mjs,tests/tooling/mutation-targets.mjs}", ["mutation"]],
-  ["{tests/tooling/**,scripts/{test-changed,test-bombadil,bombadil-fixture,capacity-process}.mjs}", ["tooling"]],
+  [
+    "{tests/tooling/**,scripts/{test-changed,test-bombadil,bombadil-fixture,capacity-process,local-test-owner}.mjs}",
+    ["tooling"],
+  ],
   [
     "{scripts/test-bombadil.mjs,scripts/bombadil-fixture.mjs,scripts/local-test-owner.mjs,scripts/capacity-process.mjs,tests/bombadil/support.ts}",
     ["bombadil"],

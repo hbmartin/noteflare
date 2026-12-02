@@ -1,13 +1,19 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { closeBombadilFixture } from "../../scripts/bombadil-fixture.mjs";
-import { countExplorationActions, runBombadilScenarios, waitForBrowser } from "../../scripts/test-bombadil.mjs";
+import {
+  countExplorationActions,
+  runAndWriteBombadilReport,
+  runBombadilScenarios,
+  waitForBrowser,
+} from "../../scripts/test-bombadil.mjs";
 
 const root = resolve(import.meta.dirname, "../..");
 
@@ -43,6 +49,59 @@ await test(
   },
 );
 
+await test(
+  "drains real pipes while a descendant remains connected after the leader exits",
+  { timeout: 8000 },
+  async (t) => {
+    const server = createServer();
+    let socket;
+    server.once("connection", (peer) => {
+      socket = peer;
+    });
+    t.after(async () => {
+      socket?.destroy();
+      if (server.listening) await new Promise((done) => server.close(done));
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+
+    // This separate connection lets the test stop the holder after its parent has exited.
+    const holder = `
+    const socket = require("node:net").connect(${server.address().port}, "127.0.0.1");
+    socket.once("connect", () => process.send("ready"));
+    socket.once("close", () => process.exit(0));
+    socket.on("error", () => process.exit(1));
+    setTimeout(() => process.exit(1), 5000).unref();
+  `;
+    const connected = once(server, "connection", { signal: AbortSignal.timeout(3000) });
+    const browser = subprocess(
+      t,
+      `
+    const child = require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(holder)}], {
+      stdio: ["ignore", 1, 2, "ipc"],
+    });
+    child.once("message", () => process.exit(2));
+    child.once("exit", () => process.exit(1));
+  `,
+    );
+    const [peer] = await connected;
+    assert.deepEqual(
+      await waitForBrowser(browser, {
+        signal: new AbortController().signal,
+        timeoutMs: 3000,
+        mode: "exploration",
+        drainMs: 50,
+      }),
+      { code: 2, signal: null },
+    );
+    assert(browser.child.stdout.destroyed && browser.child.stderr.destroyed);
+    assert.equal(peer.destroyed, false);
+    const released = once(peer, "close", { signal: AbortSignal.timeout(1000) });
+    peer.end();
+    await released;
+  },
+);
+
 await test("bounds a replay when the leader never exits", { timeout: 8000 }, async (t) => {
   const browser = subprocess(t, "setInterval(() => {}, 1000)");
   await assert.rejects(
@@ -53,6 +112,38 @@ await test("bounds a replay when the leader never exits", { timeout: 8000 }, asy
     }),
     /Bombadil replay timed out/,
   );
+  assert(browser.child.stdout.destroyed && browser.child.stderr.destroyed);
+});
+
+await test("preserves a known violation and replay command when interrupted during log draining", async (t) => {
+  const output = mkdtempSync(resolve(tmpdir(), "noteflare-bombadil-interrupted-"));
+  t.after(() => rmSync(output, { recursive: true, force: true }));
+  const controller = new AbortController();
+  const browser = {
+    child: { stdout: new PassThrough(), stderr: new PassThrough() },
+    exited: Promise.resolve({ code: 2, signal: null }),
+  };
+  const messages = [];
+  const report = await runBombadilScenarios(
+    { scenarios: ["tables", "tasks"], output, signal: controller.signal },
+    async (scenario, trace) => {
+      assert.equal(scenario, "tables");
+      writeFileSync(trace, "trace");
+      setImmediate(() => controller.abort(new Error("Bombadil run interrupted.")));
+      return {
+        outcome: await waitForBrowser(browser, {
+          signal: controller.signal,
+          timeoutMs: 1000,
+          mode: "exploration",
+        }),
+      };
+    },
+    { log: (message) => messages.push(message), error: () => {} },
+  );
+  const trace = resolve(output, "tables.bin");
+  assert.equal(report.exitCode, 1);
+  assert.deepEqual(report.results, [{ scenario: "tables", code: 2, browserCode: 2, trace }]);
+  assert.deepEqual(messages, [`Replay with pnpm test:bombadil --scenario tables --reproduce ${JSON.stringify(trace)}`]);
   assert(browser.child.stdout.destroyed && browser.child.stderr.destroyed);
 });
 
@@ -92,13 +183,74 @@ await test("reports a violation and replay hint even when cleanup prevents later
 
   const clean = await runBombadilScenarios(
     { ...options, scenarios: ["documents"] },
-    async () => ({
-      outcome: { code: 2, signal: null },
-    }),
+    async (_, cleanTrace) => {
+      writeFileSync(cleanTrace, "trace from this run");
+      return { outcome: { code: 2, signal: null } };
+    },
     logger,
   );
   assert.equal(clean.exitCode, 2);
   assert.equal(clean.cleanupFailed, false);
+});
+
+await test("offers a replay command for a trace after timeout with either cleanup outcome", async (t) => {
+  const output = mkdtempSync(resolve(tmpdir(), "noteflare-bombadil-timeout-"));
+  t.after(() => rmSync(output, { recursive: true, force: true }));
+  const timeout = new Error("Bombadil exploration timed out.");
+  const cleanupError = new Error("Could not verify cleanup.");
+  for (const cleanupFailed of [false, true]) {
+    const messages = [];
+    const warnings = [];
+    const report = await runBombadilScenarios(
+      { scenarios: ["tables"], output, signal: new AbortController().signal },
+      async (_, trace) => {
+        writeFileSync(trace, "trace");
+        if (cleanupFailed) return { runError: timeout, cleanupError };
+        throw timeout;
+      },
+      { log: (message) => messages.push(message), error: (message) => warnings.push(message) },
+    );
+    const trace = resolve(output, "tables.bin");
+    assert.deepEqual(report.results, [
+      {
+        scenario: "tables",
+        code: 1,
+        trace,
+        error: timeout.message,
+        ...(cleanupFailed ? { cleanupError: cleanupError.message } : {}),
+      },
+    ]);
+    assert.equal(report.exitCode, 1);
+    assert.deepEqual(messages, [
+      `Replay with pnpm test:bombadil --scenario tables --reproduce ${JSON.stringify(trace)}`,
+    ]);
+    assert(warnings.includes("tables: The trace may be incomplete."));
+  }
+});
+
+await test("writes partial results when an unexpected reporting error escapes the loop", async (t) => {
+  const output = mkdtempSync(resolve(tmpdir(), "noteflare-bombadil-partial-"));
+  t.after(() => rmSync(output, { recursive: true, force: true }));
+  await assert.rejects(
+    runAndWriteBombadilReport(
+      { scenarios: ["tables", "documents"], output, replay: true, signal: new AbortController().signal },
+      async (scenario) => {
+        if (scenario === "documents") throw new Error("Fixture failed.");
+        return { outcome: { code: 0, signal: null } };
+      },
+      {
+        log: () => {},
+        error: () => {
+          throw new Error("Output sink failed.");
+        },
+      },
+    ),
+    /Output sink failed/,
+  );
+  assert.deepEqual(JSON.parse(readFileSync(resolve(output, "results.json"), "utf8")), [
+    { scenario: "tables", code: 0, trace: resolve(output, "tables.bin") },
+    { scenario: "documents", code: 1, trace: resolve(output, "documents.bin"), error: "Fixture failed." },
+  ]);
 });
 
 await test("preserves a successful browser exit or a run error alongside a cleanup failure", async (t) => {
@@ -152,6 +304,25 @@ await test("reports the retained fixture directory when shutdown is unverified",
     assert(error.message.includes(directory));
     return true;
   });
+  const probeError = new Error("Process probe unavailable");
+  await assert.rejects(
+    closeBombadilFixture(
+      directory,
+      {
+        stopAll: async () => {
+          throw probeError;
+        },
+      },
+      server,
+    ),
+    (error) => {
+      assert.match(error.message, /Process probe unavailable/);
+      assert.match(error.message, /Worker did not close/);
+      assert(error.message.includes(directory));
+      assert.equal(error.cause.errors[0].cause, probeError);
+      return true;
+    },
+  );
   assert(existsSync(state));
   await closeBombadilFixture(directory, { stopAll: async () => true });
   assert(!existsSync(directory));

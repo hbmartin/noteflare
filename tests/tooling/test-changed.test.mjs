@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { test } from "node:test";
@@ -43,6 +43,7 @@ await test("collects committed, staged, unstaged, untracked, deleted, and rename
     "deleted.ts",
     "new name.ts",
   ]);
+  assert.deepEqual(changedPaths(temporary, { paths: ["."] }), changedPaths(temporary, { base: "main" }));
   assert.throws(() => changedPaths(temporary, { paths: ["../outside.ts"] }), /outside the checkout/);
 });
 
@@ -53,7 +54,7 @@ await test("recognizes explicit deletions in HEAD and the merge base and rejects
   const cwd = resolve(temporary, "nested");
   mkdirSync(cwd);
   const write = (name) => writeFileSync(resolve(cwd, name), name);
-  git("init", "-b", "main");
+  git("init", "-b", "trunk");
   git("config", "user.email", "tests@example.test");
   git("config", "user.name", "Selector Test");
   write("committed-delete.ts");
@@ -69,9 +70,40 @@ await test("recognizes explicit deletions in HEAD and the merge base and rejects
   write("untracked.ts");
 
   assert.deepEqual(
-    changedPaths(temporary, { cwd, paths: ["committed-delete.ts", "staged-delete.ts", "untracked.ts"] }),
+    changedPaths(temporary, { cwd, base: "trunk", paths: ["committed-delete.ts", "staged-delete.ts", "untracked.ts"] }),
     ["nested/committed-delete.ts", "nested/staged-delete.ts", "nested/untracked.ts"],
   );
+  assert.deepEqual(changedPaths(temporary, { cwd, paths: ["."] }), [
+    "nested/kept.ts",
+    "nested/staged-delete.ts",
+    "nested/untracked.ts",
+  ]);
+  assert.throws(() => changedPaths(temporary, { cwd, paths: ["committed-delete.ts"] }), /Supply --base <ref>/);
+  assert.throws(() => changedPaths(temporary, { cwd, base: "typo", paths: ["kept.ts"] }), /Cannot resolve --base typo/);
+  assert.deepEqual(changedPaths(temporary, { base: "trunk", paths: ["nested"] }), [
+    "nested/committed-delete.ts",
+    "nested/kept.ts",
+    "nested/staged-delete.ts",
+    "nested/untracked.ts",
+  ]);
+  const dryRun = spawnSync(
+    process.execPath,
+    [
+      resolve(root, "scripts/test-changed.mjs"),
+      "--dry-run",
+      "--suite",
+      "tooling",
+      "--base",
+      "trunk",
+      "--",
+      "committed-delete.ts",
+    ],
+    { cwd, env: { ...process.env, INIT_CWD: cwd }, encoding: "utf8" },
+  );
+  assert.equal(dryRun.status, 0, dryRun.stderr);
+  assert.match(dryRun.stdout, /Changed paths:\n  nested\/committed-delete\.ts/);
+
+  git("branch", "main", "trunk");
   assert.deepEqual(changedPaths(temporary, { cwd, paths: [resolve(cwd, "kept.ts")] }), ["nested/kept.ts"]);
   for (const path of ["typo.ts", "nested/kept.ts"])
     assert.throws(() => changedPaths(temporary, { cwd, paths: [path] }), {
@@ -79,6 +111,39 @@ await test("recognizes explicit deletions in HEAD and the merge base and rejects
         `No tracked, untracked, or recently deleted file matches "${path}" from ${cwd}. ` +
         "Use a path relative to the invocation directory or an absolute path in this checkout.",
     });
+});
+
+await test("accepts symlinked checkout paths and explicitly named ignored files inside the checkout", (t) => {
+  const temporary = mkdtempSync(resolve(tmpdir(), "noteflare-symlink-paths-"));
+  t.after(() => rmSync(temporary, { recursive: true, force: true }));
+  const checkout = resolve(temporary, "checkout");
+  const alias = resolve(temporary, "alias");
+  const outside = resolve(temporary, "outside");
+  mkdirSync(resolve(checkout, "src"), { recursive: true });
+  mkdirSync(outside);
+  symlinkSync(checkout, alias, "junction");
+  symlinkSync(outside, resolve(checkout, "escape"), "junction");
+  const git = (...args) => execFileSync("git", args, { cwd: checkout, stdio: "pipe" });
+  git("init", "-b", "main");
+  git("config", "user.email", "tests@example.test");
+  git("config", "user.name", "Selector Test");
+  writeFileSync(resolve(checkout, ".gitignore"), "/src/generated.html\n/escape\n");
+  for (const name of ["kept.ts", "removed.ts", "generated.html"]) writeFileSync(resolve(checkout, "src", name), "");
+  writeFileSync(resolve(outside, "escape.ts"), "");
+  git("add", ".");
+  git("commit", "-m", "base");
+  git("rm", "src/removed.ts");
+
+  assert.deepEqual(
+    changedPaths(checkout, { paths: [resolve(alias, "src/kept.ts"), resolve(alias, "src/removed.ts")] }),
+    ["src/kept.ts", "src/removed.ts"],
+  );
+  const cwd = resolve(alias, "src");
+  assert.deepEqual(changedPaths(checkout, { cwd, paths: ["."] }), ["src/kept.ts", "src/removed.ts"]);
+  assert.deepEqual(changedPaths(checkout, { cwd, paths: ["generated.html"] }), ["src/generated.html"]);
+  assert.deepEqual(changedPaths(checkout), ["src/removed.ts"]);
+  for (const name of ["escape.ts", "missing.ts"])
+    assert.throws(() => changedPaths(checkout, { paths: [`escape/${name}`] }), /outside the checkout/);
 });
 
 await test("combines Vitest dependencies with explicit browser and Worker impacts", async () => {
@@ -219,6 +284,7 @@ await test("runs the tooling lane for tooling tests and scripts alongside any in
     ["scripts/test-bombadil.mjs", "test:bombadil"],
     ["scripts/bombadil-fixture.mjs", "test:bombadil"],
     ["scripts/capacity-process.mjs", "test:bombadil"],
+    ["scripts/local-test-owner.mjs", "test:bombadil"],
   ];
   for (const [path, other] of cases) {
     const selection = await selectTests(root, [path], undefined, noImports);

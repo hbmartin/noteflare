@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { statSync } from "node:fs";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { realpathSync, statSync } from "node:fs";
+import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 import crossSpawn from "cross-spawn";
 import { createVitest } from "vitest/node";
@@ -20,7 +20,8 @@ const tokens = (output) => output.split("\0").slice(0, -1);
 const fileExists = (path) => statSync(path, { throwIfNoEntry: false })?.isFile() ?? false;
 /** @param {string} left @param {string} right */
 const compare = (left, right) => (left < right ? -1 : left > right ? 1 : 0);
-const usage = "Usage: pnpm test:changed [--base ref | --staged | -- paths...] [--suite name] [--dry-run]";
+const usage = "Usage: pnpm test:changed [--suite name] [--dry-run] [--staged | [--base ref] [-- paths...]]";
+const outside = (name) => name === ".." || name.startsWith("../") || isAbsolute(name);
 
 function diffPaths(output) {
   const fields = tokens(output);
@@ -44,41 +45,72 @@ function revisionFor(root, candidates = ["origin/main", "main"]) {
   return undefined;
 }
 
-function historicalPaths(root) {
-  const head = revisionFor(root, ["HEAD"]);
-  if (!head) return [];
-  const mainRevision = revisionFor(root);
-  const revisions = new Set([head]);
-  if (mainRevision) {
+function canonicalPath(path) {
+  const suffix = [];
+  let ancestor = path;
+  for (;;) {
     try {
-      revisions.add(git(root, ["merge-base", mainRevision, head]).trim());
+      return resolve(realpathSync(ancestor), ...suffix.toReversed());
     } catch (error) {
-      if (error.status !== 1) throw error;
-      // Explicit paths also work in checkouts without a common ancestor.
+      const parent = dirname(ancestor);
+      if (parent === ancestor || !["ENOENT", "ENOTDIR"].includes(error.code)) throw error;
+      suffix.push(basename(ancestor));
+      ancestor = parent;
     }
   }
-  return [...revisions].flatMap((revision) => tokens(git(root, ["ls-tree", "-r", "--name-only", "-z", revision])));
+}
+
+function explicitDeletions(root, base) {
+  const head = revisionFor(root, ["HEAD"]);
+  const revision = revisionFor(root, base === undefined ? undefined : [base]);
+  if (base !== undefined && !revision) throw new Error(`Cannot resolve --base ${base}.`);
+  let mergeBase;
+  if (head && revision) {
+    try {
+      mergeBase = git(root, ["merge-base", revision, head]).trim();
+    } catch (error) {
+      if (error.status !== 1) throw error;
+    }
+  }
+  if (base !== undefined && !mergeBase) throw new Error(`--base ${base} has no merge base with HEAD.`);
+
+  // Treat rename sources as deletions. Compare the index as well as the worktree.
+  const deleted = (...refs) =>
+    tokens(git(root, ["diff", "--name-only", "-z", "--no-renames", "--diff-filter=D", ...refs, "--"]));
+  return {
+    mergeBase,
+    files: [...(head ? deleted("--cached", head) : []), ...deleted(), ...(mergeBase ? deleted(mergeBase, head) : [])],
+  };
 }
 
 export function changedPaths(root, { base, staged, paths, cwd = root } = {}) {
   if (paths?.length) {
-    const all = tokens(git(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]));
-    let historical;
+    const checkout = realpathSync(root);
+    const invocation = realpathSync(cwd);
+    const { mergeBase, files } = explicitDeletions(root, base);
+    const all = new Set([
+      ...tokens(git(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"])),
+      ...files,
+    ]);
+    const candidates = [...all];
     return [
       ...new Set(
         paths.flatMap((path) => {
-          const name = slash(relative(root, resolve(cwd, path)));
-          if (name === ".." || name.startsWith("../") || isAbsolute(name))
-            throw new Error(`Path is outside the checkout: ${path}`);
+          const absolute = resolve(invocation, path);
+          const physicalPath = canonicalPath(absolute);
+          const physicalName = slash(relative(checkout, physicalPath));
+          if (outside(physicalName)) throw new Error(`Path is outside the checkout: ${path}`);
+          const literalName = slash(relative(checkout, absolute));
+          // Keep the Git name when the input itself is a tracked symlink.
+          const name = all.has(literalName) ? literalName : physicalName;
           const match = (entry) => !name || entry === name || entry.startsWith(`${name}/`);
-          const selected = all.filter(match);
+          const selected = candidates.filter(match);
           if (selected.length) return selected;
-          historical ??= historicalPaths(root);
-          const deleted = historical.filter(match);
-          if (deleted.length) return deleted;
+          if (fileExists(physicalPath)) return [name];
+          const hint = mergeBase ? "" : " Supply --base <ref> to look for committed deletions.";
           throw new Error(
             `No tracked, untracked, or recently deleted file matches "${path}" from ${cwd}. ` +
-              "Use a path relative to the invocation directory or an absolute path in this checkout.",
+              `Use a path relative to the invocation directory or an absolute path in this checkout.${hint}`,
           );
         }),
       ),
@@ -222,7 +254,7 @@ async function main(argv) {
     return;
   }
   if (paths && !paths.length) throw new Error("Supply at least one path after --.");
-  if ([values.base !== undefined, values.staged, Boolean(paths)].filter(Boolean).length > 1) throw new Error(usage);
+  if (values.staged && (values.base !== undefined || paths)) throw new Error(usage);
   const selected = [...new Set(values.suite ?? suites)];
   for (const lane of selected)
     if (!suites.includes(lane)) throw new Error(`Unknown suite ${lane}. Choose from ${suites.join(", ")}.`);
