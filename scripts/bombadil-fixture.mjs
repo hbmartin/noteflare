@@ -63,8 +63,25 @@ export async function closeBombadilFixture(directory, processes, server) {
       processes.stopAll(),
       bounded(workerClosed, 15_000, "bombadil_worker_shutdown_timeout"),
     ]);
-    if (browser.status === "rejected" || !browser.value) throw new Error("Could not verify Bombadil process cleanup.");
-    if (worker.status === "rejected") throw worker.reason;
+    const failures = [];
+    if (browser.status === "rejected") {
+      failures.push(
+        new Error(`Could not verify Bombadil process cleanup: ${browser.reason?.message ?? String(browser.reason)}`, {
+          cause: browser.reason,
+        }),
+      );
+    } else if (!browser.value) {
+      failures.push(new Error("Could not verify Bombadil process cleanup."));
+    }
+    if (worker.status === "rejected") {
+      failures.push(
+        new Error(`Worker shutdown failed: ${worker.reason?.message ?? String(worker.reason)}`, {
+          cause: worker.reason,
+        }),
+      );
+    }
+    if (failures.length === 1) throw failures[0];
+    if (failures.length > 1) throw new AggregateError(failures, failures.map(({ message }) => message).join(". "));
     await bounded(rm(directory, { recursive: true, force: true }), 15_000, "bombadil_fixture_removal_timeout");
   } catch (error) {
     throw new Error(`Bombadil fixture cleanup failed: ${error.message} Fixture directory may remain at ${directory}.`, {

@@ -83,9 +83,9 @@ async function main(argv) {
   const stop = () => controller.abort(new Error("Bombadil run interrupted."));
   process.once("SIGINT", stop);
   process.once("SIGTERM", stop);
-  let run;
+  const results = [];
   try {
-    run = await runBombadilScenarios({ ...options, output, signal }, (scenario, trace) => {
+    const run = await runAndWriteBombadilReport({ ...options, output, signal, results }, (scenario, trace) => {
       const specification = resolve(root, `tests/bombadil/${scenario}.spec.ts`);
       return withBombadilFixture(scenario, signal, async ({ url, cookies, processes }) => {
         const args = [
@@ -118,19 +118,49 @@ async function main(argv) {
         });
       });
     });
-    await writeFile(resolve(output, "results.json"), `${JSON.stringify(run.results, null, 2)}\n`);
     console.log(`Bombadil results: ${output}`);
     process.exitCode = signal.aborted ? 1 : run.exitCode;
   } finally {
     process.removeListener("SIGINT", stop);
     process.removeListener("SIGTERM", stop);
     // A server that could not close may still keep the process alive.
-    if (run?.cleanupFailed) setTimeout(() => process.exit(1), 1000).unref();
+    if (results.some(({ cleanupError }) => cleanupError)) setTimeout(() => process.exit(1), 1000).unref();
   }
 }
 
-export async function runBombadilScenarios({ scenarios, output, signal, replay }, runScenario, logger = console) {
-  const results = [];
+export async function runAndWriteBombadilReport({ results = [], ...options }, runScenario, logger = console) {
+  let run;
+  let failure;
+  let reportError;
+  try {
+    run = await runBombadilScenarios({ ...options, results }, runScenario, logger);
+  } catch (error) {
+    failure = { error };
+  } finally {
+    try {
+      await writeFile(resolve(options.output, "results.json"), `${JSON.stringify(results, null, 2)}\n`);
+    } catch (error) {
+      reportError = error;
+    }
+  }
+  if (failure && reportError) {
+    const cause = failure.error;
+    throw new AggregateError(
+      [cause, reportError],
+      `${cause?.message ?? String(cause)} Could not write Bombadil results: ${reportError.message}`,
+      { cause },
+    );
+  }
+  if (failure) throw failure.error;
+  if (reportError) throw reportError;
+  return run;
+}
+
+export async function runBombadilScenarios(
+  { scenarios, output, signal, replay, results = [] },
+  runScenario,
+  logger = console,
+) {
   let cleanupFailed = false;
   for (const scenario of scenarios) {
     if (cleanupFailed) {
@@ -139,33 +169,42 @@ export async function runBombadilScenarios({ scenarios, output, signal, replay }
     }
     if (signal.aborted) break;
     const trace = resolve(output, `${scenario}.bin`);
+    let attempt;
     try {
-      const { outcome, runError, cleanupError } = await runScenario(scenario, trace);
-      const browserCode = outcome?.code;
-      const hasTrace = existsSync(trace);
-      const violation = browserCode === 2 && hasTrace;
-      const passed = browserCode === 0 && !cleanupError;
-      const result = { scenario, code: violation ? 2 : passed ? 0 : 1, trace };
-      if (passed && !replay) result.actions = verifyExploration(trace, scenario);
-      if (runError) {
-        result.error = runError.message;
-        logger.error(`${scenario}: ${result.error}`);
-      } else if (outcome && browserCode !== 0) {
-        logger.error(`${scenario}: ${violation ? "property violation" : `runner error (${browserCode})`}.`);
+      attempt = await runScenario(scenario, trace);
+    } catch (runError) {
+      attempt = { runError };
+    }
+    const { outcome, cleanupError } = attempt;
+    const browserCode = outcome?.code;
+    const hasTrace = existsSync(trace);
+    const violation = browserCode === 2 && hasTrace;
+    const passed = browserCode === 0 && !cleanupError && !signal.aborted;
+    const result = { scenario, code: violation ? 2 : passed ? 0 : 1, trace };
+    if (passed && !replay) {
+      try {
+        result.actions = verifyExploration(trace, scenario);
+      } catch (error) {
+        result.code = 1;
+        result.error = error.message;
       }
-      if (cleanupError) {
-        cleanupFailed = true;
-        result.cleanupError = cleanupError.message;
-        if (outcome) result.browserCode = browserCode;
-        logger.error(`${scenario}: ${result.cleanupError}`);
-      }
-      if (hasTrace) {
-        logger.log(`Replay with pnpm test:bombadil --scenario ${scenario} --reproduce ${JSON.stringify(trace)}`);
-      }
-      results.push(result);
-    } catch (error) {
-      logger.error(`${scenario}: ${error.message}`);
-      results.push({ scenario, code: 1, trace, error: error.message });
+    }
+    if (attempt.runError) result.error = attempt.runError.message;
+    if (signal.aborted && browserCode === 0) result.error = signal.reason?.message ?? String(signal.reason);
+    if (cleanupError) {
+      cleanupFailed = true;
+      result.cleanupError = cleanupError.message;
+    }
+    if (outcome && (cleanupError || signal.aborted)) result.browserCode = browserCode;
+    results.push(result);
+
+    if (result.error) logger.error(`${scenario}: ${result.error}`);
+    else if (outcome && browserCode !== 0)
+      logger.error(`${scenario}: ${violation ? "property violation" : `runner error (${browserCode})`}.`);
+    if (cleanupError) logger.error(`${scenario}: ${result.cleanupError}`);
+    if (hasTrace) {
+      if (result.code === 1) logger.error(`${scenario}: The trace may be incomplete.`);
+      logger.log(`Replay with pnpm test:bombadil --scenario ${scenario} --reproduce ${JSON.stringify(trace)}`);
     }
   }
   const failed = signal.aborted || cleanupFailed || results.some(({ code }) => code === 1);
@@ -190,7 +229,7 @@ export async function waitForBrowser(browser, { signal, timeoutMs, mode, redact 
     try {
       await abortable(drained, AbortSignal.any([signal, grace]));
     } catch (error) {
-      if (error !== grace.reason) throw error;
+      if (error !== grace.reason && error !== signal.reason) throw error;
     }
     return outcome;
   } finally {

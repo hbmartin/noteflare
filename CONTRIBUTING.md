@@ -70,14 +70,17 @@ pnpm test:changed --dry-run
 pnpm test:changed --base main
 pnpm test:changed --staged --suite unit --suite property
 pnpm test:changed --dry-run -- src/shared/tree-model.ts
+pnpm test:changed --dry-run --base main -- src/shared/
 ```
 
 `test:changed` combines branch changes since the merge base with `origin/main` (or `main` if the remote ref is absent),
 staged and unstaged changes, and untracked files. Supply `--base`, `--staged`, or explicit paths after `--` to choose the
-change set. Repeat `--suite` to limit selection to `unit`, `worker`, `e2e`, `property`, `bombadil`, `mutation`, or
-`tooling`. The selector prints the reason and command for each choice. Explicit paths are relative to the invocation
-directory and also accept absolute paths inside the checkout. A missing path must match a deletion in the current
-branch or working tree. The selector uses Vitest's import graph for source and test helpers, and the runtime
+change set. Combine `--base` with explicit paths to look for deletions against a different branch. Repeat `--suite` to
+limit selection to `unit`, `worker`, `e2e`, `property`, `bombadil`, `mutation`, or `tooling`. The selector prints the
+reason and command for each choice. Explicit paths are relative to the invocation directory and accept absolute paths
+and symlinked paths that resolve inside the checkout. Directories include deleted files. You can name an ignored
+file explicitly. A missing path must match a deletion in the branch, index, or working tree. The selector uses
+Vitest's import graph for source and test helpers, and the runtime
 mappings in [test-impact.mjs](tests/tooling/test-impact.mjs) for file-backed fixtures, plugin inputs, and dependencies
 that cross the Worker or browser boundary. Shared auth changes select all Playwright runs. Shared page access, share
 access, and public response code select the full Worker suite. Deleted property helpers and file-backed property
@@ -99,11 +102,13 @@ authenticated Worker fixture on `127.0.0.1:4175`. The default exploration budget
 up to 30 extra seconds for the browser process to start and exit. Results and binary traces are under
 `coverage/bombadil/`. Replays use the same scenario and recreate its fixture. Relative trace paths resolve from the
 invocation directory. The replay process defaults to five minutes. Use `--replay-timeout` for longer traces.
-Bombadil reports divergence if it cannot repeat the trace. Exit code 2 indicates a property violation. A cleanup
-failure exits 1 and stops scheduling scenarios. In `results.json`, the affected scenario reports `cleanupError`
-and any observed `browserCode`. A violation with a trace keeps scenario code 2 and prints its replay command.
-Remaining requested scenarios have `skipped: true`. The cleanup error shows where the fixture directory may remain
-if shutdown could not be verified or removal failed.
+Bombadil reports divergence if it cannot repeat the trace. Exit code 2 indicates a property violation. Interruptions
+and cleanup failures exit 1 and stop scheduling scenarios. Bombadil saves completed outcomes in `results.json`.
+A violation with a trace keeps scenario code 2 if cleanup fails or Ctrl-C interrupts log draining. The runner
+prints a replay command whenever a trace exists and flags potentially incomplete traces from runner errors.
+After a cleanup failure, the affected scenario reports `cleanupError` and any observed `browserCode`. Remaining
+requested scenarios have `skipped: true`. The cleanup error shows where the fixture directory may remain if
+shutdown could not be verified or removal failed.
 
 ```sh
 pnpm test:bombadil --scenario tables --time-limit 3m
