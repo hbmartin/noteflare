@@ -10,6 +10,7 @@ dist
 playwright-report
 test-results
 coverage
+.stryker-tmp/
 .fallow
 review_triage/
 reviews_triage/

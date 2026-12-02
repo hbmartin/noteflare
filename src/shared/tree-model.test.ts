@@ -54,4 +54,27 @@ describe("page tree", () => {
     expect(isDescendant(tree, "root", "leaf")).toBe(true);
     expect(isDescendant(tree, "leaf", "root")).toBe(false);
   });
+
+  it("searches sibling branches and applies both directions with stable ties", () => {
+    const input = [
+      page("root", null, "0"),
+      page("earlier", "root", "a"),
+      page("later", "root", "b"),
+      page("leaf", "later", "a"),
+    ];
+    const tree = buildTree(input);
+    expect(findNode(tree, "leaf")?.parentId).toBe("later");
+    expect(findNode(tree, "missing")).toBeNull();
+    expect(isDescendant(tree, "missing", "leaf")).toBe(false);
+    expect(isDescendant(tree, "root", "root")).toBe(false);
+    const leaves = buildTree([
+      { ...page("a", null, "Z"), title: "Note 10", updatedAt: 3 },
+      { ...page("b", null, "0"), title: "Note 2", updatedAt: 1 },
+      { ...page("c", null, "0"), title: "note 2", updatedAt: 2 },
+    ]);
+    expect(sortedTree(leaves, { root: "title-asc" }).map(({ id }) => id)).toEqual(["b", "c", "a"]);
+    expect(sortedTree(leaves, { root: "title-desc" }).map(({ id }) => id)).toEqual(["a", "b", "c"]);
+    expect(sortedTree(leaves, { root: "updated-desc" }).map(({ id }) => id)).toEqual(["a", "c", "b"]);
+    expect(buildTree([page("orphan", "removed-parent", "a")]).map(({ id }) => id)).toEqual(["orphan"]);
+  });
 });

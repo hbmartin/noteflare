@@ -57,6 +57,59 @@ the `STAGING_BASE_URL` repository variable plus `STAGING_LOAD_EMAIL`, `STAGING_L
 `STAGING_LOAD_TOTP_SECRET` secrets to include a deployed staging target in that load check. The TOTP secret is exposed
 only to the staging load-check step.
 
+### Local test exploration
+
+Run each suite separately. These commands are on demand and are outside `pnpm check` and the GitHub Actions workflows.
+
+```sh
+pnpm test:property
+pnpm test:bombadil
+pnpm test:mutation
+pnpm test:changed --dry-run
+pnpm test:changed --base main
+pnpm test:changed --staged --suite unit --suite property
+pnpm test:changed --dry-run -- src/shared/tree-model.ts
+```
+
+`test:changed` combines branch changes since the merge base with `origin/main` (or `main` if the remote ref is absent),
+staged and unstaged changes, and untracked files. Supply `--base`, `--staged`, or explicit paths after `--` to choose the
+change set. Repeat `--suite` to limit selection to `unit`, `worker`, `e2e`, `property`, `bombadil`, or `mutation`. The
+selector prints the reason and command for each choice. It uses Vitest's import graph and the runtime mappings in
+[test-impact.mjs](tests/tooling/test-impact.mjs) for dependencies that cross the Worker or browser boundary. Shared
+configuration, migrations, and unknown runtime dependencies can select a whole suite. Update the mapping when a new
+runtime dependency needs more precise selection. Selections run against the current checkout. With `--dry-run`, the
+selector discovers tests without executing them.
+
+**fast-check** runs 500 generated cases per property. Set `FAST_CHECK_NUM_RUNS=5000` for a longer run. To replay a
+counterexample, select the original file and test name and pass the seed and shrink path printed by fast-check.
+Vitest writes its results to `coverage/property/results.json`.
+
+```sh
+FAST_CHECK_SEED=42 FAST_CHECK_PATH=9:2 pnpm test:property tests/property/tree-model.test.ts -t 'answers ancestry'
+```
+
+**Bombadil** uses the native binaries bundled for Apple silicon and Linux x64/arm64. Install Chromium once with
+`pnpm exec playwright install chromium`, or set `CHROME` to a compatible Chrome executable. Each scenario uses a fresh
+authenticated Worker fixture on `127.0.0.1:4175`. The default budget is 60 seconds per scenario. Results and binary traces
+are under `coverage/bombadil/`. Replays use the same scenario and recreate its fixture. Bombadil reports divergence if it
+cannot repeat the trace. Exit code 2 indicates a property violation. Other failures indicate startup, exploration, or
+replay errors.
+
+```sh
+pnpm test:bombadil --scenario tables --time-limit 3m
+pnpm test:bombadil --scenario tables --reproduce <trace-file>
+pnpm exec bombadil browser inspect <trace-file>
+```
+
+**StrykerJS** runs the scoped Vitest example tests and exits nonzero below a 70% mutation score, including when focused
+on one source file. The HTML and JSON reports are in `coverage/mutation/`. Use the survivors to identify assertions that
+miss observable behavior.
+
+```sh
+pnpm test:mutation --mutate src/shared/bytes.ts
+node --test tests/tooling/test-changed.test.mjs
+```
+
 ## Plugin verification
 
 `pnpm dev` builds the UI before starting Vite and watches its imports for rebuilds. `pnpm build`, Worker tests, and local browser tests also build it.

@@ -91,3 +91,41 @@ it.each(["formula", "source", "pageId", "url", "name"])("detects meaningful %s c
       .modified,
   ).toBe(1);
 });
+
+it("renders readable excerpts with line breaks and meaningful attributes", () => {
+  const before = doc(block("removed", "Old"));
+  const after = doc({
+    type: "blockContainer",
+    attrs: { id: "added" },
+    content: [
+      {
+        type: "paragraph",
+        attrs: { tone: "default", extra: { enabled: true }, unused: null, blank: "", url: "https://example.test" },
+        content: [{ type: "text", text: "Alpha" }, { type: "hardBreak" }, { type: "text", text: "Beta" }],
+      },
+    ],
+  });
+  const diff = diffDocuments(before, after);
+  expect(diff.identical).toBe(false);
+  expect(digestExcerpts(diff)).toEqual([
+    {
+      id: "added",
+      kind: "added",
+      blockType: "paragraph",
+      before: "",
+      after: 'Alpha\nBeta extra: {"enabled":true} url: https://example.test',
+    },
+    { id: "removed", kind: "removed", blockType: "paragraph", before: "Old", after: "" },
+  ]);
+});
+
+it("omits moves from the digest and truncates the earlier text by Unicode code point", () => {
+  const text = "🚀".repeat(250);
+  const before = doc(block("first", "First"), block("changed", text), block("last", "Last"));
+  const after = doc(block("last", "Last"), block("first", "First"), block("changed", "Updated"));
+  const diff = diffDocuments(before, after);
+  expect(diff.counts).toEqual({ added: 0, removed: 0, modified: 1, moved: 1 });
+  expect(digestExcerpts(diff)).toEqual([
+    { id: "changed", kind: "modified", blockType: "paragraph", before: "🚀".repeat(240), after: "Updated" },
+  ]);
+});

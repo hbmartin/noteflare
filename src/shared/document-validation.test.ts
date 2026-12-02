@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { normalizeDocumentTables, requiredDocumentCapabilities, validateDocumentTree } from "./document-validation";
+import {
+  isDocumentFormattingMark,
+  normalizeDocumentTables,
+  requiredDocumentCapabilities,
+  validateDocumentMarks,
+  validateDocumentTree,
+} from "./document-validation";
 import { documentBlocks, notionInputToBlockContainer, notionPayloadForBlock } from "./notion-blocks";
 import type { ProseMirrorJson } from "./types";
 
@@ -176,5 +182,130 @@ describe("document validation", () => {
       ],
     });
     expect(() => validateDocumentTree(page(tabs))).toThrow(/invalid|Document|Tab/i);
+  });
+});
+
+describe("document wire format", () => {
+  it("accepts known marks and rejects malformed entries and attributes with specific diagnostics", () => {
+    const formatting = ["bold", "italic", "underline", "strike", "code", "link", "textColor", "backgroundColor"];
+    expect(formatting.every(isDocumentFormattingMark)).toBe(true);
+    expect(isDocumentFormattingMark("comment")).toBe(false);
+    const styles = formatting.map((type) => ({ type }));
+    const link = { type: "link", attrs: { href: "https://example.test", weight: 1, valid: true, empty: null } };
+    expect(validateDocumentMarks(undefined)).toEqual([]);
+    expect(validateDocumentMarks([...styles, link])).toEqual([...styles, link]);
+    for (const value of [null, false, "bold", { type: "bold" }])
+      expect(() => validateDocumentMarks(value)).toThrow("Document marks must be an array.");
+    for (const entry of [null, "bold", [], { type: 1 }, {}])
+      expect(() => validateDocumentMarks([entry])).toThrow("Document mark type is required.");
+    for (const attrs of [null, 1, "wide", []])
+      expect(() => validateDocumentMarks([{ type: "bold", attrs }])).toThrow(
+        "Document mark attributes must be an object.",
+      );
+    for (const value of [Infinity, NaN, [], {}])
+      expect(() => validateDocumentMarks([{ type: "bold", attrs: { value } }])).toThrow(
+        "Document mark attribute is invalid.",
+      );
+    expect(() => validateDocumentMarks([{ type: "link", attrs: { href: false } }])).toThrow(
+      "Link destination is invalid.",
+    );
+    expect(() => validateDocumentMarks([{ type: "unknown" }])).toThrow("Document contains an unknown mark.");
+  });
+
+  it("enforces typed node fields and stable block identity", () => {
+    for (const value of [null, 42, { type: "paragraph" }])
+      expect(() => validateDocumentTree(value)).toThrow("Document root must be a doc.");
+    for (const value of [null, 42, [], "paragraph"]) {
+      expect(() => validateDocumentTree({ type: "doc", content: [value] })).toThrow("Document nodes must be objects.");
+    }
+    expect(() => validateDocumentTree({ type: "doc", content: [{ type: 1 }] })).toThrow(
+      "Document node type is required.",
+    );
+    expect(() => validateDocumentTree({ type: "doc", content: {} })).toThrow("Document node content must be an array.");
+    for (const attrs of [null, false, []])
+      expect(() => validateDocumentTree({ type: "doc", attrs })).toThrow("Document attributes must be an object.");
+    const paragraph = (attrs: NonNullable<ProseMirrorJson["attrs"]>) => page(block("p", { type: "paragraph", attrs }));
+    expect(() => validateDocumentTree(paragraph({ ychange: { detail: "ignored" }, ordinary: null }))).not.toThrow();
+    expect(() => validateDocumentTree(paragraph({ size: Infinity }))).toThrow("Document numeric attribute is invalid.");
+    for (const key of [
+      "backgroundColor",
+      "textColor",
+      "textAlignment",
+      "url",
+      "caption",
+      "name",
+      "formula",
+      "pageId",
+      "tablePageId",
+      "viewId",
+      "sourcePageId",
+      "blockId",
+      "language",
+      "label",
+      "payload",
+    ]) {
+      expect(() => validateDocumentTree(paragraph({ [key]: true }))).toThrow("Document text attribute is invalid.");
+    }
+    for (const alignment of ["left", "center", "right", "justify"])
+      expect(() => validateDocumentTree(paragraph({ textAlignment: alignment }))).not.toThrow();
+    expect(() => validateDocumentTree(paragraph({ textAlignment: "middle" }))).toThrow("Text alignment is invalid.");
+    for (const id of ["", "x".repeat(201)])
+      expect(() => validateDocumentTree(page(block(id, { type: "paragraph" })))).toThrow(
+        "Document block IDs must be unique.",
+      );
+    expect(() => validateDocumentTree(page(block("x".repeat(200), { type: "paragraph" })))).not.toThrow();
+    for (const value of ["", undefined, 1]) {
+      expect(() => validateDocumentTree({ type: "doc", content: [{ type: "text", text: value }] })).toThrow(
+        "Text nodes must contain text.",
+      );
+    }
+  });
+
+  it("validates headings, checklists, tab labels, badges, and footnote identities at their boundaries", () => {
+    for (const level of [1, 2, 3, 4, 5, 6])
+      expect(() => validateDocumentTree(page(block("h", { type: "heading", attrs: { level } })))).not.toThrow();
+    expect(() => validateDocumentTree(page(block("h", { type: "heading", attrs: { level: 7 } })))).toThrow(
+      "Heading level is invalid.",
+    );
+    for (const checked of [true, false])
+      expect(() =>
+        validateDocumentTree(page(block("task", { type: "checkListItem", attrs: { checked } }))),
+      ).not.toThrow();
+    expect(() =>
+      validateDocumentTree(page(block("task", { type: "checkListItem", attrs: { checked: "yes" } }))),
+    ).toThrow("Checklist state is invalid.");
+    const panels = Array.from({ length: 21 }, (_, index) =>
+      block(`panel-${index}`, { type: "tabPanel", attrs: { label: "p".repeat(200) } }),
+    );
+    expect(() => validateDocumentTree(page(block("tabs", { type: "tabs" }, panels.slice(1))))).not.toThrow();
+    expect(() => validateDocumentTree(page(block("tabs", { type: "tabs" }, panels)))).toThrow(
+      "Tabs must contain between 1 and 20 tab panels.",
+    );
+    expect(() =>
+      validateDocumentTree(page(block("tab", { type: "tabPanel", attrs: { label: "p".repeat(201) } }))),
+    ).toThrow("Tab label is invalid.");
+    const inline = (node: ProseMirrorJson) => page(block("p", { type: "paragraph", content: [node] }));
+    for (const color of ["gray", "blue", "green", "yellow", "red", "purple"]) {
+      expect(() =>
+        validateDocumentTree(inline({ type: "statusBadge", attrs: { color, label: "s".repeat(200) } })),
+      ).not.toThrow();
+    }
+    for (const attrs of [
+      { color: "black", label: "Status" },
+      { color: "gray" },
+      { color: "gray", label: "s".repeat(201) },
+    ]) {
+      expect(() => validateDocumentTree(inline({ type: "statusBadge", attrs }))).toThrow("Status badge is invalid.");
+    }
+    const definition = block("note", { type: "footnoteDefinition", attrs: { definitionId: "d".repeat(200) } });
+    expect(() => validateDocumentTree(page(block("notes", { type: "footnotes" }, [definition])))).not.toThrow();
+    expect(() =>
+      validateDocumentTree(page(block("notes", { type: "footnotes" }, [block("wrong", { type: "paragraph" })]))),
+    ).toThrow("Footnotes may contain only footnote definitions.");
+    for (const definitionId of [1, "", "d".repeat(201)]) {
+      expect(() => validateDocumentTree(inline({ type: "footnoteReference", attrs: { definitionId } }))).toThrow(
+        "Footnote ID is invalid.",
+      );
+    }
   });
 });

@@ -4,6 +4,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { WebSocket } from "ws";
 import { createOTP } from "@better-auth/utils/otp";
 import { base32 } from "@better-auth/utils/base32";
+import { bootstrapTestOwner, requestCookies } from "./local-test-owner.mjs";
 
 const localBaseURL = "http://localhost:4173";
 const baseURL = process.env.NOTES_LOAD_BASE_URL || localBaseURL;
@@ -32,10 +33,7 @@ async function waitForHealth() {
 }
 
 function sessionCookie(response) {
-  return response.headers
-    .getSetCookie()
-    .map((value) => value.split(";", 1)[0])
-    .join("; ");
+  return requestCookies(response.headers.getSetCookie());
 }
 
 async function post(path, body, cookie = "") {
@@ -53,28 +51,15 @@ async function post(path, body, cookie = "") {
 async function authenticate() {
   const install = await (await fetch(`${baseURL}/api/install`)).json();
   if (!install.initialized) {
-    const response = await post("/api/install/bootstrap", {
-      bootstrapToken: token,
-      workspaceName: "Load Test Notes",
-      name: "Load Test Owner",
-      email,
-      password,
-    });
-    if (!response.ok) throw new Error(`Bootstrap failed (${response.status}).`);
-    const cookie = sessionCookie(response);
-    const setup = await post("/api/security/setup-totp", { password }, cookie);
-    if (!setup.ok) throw new Error(`Authenticator setup failed (${setup.status}).`);
-    const { totpURI } = await setup.json();
-    const secret = new TextDecoder().decode(base32.decode(new URL(totpURI).searchParams.get("secret")));
-    const verified = await post("/api/security/confirm-totp", { code: await createOTP(secret).totp() }, cookie);
-    if (!verified.ok) throw new Error(`Authenticator verification failed (${verified.status}).`);
-    const complete = sessionCookie(verified);
-    const codes = await post("/api/security/recovery-codes", {}, complete);
-    if (!codes.ok) throw new Error(`Recovery setup failed (${codes.status}).`);
-    const { receipt } = await codes.json();
-    const acknowledged = await post("/api/security/acknowledge-codes", { receipt }, complete);
-    if (!acknowledged.ok) throw new Error(`Recovery acknowledgment failed (${acknowledged.status}).`);
-    return complete;
+    return requestCookies(
+      await bootstrapTestOwner(post, {
+        bootstrapToken: token,
+        workspaceName: "Load Test Notes",
+        name: "Load Test Owner",
+        email,
+        password,
+      }),
+    );
   }
 
   const response = await post("/api/auth/sign-in/email", { email, password, callbackURL: "/" });
