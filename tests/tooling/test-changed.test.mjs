@@ -11,6 +11,25 @@ const root = resolve(import.meta.dirname, "../..");
 const noImports = async () => [];
 const gitIn = (cwd, ...args) => execFileSync("git", args, { cwd, stdio: "pipe" });
 
+function initRepo(directory) {
+  mkdirSync(directory);
+  gitIn(directory, "init", "-b", "main");
+  gitIn(directory, "config", "user.email", "tests@example.test");
+  gitIn(directory, "config", "user.name", "Selector Test");
+}
+
+function selectFromCli(directory, ...args) {
+  return spawnSync(
+    process.execPath,
+    [resolve(root, "scripts/test-changed.mjs"), "--dry-run", "--suite", "unit", ...args],
+    {
+      cwd: directory,
+      env: { ...process.env, INIT_CWD: directory },
+      encoding: "utf8",
+    },
+  );
+}
+
 await test("collects committed, staged, unstaged, untracked, deleted, and renamed paths", (t) => {
   const temporary = mkdtempSync(resolve(tmpdir(), "noteflare-test-selection-"));
   t.after(() => rmSync(temporary, { recursive: true, force: true }));
@@ -144,6 +163,11 @@ await test("accepts symlinked checkout paths and explicitly named ignored files 
   const cwd = resolve(alias, "src");
   assert.deepEqual(changedPaths(checkout, { cwd, paths: ["."] }), ["src/kept.ts", "src/removed.ts"]);
   assert.deepEqual(changedPaths(checkout, { cwd, paths: ["generated.html"] }), ["src/generated.html"]);
+  if (process.platform === "win32" && /^[a-z]:/i.test(alias)) {
+    const absolute = resolve(alias, "src/kept.ts");
+    const lowercaseDrive = absolute[0].toLowerCase() + absolute.slice(1);
+    assert.deepEqual(changedPaths(checkout, { paths: [lowercaseDrive] }), ["src/kept.ts"]);
+  }
   for (const path of ["src/Kept.ts", "src/Generated.html", "Src/kept.ts"]) {
     const error = existsSync(resolve(checkout, path)) ? /Path case does not match/ : /No tracked, untracked/;
     assert.throws(() => changedPaths(checkout, { paths: [path] }), error);
@@ -154,10 +178,112 @@ await test("accepts symlinked checkout paths and explicitly named ignored files 
   for (const name of ["escape.ts", "missing.ts"])
     assert.throws(() => changedPaths(checkout, { paths: [`escape/${name}`] }), /outside the checkout/);
   assert.throws(
+    () => changedPaths(checkout, { paths: [resolve(temporary, "OUTSIDE/escape.ts")] }),
+    /outside the checkout/,
+  );
+  assert.throws(
     () => changedPaths(checkout, { paths: [resolve(alias, "escape/return/kept.ts")] }),
     /outside the checkout/,
   );
 });
+
+await test("reads a deletion under a directory replaced by a file", (t) => {
+  const temporary = mkdtempSync(resolve(tmpdir(), "noteflare-replaced-directory-"));
+  t.after(() => rmSync(temporary, { recursive: true, force: true }));
+  const checkout = resolve(temporary, "checkout");
+  initRepo(checkout);
+  const old = resolve(checkout, "old");
+  mkdirSync(old);
+  writeFileSync(resolve(old, "bar.ts"), "");
+  gitIn(checkout, "add", ".");
+  gitIn(checkout, "commit", "-m", "base");
+  gitIn(checkout, "switch", "-c", "feature");
+  rmSync(old, { recursive: true });
+  writeFileSync(old, "replacement file");
+  gitIn(checkout, "add", "-A");
+  gitIn(checkout, "commit", "-m", "replace directory");
+
+  assert.deepEqual(changedPaths(checkout, { paths: ["old/bar.ts"] }), ["old/bar.ts"]);
+  assert.throws(() => changedPaths(checkout, { paths: ["old/typo.ts"] }), /No tracked, untracked/);
+});
+
+await test("matches equivalent Unicode spellings and keeps the Git name", (t) => {
+  const temporary = mkdtempSync(resolve(tmpdir(), "noteflare-unicode-path-"));
+  t.after(() => rmSync(temporary, { recursive: true, force: true }));
+  const checkout = resolve(temporary, "checkout");
+  initRepo(checkout);
+  const composed = "caf\u00e9";
+  const decomposed = composed.normalize("NFD");
+  mkdirSync(resolve(checkout, decomposed));
+  writeFileSync(resolve(checkout, decomposed, "kept.ts"), "");
+  writeFileSync(resolve(checkout, decomposed, "deleted.ts"), "");
+  gitIn(checkout, "add", ".");
+  gitIn(checkout, "commit", "-m", "base");
+  const names = gitIn(checkout, "ls-files", "-z").toString().split("\0").filter(Boolean);
+  const kept = names.find((name) => name.endsWith("/kept.ts"));
+  rmSync(resolve(checkout, decomposed, "deleted.ts"));
+
+  for (const name of [composed, decomposed]) {
+    assert.deepEqual(changedPaths(checkout, { paths: [`${name}/kept.ts`] }), [kept]);
+    assert.deepEqual(changedPaths(checkout, { paths: [name] }), names);
+  }
+});
+
+await test("accepts files in a submodule and an untracked nested repository", (t) => {
+  const temporary = mkdtempSync(resolve(tmpdir(), "noteflare-nested-repositories-"));
+  t.after(() => rmSync(temporary, { recursive: true, force: true }));
+  const checkout = resolve(temporary, "checkout");
+  const source = resolve(temporary, "source");
+  const nested = resolve(checkout, "nested");
+  initRepo(checkout);
+  initRepo(source);
+  initRepo(nested);
+  gitIn(checkout, "commit", "--allow-empty", "-m", "base");
+  writeFileSync(resolve(source, "file.ts"), "submodule file");
+  writeFileSync(resolve(nested, "file.ts"), "nested file");
+  gitIn(source, "add", ".");
+  gitIn(source, "commit", "-m", "source");
+  gitIn(checkout, "-c", "protocol.file.allow=always", "submodule", "add", pathToFileURL(source).href, "vendor");
+
+  assert.deepEqual(changedPaths(checkout, { paths: ["vendor/file.ts", "nested/file.ts"] }), [
+    "nested/file.ts",
+    "vendor/file.ts",
+  ]);
+  for (const path of ["vendor/.git", "nested/.git/HEAD"])
+    assert.throws(() => changedPaths(checkout, { paths: [path] }), /Path refers to Git metadata/);
+});
+
+await test(
+  "selects an ignored link by its own name if its file target is in the checkout",
+  { skip: process.platform === "win32" },
+  (t) => {
+    const temporary = mkdtempSync(resolve(tmpdir(), "noteflare-ignored-links-"));
+    t.after(() => rmSync(temporary, { recursive: true, force: true }));
+    const checkout = resolve(temporary, "checkout");
+    initRepo(checkout);
+    writeFileSync(resolve(checkout, ".gitignore"), "/*.gen.ts\n/generated.js\n");
+    writeFileSync(resolve(checkout, "tracked.ts"), "");
+    writeFileSync(resolve(checkout, "generated.js"), "");
+    writeFileSync(resolve(temporary, "external.js"), "");
+    gitIn(checkout, "add", ".");
+    for (const [link, target] of [
+      ["ignored.gen.ts", "generated.js"],
+      ["tracked.gen.ts", "tracked.ts"],
+      ["dangling.gen.ts", "missing.js"],
+      ["external.gen.ts", "../external.js"],
+      ["metadata.gen.ts", ".git/HEAD"],
+    ])
+      symlinkSync(target, resolve(checkout, link));
+
+    assert.deepEqual(changedPaths(checkout, { paths: ["ignored.gen.ts", "tracked.gen.ts"] }), [
+      "ignored.gen.ts",
+      "tracked.gen.ts",
+    ]);
+    assert.throws(() => changedPaths(checkout, { paths: ["dangling.gen.ts"] }), /No tracked, untracked/);
+    assert.throws(() => changedPaths(checkout, { paths: ["external.gen.ts"] }), /outside the checkout/);
+    assert.throws(() => changedPaths(checkout, { paths: ["metadata.gen.ts"] }), /Path refers to Git metadata/);
+  },
+);
 
 await test(
   "selects the Git name of tracked symlinks through checkout aliases",
@@ -227,6 +353,65 @@ await test("defers history in a treeless clone with an unavailable promisor remo
   for (const path of [".", "deleted.ts"]) {
     assert.throws(() => changedPaths(checkout, { paths: [path] }), /Could not read Git deletion history/);
   }
+});
+
+await test("prints Git stderr when historical objects cannot be read", (t) => {
+  const temporary = mkdtempSync(resolve(tmpdir(), "noteflare-git-diagnostics-"));
+  t.after(() => rmSync(temporary, { recursive: true, force: true }));
+  const checkout = resolve(temporary, "checkout");
+  initRepo(checkout);
+  const removed = resolve(checkout, "removed.ts");
+  writeFileSync(removed, "");
+  gitIn(checkout, "add", ".");
+  gitIn(checkout, "commit", "-m", "base");
+  const object = (ref) => {
+    const hash = gitIn(checkout, "rev-parse", ref).toString().trim();
+    return resolve(checkout, ".git/objects", hash.slice(0, 2), hash.slice(2));
+  };
+  const tree = object("HEAD^{tree}");
+  const common = object("HEAD");
+  gitIn(checkout, "switch", "-c", "feature");
+  gitIn(checkout, "rm", "removed.ts");
+  gitIn(checkout, "commit", "-m", "remove file");
+  gitIn(checkout, "switch", "main");
+  gitIn(checkout, "commit", "--allow-empty", "-m", "advance main");
+  gitIn(checkout, "switch", "feature");
+
+  rmSync(tree);
+  const deletion = selectFromCli(checkout, "--", "removed.ts");
+  assert.equal(deletion.status, 1);
+  assert.match(deletion.stderr, /Could not read Git deletion history.*\n.*unable to read tree/);
+  rmSync(common);
+  const mergeBase = selectFromCli(checkout, "--base", "main", "--", "removed.ts");
+  assert.equal(mergeBase.status, 1);
+  assert.match(mergeBase.stderr, /Could not read Git history to resolve the merge base.*\n.*Could not read/);
+});
+
+await test("uses the real target of a changed symlink in Vitest", { skip: process.platform === "win32" }, async (t) => {
+  const temporary = mkdtempSync(resolve(tmpdir(), "noteflare-related-symlink-"));
+  t.after(() => rmSync(temporary, { recursive: true, force: true }));
+  const checkout = resolve(temporary, "checkout");
+  initRepo(checkout);
+  const src = resolve(checkout, "src/shared");
+  mkdirSync(src, { recursive: true });
+  writeFileSync(resolve(checkout, "package.json"), '{"type":"module"}');
+  writeFileSync(
+    resolve(checkout, "vitest.config.ts"),
+    'export default { test: { globals: true, include: ["src/**/*.test.ts"] } };',
+  );
+  writeFileSync(resolve(src, "source.ts"), "export const number = 1;");
+  symlinkSync("source.ts", resolve(src, "alias.ts"));
+  writeFileSync(
+    resolve(src, "source.test.ts"),
+    'import { number } from "./alias"; test("reads alias", () => expect(number).toBe(1));',
+  );
+  gitIn(checkout, "add", ".");
+
+  const paths = changedPaths(checkout, { paths: ["src/shared/alias.ts"] });
+  assert.deepEqual(paths, ["src/shared/alias.ts"]);
+  const plan = await selectTests(checkout, paths, ["unit"]);
+  assert.deepEqual(commandsFor("unit", plan.get("unit")), [["test:unit", "src/shared/source.test.ts"]]);
+  assert.deepEqual([...plan.get("unit").reasons], ["Vitest import graph for src/shared/source.ts"]);
 });
 
 await test("combines Vitest dependencies with explicit browser and Worker impacts", async () => {

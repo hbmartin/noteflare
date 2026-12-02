@@ -38,13 +38,13 @@ await test(
     // The in-memory pipes do not keep the event loop alive for AbortSignal.timeout.
     const keepAlive = setTimeout(() => {}, 1000);
     t.after(() => clearTimeout(keepAlive));
-    const outcome = await waitForBrowser(browser, {
+    const attempt = await waitForBrowser(browser, {
       signal: new AbortController().signal,
       timeoutMs: 25,
       mode: "exploration",
       drainMs: 75,
     });
-    assert.deepEqual(outcome, { code: 2, signal: null });
+    assert.deepEqual(attempt, { outcome: { code: 2, signal: null } });
     assert(browser.child.stdout.destroyed && browser.child.stderr.destroyed);
   },
 );
@@ -92,7 +92,7 @@ await test(
         mode: "exploration",
         drainMs: 50,
       }),
-      { code: 2, signal: null },
+      { outcome: { code: 2, signal: null } },
     );
     assert(browser.child.stdout.destroyed && browser.child.stderr.destroyed);
     assert.equal(peer.destroyed, false);
@@ -130,13 +130,11 @@ await test("preserves a known violation and replay command when interrupted duri
       assert.equal(scenario, "tables");
       writeFileSync(trace, "trace");
       setImmediate(() => controller.abort(new Error("Bombadil run interrupted.")));
-      return {
-        outcome: await waitForBrowser(browser, {
-          signal: controller.signal,
-          timeoutMs: 1000,
-          mode: "exploration",
-        }),
-      };
+      return waitForBrowser(browser, {
+        signal: controller.signal,
+        timeoutMs: 1000,
+        mode: "exploration",
+      });
     },
     { log: (message) => messages.push(message), error: () => {} },
   );
@@ -145,6 +143,42 @@ await test("preserves a known violation and replay command when interrupted duri
   assert.deepEqual(report.results, [{ scenario: "tables", code: 2, browserCode: 2, trace }]);
   assert.deepEqual(messages, [`Replay with pnpm test:bombadil --scenario tables --reproduce ${JSON.stringify(trace)}`]);
   assert(browser.child.stdout.destroyed && browser.child.stderr.destroyed);
+});
+
+await test("keeps browser status and replay hints when post-exit log forwarding fails", async (t) => {
+  const output = mkdtempSync(resolve(tmpdir(), "noteflare-bombadil-forwarding-"));
+  t.after(() => rmSync(output, { recursive: true, force: true }));
+  const signal = new AbortController().signal;
+  const trace = resolve(output, "tables.bin");
+  const message = "Could not forward Bombadil output: log stream failed";
+  for (const code of [0, 2]) {
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const errors = [];
+    const logs = [];
+    const report = await runBombadilScenarios(
+      { scenarios: ["tables"], output, signal, replay: true },
+      async (_, traceFile) => {
+        writeFileSync(traceFile, "trace already written");
+        setImmediate(() => stdout.destroy(new Error("log stream failed")));
+        return waitForBrowser(
+          { child: { stdout, stderr }, exited: Promise.resolve({ code, signal: null }) },
+          { signal, timeoutMs: 1000, mode: "replay" },
+        );
+      },
+      { log: (line) => logs.push(line), error: (line) => errors.push(line) },
+    );
+    assert.deepEqual(report.results, [
+      { scenario: "tables", code: code === 2 ? 2 : 1, trace, error: message, browserCode: code },
+    ]);
+    assert.equal(report.exitCode, 1);
+    assert.deepEqual(
+      errors,
+      code === 2 ? [`tables: ${message}`, "tables: property violation."] : [`tables: ${message}`],
+    );
+    assert.deepEqual(logs, [`Replay with pnpm test:bombadil --scenario tables --reproduce ${JSON.stringify(trace)}`]);
+    assert(stdout.destroyed && stderr.destroyed);
+  }
 });
 
 await test("reports a violation and replay hint even when cleanup prevents later scenarios", async (t) => {
