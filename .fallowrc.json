@@ -11,7 +11,7 @@
     "playwright.config.ts",
     "tests/e2e/fixtures/editor-render-benchmark.mjs",
     "tests/e2e/fixtures/editor-code-reconciliation.mjs",
-    "tests/tooling/test-changed.test.mjs",
+    "tests/tooling/*.test.mjs",
     "scripts/*.mjs",
     "scripts/**/*.test.mjs",
     "src/plugin-ui/main.tsx"

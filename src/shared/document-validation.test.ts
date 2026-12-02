@@ -103,7 +103,6 @@ describe("document validation", () => {
   });
 
   it.each([
-    page(block("duplicate", { type: "paragraph" }), block("duplicate", { type: "paragraph" })),
     page(block("unknown", { type: "not-a-block" })),
     page(block("extra", { type: "paragraph", content: [{ type: "tableRow" }] })),
     page(block("attrs", { type: "image", attrs: { url: { invalid: true } } })),
@@ -249,16 +248,25 @@ describe("document wire format", () => {
     for (const alignment of ["left", "center", "right", "justify"])
       expect(() => validateDocumentTree(paragraph({ textAlignment: alignment }))).not.toThrow();
     expect(() => validateDocumentTree(paragraph({ textAlignment: "middle" }))).toThrow("Text alignment is invalid.");
-    for (const id of ["", "x".repeat(201)])
-      expect(() => validateDocumentTree(page(block(id, { type: "paragraph" })))).toThrow(
-        "Document block IDs must be unique.",
-      );
-    expect(() => validateDocumentTree(page(block("x".repeat(200), { type: "paragraph" })))).not.toThrow();
     for (const value of ["", undefined, 1]) {
       expect(() => validateDocumentTree({ type: "doc", content: [{ type: "text", text: value }] })).toThrow(
         "Text nodes must contain text.",
       );
     }
+  });
+
+  it("requires a nonempty string of at most 200 characters for each block ID", () => {
+    const paragraph = { type: "paragraph" };
+    for (const id of [undefined, null, 1, {}, "", "x".repeat(201)])
+      expect(() => validateDocumentTree(page({ ...block("unused", paragraph), attrs: { id } }))).toThrow(
+        "Document block ID must be a nonempty string of at most 200 characters.",
+      );
+    expect(() => validateDocumentTree(page(block("x".repeat(200), paragraph)))).not.toThrow();
+  });
+
+  it("identifies duplicate block IDs separately", () => {
+    const paragraph = block("duplicate", { type: "paragraph" });
+    expect(() => validateDocumentTree(page(paragraph, paragraph))).toThrow("Document block IDs must be unique.");
   });
 
   it("validates headings, checklists, tab labels, badges, and footnote identities at their boundaries", () => {

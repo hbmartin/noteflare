@@ -102,6 +102,13 @@ export function validateDocumentTree(value: unknown): asserts value is ProseMirr
     if (node.content !== undefined && !Array.isArray(node.content)) fail("Document node content must be an array.");
     if (node.attrs !== undefined && (!node.attrs || typeof node.attrs !== "object" || Array.isArray(node.attrs)))
       fail("Document attributes must be an object.");
+    if (node.type === "blockContainer") {
+      const id = node.attrs?.id;
+      if (typeof id !== "string" || !id || id.length > 200)
+        fail("Document block ID must be a nonempty string of at most 200 characters.");
+      if (ids.has(id)) fail("Document block IDs must be unique.");
+      ids.add(id);
+    }
     for (const [key, attribute] of Object.entries(node.attrs ?? {})) {
       if (key === "ychange") continue;
       if (
@@ -134,11 +141,6 @@ export function validateDocumentTree(value: unknown): asserts value is ProseMirr
         typeof attribute !== "string"
       )
         fail("Document text attribute is invalid.");
-    }
-    if (node.type === "blockContainer") {
-      const id = node.attrs?.id;
-      if (typeof id !== "string" || !id || id.length > 200 || ids.has(id)) fail("Document block IDs must be unique.");
-      ids.add(id);
     }
     if (node.type === "tableRow" && node.attrs?.apiRowId) {
       const id = node.attrs.apiRowId;

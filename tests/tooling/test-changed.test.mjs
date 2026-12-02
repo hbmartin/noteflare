@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { test } from "node:test";
-import { changedPaths, commandsFor, selectTests } from "../../scripts/test-changed.mjs";
+import { changedPaths, commandsFor, runPnpm, selectTests } from "../../scripts/test-changed.mjs";
 
 const root = resolve(import.meta.dirname, "../..");
 const noImports = async () => [];
@@ -103,4 +103,112 @@ await test("uses a full requested suite if dependency discovery fails", async ()
   assert.equal(selection.size, 1);
   assert.deepEqual(commandsFor("property", selection.get("property")), [["test:property"]]);
   assert([...selection.get("property").reasons][0].includes("transformation failed"));
+});
+
+await test("traces shared helpers and maps fixtures read from disk", async () => {
+  const helper = "tests/helpers/security.ts";
+  const worker = "src/worker/authorization.integration.test.ts";
+  const selection = await selectTests(
+    root,
+    [helper, "tests/fixtures/docx/rich-text.docx"],
+    ["unit", "worker"],
+    async (_, lane, dependencies) => {
+      assert.deepEqual(dependencies, [helper]);
+      return lane === "worker" ? [worker] : [];
+    },
+  );
+  assert.deepEqual(commandsFor("worker", selection.get("worker")), [["test:worker", worker]]);
+  assert.deepEqual(commandsFor("unit", selection.get("unit")), [["test:unit", "src/worker/docx.test.ts"]]);
+});
+
+await test("falls back for unknown test inputs and removed helpers", async () => {
+  for (const path of ["tests/helpers/removed.ts", "tests/fixtures/new.bin", "tests/tooling/test-impact.mjs"]) {
+    const selection = await selectTests(root, [path], undefined, noImports);
+    assert.deepEqual(commandsFor("unit", selection.get("unit")), [["test:unit"]]);
+    assert.deepEqual(commandsFor("worker", selection.get("worker")), [["test:worker"]]);
+    assert.deepEqual(commandsFor("e2e", selection.get("e2e")), []);
+  }
+});
+
+await test("selects plugin tests for packaged Markdown, eval data, and script changes", async () => {
+  const link = "scripts/link-plugin.test.mjs";
+  const evaluate = "scripts/evaluate-plugin.test.mjs";
+  /** @type {[string, string[]][]} */
+  const cases = [
+    ["plugins/noteflare/skills/documents/SKILL.md", [evaluate, link]],
+    ["plugins/noteflare/skills/setup/SKILL.md", [link]],
+    ["plugins/noteflare/evals/cases.json", [evaluate, link]],
+    ["scripts/link-plugin.mjs", [link]],
+    ["scripts/evaluate-plugin.mjs", [evaluate]],
+  ];
+  for (const [file, expected] of cases) {
+    const selection = await selectTests(root, [file], ["unit"], noImports);
+    assert.deepEqual(commandsFor("unit", selection.get("unit")), [["test:unit", ...expected]]);
+  }
+});
+
+await test("selects editor and table coverage, and widens browser coverage for shared auth", async () => {
+  const editor = await selectTests(root, ["src/client/EditorPage.tsx"], ["e2e"], noImports);
+  for (const name of ["upload-cancellation", "writing"])
+    assert(editor.get("e2e").targets.has(`tests/e2e/${name}.spec.ts`));
+  assert.equal(editor.get("e2e").all, false);
+
+  const auth = await selectTests(root, ["src/worker/auth.ts"], ["e2e"], noImports);
+  assert.deepEqual(commandsFor("e2e", auth.get("e2e")), [
+    ["test:e2e"],
+    ["test:e2e:mobile-sidebar"],
+    ["test:e2e:production"],
+    ["test:e2e:diagnostics"],
+  ]);
+  for (const file of ["TableAuthorityGate", "LinkedTableView"]) {
+    const table = await selectTests(root, [`src/client/${file}.tsx`], ["e2e", "bombadil"], noImports);
+    assert(table.get("e2e").targets.has("tests/e2e/linked-table-recovery.spec.ts"));
+    assert.equal(table.get("e2e").all, false);
+    assert.deepEqual(commandsFor("bombadil", table.get("bombadil")), [
+      ["test:bombadil", "--scenario", "tables", "--scenario", "tasks"],
+    ]);
+  }
+});
+
+await test("resolves explicit paths from the pnpm invocation directory", () => {
+  const output = execFileSync(
+    process.execPath,
+    ["scripts/test-changed.mjs", "--dry-run", "--suite", "e2e", "--", "EditorPage.tsx"],
+    { cwd: root, env: { ...process.env, INIT_CWD: resolve(root, "src/client") }, encoding: "utf8" },
+  );
+  assert.match(output, /  src\/client\/EditorPage\.tsx/);
+  assert.match(output, /upload-cancellation/);
+});
+
+await test("runs JavaScript and native pnpm entry points with intact arguments", (t) => {
+  const temporary = mkdtempSync(resolve(tmpdir(), "noteflare-pnpm-launch-"));
+  t.after(() => rmSync(temporary, { recursive: true, force: true }));
+  const output = resolve(temporary, "arguments.json");
+  const script = `require("node:fs").writeFileSync(${JSON.stringify(output)}, JSON.stringify({
+    arguments: process.argv.slice(2), remote: process.env.NOTES_E2E_BASE_URL,
+  }));`;
+  const entry = resolve(temporary, "pnpm.cjs");
+  writeFileSync(entry, script);
+  const args = ["filter with spaces and (regex)$"];
+  const env = { ...process.env, NOTES_E2E_BASE_URL: "https://example.test" };
+  const check = () => assert.deepEqual(JSON.parse(readFileSync(output, "utf8")), { arguments: args });
+  assert.equal(runPnpm(temporary, args, { ...env, npm_execpath: entry }).status, 0);
+  check();
+  rmSync(output);
+  assert.equal(
+    runPnpm(temporary, ["-e", script.replace("slice(2)", "slice(1)"), "--", ...args], {
+      ...env,
+      npm_execpath: process.execPath,
+    }).status,
+    0,
+  );
+  check();
+});
+
+await test("launches pnpm through a Windows command shim", { skip: process.platform !== "win32" }, (t) => {
+  const temporary = mkdtempSync(resolve(tmpdir(), "noteflare-pnpm-shim-"));
+  t.after(() => rmSync(temporary, { recursive: true, force: true }));
+  const shim = resolve(temporary, "pnpm.cmd");
+  writeFileSync(shim, "@echo off\r\nexit /b 23\r\n");
+  assert.equal(runPnpm(temporary, ["test:unit"], { ...process.env, npm_execpath: shim }).status, 23);
 });

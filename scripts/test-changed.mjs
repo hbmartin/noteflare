@@ -1,10 +1,17 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { statSync } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
+import crossSpawn from "cross-spawn";
 import { createVitest } from "vitest/node";
 import { mutationTargets } from "../tests/tooling/mutation-targets.mjs";
-import { bombadilScenarios, metadataOnly, selectRuntime, suites } from "../tests/tooling/test-impact.mjs";
+import {
+  bombadilScenarios,
+  importedTestInput,
+  metadataOnly,
+  selectRuntime,
+  suites,
+} from "../tests/tooling/test-impact.mjs";
 
 const git = (cwd, args) =>
   execFileSync("git", args, { cwd, encoding: "utf8", maxBuffer: 16 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] });
@@ -94,7 +101,7 @@ export async function selectTests(root, paths, selected = suites, findRelated = 
     if (metadataOnly(file)) continue;
     const exists = fileExists(resolve(root, file));
     selectRuntime(file, exists, add);
-    if (exists && /^(src|scripts|tests\/property)\//.test(file)) dependencies.push(file);
+    if (exists && (/^(src|scripts)\//.test(file) || importedTestInput(file))) dependencies.push(file);
     for (const target of mutationTargets) {
       if (file === target.source || file === target.test) add("mutation", target.source, file);
     }
@@ -157,6 +164,16 @@ export function commandsFor(lane, { all, targets }) {
   }
 }
 
+export function runPnpm(root, args, env = process.env) {
+  const childEnv = { ...env };
+  delete childEnv.NOTES_E2E_BASE_URL;
+  const entry = childEnv.npm_execpath || "pnpm";
+  if (/\.[cm]?js$/i.test(entry)) {
+    return crossSpawn.sync(process.execPath, [entry, ...args], { cwd: root, env: childEnv, stdio: "inherit" });
+  }
+  return crossSpawn.sync(entry, args, { cwd: root, env: childEnv, stdio: "inherit" });
+}
+
 async function main(argv) {
   const delimiter = argv.indexOf("--");
   const paths = delimiter < 0 ? undefined : argv.slice(delimiter + 1);
@@ -179,8 +196,8 @@ async function main(argv) {
   const selected = [...new Set(values.suite ?? suites)];
   for (const lane of selected)
     if (!suites.includes(lane)) throw new Error(`Unknown suite ${lane}. Choose from ${suites.join(", ")}.`);
-  const cwd = process.cwd();
-  const root = git(cwd, ["rev-parse", "--show-toplevel"]).trim();
+  const cwd = process.env.INIT_CWD ?? process.cwd();
+  const root = git(process.cwd(), ["rev-parse", "--show-toplevel"]).trim();
   const files = changedPaths(root, { base: values.base, staged: values.staged, paths, cwd });
   const plan = await selectTests(root, files, selected);
   console.log(files.length ? `Changed paths:\n${files.map((file) => `  ${file}`).join("\n")}` : "No changed paths.");
@@ -201,14 +218,7 @@ async function main(argv) {
   if (!commands.length) console.log("No runtime tests selected.");
   if (values["dry-run"]) return;
   for (const args of commands) {
-    const env = { ...process.env };
-    delete env.NOTES_E2E_BASE_URL;
-    const pnpm = process.env.npm_execpath;
-    const result = spawnSync(pnpm ? process.execPath : "pnpm", pnpm ? [pnpm, ...args] : args, {
-      cwd: root,
-      env,
-      stdio: "inherit",
-    });
+    const result = runPnpm(root, args);
     if (result.status !== 0) {
       console.error(`Failed: pnpm ${args[0]} (${result.error?.message ?? result.signal ?? `exit ${result.status}`}).`);
       process.exitCode = 1;
