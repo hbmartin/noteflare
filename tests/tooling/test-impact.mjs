@@ -1,0 +1,195 @@
+import { posix } from "node:path";
+
+export const suites = ["unit", "worker", "e2e", "property", "bombadil", "mutation"];
+export const bombadilScenarios = ["documents", "tables", "tasks"];
+
+const runtimeGroups = [
+  {
+    source: [
+      "src/client/{EditorPage,WorkspaceNavigation,WorkspaceTree}.tsx",
+      "src/client/{editor-*,document-*,collaboration*,page-links*}.{ts,tsx}",
+      "src/shared/{tree-model,block-diff,document-*,notion-blocks,notion-markdown*}.ts",
+      "src/worker/{document,document-*,notion-api,notion-markdown-tasks}.ts",
+    ],
+    worker: ["document-changes", "document-response", "notion", "realtime-access", "page-info"],
+    e2e: [
+      "notes",
+      "workspace",
+      "editor-features",
+      "editor-rendering",
+      "editor-teardown",
+      "document-ideas",
+      "phase1-production",
+      "phase3-date-mentions",
+      "phase4-offline-shell",
+      "reconnect-drafts",
+    ],
+    bombadil: ["documents"],
+  },
+  {
+    source: [
+      "src/client/{CollaborativeTablePage,TablePage,LinkedTaskTable}.tsx",
+      "src/client/{table-*,linked-table-*,cell-drafts}.{ts,tsx}",
+      "src/{shared,worker}/table-*.ts",
+      "src/shared/formula/**",
+      "src/worker/linked-data.ts",
+    ],
+    worker: ["table-authority", "table-coverage", "table-filters", "task-authority-linked", "linked-data", "formula"],
+    e2e: [
+      "table-authority",
+      "table-activity",
+      "linked-table-recovery",
+      "workspace",
+      "reconnect-drafts",
+      "notes",
+      "public-platform",
+    ],
+    bombadil: ["tables", "tasks"],
+  },
+  {
+    source: ["src/client/{TasksView,LinkedTaskTable}.tsx", "src/{shared,worker}/{tasks,task-*}.ts"],
+    worker: ["task-authority-linked", "table-authority", "linked-data"],
+    e2e: ["workspace", "reconnect-drafts", "linked-table-recovery"],
+    bombadil: ["tasks"],
+  },
+  {
+    source: [
+      "src/worker/{platform*,publication*,public-*}.ts",
+      "src/shared/{publication*,public-platform}.ts",
+      "src/client/{Platform*,Publication*}.tsx",
+    ],
+    worker: [
+      "platform",
+      "platform-background",
+      "platform-coordinator",
+      "platform-security",
+      "platform-upgrade",
+      "public-platform",
+      "publication-scheduling",
+      "publication-state-recovery",
+      "canonical-redirect",
+      "cover-portability",
+      "hostname-provisioning",
+    ],
+    e2e: ["public-platform", "public-share-unlock", "phase1-production"],
+    bombadil: [],
+  },
+  {
+    source: ["src/plugin-ui/**", "scripts/build-plugin-ui.mjs", "plugins/noteflare/**"],
+    worker: ["notion", "index"],
+    e2e: ["plugin-ui"],
+    bombadil: [],
+  },
+  {
+    source: [
+      "src/client/{offline-*,OfflineWorkspace}.{ts,tsx}",
+      "scripts/{build-offline-worker.mjs,offline-worker-template.txt}",
+    ],
+    worker: ["document-response", "realtime-access"],
+    e2e: ["phase4-offline-shell", "editor-features", "reconnect-drafts"],
+    bombadil: ["documents"],
+  },
+  {
+    source: [
+      "src/worker/{auth,security,security-*,access,access-*,realtime-access,password-crypto}.ts",
+      "src/client/{SecurityScreen,AuthScreen,authorization-lifecycle,login-diagnostics}.{ts,tsx}",
+    ],
+    worker: [
+      "authorization",
+      "realtime-access",
+      "security",
+      "security-reset",
+      "password-crypto",
+      "login-diagnostics",
+      "organization",
+      "oauth",
+    ],
+    e2e: ["security", "notes", "workspace", "public-share-unlock", "reconnect-drafts", "diagnostics"],
+    bombadil: bombadilScenarios,
+  },
+];
+
+const fixtureGroups = [
+  ["tests/e2e/held-browser-read.ts", ["linked-table-recovery", "reconnect-drafts"]],
+  ["tests/e2e/local-import-fixture.ts", ["notes", "phase1-production"]],
+  ["tests/e2e/offline-fixtures.ts", ["phase4-offline-shell", "reconnect-drafts"]],
+  ["tests/e2e/fixtures/editor-*.mjs", ["editor-features", "editor-rendering"]],
+  ["tests/e2e/fixtures/public-platform.tsx", ["public-platform"]],
+  ["tests/e2e/fixtures/table-activity.tsx", ["table-activity"]],
+  ["tests/diagnostics/**", ["diagnostics"]],
+];
+
+const wholeSuite = [
+  ["{package.json,pnpm-lock.yaml,pnpm-workspace.yaml,.node-version,tsconfig*.json,patches/**}", suites],
+  ["{migrations/**,wrangler*.jsonc,worker-configuration.d.ts}", ["worker", "e2e", "bombadil"]],
+  ["{src/worker/index.ts,src/worker/env.ts}", ["worker", "e2e", "bombadil"]],
+  [
+    "{vite.config.ts,index.html,public/**,src/client/App.tsx,src/client/main.tsx,src/client/**/*.css}",
+    ["e2e", "bombadil"],
+  ],
+  ["{playwright*.config.ts,scripts/e2e-*.mjs,tests/e2e/security-helpers.ts}", ["e2e"]],
+  ["{vitest.config.ts,src/client/test-setup.ts}", ["unit"]],
+  ["{vitest.worker.config.ts,src/worker/worker-test.d.ts}", ["worker"]],
+  ["{vitest.property.config.ts,tests/property/parameters.ts}", ["property"]],
+  ["{vitest.mutation.config.ts,stryker.config.mjs,tests/tooling/mutation-targets.mjs}", ["mutation"]],
+  [
+    "{scripts/test-bombadil.mjs,scripts/bombadil-fixture.mjs,scripts/local-test-owner.mjs,scripts/capacity-process.mjs,tests/bombadil/support.ts}",
+    ["bombadil"],
+  ],
+];
+
+const matches = (file, glob) => posix.matchesGlob(file, glob);
+const spec = (name) => `tests/e2e/${name}.spec.ts`;
+const integration = (name) => `src/worker/${name}.integration.test.ts`;
+export const metadataOnly = (file) =>
+  matches(
+    file,
+    "{docs/**,**/*.md,.github/**,.agents/**,.claude/**,skills-lock.json,.gitignore,.oxfmtrc.json,.oxlintrc.json,.fallowrc.json}",
+  );
+
+export function selectRuntime(file, exists, add) {
+  for (const [glob, lanes] of wholeSuite) {
+    if (matches(file, glob)) lanes.forEach((lane) => add(lane, null, file));
+  }
+
+  if (matches(file, "src/worker/**/*.integration.test.ts")) {
+    if (exists) add("worker", file, file);
+    return;
+  }
+  if (matches(file, "{src,scripts,tests/property}/**/*.test.{ts,tsx,mjs}")) {
+    if (exists) add(file.startsWith("tests/property/") ? "property" : "unit", file, file);
+    return;
+  }
+  if (matches(file, "tests/e2e/*.spec.ts")) {
+    if (exists) add("e2e", file, file);
+    return;
+  }
+  if (matches(file, "tests/bombadil/*.spec.ts")) {
+    const scenario = posix.basename(file, ".spec.ts");
+    if (exists && bombadilScenarios.includes(scenario)) add("bombadil", scenario, file);
+    return;
+  }
+  if (matches(file, "tests/{e2e,diagnostics}/**")) {
+    const fixtures = fixtureGroups.filter(([glob]) => matches(file, glob));
+    if (!fixtures.length) add("e2e", null, `unmapped browser fixture ${file}`);
+    for (const [, names] of fixtures) names.forEach((name) => add("e2e", spec(name), file));
+    return;
+  }
+
+  const groups = runtimeGroups.filter(({ source }) => source.some((glob) => matches(file, glob)));
+  for (const group of groups) {
+    group.worker.forEach((name) => add("worker", integration(name), file));
+    group.e2e.forEach((name) => add("e2e", spec(name), file));
+    group.bombadil.forEach((name) => add("bombadil", name, file));
+  }
+  if (!groups.length && matches(file, "src/{client,worker,shared}/**")) {
+    if (!file.startsWith("src/client/")) add("worker", null, `unmapped runtime dependency ${file}`);
+    add("e2e", null, `unmapped runtime dependency ${file}`);
+    add("bombadil", null, `unmapped runtime dependency ${file}`);
+  }
+  if (!exists && matches(file, "{src,scripts}/**")) {
+    add("unit", null, `removed dependency ${file}`);
+    if (matches(file, "src/{client,shared}/**")) add("property", null, `removed dependency ${file}`);
+    if (matches(file, "src/shared/**")) add("mutation", null, `removed dependency ${file}`);
+  }
+}

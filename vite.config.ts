@@ -4,6 +4,7 @@ import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 
 const isE2E = process.env.NOTES_E2E === "1";
+const isolatedE2EConfig = isE2E ? process.env.NOTES_BOMBADIL_CONFIG : undefined;
 const browserTargets = ["chrome116", "edge116", "firefox124", "safari17.4", "ios17.4"];
 
 export default defineConfig(({ command }) => {
@@ -13,6 +14,7 @@ export default defineConfig(({ command }) => {
   if (command === "build") process.env.CLOUDFLARE_ENV ??= "production";
 
   return {
+    ...(isolatedE2EConfig && process.env.NOTES_BOMBADIL_CACHE ? { cacheDir: process.env.NOTES_BOMBADIL_CACHE } : {}),
     build: {
       // These targets define the documented JavaScript and CSS output baseline.
       // Runtime APIs are feature-checked before the client mounts; Vite does not polyfill them.
@@ -25,11 +27,13 @@ export default defineConfig(({ command }) => {
         name: "noteflare-plugin-ui-development",
         apply: "serve",
         configureServer(server) {
+          if (isolatedE2EConfig) return;
           const bundler = spawn(process.execPath, ["scripts/build-plugin-ui.mjs", "--watch"], { stdio: "inherit" });
           server.httpServer?.once("close", () => bundler.kill());
         },
       },
       cloudflare({
+        ...(isolatedE2EConfig ? { configPath: isolatedE2EConfig, remoteBindings: false } : {}),
         ...(process.env.NOTES_DEPLOY_OVERRIDES
           ? {
               config: (config) => {
@@ -96,7 +100,7 @@ export default defineConfig(({ command }) => {
                 },
                 vars: {
                   BETTER_AUTH_SECRET: "e2e-secret-with-at-least-32-characters",
-                  BETTER_AUTH_URL: "http://127.0.0.1:4173",
+                  BETTER_AUTH_URL: isolatedE2EConfig ? "http://127.0.0.1:4175" : "http://127.0.0.1:4173",
                   BOOTSTRAP_TOKEN: "e2e-bootstrap-token",
                 },
               },

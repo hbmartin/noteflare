@@ -6,10 +6,12 @@
     "src/worker/public-worker.ts",
     "vite.config.ts",
     "vitest.config.ts",
+    "vitest.mutation.config.ts",
     "vitest.worker.config.ts",
     "playwright.config.ts",
     "tests/e2e/fixtures/editor-render-benchmark.mjs",
     "tests/e2e/fixtures/editor-code-reconciliation.mjs",
+    "tests/tooling/test-changed.test.mjs",
     "scripts/*.mjs",
     "scripts/**/*.test.mjs",
     "src/plugin-ui/main.tsx"

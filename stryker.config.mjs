@@ -1,0 +1,41 @@
+import { mutationTargets } from "./tests/tooling/mutation-targets.mjs";
+
+/** @type {import('@stryker-mutator/core').PartialStrykerOptions} */
+export default {
+  plugins: ["@stryker-mutator/vitest-runner"],
+  testRunner: "vitest",
+  vitest: { configFile: "vitest.mutation.config.ts" },
+  mutate: mutationTargets.map(({ source }) => source),
+  coverageAnalysis: "perTest",
+  concurrency: 2,
+  cleanTempDir: "always",
+  ignorePatterns: [
+    // The scoped Vitest suite transpiles directly. Stryker's config rewriter requires TypeScript's legacy JS API.
+    "tsconfig.json",
+    "**/.env*",
+    "**/.dev.vars*",
+    ".agents",
+    ".aws",
+    ".claude",
+    ".codex",
+    ".fallow",
+    ".pnpm-store",
+    ".venv",
+    ".wrangler",
+    "coverage",
+    "dist",
+    "docs",
+    "playwright-report",
+    "public",
+    "reviews_triage",
+    "review_triage",
+    "test-results",
+    "**/*.db",
+    "**/*.zip",
+  ],
+  reporters: ["clear-text", "html", "json"],
+  clearTextReporter: { reportTests: false, reportMutants: false },
+  htmlReporter: { fileName: "coverage/mutation/index.html" },
+  jsonReporter: { fileName: "coverage/mutation/mutation.json" },
+  thresholds: { high: 85, low: 70, break: 70 },
+};

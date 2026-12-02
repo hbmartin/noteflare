@@ -27,6 +27,7 @@ Choose the guide for your role. Feature availability depends on environment flag
 
 ## Contributors
 
+- [Architecture overview](ARCHITECTURE.md): system components, state ownership, request and edit lifecycles, and background work.
 - [Contributing](../CONTRIBUTING.md): setup, checks, test tiers, migrations, and documentation conventions.
 - [License](../LICENSE), [security policy](../SECURITY.md), and [third-party notices](../THIRD_PARTY_NOTICES.md).
 - [Changelog](../CHANGELOG.md) and [verification evidence](evidence/README.md).
