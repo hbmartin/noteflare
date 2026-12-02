@@ -19,6 +19,7 @@
     "test:bombadil": "node scripts/test-bombadil.mjs",
     "test:mutation": "stryker run",
     "test:changed": "node scripts/test-changed.mjs",
+    "test:tooling": "node --test \"tests/tooling/*.test.mjs\"",
     "test:coverage": "vitest run --coverage",
     "test:worker": "pnpm build:plugin-ui && vitest run --config vitest.worker.config.ts",
     "test:worker:coverage": "pnpm build:plugin-ui && vitest run --config vitest.worker.config.ts --coverage",

@@ -65,6 +65,7 @@ Run each suite separately. These commands are on demand and are outside `pnpm ch
 pnpm test:property
 pnpm test:bombadil
 pnpm test:mutation
+pnpm test:tooling
 pnpm test:changed --dry-run
 pnpm test:changed --base main
 pnpm test:changed --staged --suite unit --suite property
@@ -73,12 +74,15 @@ pnpm test:changed --dry-run -- src/shared/tree-model.ts
 
 `test:changed` combines branch changes since the merge base with `origin/main` (or `main` if the remote ref is absent),
 staged and unstaged changes, and untracked files. Supply `--base`, `--staged`, or explicit paths after `--` to choose the
-change set. Repeat `--suite` to limit selection to `unit`, `worker`, `e2e`, `property`, `bombadil`, or `mutation`. The
-selector prints the reason and command for each choice. Explicit paths are relative to the directory you invoked it
-from. The selector uses Vitest's import graph for source and test helpers, and the runtime mappings in
-[test-impact.mjs](tests/tooling/test-impact.mjs) for file-backed fixtures, plugin inputs, and dependencies that cross
-the Worker or browser boundary. Shared auth changes select all Playwright runs. Unknown shared test inputs select
-the unit and Worker suites. Selections run against the current checkout. Use `--dry-run` to preview them.
+change set. Repeat `--suite` to limit selection to `unit`, `worker`, `e2e`, `property`, `bombadil`, `mutation`, or
+`tooling`. The selector prints the reason and command for each choice. Explicit paths are relative to the invocation
+directory and also accept absolute paths inside the checkout. A missing path must match a deletion in the current
+branch or working tree. The selector uses Vitest's import graph for source and test helpers, and the runtime
+mappings in [test-impact.mjs](tests/tooling/test-impact.mjs) for file-backed fixtures, plugin inputs, and dependencies
+that cross the Worker or browser boundary. Shared auth changes select all Playwright runs. Shared page access, share
+access, and public response code select the full Worker suite. Deleted property helpers and file-backed property
+inputs select the full property suite. Unknown shared test inputs select the unit and Worker suites. Tooling changes
+select the Node test runner through `pnpm test:tooling`. Use `--dry-run` to preview selections.
 
 **fast-check** runs 500 generated cases per property. Set `FAST_CHECK_NUM_RUNS=5000` for a longer run. Each property
 has a 30-second test timeout. Pass `--testTimeout=60000` to `pnpm test:property` to give longer runs more time. To replay a
@@ -95,8 +99,11 @@ authenticated Worker fixture on `127.0.0.1:4175`. The default exploration budget
 up to 30 extra seconds for the browser process to start and exit. Results and binary traces are under
 `coverage/bombadil/`. Replays use the same scenario and recreate its fixture. Relative trace paths resolve from the
 invocation directory. The replay process defaults to five minutes. Use `--replay-timeout` for longer traces.
-Bombadil reports divergence if it cannot repeat the trace. Exit code 2 indicates a property violation. Other failures
-indicate startup, exploration, replay, or cleanup errors.
+Bombadil reports divergence if it cannot repeat the trace. Exit code 2 indicates a property violation. A cleanup
+failure exits 1 and stops scheduling scenarios. In `results.json`, the affected scenario reports `cleanupError`
+and any observed `browserCode`. A violation with a trace keeps scenario code 2 and prints its replay command.
+Remaining requested scenarios have `skipped: true`. The cleanup error shows where the fixture directory may remain
+if shutdown could not be verified or removal failed.
 
 ```sh
 pnpm test:bombadil --scenario tables --time-limit 3m
@@ -110,7 +117,6 @@ miss observable behavior.
 
 ```sh
 pnpm test:mutation --mutate src/shared/bytes.ts
-node --test "tests/tooling/*.test.mjs"
 ```
 
 ## Plugin verification

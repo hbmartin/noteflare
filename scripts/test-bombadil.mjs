@@ -64,7 +64,7 @@ async function main(argv) {
     console.log(usage);
     return;
   }
-  const { scenarios, replay, limit, timeoutMs } = options;
+  const { replay, limit, timeoutMs } = options;
   if (!["darwin-arm64", "linux-arm64", "linux-x64"].includes(platform)) {
     throw new Error("Bombadil 0.8.0 supports Apple silicon and Linux x64/arm64.");
   }
@@ -75,7 +75,7 @@ async function main(argv) {
       "Install Chromium with pnpm exec playwright install chromium or set CHROME to a Chrome executable.",
     );
 
-  const { BombadilCleanupError, withBombadilFixture } = await import("./bombadil-fixture.mjs");
+  const { withBombadilFixture } = await import("./bombadil-fixture.mjs");
   await mkdir(reportsRoot, { recursive: true });
   const output = await mkdtemp(resolve(reportsRoot, "run-"));
   const controller = new AbortController();
@@ -83,72 +83,93 @@ async function main(argv) {
   const stop = () => controller.abort(new Error("Bombadil run interrupted."));
   process.once("SIGINT", stop);
   process.once("SIGTERM", stop);
-  const results = [];
-  let cleanupFailed = false;
+  let run;
   try {
-    for (const scenario of scenarios) {
-      if (signal.aborted) break;
-      const trace = resolve(output, `${scenario}.bin`);
+    run = await runBombadilScenarios({ ...options, output, signal }, (scenario, trace) => {
       const specification = resolve(root, `tests/bombadil/${scenario}.spec.ts`);
-      try {
-        const code = await withBombadilFixture(scenario, signal, async ({ url, cookies, processes }) => {
-          const args = [
-            "browser",
-            "test",
-            "--headless",
-            "--instrument-javascript",
-            "inline",
-            "--width",
-            "1366",
-            "--height",
-            "900",
-            "--output-path",
-            trace,
-            ...(replay ? ["--reproduce", replay] : ["--time-limit", limit, "--exit-on-violation"]),
-            ...cookies.flatMap((cookie) => ["--cookie", cookie.replace(/;\s*(Max-Age|SameSite|Expires)=[^;]*/gi, "")]),
-            url,
-            specification,
-          ];
-          const browser = await processes.start(`bombadil_${scenario}`, executable, args, {
-            cwd: root,
-            env: { ...process.env, CHROME: chrome },
-            stdio: ["ignore", "pipe", "pipe"],
-          });
-          const outcome = await waitForBrowser(browser, {
-            signal,
-            timeoutMs,
-            mode: replay ? "replay" : "exploration",
-            redact: cookies.map((cookie) => cookie.split(";", 1)[0]),
-          });
-          if (!(await browser.finalized)) throw new Error("Could not verify the browser stopped.");
-          return outcome.code;
+      return withBombadilFixture(scenario, signal, async ({ url, cookies, processes }) => {
+        const args = [
+          "browser",
+          "test",
+          "--headless",
+          "--instrument-javascript",
+          "inline",
+          "--width",
+          "1366",
+          "--height",
+          "900",
+          "--output-path",
+          trace,
+          ...(replay ? ["--reproduce", replay] : ["--time-limit", limit, "--exit-on-violation"]),
+          ...cookies.flatMap((cookie) => ["--cookie", cookie.replace(/;\s*(Max-Age|SameSite|Expires)=[^;]*/gi, "")]),
+          url,
+          specification,
+        ];
+        const browser = await processes.start(`bombadil_${scenario}`, executable, args, {
+          cwd: root,
+          env: { ...process.env, CHROME: chrome },
+          stdio: ["ignore", "pipe", "pipe"],
         });
-        const actions = code === 0 && !replay ? verifyExploration(trace, scenario) : undefined;
-        const violation = code === 2 && existsSync(trace);
-        results.push({ scenario, code: violation || code === 0 ? code : 1, trace, actions });
-        if (code !== 0) console.error(`${scenario}: ${violation ? "property violation" : `runner error (${code})`}.`);
-        if (existsSync(trace))
-          console.log(`Replay with pnpm test:bombadil --scenario ${scenario} --reproduce ${JSON.stringify(trace)}`);
-      } catch (error) {
-        console.error(`${scenario}: ${error.message}`);
-        results.push({ scenario, code: 1, trace, error: error.message });
-        if (error instanceof BombadilCleanupError) {
-          cleanupFailed = true;
-          break;
-        }
-      }
-    }
+        return waitForBrowser(browser, {
+          signal,
+          timeoutMs,
+          mode: replay ? "replay" : "exploration",
+          redact: cookies.map((cookie) => cookie.split(";", 1)[0]),
+        });
+      });
+    });
+    await writeFile(resolve(output, "results.json"), `${JSON.stringify(run.results, null, 2)}\n`);
+    console.log(`Bombadil results: ${output}`);
+    process.exitCode = signal.aborted ? 1 : run.exitCode;
   } finally {
     process.removeListener("SIGINT", stop);
     process.removeListener("SIGTERM", stop);
-    await writeFile(resolve(output, "results.json"), `${JSON.stringify(results, null, 2)}\n`);
-    console.log(`Bombadil results: ${output}`);
+    // A server that could not close may still keep the process alive.
+    if (run?.cleanupFailed) setTimeout(() => process.exit(1), 1000).unref();
   }
-  if (results.some(({ code }) => code !== 0))
-    process.exitCode = results.some(({ code }) => code !== 0 && code !== 2) ? 1 : 2;
-  if (signal.aborted) process.exitCode = 1;
-  // The report is on disk. A server that could not close may still keep the process alive.
-  if (cleanupFailed) setTimeout(() => process.exit(1), 1000).unref();
+}
+
+export async function runBombadilScenarios({ scenarios, output, signal, replay }, runScenario, logger = console) {
+  const results = [];
+  let cleanupFailed = false;
+  for (const scenario of scenarios) {
+    if (cleanupFailed) {
+      results.push({ scenario, code: 1, skipped: true, error: "Skipped after cleanup failure." });
+      continue;
+    }
+    if (signal.aborted) break;
+    const trace = resolve(output, `${scenario}.bin`);
+    try {
+      const { outcome, runError, cleanupError } = await runScenario(scenario, trace);
+      const browserCode = outcome?.code;
+      const hasTrace = existsSync(trace);
+      const violation = browserCode === 2 && hasTrace;
+      const passed = browserCode === 0 && !cleanupError;
+      const result = { scenario, code: violation ? 2 : passed ? 0 : 1, trace };
+      if (passed && !replay) result.actions = verifyExploration(trace, scenario);
+      if (runError) {
+        result.error = runError.message;
+        logger.error(`${scenario}: ${result.error}`);
+      } else if (outcome && browserCode !== 0) {
+        logger.error(`${scenario}: ${violation ? "property violation" : `runner error (${browserCode})`}.`);
+      }
+      if (cleanupError) {
+        cleanupFailed = true;
+        result.cleanupError = cleanupError.message;
+        if (outcome) result.browserCode = browserCode;
+        logger.error(`${scenario}: ${result.cleanupError}`);
+      }
+      if (hasTrace) {
+        logger.log(`Replay with pnpm test:bombadil --scenario ${scenario} --reproduce ${JSON.stringify(trace)}`);
+      }
+      results.push(result);
+    } catch (error) {
+      logger.error(`${scenario}: ${error.message}`);
+      results.push({ scenario, code: 1, trace, error: error.message });
+    }
+  }
+  const failed = signal.aborted || cleanupFailed || results.some(({ code }) => code === 1);
+  return { results, cleanupFailed, exitCode: failed ? 1 : results.some(({ code }) => code === 2) ? 2 : 0 };
 }
 
 export async function waitForBrowser(browser, { signal, timeoutMs, mode, redact = [], drainMs = 2000 }) {
@@ -160,18 +181,18 @@ export async function waitForBrowser(browser, { signal, timeoutMs, mode, redact 
   const drained = Promise.all([forward(output, process.stdout, redact), forward(errors, process.stderr, redact)]);
   drained.catch(() => {});
   try {
-    const outcome = await abortable(browser.exited, running);
+    const outcome = await abortable(browser.exited, running).catch((error) => {
+      if (error === deadline.reason)
+        throw new Error(`Bombadil ${mode} timed out after ${timeoutMs / 1000}s.`, { cause: error });
+      throw error;
+    });
     const grace = AbortSignal.timeout(drainMs);
     try {
-      await abortable(drained, AbortSignal.any([running, grace]));
+      await abortable(drained, AbortSignal.any([signal, grace]));
     } catch (error) {
       if (error !== grace.reason) throw error;
     }
     return outcome;
-  } catch (error) {
-    if (error === deadline.reason)
-      throw new Error(`Bombadil ${mode} timed out after ${timeoutMs / 1000}s.`, { cause: error });
-    throw error;
   } finally {
     output.close();
     errors.close();
@@ -198,15 +219,18 @@ export function countExplorationActions(output, scenario) {
     tables: ["changeTableView", "searchTable"],
     tasks: ["changeTaskStatus"],
   };
+  if (!Object.hasOwn(markers, scenario)) throw new Error(`Unknown scenario ${scenario}.`);
+  const expected = markers[scenario];
   let actions = 0;
   for (const [index, line] of output.split("\n").entries()) {
     if (!line.trim()) continue;
+    let event;
     try {
-      const name = JSON.parse(line)?.metadata?.action?.Custom?.name;
-      actions += Number(markers[scenario].includes(name));
-    } catch {
-      throw new Error(`Invalid JSON on line ${index + 1} of the decoded Bombadil trace.`);
+      event = JSON.parse(line);
+    } catch (cause) {
+      throw new Error(`Invalid JSON on line ${index + 1} of the decoded Bombadil trace.`, { cause });
     }
+    if (expected.includes(event?.metadata?.action?.Custom?.name)) actions++;
   }
   if (!actions)
     throw new Error(

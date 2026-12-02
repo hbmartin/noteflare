@@ -1,6 +1,6 @@
 import { posix } from "node:path";
 
-export const suites = ["unit", "worker", "e2e", "property", "bombadil", "mutation"];
+export const suites = ["unit", "worker", "e2e", "property", "bombadil", "mutation", "tooling"];
 export const bombadilScenarios = ["documents", "tables", "tasks"];
 
 const runtimeGroups = [
@@ -124,6 +124,7 @@ const wholeSuite = [
   ["{package.json,pnpm-lock.yaml,pnpm-workspace.yaml,.node-version,tsconfig*.json,patches/**}", suites],
   ["{migrations/**,wrangler*.jsonc,worker-configuration.d.ts}", ["worker", "e2e", "bombadil"]],
   ["{src/worker/index.ts,src/worker/env.ts}", ["worker", "e2e", "bombadil"]],
+  ["{src/worker/{page-access,share-access}.ts,src/shared/public-response.ts}", ["worker"]],
   [
     "{vite.config.ts,index.html,public/**,src/client/App.tsx,src/client/main.tsx,src/client/**/*.css}",
     ["e2e", "bombadil"],
@@ -133,6 +134,7 @@ const wholeSuite = [
   ["{vitest.worker.config.ts,src/worker/worker-test.d.ts}", ["worker"]],
   ["{vitest.property.config.ts,tests/property/parameters.ts}", ["property"]],
   ["{vitest.mutation.config.ts,stryker.config.mjs,tests/tooling/mutation-targets.mjs}", ["mutation"]],
+  ["{tests/tooling/**,scripts/{test-changed,test-bombadil,bombadil-fixture,capacity-process}.mjs}", ["tooling"]],
   [
     "{scripts/test-bombadil.mjs,scripts/bombadil-fixture.mjs,scripts/local-test-owner.mjs,scripts/capacity-process.mjs,tests/bombadil/support.ts}",
     ["bombadil"],
@@ -184,6 +186,11 @@ export function selectRuntime(file, exists, add) {
     return;
   }
 
+  if (matches(file, "tests/tooling/**")) return;
+  if (matches(file, "tests/property/**")) {
+    if (!exists || !importedTestInput(file) || file.endsWith(".json")) add("property", null, file);
+    return;
+  }
   if (matches(file, "tests/**")) {
     if (file === "tests/fixtures/docx/rich-text.docx") {
       add("unit", "src/worker/docx.test.ts", file);
