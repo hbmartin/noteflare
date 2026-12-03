@@ -112,6 +112,17 @@ export function ExportDialog({
                   <strong>JSON</strong>
                   <small>Editable diagram data for backup and tooling</small>
                 </label>
+                <label>
+                  <input
+                    type="radio"
+                    name="format"
+                    value="diagram-preview"
+                    checked={format === "diagram-preview"}
+                    onChange={() => setFormat("diagram-preview")}
+                  />
+                  <strong>ChatGPT Desktop preview</strong>
+                  <small>Open the saved layout in ChatGPT Desktop. Images appear as placeholders.</small>
+                </label>
                 <label htmlFor="export-format-svg">
                   <input
                     id="export-format-svg"
@@ -169,7 +180,7 @@ export function ExportDialog({
               </label>
             )}
           </fieldset>
-          {format !== "pdf" && format !== "png" && format !== "docx" && (
+          {EXPORT_CAPABILITIES[format].portable && (
             <label className="portable-option" htmlFor="export-portable">
               <input
                 id="export-portable"

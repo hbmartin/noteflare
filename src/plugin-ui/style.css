@@ -153,6 +153,70 @@ nav button {
 .children {
   margin-left: 3px;
 }
+.source-preview {
+  overflow-wrap: anywhere;
+}
+.source-table-scroll {
+  max-block-size: 28rem;
+  overflow: auto;
+  margin-block: 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+}
+.source-table-scroll:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.source-table {
+  border-collapse: separate;
+  border-spacing: 0;
+  min-inline-size: 100%;
+}
+.source-table thead {
+  position: sticky;
+  inset-block-start: 0;
+  background: var(--surface);
+}
+.source-table th,
+.source-table td {
+  padding: 7px 10px;
+  min-inline-size: 5rem;
+  max-inline-size: 24rem;
+  border-block-end: 1px solid var(--line);
+  text-align: start;
+  vertical-align: top;
+}
+.source-table input[type="checkbox"],
+.diagram-source-edges input[type="checkbox"] {
+  width: auto;
+}
+.diagram-source-nodes p {
+  white-space: pre-wrap;
+  margin-block: 0.25rem 0.75rem;
+}
+.diagram-source-edges label {
+  font-weight: 400;
+}
+.source-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-block-start: 12px;
+}
+.diagram-file h1 {
+  margin-block-end: 12px;
+}
+.diagram-file-canvas {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+}
+.diagram-file-canvas svg {
+  display: block;
+  inline-size: 100%;
+  max-block-size: 80dvh;
+  background: white;
+}
 h1 {
   font-size: 24px;
   line-height: 1.25;

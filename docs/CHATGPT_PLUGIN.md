@@ -9,7 +9,15 @@ The NoteFlare plugin lets an authorized ChatGPT user find wiki pages, read selec
 3. Search for a page or browse available spaces. Results follow your current NoteFlare access.
 4. Open a page or select explicit table/diagram sources. Large results offer continuation or direct opening in NoteFlare.
 
-Tables and diagrams are read-only source readers in the plugin. Rich collaborative editing, uploads, and realtime diagram/table editing use the main NoteFlare app.
+On ChatGPT Desktop and ChatGPT Work on the web, use the composer’s NoteFlare mention picker to search for wiki items by title. Matching titles include the space name and page kind.
+
+Open a table beside the conversation to filter its rows or load more results. A diagram preview lists nodes, notes, and relationships. On supported hosts, select rows or relationships and choose **Attach selected** to add them to the composer. The **Open in NoteFlare** action opens the full editor.
+
+When an installation supplies ChatGPT links, supported citations can open a page in the NoteFlare sidebar. The citation also includes a regular NoteFlare link. A deep link uses the same draft controls as other navigation.
+
+## Preview a diagram export on Desktop
+
+In NoteFlare, export a diagram using **ChatGPT Desktop preview**. Open the resulting `.noteflare-diagram` file from a conversation in ChatGPT Desktop with the plugin enabled. The preview displays the saved diagram layout with placeholders for attached images. It accepts version 1 exports up to 8 MiB.
 
 ## Edit a document
 

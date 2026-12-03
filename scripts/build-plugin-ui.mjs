@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 const root = fileURLToPath(new URL("..", import.meta.url));
 const options = {
   absWorkingDir: root,
-  entryPoints: ["src/plugin-ui/main.tsx"],
+  entryPoints: { noteflare: "src/plugin-ui/main.tsx", "noteflare-diagram": "src/plugin-ui/diagram-main.tsx" },
   bundle: true,
   write: false,
   outdir: "plugin-ui",
@@ -17,13 +17,15 @@ const options = {
   define: { "process.env.NODE_ENV": '"production"' },
 };
 async function writeBundle(result) {
-  const script = result.outputFiles.find((file) => file.path.endsWith(".js"));
-  const style = result.outputFiles.find((file) => file.path.endsWith(".css"));
-  if (!script || !style) throw new Error("The plugin UI script or stylesheet is missing.");
-  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="noteflare-plugin-ui" content="0.1.0"><title>NoteFlare</title><style>${style.text}</style></head><body><div id="root"></div><script type="module">${script.text.replaceAll("</script", "<\\/script")}</script></body></html>`;
   await mkdir(join(root, "public/plugin-ui"), { recursive: true });
-  await writeFile(join(root, "public/plugin-ui/noteflare.html"), html);
-  process.stdout.write(`NoteFlare plugin UI: ${Buffer.byteLength(html)} bytes, scripts and styles bundled.\n`);
+  for (const name of Object.keys(options.entryPoints)) {
+    const script = result.outputFiles.find((file) => file.path.endsWith(`/${name}.js`));
+    const style = result.outputFiles.find((file) => file.path.endsWith(`/${name}.css`));
+    if (!script || !style) throw new Error(`The ${name} UI script or stylesheet is missing.`);
+    const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="noteflare-plugin-ui" content="0.1.0"><title>NoteFlare</title><style>${style.text}</style></head><body><div id="root"></div><script type="module">${script.text.replaceAll("</script", "<\\/script")}</script></body></html>`;
+    await writeFile(join(root, "public/plugin-ui", `${name}.html`), html);
+    process.stdout.write(`${name} plugin UI: ${Buffer.byteLength(html)} bytes, scripts and styles bundled.\n`);
+  }
 }
 if (process.argv.includes("--watch")) {
   const watcher = await context({

@@ -3,9 +3,18 @@ import { ID_PATTERN, PAGE_TITLE_MAX } from "./validation.ts";
 import { TABLE_COLUMN_TYPES } from "./table-protocol.ts";
 
 export const PLUGIN_UI_URI = "ui://noteflare/v1/editor.html";
+export const PLUGIN_DIAGRAM_UI_URI = "ui://noteflare/v1/diagram.html";
 export const MCP_MAX_REQUEST_BYTES = 64 * 1024;
+export const PLUGIN_CONTEXT_MAX_CHARS = 8_000;
+export const MENTION_SEARCH_TOOL = "search_noteflare_mentions";
 
-const pageIdentity = { id: z.string(), title: z.string(), url: z.string().url() };
+const chatgptLinks = z.object({ web: z.url(), desktop: z.url(), ios: z.url() });
+const pageIdentity = { id: z.string(), title: z.string(), url: z.url(), chatgptLinks: chatgptLinks.optional() };
+export const pluginSourceSchema = z.object({ ...pageIdentity, kind: z.enum(["diagram", "table"]) });
+export const pluginFileInputSchema = z.object({
+  file: z.object({ name: z.string().min(1).max(255), resourceUri: z.string().min(1).max(4096) }),
+});
+export type PluginSource = z.infer<typeof pluginSourceSchema>;
 export const documentResultSchema = z.object({
   ...pageIdentity,
   revision: z.number().int().nonnegative(),
@@ -64,7 +73,7 @@ export type PluginPages = z.infer<typeof pagesResultSchema>;
 export const openResultSchema = z.object({
   workspace: z.object({ id: z.string(), name: z.string() }),
   initialPageId: z.string().nullable(),
-  linkedPage: z.object({ ...pageIdentity, kind: z.enum(["diagram", "table"]) }).nullable(),
+  linkedPage: pluginSourceSchema.nullable(),
 });
 
 const deletionOption = { allow_deleting_content: z.boolean().optional() };
@@ -146,6 +155,21 @@ const snapshotIdentity = {
   nextCursor: z.string().nullable(),
 };
 export const pluginToolContracts = {
+  [MENTION_SEARCH_TOOL]: {
+    description: "Find accessible NoteFlare pages by title for the chat composer.",
+    inputSchema: z.object({ query: z.string().trim().max(100) }),
+    outputSchema: z.object({
+      items: z.array(
+        z.object({
+          type: z.literal("resource_link"),
+          uri: z.string(),
+          name: z.string(),
+          title: z.string(),
+          mimeType: z.literal("application/json"),
+        }),
+      ),
+    }),
+  },
   fetch_table: {
     description:
       "Read typed table schema and rows, with an optional text filter or column subset. Follow nextCursor with identical arguments until complete; restart if the revision changes. Select values are option IDs from the schema. Attachment bytes and editor leases are excluded. Tables are read-only through this tool.",
@@ -263,3 +287,6 @@ export const pluginToolContracts = {
     outputSchema: pageMutationResultSchema,
   },
 };
+
+export type PluginTable = z.infer<typeof pluginToolContracts.fetch_table.outputSchema>;
+export type PluginDiagram = z.infer<typeof pluginToolContracts.fetch_diagram.outputSchema>;

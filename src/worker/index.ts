@@ -3294,7 +3294,7 @@ app.post("/api/pages/:id/exports", async (c) => {
   }
   const portable = body.portable === true;
   if (!EXPORT_CAPABILITIES[format].portable && portable) {
-    throw new HttpError(422, "invalid_export_options", "PDF, PNG, and Word exports are always a single file.");
+    throw new HttpError(422, "invalid_export_options", "This export format is always a single file.");
   }
   if (EXPORT_CAPABILITIES[format].browser && !c.env.BROWSER) {
     throw new HttpError(503, "browser_export_unavailable", "Browser exports are not configured for this installation.");

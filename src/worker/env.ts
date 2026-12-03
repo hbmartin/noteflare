@@ -40,6 +40,9 @@ export interface AppBindings {
   CHATGPT_CLIENT_SECRET?: string;
   CHATGPT_TOKEN_AUTH_METHOD?: "none" | "client_secret_basic";
   CHATGPT_SCOPES?: string;
+  /** Installed plugin identity used in wiki citation links. */
+  CHATGPT_PLUGIN_ID?: string;
+  CHATGPT_PLUGIN_MARKETPLACE?: string;
   ASSETS: Fetcher;
   BETTER_AUTH_SECRET: string;
   BETTER_AUTH_URL: string;

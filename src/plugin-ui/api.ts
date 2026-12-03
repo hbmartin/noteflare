@@ -1,13 +1,18 @@
 import { z } from "zod";
 import type { App } from "@modelcontextprotocol/ext-apps";
+import { pluginModelContext, type SourceAttachment } from "./model-context";
 import {
   MCP_MAX_REQUEST_BYTES,
   documentResultSchema,
+  openResultSchema,
+  pluginToolContracts,
   pageMutationResultSchema,
   pagesResultSchema,
   searchResultSchema,
   spacesResultSchema,
   type PluginDocument,
+  type PluginDiagram,
+  type PluginTable,
   type PluginPages,
   type PluginSearch,
   type PluginSpaces,
@@ -32,9 +37,14 @@ export interface PluginApi {
   pages(space: string, parent?: string, cursor?: string): Promise<PluginPages>;
   search(query: string, cursor?: string): Promise<PluginSearch>;
   document(id: string): Promise<PluginDocument>;
+  resolve(id: string): Promise<z.infer<typeof openResultSchema>>;
+  table(id: string, filter: string, cursor?: string): Promise<PluginTable>;
+  diagram(id: string, cursor?: string): Promise<PluginDiagram>;
   create(input: CreateInput): Promise<z.infer<typeof pageMutationResultSchema>>;
   save(input: SaveInput): Promise<z.infer<typeof pageMutationResultSchema>>;
   context(page: Pick<PluginDocument, "id" | "title" | "url"> | null, selectedText?: string): Promise<void>;
+  canAttach(): boolean;
+  attach(items: SourceAttachment[]): Promise<void>;
   link(url: string): Promise<void>;
 }
 export class PluginToolError extends Error {
@@ -59,6 +69,11 @@ export function requestFits(name: string, args: unknown) {
 }
 
 export function pluginApi(app: App): PluginApi {
+  const modelContext = pluginModelContext(app);
+  app.addEventListener("hostcontextchanged", (context) => {
+    if (Object.hasOwn(context, "openai/modelContext")) modelContext.changed(context["openai/modelContext"]);
+  });
+  modelContext.restore(app.getHostContext()?.["openai/modelContext"]);
   async function call<T>(name: string, args: Record<string, unknown>, schema: z.ZodType<T>): Promise<T> {
     if (!requestFits(name, args))
       throw new PluginToolError(
@@ -119,16 +134,23 @@ export function pluginApi(app: App): PluginApi {
       ),
     search: (query, cursor) => call("search_pages", { query, ...(cursor ? { cursor } : {}) }, searchResultSchema),
     document,
+    resolve: (page_id) => call("open_noteflare", { page_id }, openResultSchema),
+    table: (page_id, filter, cursor) =>
+      call(
+        "fetch_table",
+        { page_id, filter, ...(cursor ? { cursor } : {}) },
+        pluginToolContracts.fetch_table.outputSchema,
+      ),
+    diagram: (page_id, cursor) =>
+      call("fetch_diagram", { page_id, ...(cursor ? { cursor } : {}) }, pluginToolContracts.fetch_diagram.outputSchema),
     create: (input) => call("create_page", input, pageMutationResultSchema),
     save: (input) => call("update_page", input, pageMutationResultSchema),
-    context: async (page, selectedText = "") => {
-      await app.updateModelContext({
-        structuredContent: {
-          page: page ? { id: page.id, title: page.title, url: page.url } : null,
-          selectedText: selectedText.slice(0, 8000),
-        },
-      });
+    context: modelContext.update,
+    canAttach: () => {
+      const capabilities = app.getHostCapabilities();
+      return Boolean(capabilities?.experimental?.["openai/modelContext"] && capabilities.updateModelContext);
     },
+    attach: modelContext.attach,
     link: async (url) => {
       if (!/^https?:\/\//i.test(url)) return;
       const response = await app.openLink({ url });

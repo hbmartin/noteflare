@@ -1,5 +1,5 @@
 import { backgroundUsage } from "./usage";
-import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
+import { createMcpHandler, McpServer, ResourceNotFoundError, ResourceTemplate } from "@modelcontextprotocol/server";
 import { generateJitteredKeyBetween } from "fractional-indexing-jittered";
 import { z } from "zod";
 import { commentBlockInternalId, createCommentThread, protectedCommentBlockIds, type CommentPage } from "./comments";
@@ -19,12 +19,13 @@ import {
   effectiveSpaceRole,
   pageForMember,
   requirePageEditor,
+  sidebarHiddenPageIds,
   spaceForMember,
   spacesForMember,
   type PageRow,
 } from "./page-access";
 import { pageJson } from "./page-row";
-import { parseSearchRequest, searchPages } from "./search";
+import { parseSearchRequest, searchPages, searchTitles } from "./search";
 import { broadcastWorkspaceEvent } from "./workspace-events";
 import { sweepOutbox } from "./jobs";
 import { deleteR2Prefix } from "./r2";
@@ -32,7 +33,16 @@ import { consumeFixedWindow } from "./rate-limit";
 import { sourceRateLimitKey } from "./source-rate-limit";
 import { refreshPageSearchV2Statements } from "./search-index";
 import { webhookEventStatements } from "./webhooks";
-import { MCP_MAX_REQUEST_BYTES, PLUGIN_UI_URI, pluginToolContracts } from "../shared/plugin-contracts";
+import {
+  MCP_MAX_REQUEST_BYTES,
+  MENTION_SEARCH_TOOL,
+  PLUGIN_DIAGRAM_UI_URI,
+  PLUGIN_UI_URI,
+  pluginFileInputSchema,
+  pluginToolContracts,
+} from "../shared/plugin-contracts";
+import { DIAGRAM_PREVIEW_EXTENSION } from "../shared/export-format";
+import { ID_PATTERN } from "../shared/validation";
 import { fetchTableSource, fetchDiagramSource, readRoomContent } from "./ai-sources";
 
 const MAX_MCP_BODY = MCP_MAX_REQUEST_BYTES;
@@ -42,6 +52,7 @@ const STAGED_CLEANUP_RETRY_MS = 60_000;
 export type BackgroundContext = Pick<ExecutionContext, "waitUntil">;
 const TOOL_SCOPES: Record<string, readonly McpScope[]> = {
   search_pages: ["pages:read"],
+  [MENTION_SEARCH_TOOL]: ["pages:read"],
   fetch_page: ["pages:read"],
   fetch_table: ["pages:read"],
   fetch_diagram: ["pages:read"],
@@ -51,7 +62,55 @@ const TOOL_SCOPES: Record<string, readonly McpScope[]> = {
   list_spaces: ["pages:read"],
   list_pages: ["pages:read"],
   open_noteflare: ["pages:read"],
+  preview_noteflare_diagram_file: ["pages:read"],
 };
+
+function citation(env: Env, pageId: string) {
+  const url = new URL(`/?page=${encodeURIComponent(pageId)}`, env.BETTER_AUTH_URL).href;
+  const pluginId = env.CHATGPT_PLUGIN_ID;
+  const marketplace = env.CHATGPT_PLUGIN_MARKETPLACE;
+  if (!pluginId || !/^[\w.-]{1,160}$/.test(pluginId) || (marketplace && !/^[\w.-]{1,100}$/.test(marketplace)))
+    return { url };
+  const id = encodeURIComponent(pluginId);
+  const instance = marketplace ? `${id}@${encodeURIComponent(marketplace)}` : id;
+  const path = encodeURIComponent(`/pages/${pageId}`);
+  const target = `/app/open_noteflare?path=${path}`;
+  return {
+    url,
+    chatgptLinks: {
+      web: `https://chatgpt.com/plugins/${id}${target}`,
+      desktop: `codex://plugins/${instance}${target}`,
+      ios: `chatgpt://plugins/${instance}${target}`,
+    },
+  };
+}
+
+const mentionResourcePrefix = "noteflare://pages/";
+const sourceReaders = { document: "fetch_page", table: "fetch_table", diagram: "fetch_diagram" } as const;
+
+async function searchMentions(request: Request, env: Env, query: string) {
+  const { member } = await currentAccess(request, env, ["pages:read"]);
+  const url = new URL("/api/search/titles", env.BETTER_AUTH_URL);
+  url.searchParams.set("q", query);
+  url.searchParams.set("limit", "10");
+  const { suggestions } = await searchTitles(env.DB, member, url.href);
+  const hidden = await sidebarHiddenPageIds(
+    env,
+    member.workspace.id,
+    suggestions.map(({ page }) => page.id),
+  );
+  return {
+    items: suggestions
+      .filter(({ page }) => !hidden.includes(page.id))
+      .map(({ page, space }) => ({
+        type: "resource_link" as const,
+        uri: mentionResourcePrefix + page.id,
+        name: page.title || "Untitled",
+        title: `${page.title || "Untitled"} · ${space.name} · ${page.kind}`,
+        mimeType: "application/json" as const,
+      })),
+  };
+}
 
 function result(value: unknown) {
   return {
@@ -679,7 +738,7 @@ async function searchPageTool(request: Request, env: Env, query: string, cursor?
       id: page.id,
       title: page.title,
       kind: page.kind,
-      url: new URL(`/?page=${encodeURIComponent(page.id)}`, env.BETTER_AUTH_URL).href,
+      ...citation(env, page.id),
       snippet: snippet.text,
     })),
     nextCursor: searched.hasMore ? nextCursor(query, offset + searched.results.length) : null,
@@ -759,7 +818,7 @@ async function fetchPageTool(request: Request, env: Env, input: FetchDocumentInp
   const base = {
     id: page.id,
     title: page.title,
-    url: new URL(`/?page=${encodeURIComponent(page.id)}`, env.BETTER_AUTH_URL).href,
+    ...citation(env, page.id),
     revision: envelope.sequence,
     contentEpoch: envelope.contentEpoch,
     spaceId: page.space_id ?? `${access.member.workspace.id}-general`,
@@ -883,7 +942,7 @@ async function listPagesTool(
       kind: page.kind,
       parentId: page.parent_id,
       spaceId: space.id,
-      url: new URL(`/?page=${encodeURIComponent(page.id)}`, env.BETTER_AUTH_URL).href,
+      ...citation(env, page.id),
       canEdit: canEdit && page.kind === "document",
     })),
     nextCursor:
@@ -893,15 +952,52 @@ async function listPagesTool(
   };
 }
 
-function toolMetadata(name: string, readOnly: boolean, destructive = false) {
+function toolMetadata(name: string, readOnly: boolean, destructive = false, visibility = ["model", "app"]) {
   return {
     annotations: { readOnlyHint: readOnly, destructiveHint: destructive, idempotentHint: true, openWorldHint: false },
-    _meta: { securitySchemes: [{ type: "oauth2", scopes: TOOL_SCOPES[name] }], ui: { visibility: ["model", "app"] } },
+    _meta: { securitySchemes: [{ type: "oauth2", scopes: TOOL_SCOPES[name] }], ui: { visibility } },
   };
 }
 
+function registerPluginUi(
+  server: McpServer,
+  request: Request,
+  env: Env,
+  resource: { name: string; uri: string; filename: string; description: string; displayModes: string[] },
+) {
+  const mimeType = "text/html;profile=mcp-app";
+  server.registerResource(resource.name, resource.uri, { mimeType }, async () => {
+    await currentAccess(request, env, ["pages:read"]);
+    const url = new URL(`/plugin-ui/${resource.filename}`, env.BETTER_AUTH_URL);
+    const response = await env.ASSETS.fetch(new Request(url));
+    if (!response.ok || !response.headers.get("content-type")?.includes("text/html"))
+      throw new HttpError(503, "ui_unavailable", "The NoteFlare app is unavailable.");
+    const html = await response.text();
+    if (!html.includes('name="noteflare-plugin-ui"'))
+      throw new HttpError(503, "ui_unavailable", "Build the NoteFlare app bundle first.");
+    return {
+      contents: [
+        {
+          uri: resource.uri,
+          mimeType,
+          text: html,
+          _meta: {
+            ui: { prefersBorder: true, csp: { connectDomains: [], resourceDomains: [], frameDomains: [] } },
+            "openai/ui": { availableDisplayModes: resource.displayModes },
+            "openai/widgetDescription": resource.description,
+          },
+        },
+      ],
+    };
+  });
+}
+
 function serverFor(request: Request, env: Env, context: BackgroundContext, access: McpAccess) {
-  const server = new McpServer({ name: "noteflare", version: "1.2.0" });
+  const canRead = access.scopes.has("pages:read");
+  const server = new McpServer(
+    { name: "noteflare", version: "1.2.0" },
+    canRead ? { capabilities: { extensions: { "openai/mentions": { searchTool: MENTION_SEARCH_TOOL } } } } : undefined,
+  );
   const wrap = async (action: () => Promise<unknown>) => {
     try {
       return result(await action());
@@ -909,7 +1005,56 @@ function serverFor(request: Request, env: Env, context: BackgroundContext, acces
       return toolError(error, env);
     }
   };
-  if (access.scopes.has("pages:read")) {
+  if (canRead) {
+    server.registerTool(
+      MENTION_SEARCH_TOOL,
+      {
+        title: "Find NoteFlare pages",
+        ...pluginToolContracts[MENTION_SEARCH_TOOL],
+        ...toolMetadata(MENTION_SEARCH_TOOL, true, false, ["app"]),
+      },
+      async ({ query }) => {
+        try {
+          return { content: [], structuredContent: await searchMentions(request, env, query) };
+        } catch (error) {
+          return toolError(error, env);
+        }
+      },
+    );
+    server.registerResource(
+      "noteflare-page",
+      new ResourceTemplate(`${mentionResourcePrefix}{pageId}`, { list: undefined }),
+      { mimeType: "application/json" },
+      async (uri, { pageId }) => {
+        if (typeof pageId !== "string" || !ID_PATTERN.test(pageId) || uri.href !== mentionResourcePrefix + pageId)
+          throw new ResourceNotFoundError(uri.href);
+        try {
+          const { member } = await currentAccess(request, env, ["pages:read"]);
+          const page = await pageForMember(env, member, pageId, false, "live");
+          if (page.is_template || (await sidebarHiddenPageIds(env, member.workspace.id, [pageId])).length)
+            throw new ResourceNotFoundError(uri.href);
+          return {
+            contents: [
+              {
+                uri: uri.href,
+                mimeType: "application/json",
+                text: JSON.stringify({
+                  id: page.id,
+                  title: page.title,
+                  kind: page.kind,
+                  ...citation(env, page.id),
+                  readTool: sourceReaders[page.kind],
+                }),
+              },
+            ],
+          };
+        } catch (error) {
+          if (error instanceof HttpError && (error.status === 404 || error.code === "mcp_access_denied"))
+            throw new ResourceNotFoundError(uri.href);
+          throw error;
+        }
+      },
+    );
     server.registerTool(
       "fetch_table",
       { title: "Read table", ...pluginToolContracts.fetch_table, ...toolMetadata("fetch_table", true) },
@@ -921,7 +1066,7 @@ function serverFor(request: Request, env: Env, context: BackgroundContext, acces
           const page = await pageForMember(env, latest.member, input.page_id);
           if (page.content_epoch !== value.contentEpoch)
             throw new HttpError(409, "source_changed", "The table was restored during retrieval. Start again.");
-          return value;
+          return { ...value, ...citation(env, value.id) };
         }),
     );
     server.registerTool(
@@ -935,7 +1080,7 @@ function serverFor(request: Request, env: Env, context: BackgroundContext, acces
           const page = await pageForMember(env, latest.member, input.page_id);
           if (page.content_epoch !== value.contentEpoch)
             throw new HttpError(409, "source_changed", "The diagram was restored during retrieval. Start again.");
-          return value;
+          return { ...value, ...citation(env, value.id) };
         }),
     );
     server.registerTool(
@@ -1000,35 +1145,52 @@ function serverFor(request: Request, env: Env, context: BackgroundContext, acces
                     id: page.id,
                     title: page.title,
                     kind: page.kind,
-                    url: new URL(`/?page=${encodeURIComponent(page.id)}`, env.BETTER_AUTH_URL).href,
+                    ...citation(env, page.id),
                   }
                 : null,
           };
         }),
     );
-    server.registerResource("noteflare-editor", PLUGIN_UI_URI, { mimeType: "text/html;profile=mcp-app" }, async () => {
-      await currentAccess(request, env, ["pages:read"]);
-      const response = await env.ASSETS.fetch(new Request(new URL("/plugin-ui/noteflare.html", env.BETTER_AUTH_URL)));
-      if (!response.ok || !response.headers.get("content-type")?.includes("text/html"))
-        throw new HttpError(503, "ui_unavailable", "The NoteFlare editor is unavailable.");
-      const html = await response.text();
-      if (!html.includes('name="noteflare-plugin-ui"'))
-        throw new HttpError(503, "ui_unavailable", "Build the NoteFlare editor bundle first.");
-      return {
-        contents: [
-          {
-            uri: PLUGIN_UI_URI,
-            mimeType: "text/html;profile=mcp-app",
-            text: html,
-            _meta: {
-              ui: { prefersBorder: true, csp: { connectDomains: [], resourceDomains: [], frameDomains: [] } },
-              "openai/ui": { availableDisplayModes: ["inline", "fullscreen"] },
-              "openai/widgetDescription":
-                "Browse NoteFlare documents and save Markdown drafts with conflict detection.",
-            },
-          },
-        ],
-      };
+    const fileTool = "preview_noteflare_diagram_file";
+    const fileMetadata = toolMetadata(fileTool, true, false, ["app"]);
+    server.registerTool(
+      fileTool,
+      {
+        title: "NoteFlare diagram export",
+        description: "Preview a downloaded NoteFlare diagram from the chat.",
+        inputSchema: pluginFileInputSchema,
+        outputSchema: z.object({}),
+        ...fileMetadata,
+        _meta: {
+          ...fileMetadata["_meta"],
+          ui: { ...fileMetadata["_meta"].ui, resourceUri: PLUGIN_DIAGRAM_UI_URI },
+          "openai/ui": { entrypoints: [{ type: "file", extensions: [DIAGRAM_PREVIEW_EXTENSION] }] },
+        },
+      },
+      async ({ file }) => {
+        try {
+          await currentAccess(request, env, ["pages:read"]);
+          if (!file.name.toLowerCase().endsWith(DIAGRAM_PREVIEW_EXTENSION))
+            throw new HttpError(422, "unsupported_file", "Choose a NoteFlare diagram export.");
+          return { content: [], structuredContent: {} };
+        } catch (error) {
+          return toolError(error, env);
+        }
+      },
+    );
+    registerPluginUi(server, request, env, {
+      name: "noteflare-editor",
+      uri: PLUGIN_UI_URI,
+      filename: "noteflare.html",
+      description: "Browse NoteFlare documents, inspect tables and diagrams, and save Markdown drafts.",
+      displayModes: ["inline", "fullscreen"],
+    });
+    registerPluginUi(server, request, env, {
+      name: "noteflare-diagram-viewer",
+      uri: PLUGIN_DIAGRAM_UI_URI,
+      filename: "noteflare-diagram.html",
+      description: "View the saved layout of a downloaded NoteFlare diagram.",
+      displayModes: ["fullscreen"],
     });
   }
   if (TOOL_SCOPES.create_comment!.every((scope) => access.scopes.has(scope)))
