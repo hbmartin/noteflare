@@ -1,7 +1,9 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import { pluginToolContracts } from "../src/shared/plugin-contracts.ts";
+import { isModelTool, pluginToolContracts } from "../src/shared/plugin-contracts.ts";
+
+const modelTools = Object.fromEntries(Object.entries(pluginToolContracts).filter(([name]) => isModelTool(name)));
 
 export function scoreCase(example, output) {
   const result = {
@@ -36,9 +38,7 @@ export function scoreCase(example, output) {
   if (call) {
     if (call.status !== undefined && call.status !== "completed")
       return { ...result, failureReason: "tool_call_not_completed" };
-    const contract = Object.hasOwn(pluginToolContracts, result.selectedTool)
-      ? pluginToolContracts[result.selectedTool]
-      : null;
+    const contract = Object.hasOwn(modelTools, result.selectedTool) ? modelTools[result.selectedTool] : null;
     if (!contract) return { ...result, failureReason: "unknown_tool" };
     if (!contract.inputSchema.safeParse(result.arguments).success)
       return { ...result, failureReason: "invalid_tool_arguments" };
@@ -62,7 +62,7 @@ export async function main({
   if (!apiKey) throw new Error("Set OPENAI_API_KEY to run synthetic tool-selection evaluations.");
   const cases = JSON.parse(await readFile(new URL("../plugins/noteflare/evals/cases.json", import.meta.url), "utf8"));
   const workflow = await readFile(new URL("../plugins/noteflare/skills/documents/SKILL.md", import.meta.url), "utf8");
-  const tools = Object.entries(pluginToolContracts).map(([name, contract]) => ({
+  const tools = Object.entries(modelTools).map(([name, contract]) => ({
     type: "function",
     name,
     description: contract.description,

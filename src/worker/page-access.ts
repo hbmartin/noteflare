@@ -3,6 +3,7 @@ import type { Role } from "../shared/types";
 import type { Env, MemberContext } from "./env";
 import type { PageJsonRow } from "./page-row";
 import { HttpError } from "./http";
+import type { ReadDatabase } from "./read-session";
 
 export type PageRow = PageJsonRow & {
   created_by: string;
@@ -119,17 +120,18 @@ export const SIDEBAR_HIDDEN_ANCESTORS_SQL = `FROM ancestors
   LEFT JOIN page_import_sources source ON source.page_id=ancestors.id
   WHERE row_detail.page_id IS NOT NULL OR source.source_role='table_row_detail'`;
 
-export async function sidebarHiddenPageIds(env: Env, workspaceId: string, pageIds: readonly string[]) {
+export async function sidebarHiddenPageIds(database: ReadDatabase, workspaceId: string, pageIds: readonly string[]) {
   if (!pageIds.length) return [];
-  const hidden = await env.DB.prepare(
-    `WITH RECURSIVE ancestors(root_id,id,parent_id) AS (
+  const hidden = await database
+    .prepare(
+      `WITH RECURSIVE ancestors(root_id,id,parent_id) AS (
        SELECT page.id,page.id,page.parent_id FROM pages page
         WHERE page.workspace_id=? AND page.id IN (SELECT value FROM json_each(?))
        UNION
        SELECT ancestors.root_id,parent.id,parent.parent_id FROM pages parent
         JOIN ancestors ON parent.id=ancestors.parent_id WHERE parent.workspace_id=?
      ) SELECT DISTINCT ancestors.root_id id ${SIDEBAR_HIDDEN_ANCESTORS_SQL}`,
-  )
+    )
     .bind(workspaceId, JSON.stringify(pageIds), workspaceId)
     .all<{ id: string }>();
   return hidden.results.map((row) => row.id);

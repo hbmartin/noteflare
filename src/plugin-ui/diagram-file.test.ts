@@ -3,15 +3,15 @@ import { previewDiagramFile, renderDiagramPreview } from "../shared/diagram-prev
 import { DIAGRAM_RENDER_MAX_EDGES, DIAGRAM_RENDER_MAX_NODES } from "../shared/diagram";
 
 it("rejects invalid, unsupported, and oversized diagram files", () => {
-  expect(() => previewDiagramFile({ text: "broken" }, "diagram")).toThrow("valid diagram JSON");
-  expect(() => previewDiagramFile({ text: '{"schemaVersion":2}' }, "diagram")).toThrow("unsupported");
-  expect(() => previewDiagramFile({ text: '{"schemaVersion":1,"nodes":[null]}' }, "diagram")).toThrow("layout limits");
-  expect(() => previewDiagramFile({ text: "x".repeat(8 * 1024 * 1024 + 1) }, "diagram")).toThrow("8 MiB");
+  expect(() => previewDiagramFile({ text: "broken" })).toThrow("valid diagram JSON");
+  expect(() => previewDiagramFile({ text: '{"schemaVersion":2}' })).toThrow("unsupported");
+  expect(() => previewDiagramFile({ text: '{"schemaVersion":1,"nodes":[null]}' })).toThrow("layout limits");
+  expect(() => previewDiagramFile({ text: "x".repeat(8 * 1024 * 1024 + 1) })).toThrow("8 MiB");
 });
 
 it("reports unreadable base64 and invalid UTF-8 as decode errors", () => {
-  expect(() => previewDiagramFile({ blob: "%" }, "diagram")).toThrow("could not be decoded");
-  expect(() => previewDiagramFile({ blob: btoa("\xff") }, "diagram")).toThrow("could not be decoded");
+  expect(() => previewDiagramFile({ blob: "%" })).toThrow("could not be decoded");
+  expect(() => previewDiagramFile({ blob: btoa("\xff") })).toThrow("could not be decoded");
 });
 
 it("reports diagram collection and rendered size limits separately", () => {
@@ -21,7 +21,7 @@ it("reports diagram collection and rendered size limits separately", () => {
     ["edges", DIAGRAM_RENDER_MAX_EDGES],
   ] as const) {
     expect(() =>
-      renderDiagramPreview({ ...envelope, nodes: [], edges: [], [field]: Array(count + 1).fill(null) }, "diagram"),
+      renderDiagramPreview({ ...envelope, nodes: [], edges: [], [field]: Array(count + 1).fill(null) }),
     ).toThrow("exceeds the layout limits");
   }
   const node = {
@@ -52,7 +52,7 @@ it("reports diagram collection and rendered size limits separately", () => {
     arrow: true,
     color: "slate",
   }));
-  expect(() => previewDiagramFile({ text: JSON.stringify({ ...envelope, nodes, edges }) }, "diagram")).toThrow(
+  expect(() => previewDiagramFile({ text: JSON.stringify({ ...envelope, nodes, edges }) })).toThrow(
     "rendered diagram exceeds the 2 MiB preview limit",
   );
 });

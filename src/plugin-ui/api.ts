@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { App } from "@modelcontextprotocol/ext-apps";
-import { pluginModelContext, type SourceAttachment } from "./model-context";
+import { pluginModelContext, type AttachmentResult, type ContextStatus, type SourceAttachment } from "./model-context";
 import {
   MCP_MAX_REQUEST_BYTES,
   TABLE_COLUMNS_TOOL,
@@ -48,8 +48,9 @@ export interface PluginApi {
   create(input: CreateInput): Promise<z.infer<typeof pageMutationResultSchema>>;
   save(input: SaveInput): Promise<z.infer<typeof pageMutationResultSchema>>;
   context(page: Pick<PluginDocument, "id" | "title" | "url"> | null, selectedText?: string): Promise<void>;
+  subscribeContext(listener: (status: ContextStatus) => void): () => void;
   canAttach(): boolean;
-  attach(items: SourceAttachment[]): Promise<number>;
+  attach(items: SourceAttachment[]): Promise<AttachmentResult>;
   link(url: string): Promise<void>;
 }
 export class PluginToolError extends Error {
@@ -157,6 +158,7 @@ export function pluginApi(app: App): PluginApi {
     create: (input) => call("create_page", input, pageMutationResultSchema),
     save: (input) => call("update_page", input, pageMutationResultSchema),
     context: modelContext.update,
+    subscribeContext: modelContext.subscribe,
     canAttach: () => {
       const capabilities = app.getHostCapabilities();
       return Boolean(capabilities?.experimental?.["openai/modelContext"] && capabilities.updateModelContext);

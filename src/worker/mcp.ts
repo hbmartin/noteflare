@@ -39,6 +39,7 @@ import {
   PLUGIN_DIAGRAM_UI_URI,
   PLUGIN_UI_URI,
   TABLE_COLUMNS_TOOL,
+  isModelTool,
   pluginFileInputSchema,
   pluginToolContracts,
 } from "../shared/plugin-contracts";
@@ -948,7 +949,12 @@ async function listPagesTool(
   };
 }
 
-function toolMetadata(name: string, readOnly: boolean, destructive = false, visibility = ["model", "app"]) {
+function toolMetadata(
+  name: string,
+  readOnly: boolean,
+  destructive = false,
+  visibility = isModelTool(name) ? ["model", "app"] : ["app"],
+) {
   return {
     annotations: { readOnlyHint: readOnly, destructiveHint: destructive, idempotentHint: true, openWorldHint: false },
     _meta: { securitySchemes: [{ type: "oauth2", scopes: TOOL_SCOPES[name] }], ui: { visibility } },
@@ -1007,7 +1013,7 @@ function serverFor(request: Request, env: Env, context: BackgroundContext, acces
       {
         title: "Find NoteFlare pages",
         ...pluginToolContracts[MENTION_SEARCH_TOOL],
-        ...toolMetadata(MENTION_SEARCH_TOOL, true, false, ["app"]),
+        ...toolMetadata(MENTION_SEARCH_TOOL, true),
       },
       async ({ query }) => {
         try {
@@ -1027,7 +1033,7 @@ function serverFor(request: Request, env: Env, context: BackgroundContext, acces
         try {
           const { member } = await currentAccess(request, env, ["pages:read"]);
           const page = await pageForMember(env, member, pageId, false, "live");
-          if (page.is_template || (await sidebarHiddenPageIds(env, member.workspace.id, [pageId])).length)
+          if (page.is_template || (await sidebarHiddenPageIds(env.DB, member.workspace.id, [pageId])).length)
             throw new ResourceNotFoundError(uri.href);
           return {
             contents: [
@@ -1056,7 +1062,7 @@ function serverFor(request: Request, env: Env, context: BackgroundContext, acces
       {
         title: "List table preview columns",
         ...pluginToolContracts[TABLE_COLUMNS_TOOL],
-        ...toolMetadata(TABLE_COLUMNS_TOOL, true, false, ["app"]),
+        ...toolMetadata(TABLE_COLUMNS_TOOL, true),
       },
       async (input) => {
         try {

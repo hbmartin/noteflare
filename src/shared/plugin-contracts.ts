@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { ID_PATTERN, PAGE_TITLE_MAX } from "./validation.ts";
-import { TABLE_COLUMN_TYPES } from "./table-protocol.ts";
+import { TABLE_COLUMN_TYPES } from "./table-column-types.ts";
 
 export const PLUGIN_UI_URI = "ui://noteflare/v1/editor.html";
 export const PLUGIN_DIAGRAM_UI_URI = "ui://noteflare/v1/diagram.html";
@@ -9,6 +9,10 @@ export const PLUGIN_CONTEXT_MAX_CHARS = 8_000;
 export const MENTION_SEARCH_TOOL = "search_noteflare_mentions";
 export const TABLE_COLUMNS_TOOL = "list_noteflare_table_columns";
 export const PLUGIN_TABLE_MAX_COLUMN_SELECTION = 200;
+
+export function isModelTool(name: string) {
+  return name !== MENTION_SEARCH_TOOL && name !== TABLE_COLUMNS_TOOL;
+}
 
 const chatgptLinks = z.object({ web: z.url(), desktop: z.url(), ios: z.url() });
 const pageIdentity = { id: z.string(), title: z.string(), url: z.url(), chatgptLinks: chatgptLinks.optional() };

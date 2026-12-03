@@ -110,6 +110,8 @@ export function SourcePreview({
   const [columnSelection, setColumnSelection] = useState(new Set<string>());
   const [catalogError, setCatalogError] = useState("");
   const generation = useRef(0);
+  const chooseColumnsButton = useRef<HTMLButtonElement>(null);
+  const restoreColumnFocus = useRef(false);
   const nextGeneration = useCallback(() => ++generation.current, []);
   const canAttach = api.canAttach();
   const { id, kind } = source;
@@ -149,6 +151,21 @@ export function SourcePreview({
     },
     [loadColumns],
   );
+
+  useEffect(() => {
+    if (!choosingColumns && restoreColumnFocus.current) {
+      restoreColumnFocus.current = false;
+      chooseColumnsButton.current?.focus();
+    }
+  }, [choosingColumns]);
+
+  function cancelColumns() {
+    nextGeneration();
+    restoreColumnFocus.current = true;
+    setChoosingColumns(false);
+    setCatalogError("");
+    setBusy(false);
+  }
 
   useEffect(() => {
     const token = nextGeneration();
@@ -206,14 +223,21 @@ export function SourcePreview({
       if (action === "attach") {
         const items = selectionAttachments(snapshot, selected);
         if (items.length) {
-          const count = await api.attach(items);
+          const { retained, updated } = await api.attach(items);
           if (token === generation.current) {
-            setNotice(
-              count === items.length
+            const attached =
+              retained === items.length
                 ? "Selection attached to the conversation."
-                : count
-                  ? `Attached ${count} of ${items.length} selected items.`
-                  : "The selected items are no longer attached to the conversation.",
+                : retained
+                  ? `Attached ${retained} of ${items.length} selected items.`
+                  : "The selected items are no longer attached to the conversation.";
+            const replaced = `Updated ${updated} existing ${updated === 1 ? "attachment" : "attachments"}.`;
+            setNotice(
+              updated === retained && updated === items.length
+                ? replaced
+                : updated
+                  ? `${attached} ${replaced}`
+                  : attached,
             );
           }
         }
@@ -333,19 +357,27 @@ export function SourcePreview({
                     More columns
                   </button>
                 )}
-                {snapshot && (
-                  <button type="button" disabled={busy} onClick={() => setChoosingColumns(false)}>
-                    Cancel
-                  </button>
-                )}
               </div>
             </form>
-          ) : (
-            !busy && (
-              <button type="button" onClick={() => void loadColumns()}>
-                Reload columns
-              </button>
-            )
+          ) : null}
+          {(snapshot || (!catalog && catalogError)) && (
+            <div className="source-actions">
+              {!catalog && catalogError && (
+                <>
+                  <button type="button" onClick={() => void loadColumns()}>
+                    Reload columns
+                  </button>
+                  <button type="button" onClick={() => restart(request.filter)}>
+                    Refresh source
+                  </button>
+                </>
+              )}
+              {snapshot && (
+                <button type="button" onClick={cancelColumns}>
+                  Cancel
+                </button>
+              )}
+            </div>
           )}
         </>
       )}
@@ -400,7 +432,12 @@ export function SourcePreview({
       {!choosingColumns && (
         <div className="source-actions">
           {kind === "table" && request.columnIds && (
-            <button type="button" disabled={busy} onClick={() => chooseColumns(request.columnIds)}>
+            <button
+              type="button"
+              ref={chooseColumnsButton}
+              disabled={busy}
+              onClick={() => chooseColumns(request.columnIds)}
+            >
               Choose columns
             </button>
           )}

@@ -45,6 +45,7 @@ export function PluginApp({
   const [recovery, setRecovery] = useState<"uncertain" | "acknowledged" | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [contextNotice, setContextNotice] = useState("");
   const [conflict, setConflict] = useState(false);
   const [latest, setLatest] = useState<PluginDocument | null>(null);
   const [navigation, setNavigation] = useState<Navigation | null>(null);
@@ -60,6 +61,20 @@ export function PluginApp({
   const mounted = useRef(false);
   const navigationToken = useRef(0);
   const dirty = creating ? !!draft || !!title : editing && draft !== page?.markdown;
+
+  useEffect(
+    () =>
+      api.subscribeContext((status) => {
+        setContextNotice(
+          status === "over-budget"
+            ? "Remove attachments in the composer to share the current page and selection."
+            : status === "failed"
+              ? "Chat context could not be updated. You can still use the document tools."
+              : "",
+        );
+      }),
+    [api],
+  );
   const writable = spaces?.spaces.find((space) => space.id === spaceId)?.canEdit === true;
   const parentId = parents.at(-1)?.id;
 
@@ -100,7 +115,7 @@ export function PluginApp({
         await api.context(next, selection);
       } catch {
         if (current(token) && currentSession(session))
-          setNotice("Chat context could not be updated. You can still use the document tools.");
+          setContextNotice("Chat context could not be updated. You can still use the document tools.");
       }
     },
     [api, current, currentSession],
@@ -173,7 +188,6 @@ export function PluginApp({
           setSpaceId(next.spaceId ?? "");
           setParents([]);
           setListing(sourcePages);
-          setSearch(null);
         }
         setSource(next);
         setPage(null);
@@ -504,6 +518,7 @@ export function PluginApp({
         </div>
       ) : null}
       {notice ? <output className="message">{notice}</output> : null}
+      {contextNotice ? <output className="message">{contextNotice}</output> : null}
       {busy || saving ? <output className="loading">Loading NoteFlare…</output> : null}
       <div className="workspace">
         <aside aria-label="Wiki navigation">

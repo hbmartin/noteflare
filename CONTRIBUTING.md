@@ -88,8 +88,9 @@ history-only suggestion as previously tracked.
 
 Tracked symlinks keep their Git names, and Vitest traces resolved file targets inside the checkout. You can explicitly
 name ignored files and ignored links to files inside the checkout. Name a submodule root to select its recorded commit
-entry. Name individual files to select paths within a submodule or nested repository. Directory and default selections
-omit untracked nested repository placeholders. Directory selections include deleted files, even beneath a malformed
+entry. Name individual files to select paths within a submodule or nested repository. Explicit directory selections
+omit untracked nested repositories. Default selection uses their directory entries to select the affected suites.
+Directory selections include deleted files, even beneath a malformed
 `.git` file or one that points to missing or invalid metadata. A missing path must match a deletion in the branch, index,
 or working tree.
 Git history errors include the underlying Git diagnostic. Naming exact existing files individually skips the deletion

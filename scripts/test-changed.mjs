@@ -13,12 +13,12 @@ import {
   suites,
 } from "../tests/tooling/test-impact.mjs";
 
-const git = (cwd, args, env) =>
+const git = (cwd, args, env, maxBuffer = 16 * 1024 * 1024) =>
   execFileSync("git", args, {
     cwd,
     env,
     encoding: "utf8",
-    maxBuffer: 16 * 1024 * 1024,
+    maxBuffer,
     stdio: ["ignore", "pipe", "pipe"],
   });
 const slash = (path) => path.split(sep).join("/");
@@ -238,9 +238,14 @@ function explicitPathBase(root, base, env) {
   return { head, mergeBase };
 }
 
-function deletedByDiff(root, refs, pathspec = [], env) {
+function deletedByDiff(root, refs, pathspec = [], env, maxBuffer) {
   return tokens(
-    git(root, ["diff", "--name-only", "-z", "--no-renames", "--diff-filter=D", ...refs, "--", ...pathspec], env),
+    git(
+      root,
+      ["diff", "--name-only", "-z", "--no-renames", "--diff-filter=D", ...refs, "--", ...pathspec],
+      env,
+      maxBuffer,
+    ),
   );
 }
 
@@ -260,7 +265,14 @@ function explicitDeletions(root, { head, mergeBase }) {
 
 function readLocalDeletions(root, ref, pathspec, env) {
   try {
-    return { files: new Set(deletedByDiff(root, ["--cached", ref], pathspec, env)) };
+    let deleted;
+    try {
+      deleted = deletedByDiff(root, ["--cached", ref], pathspec, env);
+    } catch (error) {
+      if (error.code !== "ENOBUFS" || pathspec.length) throw error;
+      deleted = deletedByDiff(root, ["--cached", ref], pathspec, env, 64 * 1024 * 1024);
+    }
+    return { files: new Set(deleted) };
   } catch (error) {
     return { error };
   }
@@ -287,6 +299,12 @@ function localDeletion(root, { head, mergeBase }, { name, prefix, matchFile, mat
     const aliases = [...result.files].filter(matchesAlias);
     if (aliases.length === 1) return aliases[0];
   }
+  if (failure?.code === "ENOBUFS")
+    throw gitError(
+      "Local Git deletion history exceeds the output limit for this lookup.",
+      failure,
+      "Name an existing file using its exact current spelling to skip the deletion scan.",
+    );
   if (failure) throw gitError("Could not read local Git deletion history for the requested path.", failure);
   return undefined;
 }
@@ -411,9 +429,9 @@ function physicalDirectoryPrefixes(directories, name, sameDirectory) {
   return [...directories].filter((prefix) => foldCase(prefix) === folded && sameDirectory(prefix, name));
 }
 
-function untrackedFiles(root) {
+function untrackedEntries(root) {
   // Git can list an untracked nested repository as a directory placeholder.
-  return tokens(git(root, ["ls-files", "-z", "--others", "--exclude-standard"])).filter((name) => !name.endsWith("/"));
+  return tokens(git(root, ["ls-files", "-z", "--others", "--exclude-standard"]));
 }
 
 export function changedPaths(root, { base, staged, paths, cwd = root } = {}) {
@@ -427,7 +445,9 @@ export function changedPaths(root, { base, staged, paths, cwd = root } = {}) {
       tracked.add(name);
       if (record.startsWith("160000 ")) gitlinks.add(name);
     }
-    const current = new Set([...tracked, ...untrackedFiles(root)]);
+    const untracked = untrackedEntries(root);
+    const nestedDirectories = untracked.filter((name) => name.endsWith("/"));
+    const current = new Set([...tracked, ...untracked.filter((name) => !name.endsWith("/"))]);
     const checkedParents = new Map();
     const listings = new Map();
     const realDirectories = new Map();
@@ -601,8 +621,17 @@ export function changedPaths(root, { base, staged, paths, cwd = root } = {}) {
             const env = { ...process.env, GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "", GIT_LITERAL_PATHSPECS: "0" };
             const typedParts = [...(suffix ? suffix.split("/") : []), leaf];
             const typedSuffix = typedParts.join("/").normalize();
+            const physicalParent = slash(relative(checkout, parent));
             const matchesAlias = (deleted) => {
-              if (!inside || !prefix) return false;
+              if (!inside) return false;
+              const deletedParent = slash(dirname(deleted));
+              if (
+                basename(deleted).normalize() === leaf.normalize() &&
+                foldCase(deletedParent) === foldCase(physicalParent) &&
+                sameDirectory(deletedParent, physicalParent)
+              )
+                return true;
+              if (!prefix) return false;
               const parts = deleted.split("/");
               if (parts.length <= typedParts.length) return false;
               const previousPrefix = parts.slice(0, -typedParts.length).join("/");
@@ -669,6 +698,15 @@ export function changedPaths(root, { base, staged, paths, cwd = root } = {}) {
             selected = historyMatches(candidates, name, matchingFile);
           }
           if (selected.length) return selected;
+          if (
+            isDirectory &&
+            nestedDirectories.some((entry) => {
+              if (!name) return true;
+              const ancestor = entry.split("/", name.split("/").length).join("/");
+              return foldCase(ancestor) === foldCase(name) && sameDirectory(ancestor, name);
+            })
+          )
+            throw new Error(`Name individual files inside this submodule or nested Git worktree: ${path}`);
           const hint = history.mergeBase ? "" : " Supply --base <ref> to look for committed deletions.";
           throw new Error(
             `No tracked, untracked, or recently deleted file matches "${path}" from ${cwd}. ` +
@@ -684,7 +722,7 @@ export function changedPaths(root, { base, staged, paths, cwd = root } = {}) {
   const revision = revisionFor(root, base === undefined ? undefined : [base]);
   if (!revision) throw new Error(`Cannot resolve ${base ?? "origin/main or main"}. Supply --base or explicit paths.`);
   const mergeBase = git(root, ["merge-base", revision, "HEAD"]).trim();
-  return [...new Set([...diff(mergeBase, "HEAD"), ...index, ...diff(), ...untrackedFiles(root)])].sort(compare);
+  return [...new Set([...diff(mergeBase, "HEAD"), ...index, ...diff(), ...untrackedEntries(root)])].sort(compare);
 }
 
 function checkoutFileName(checkout, file) {
