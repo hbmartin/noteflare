@@ -79,13 +79,14 @@ staged and unstaged changes, and untracked files. Supply `--base`, `--staged`, o
 change set. Combine `--base` with explicit paths to look for deletions against a different branch. Repeat `--suite` to
 limit selection to `unit`, `worker`, `e2e`, `property`, `bombadil`, `mutation`, or `tooling`. The selector prints the
 reason and command for each choice. Explicit paths are relative to the invocation directory and accept absolute paths
-through checkout aliases. Use Git's indexed filename for tracked files and the on-disk case for other components
-inside the checkout. Equivalent Unicode spellings match the Git name. Tracked symlinks keep their Git names, and
-Vitest traces resolved file targets inside the checkout. You can explicitly name ignored files and ignored links to
-files inside the checkout. Name individual files when selecting paths inside a submodule or nested repository.
+through checkout aliases. Use the full path recorded in Git for tracked files, including the case of parent
+directories. Use the on-disk case for untracked paths and directory aliases. Equivalent Unicode spellings match the
+Git name. Tracked symlinks keep their Git names, and Vitest traces resolved file targets inside the checkout. You can
+explicitly name ignored files and ignored links to files inside the checkout. Name a submodule root to select its
+recorded commit entry. Name individual files to select paths within a submodule or nested repository.
 Directory selections include deleted files. A missing path must match a deletion in the branch, index, or working tree.
-Git history errors include the underlying Git diagnostic. If a treeless clone cannot fetch history, you can name
-exact existing files individually and omit `--base` to avoid the history lookup.
+Git history errors include the underlying Git diagnostic. Naming exact existing files individually skips the deletion
+scan, which can require missing trees in an offline treeless clone. An explicit `--base` still requires a valid merge base.
 
 The selector uses Vitest's import graph for source and test helpers, and the runtime
 mappings in [test-impact.mjs](tests/tooling/test-impact.mjs) for file-backed fixtures, plugin inputs, and dependencies
