@@ -1,11 +1,17 @@
 import { App } from "@modelcontextprotocol/ext-apps";
 import { createRoot } from "react-dom/client";
+import { z } from "zod";
 import { DIAGRAM_PREVIEW_EXTENSION } from "../shared/export-format";
 import { pluginFileInputSchema } from "../shared/plugin-contracts";
-import { hostFileResultSchema, previewDiagramFile } from "./diagram-file";
+import { previewDiagramFile } from "../shared/diagram-preview";
 import "./style.css";
 
 const app = new App({ name: "NoteFlare diagram viewer", version: "0.1.0" }, {});
+const hostFileResultSchema = z.object({
+  contents: z.array(
+    z.union([z.object({ uri: z.string(), text: z.string() }), z.object({ uri: z.string(), blob: z.string() })]),
+  ),
+});
 const root = createRoot(document.getElementById("root")!);
 let connected = false;
 let generation = 0;
@@ -46,12 +52,7 @@ async function showFile(args: unknown) {
   try {
     svg = previewDiagramFile(content, name);
   } catch (error) {
-    const message =
-      error instanceof TypeError || error instanceof DOMException
-        ? "This diagram export could not be decoded as UTF-8."
-        : error instanceof Error
-          ? error.message
-          : "This diagram export could not be previewed.";
+    const message = error instanceof Error ? error.message : "This diagram export could not be previewed.";
     root.render(<p role="alert">{message}</p>);
     return;
   }

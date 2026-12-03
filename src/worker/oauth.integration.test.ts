@@ -33,6 +33,7 @@ import {
   MENTION_SEARCH_TOOL,
   PLUGIN_DIAGRAM_UI_URI,
   PLUGIN_UI_URI,
+  TABLE_COLUMNS_TOOL,
   pluginToolContracts,
 } from "../shared/plugin-contracts";
 
@@ -2488,11 +2489,130 @@ describe("ChatGPT plugin contracts", () => {
     const linked = await toolCall(connection.token, "open_noteflare", { page_id: connection.page.id });
     expect(JSON.parse(linked.result.content[0]!.text)).toMatchObject({
       initialPageId: null,
-      linkedPage: { id: connection.page.id, kind: "diagram", url: `${ORIGIN}/?page=${connection.page.id}` },
+      linkedPage: {
+        id: connection.page.id,
+        kind: "diagram",
+        spaceId: connection.page.spaceId,
+        url: `${ORIGIN}/?page=${connection.page.id}`,
+      },
     });
     expect((await toolCall(connection.token, "open_noteflare", { page_id: crypto.randomUUID() })).result.isError).toBe(
       true,
     );
+  });
+
+  it.each(["legacy", "collaborative"])("lists %s wide-table columns by snapshot and reads a subset", async (mode) => {
+    const cookie = await bootstrap();
+    const connection = await connect(cookie);
+    const response = await SELF.fetch(`${ORIGIN}/api/pages`, {
+      method: "POST",
+      headers: { cookie, origin: ORIGIN, "content-type": "application/json" },
+      body: JSON.stringify({ kind: "table", title: "Wide", spaceId: connection.page.spaceId }),
+    });
+    expect(response.status).toBe(201);
+    const {
+      page: { id: page_id },
+    } = await response.json<{ page: { id: string } }>();
+    const columnId = (index: number) => `wide-column-${index}`;
+    await env.DB.batch([
+      ...Array.from({ length: 26 }, (_, index) =>
+        env.DB.prepare("INSERT INTO table_columns(id,page_id,name,type,position) VALUES(?,?,?,'text',?)").bind(
+          columnId(index),
+          page_id,
+          `Column ${index}`,
+          index + 10,
+        ),
+      ),
+      env.DB.prepare(
+        "INSERT INTO table_rows(id,page_id,position,created_by,created_at,updated_at) VALUES('wide-row',?,1,?,1,1)",
+      ).bind(page_id, connection.user.id),
+      ...Array.from({ length: 6 }, (_, index) => {
+        const value = "x".repeat(9000);
+        return env.DB.prepare(
+          "INSERT INTO table_cells(row_id,column_id,text_value,json_value,updated_at) VALUES('wide-row',?,?,?,1)",
+        ).bind(columnId(index), value, JSON.stringify(value));
+      }),
+      env.DB.prepare(
+        "INSERT INTO table_cells(row_id,column_id,text_value,json_value,updated_at) VALUES('wide-row',?,'Open','\"Open\"',1)",
+      ).bind(columnId(25)),
+    ]);
+    if (mode === "collaborative") {
+      const enabled = await SELF.fetch(`${ORIGIN}/api/tables/${page_id}/authority`, {
+        method: "POST",
+        headers: { cookie, origin: ORIGIN },
+      });
+      const body = await enabled.json<{ authority?: { state: string } }>();
+      if (!enabled.ok || body.authority?.state !== "do")
+        throw new Error(`Could not enable collaborative table authority (${enabled.status}).`);
+    }
+    expect((await toolCall(connection.token, "fetch_table", { page_id })).result).toMatchObject({
+      isError: true,
+      structuredContent: { error: { code: "table_row_too_large" } },
+    });
+    const schema = pluginToolContracts[TABLE_COLUMNS_TOOL].outputSchema;
+    const first = schema.parse(
+      (await toolCall(connection.token, TABLE_COLUMNS_TOOL, { page_id })).result.structuredContent,
+    );
+    expect(first.columns).toHaveLength(25);
+    expect(first.nextCursor).toBeTruthy();
+    const second = schema.parse(
+      (
+        await toolCall(connection.token, TABLE_COLUMNS_TOOL, {
+          page_id,
+          cursor: first.nextCursor!,
+        })
+      ).result.structuredContent,
+    );
+    expect(second).toMatchObject({ nextCursor: null, revision: first.revision, contentEpoch: first.contentEpoch });
+    expect(second.columns).toContainEqual({ id: columnId(25), name: "Column 25" });
+    const otherGrant = await connect(cookie);
+    expect(
+      (
+        await toolCall(otherGrant.token, TABLE_COLUMNS_TOOL, {
+          page_id,
+          cursor: first.nextCursor!,
+        })
+      ).result.structuredContent,
+    ).toMatchObject({ error: { code: "invalid_source_cursor" } });
+    const projected = pluginToolContracts.fetch_table.outputSchema.parse(
+      (
+        await toolCall(connection.token, "fetch_table", {
+          page_id,
+          column_ids: [columnId(25)],
+        })
+      ).result.structuredContent,
+    );
+    expect(projected.columns.map(({ id }) => id)).toEqual([columnId(25)]);
+    expect(projected.rows).toMatchObject([{ cells: { [columnId(25)]: "Open" } }]);
+    if (mode === "collaborative") {
+      const changed = await SELF.fetch(`${ORIGIN}/api/tables/${page_id}/commands`, {
+        method: "POST",
+        headers: { cookie, origin: ORIGIN, "content-type": "application/json" },
+        body: JSON.stringify({
+          kind: "update_column",
+          operationId: "wide-column-rename",
+          payload: { columnId: columnId(25), revision: 1, name: "Status" },
+        }),
+      });
+      if (!changed.ok) throw new Error(`Could not update the collaborative column (${changed.status}).`);
+    } else {
+      await env.DB.batch([
+        env.DB.prepare("UPDATE table_columns SET name='Status' WHERE id=?").bind(columnId(25)),
+        env.DB.prepare("UPDATE table_state SET revision=revision+1 WHERE page_id=?").bind(page_id),
+      ]);
+    }
+    expect(
+      (
+        await toolCall(connection.token, TABLE_COLUMNS_TOOL, {
+          page_id,
+          cursor: first.nextCursor!,
+        })
+      ).result.structuredContent,
+    ).toMatchObject({ error: { code: "source_changed" } });
+    await env.DB.prepare("UPDATE pages SET archived_at=1 WHERE id=?").bind(page_id).run();
+    expect((await toolCall(connection.token, TABLE_COLUMNS_TOOL, { page_id })).result.structuredContent).toMatchObject({
+      error: { code: "page_not_found" },
+    });
   });
 
   it("returns a tool-level OAuth challenge when the connection is revoked during a request", async () => {
@@ -2597,6 +2717,7 @@ describe("ChatGPT plugin contracts", () => {
       "fetch_diagram",
       "fetch_page",
       "fetch_table",
+      TABLE_COLUMNS_TOOL,
       "list_pages",
       "list_spaces",
       "open_noteflare",
@@ -2619,6 +2740,10 @@ describe("ChatGPT plugin contracts", () => {
       expect(tool.annotations.idempotentHint).toBe(true);
     }
     const open = result.tools!.find((tool) => tool.name === "open_noteflare")!;
+    expect(result.tools!.find((tool) => tool.name === TABLE_COLUMNS_TOOL)).toMatchObject({
+      annotations: { readOnlyHint: true },
+      _meta: { ui: { visibility: ["app"] } },
+    });
     expect(open["_meta"].ui).toMatchObject({ resourceUri: PLUGIN_UI_URI });
     expect(open["_meta"]["openai/ui"]).toEqual({ entrypoints: [{ type: "global" }, { type: "thread" }] });
     const file = result.tools!.find((tool) => tool.name === "preview_noteflare_diagram_file")!;
@@ -2679,6 +2804,36 @@ describe("ChatGPT plugin contracts", () => {
     await env.DB.prepare("UPDATE oauth_grants SET scopes='pages:write' WHERE id=?").bind(connection.grantId).run();
     const writeOnly = await discoveryCall(connection.token, "server/discover");
     expect(writeOnly.result.capabilities?.extensions ?? {}).not.toHaveProperty("openai/mentions");
+  });
+
+  it("fills composer mention slots with visible matches before applying the limit", async () => {
+    const connection = await connect(await bootstrap());
+    const { user, workspace, page } = connection;
+    const hidden = "hidden-row-detail";
+    await env.DB.batch([
+      env.DB.prepare("UPDATE pages SET title='Deploy guide', updated_at=1 WHERE id=?").bind(page.id),
+      ...[hidden, ...Array.from({ length: 11 }, (_, index) => `hidden-child-${index}`)].map((id, index) =>
+        env.DB.prepare(
+          `INSERT INTO pages(id,workspace_id,space_id,parent_id,kind,position,title,created_by,updated_by,created_at,updated_at)
+           VALUES(?,?,?,?,'document',?,'Deploy guide',?,?,1,2)`,
+        ).bind(id, workspace.id, page.spaceId, index ? hidden : page.id, `h${index}`, user.id, user.id),
+      ),
+      env.DB.prepare(
+        "INSERT INTO page_import_sources(page_id,source_path,source_role,created_at) VALUES(?,'hidden.md','table_row_detail',1)",
+      ).bind(hidden),
+    ]);
+    const matches = await toolCall(connection.token, MENTION_SEARCH_TOOL, { query: "Deploy guide" });
+    expect(matches.result.structuredContent).toEqual({
+      items: [
+        {
+          type: "resource_link",
+          name: "Deploy guide",
+          uri: `noteflare://pages/${page.id}`,
+          title: expect.stringContaining("Deploy guide"),
+          mimeType: "application/json",
+        },
+      ],
+    });
   });
 
   it("serves a self-contained UI resource through assets with an empty external resource policy", async () => {

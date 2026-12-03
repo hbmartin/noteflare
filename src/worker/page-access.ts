@@ -114,6 +114,11 @@ export function effectiveSpaceRole(
   return "editor";
 }
 
+export const SIDEBAR_HIDDEN_ANCESTORS_SQL = `FROM ancestors
+  LEFT JOIN table_row_pages row_detail ON row_detail.page_id=ancestors.id
+  LEFT JOIN page_import_sources source ON source.page_id=ancestors.id
+  WHERE row_detail.page_id IS NOT NULL OR source.source_role='table_row_detail'`;
+
 export async function sidebarHiddenPageIds(env: Env, workspaceId: string, pageIds: readonly string[]) {
   if (!pageIds.length) return [];
   const hidden = await env.DB.prepare(
@@ -123,10 +128,7 @@ export async function sidebarHiddenPageIds(env: Env, workspaceId: string, pageId
        UNION
        SELECT ancestors.root_id,parent.id,parent.parent_id FROM pages parent
         JOIN ancestors ON parent.id=ancestors.parent_id WHERE parent.workspace_id=?
-     ) SELECT DISTINCT ancestors.root_id id FROM ancestors
-       LEFT JOIN table_row_pages row_detail ON row_detail.page_id=ancestors.id
-       LEFT JOIN page_import_sources source ON source.page_id=ancestors.id
-      WHERE row_detail.page_id IS NOT NULL OR source.source_role='table_row_detail'`,
+     ) SELECT DISTINCT ancestors.root_id id ${SIDEBAR_HIDDEN_ANCESTORS_SQL}`,
   )
     .bind(workspaceId, JSON.stringify(pageIds), workspaceId)
     .all<{ id: string }>();

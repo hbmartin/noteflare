@@ -36,6 +36,7 @@ function fixture(overrides: Partial<PluginDocument> = {}, permissions = true) {
     document: vi.fn().mockImplementation(async (_id: string) => stored),
     resolve: vi.fn(),
     table: vi.fn(),
+    tableColumns: vi.fn(),
     diagram: vi.fn(),
     create: vi.fn().mockImplementation(async (input: CreateInput) => {
       stored = { ...page, title: input.title, markdown: input.markdown, revision: 1, contentEpoch: 1 };
@@ -58,7 +59,7 @@ function fixture(overrides: Partial<PluginDocument> = {}, permissions = true) {
     }),
     context: vi.fn().mockResolvedValue(undefined),
     canAttach: vi.fn().mockReturnValue(false),
-    attach: vi.fn().mockResolvedValue(undefined),
+    attach: vi.fn().mockResolvedValue(1),
     link: vi.fn().mockResolvedValue(undefined),
   } satisfies PluginApi;
   return { api, page };
@@ -122,7 +123,118 @@ describe("NoteFlare embedded editor", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("The source changed");
     expect(screen.queryByText("Pending")).toBeNull();
     expect(screen.queryByRole("button", { name: "Attach selected" })).toBeNull();
-    expect(api.table).toHaveBeenLastCalledWith("table", "", "cursor");
+    expect(api.table).toHaveBeenLastCalledWith("table", "", "cursor", undefined);
+  });
+
+  it("recovers a wide table with a selected column projection through paging and attachment", async () => {
+    const { api } = fixture();
+    const table = {
+      id: "table",
+      title: "Wide table",
+      url: "https://notes.example/?page=table",
+      kind: "table" as const,
+      spaceId: "space",
+    };
+    const column = { id: "status", name: "Status" };
+    const identity = { id: table.id, revision: 1, contentEpoch: 1 };
+    const snapshot = {
+      ...table,
+      ...identity,
+      filter: "",
+      totalRows: 2,
+      complete: false,
+      nextCursor: "rows-next",
+      columns: [{ ...column, type: "text", position: 2, options: [] }],
+      rows: [{ id: "first", position: 1, cells: { status: "Open" } }],
+    };
+    api.canAttach.mockReturnValue(true);
+    api.table
+      .mockRejectedValueOnce(new PluginToolError("Choose fewer column_ids", "table_schema_too_large", false))
+      .mockResolvedValueOnce(snapshot)
+      .mockResolvedValueOnce({
+        ...snapshot,
+        complete: true,
+        nextCursor: null,
+        rows: [{ id: "second", position: 2, cells: { status: "Closed" } }],
+      })
+      .mockResolvedValueOnce(snapshot);
+    api.tableColumns
+      .mockResolvedValueOnce({ ...identity, columns: [{ id: "notes", name: "Notes" }], nextCursor: "columns-next" })
+      .mockResolvedValueOnce({ ...identity, columns: [column], nextCursor: null });
+    render(<PluginApp api={api} target={table} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Choose fewer columns");
+    fireEvent.click(await screen.findByRole("button", { name: "More columns" }));
+    expect(api.tableColumns).toHaveBeenLastCalledWith(table.id, "columns-next");
+    fireEvent.click(await screen.findByRole("checkbox", { name: "Status" }));
+    fireEvent.click(screen.getByRole("button", { name: "Apply columns" }));
+    expect(await screen.findByRole("cell", { name: "Open" })).toBeVisible();
+    expect(api.table).toHaveBeenLastCalledWith(table.id, "", undefined, ["status"]);
+    fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+    expect(await screen.findByRole("cell", { name: "Closed" })).toBeVisible();
+    expect(api.table).toHaveBeenLastCalledWith(table.id, "", "rows-next", ["status"]);
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select row 2" }));
+    fireEvent.click(screen.getByRole("button", { name: "Attach selected" }));
+    expect(await screen.findByText("Selection attached to the conversation.")).toBeVisible();
+    expect(api.table).toHaveBeenLastCalledWith(table.id, "", undefined, ["status"]);
+    expect(api.attach).toHaveBeenCalledWith([expect.objectContaining({ text: "Wide table\nStatus: Closed" })]);
+  });
+
+  it("opens source previews in their own spaces and resolves an older source result", async () => {
+    const { api } = fixture();
+    const workspace = { id: "wiki", name: "Test wiki" };
+    api.spaces.mockResolvedValue({
+      workspace,
+      scopes: ["pages:read"],
+      spaces: [
+        { id: "space", name: "First space", canEdit: true },
+        { id: "other", name: "Other space", canEdit: true },
+      ],
+    });
+    const table = {
+      id: "table",
+      title: "Table",
+      url: "https://notes.example/?page=table",
+      kind: "table" as const,
+      spaceId: "other",
+    };
+    const diagram = {
+      id: "diagram",
+      title: "Diagram",
+      url: "https://notes.example/?page=diagram",
+      kind: "diagram" as const,
+    };
+    api.resolve.mockResolvedValue({ workspace, initialPageId: null, linkedPage: { ...diagram, spaceId: "space" } });
+    api.table.mockResolvedValue({
+      ...table,
+      filter: "",
+      revision: 1,
+      contentEpoch: 1,
+      columns: [],
+      rows: [],
+      totalRows: 0,
+      nextCursor: null,
+      complete: true,
+    });
+    api.diagram.mockResolvedValue({
+      ...diagram,
+      revision: 1,
+      contentEpoch: 1,
+      sequence: 1,
+      items: [],
+      totalNodes: 0,
+      totalEdges: 0,
+      nextCursor: null,
+      complete: true,
+    });
+    const view = render(<PluginApp api={api} target={table} />);
+    expect(await screen.findByRole("heading", { name: /^Table$/ })).toBeVisible();
+    expect(screen.getByLabelText("Space")).toHaveValue("other");
+    expect(api.pages).toHaveBeenCalledExactlyOnceWith("other");
+    view.rerender(<PluginApp api={api} target={diagram} />);
+    expect(await screen.findByRole("heading", { name: /^Diagram$/ })).toBeVisible();
+    expect(api.resolve).toHaveBeenCalledExactlyOnceWith("diagram");
+    expect(screen.getByLabelText("Space")).toHaveValue("space");
+    expect(api.pages).toHaveBeenLastCalledWith("space");
   });
 
   it("browses and searches documents and shares page identity on open", async () => {

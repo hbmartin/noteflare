@@ -38,12 +38,13 @@ import {
   MENTION_SEARCH_TOOL,
   PLUGIN_DIAGRAM_UI_URI,
   PLUGIN_UI_URI,
+  TABLE_COLUMNS_TOOL,
   pluginFileInputSchema,
   pluginToolContracts,
 } from "../shared/plugin-contracts";
 import { DIAGRAM_PREVIEW_EXTENSION } from "../shared/export-format";
 import { ID_PATTERN } from "../shared/validation";
-import { fetchTableSource, fetchDiagramSource, readRoomContent } from "./ai-sources";
+import { fetchTableSource, fetchDiagramSource, listTableSourceColumns, readRoomContent } from "./ai-sources";
 
 const MAX_MCP_BODY = MCP_MAX_REQUEST_BYTES;
 const RECEIPT_TTL_MS = 30 * 24 * 60 * 60_000;
@@ -53,6 +54,7 @@ export type BackgroundContext = Pick<ExecutionContext, "waitUntil">;
 const TOOL_SCOPES: Record<string, readonly McpScope[]> = {
   search_pages: ["pages:read"],
   [MENTION_SEARCH_TOOL]: ["pages:read"],
+  [TABLE_COLUMNS_TOOL]: ["pages:read"],
   fetch_page: ["pages:read"],
   fetch_table: ["pages:read"],
   fetch_diagram: ["pages:read"],
@@ -93,22 +95,15 @@ async function searchMentions(request: Request, env: Env, query: string) {
   const url = new URL("/api/search/titles", env.BETTER_AUTH_URL);
   url.searchParams.set("q", query);
   url.searchParams.set("limit", "10");
-  const { suggestions } = await searchTitles(env.DB, member, url.href);
-  const hidden = await sidebarHiddenPageIds(
-    env,
-    member.workspace.id,
-    suggestions.map(({ page }) => page.id),
-  );
+  const { suggestions } = await searchTitles(env.DB, member, url.href, { excludeSidebarHidden: true });
   return {
-    items: suggestions
-      .filter(({ page }) => !hidden.includes(page.id))
-      .map(({ page, space }) => ({
-        type: "resource_link" as const,
-        uri: mentionResourcePrefix + page.id,
-        name: page.title || "Untitled",
-        title: `${page.title || "Untitled"} · ${space.name} · ${page.kind}`,
-        mimeType: "application/json" as const,
-      })),
+    items: suggestions.map(({ page, space }) => ({
+      type: "resource_link" as const,
+      uri: mentionResourcePrefix + page.id,
+      name: page.title || "Untitled",
+      title: `${page.title || "Untitled"} · ${space.name} · ${page.kind}`,
+      mimeType: "application/json" as const,
+    })),
   };
 }
 
@@ -738,6 +733,7 @@ async function searchPageTool(request: Request, env: Env, query: string, cursor?
       id: page.id,
       title: page.title,
       kind: page.kind,
+      spaceId: page.spaceId,
       ...citation(env, page.id),
       snippet: snippet.text,
     })),
@@ -1056,6 +1052,27 @@ function serverFor(request: Request, env: Env, context: BackgroundContext, acces
       },
     );
     server.registerTool(
+      TABLE_COLUMNS_TOOL,
+      {
+        title: "List table preview columns",
+        ...pluginToolContracts[TABLE_COLUMNS_TOOL],
+        ...toolMetadata(TABLE_COLUMNS_TOOL, true, false, ["app"]),
+      },
+      async (input) => {
+        try {
+          const current = await currentAccess(request, env, TOOL_SCOPES[TABLE_COLUMNS_TOOL]!);
+          const columns = await listTableSourceColumns(env, current.member, current.grantId, input);
+          const latest = await currentAccess(request, env, TOOL_SCOPES[TABLE_COLUMNS_TOOL]!);
+          const page = await pageForMember(env, latest.member, input.page_id, false, "live");
+          if (page.content_epoch !== columns.contentEpoch)
+            throw new HttpError(409, "source_changed", "The table changed. Reload its columns.");
+          return { content: [], structuredContent: columns };
+        } catch (error) {
+          return toolError(error, env);
+        }
+      },
+    );
+    server.registerTool(
       "fetch_table",
       { title: "Read table", ...pluginToolContracts.fetch_table, ...toolMetadata("fetch_table", true) },
       (input) =>
@@ -1145,6 +1162,7 @@ function serverFor(request: Request, env: Env, context: BackgroundContext, acces
                     id: page.id,
                     title: page.title,
                     kind: page.kind,
+                    spaceId: page.space_id ?? `${current.member.workspace.id}-general`,
                     ...citation(env, page.id),
                   }
                 : null,

@@ -2,10 +2,10 @@ import { describe, expect, it, vi } from "vitest";
 import type { App } from "@modelcontextprotocol/ext-apps";
 import { pluginApi, requestFits } from "./api";
 
-function bridge() {
+function bridge(initialHostContext: Record<string, unknown> = {}) {
   const host = {
     addEventListener: vi.fn(),
-    getHostContext: vi.fn().mockReturnValue({}),
+    getHostContext: vi.fn().mockReturnValue(initialHostContext),
     getHostCapabilities: vi
       .fn()
       .mockReturnValue({ updateModelContext: {}, experimental: { "openai/modelContext": {} } }),
@@ -202,6 +202,62 @@ describe("MCP Apps data bridge", () => {
     expect(host.updateModelContext).toHaveBeenLastCalledWith({
       content: [],
       structuredContent: { page: { id: "table", title: "Table", url: "https://notes.example/" }, selectedText: "" },
+    });
+  });
+
+  it.each([false, true])("preserves a new attachment through an earlier removal, with echo %s", async (echo) => {
+    const { host, api } = bridge();
+    await api.attach([
+      { id: "a", title: "A", text: "First entry" },
+      { id: "c", title: "C", text: "Kept entry" },
+    ]);
+    const [removed, kept] = host.updateModelContext.mock.lastCall![0].content;
+    const notify = host.addEventListener.mock.lastCall![1];
+    host.updateModelContext.mockImplementationOnce(async (update) => {
+      notify({ "openai/modelContext": { updateId: "host-removed-a", content: [kept] } });
+      if (echo) notify({ "openai/modelContext": { updateId: "attach-b", content: update.content } });
+      return { _meta: { "openai/modelContext": { updateId: "attach-b" } } };
+    });
+    await expect(api.attach([{ id: "b", title: "B", text: "New entry" }])).resolves.toBe(1);
+    const finalContent = host.updateModelContext.mock.lastCall![0].content;
+    expect(finalContent.map((entry: { text: string }) => entry.text)).toEqual(["Kept entry", "New entry"]);
+    await api.context(null);
+    expect(host.updateModelContext.mock.lastCall![0].content).toEqual(finalContent);
+    expect(finalContent).not.toContainEqual(removed);
+  });
+
+  it("honors removal of a new item after the host echoes the publish", async () => {
+    const { host, api } = bridge();
+    const notify = host.addEventListener.mock.lastCall![1];
+    host.updateModelContext.mockImplementationOnce(async (update) => {
+      notify({ "openai/modelContext": { updateId: "attach", content: update.content } });
+      notify({ "openai/modelContext": null });
+      return { _meta: { "openai/modelContext": { updateId: "attach" } } };
+    });
+    await expect(api.attach([{ id: "row", title: "Row", text: "Status: Open" }])).resolves.toBe(0);
+    expect(host.updateModelContext.mock.lastCall![0].content).toEqual([]);
+  });
+
+  it("preserves restored attachments above budget until the user removes some", async () => {
+    const block = (id: string, length: number) => ({
+      type: "text",
+      text: id.repeat(length),
+      _meta: { "noteflare/sourceItem": id, "openai/title": id },
+    });
+    const kept = block("a", 4000);
+    const { host, api } = bridge({
+      "openai/modelContext": { updateId: "restored", content: [kept, block("b", 4001)] },
+    });
+    await api.context(null, "selection");
+    await expect(api.attach([{ id: "c", title: "C", text: "Do not add yet" }])).rejects.toThrow(
+      "Remove attachments in the composer",
+    );
+    expect(host.updateModelContext).not.toHaveBeenCalled();
+    host.addEventListener.mock.lastCall![1]({ "openai/modelContext": { updateId: "removed-b", content: [kept] } });
+    await api.context(null, "selection");
+    expect(host.updateModelContext.mock.lastCall![0]).toEqual({
+      content: [kept],
+      structuredContent: { page: null, selectedText: "selection" },
     });
   });
 });

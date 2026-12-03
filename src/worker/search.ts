@@ -13,7 +13,7 @@ import { beginReadSession, type ReadDatabase } from "./read-session";
 import { semanticMatches, type RetrievalStatus } from "./semantic";
 import { seal, unseal } from "./ai-auth";
 import { sha256 } from "./http";
-import { pageForMember } from "./page-access";
+import { pageForMember, SIDEBAR_HIDDEN_ANCESTORS_SQL } from "./page-access";
 import { HttpError } from "./http";
 import { ACCEPTED_PAGE_DELETION_SQL } from "./deletion-policy";
 import { pageJson, type PageJsonRow } from "./page-row";
@@ -308,12 +308,27 @@ export async function searchPages(
   };
 }
 
-export async function searchTitles(database: ReadDatabase, member: MemberContext, url: string) {
+export async function searchTitles(
+  database: ReadDatabase,
+  member: MemberContext,
+  url: string,
+  { excludeSidebarHidden = false } = {},
+) {
   const parameters = new URL(url).searchParams;
   const query = (parameters.get("q") ?? "").trim().slice(0, 100);
   const limit = integerParameter(parameters.get("limit"), "limit", 10, 1, 20);
   const kind = oneOf<PageKind>(parameters.get("kind"), "kind", PAGE_KINDS);
   if (!query) return { suggestions: [] as SearchTitleSuggestion[] };
+  const sidebarFilter = excludeSidebarHidden
+    ? `AND NOT EXISTS (
+        WITH RECURSIVE ancestors(id,parent_id) AS (
+          SELECT p.id,p.parent_id
+          UNION
+          SELECT parent.id,parent.parent_id FROM pages parent
+            JOIN ancestors ON parent.id=ancestors.parent_id WHERE parent.workspace_id=p.workspace_id
+        ) SELECT 1 ${SIDEBAR_HIDDEN_ANCESTORS_SQL}
+      )`
+    : "";
   const rows = await database
     .prepare(
       `SELECT p.*, s.name space_name, s.icon space_icon
@@ -323,6 +338,7 @@ export async function searchTitles(database: ReadDatabase, member: MemberContext
           AND p.archived_at IS NULL AND instr(lower(p.title), lower(?)) > 0
           AND (? IS NULL OR p.kind = ?)
           AND (? = 'owner' OR s.visibility = 'workspace' OR sm.user_id IS NOT NULL)
+          ${sidebarFilter}
         ORDER BY CASE WHEN lower(trim(p.title)) = lower(?) THEN 0
                       WHEN instr(lower(p.title), lower(?)) = 1 THEN 1 ELSE 2 END,
                  p.updated_at DESC, p.id

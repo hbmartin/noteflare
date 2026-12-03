@@ -21,10 +21,12 @@ export function PluginApp({
   api,
   initialPageId,
   target,
+  navigationRequest = 0,
 }: {
   api: PluginApi;
   initialPageId?: string;
   target?: PluginTarget;
+  navigationRequest?: number;
 }) {
   const [spaces, setSpaces] = useState<PluginSpaces | null>(null);
   const [spaceId, setSpaceId] = useState("");
@@ -52,7 +54,7 @@ export function PluginApp({
   const inFlight = useRef<PendingMutation | null>(null);
   const draftSession = useRef(0);
   const draftValue = useRef("");
-  const initialHandled = useRef<PluginTarget | string | undefined>(undefined);
+  const initialHandled = useRef<string | undefined>(undefined);
   const initializing = useRef(true);
   const loadedApi = useRef<PluginApi | null>(null);
   const mounted = useRef(false);
@@ -158,13 +160,20 @@ export function PluginApp({
         else throw new Error("The linked page could not be opened.");
       }
       if ("url" in next) {
-        if (!listing && spaces?.spaces[0]) {
-          const firstSpace = spaces.spaces[0].id;
-          const firstPages = await api.pages(firstSpace);
+        if (!next.spaceId && destination.kind !== "resolve") {
+          const resolved = await api.resolve(next.id);
           if (!current(token)) return;
-          setSpaceId(firstSpace);
+          if (resolved.linkedPage?.id !== next.id || resolved.linkedPage.kind !== next.kind)
+            throw new Error("The linked page could not be opened.");
+          next = resolved.linkedPage;
+        }
+        if (!listing || spaceId !== next.spaceId) {
+          const sourcePages = next.spaceId ? await api.pages(next.spaceId) : null;
+          if (!current(token)) return;
+          setSpaceId(next.spaceId ?? "");
           setParents([]);
-          setListing(firstPages);
+          setListing(sourcePages);
+          setSearch(null);
         }
         setSource(next);
         setPage(null);
@@ -263,6 +272,13 @@ export function PluginApp({
   useEffect(() => {
     if (!spaces || loadedApi.current !== api) return;
     const intent = target ?? initialPageId;
+    const intentKey = intent
+      ? JSON.stringify([
+          navigationRequest,
+          typeof intent === "string" ? "document" : intent.kind,
+          typeof intent === "string" ? intent : intent.id,
+        ])
+      : undefined;
     const open = (token: number) => {
       if (typeof intent === "string") return openPage(intent, token);
       if (intent) return openTarget(intent, token);
@@ -270,16 +286,16 @@ export function PluginApp({
     };
     if (initializing.current) {
       initializing.current = false;
-      initialHandled.current = intent;
+      initialHandled.current = intentKey;
       navigate(open);
       return;
     }
-    if (!intent || initialHandled.current === intent) return;
-    initialHandled.current = intent;
+    if (!intentKey || initialHandled.current === intentKey) return;
+    initialHandled.current = intentKey;
     navigate(open);
     // Host intent and the draft guard trigger navigation; helpers use this render's state.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [api, initialPageId, target, spaces, dirty]);
+  }, [api, initialPageId, target, navigationRequest, spaces, dirty]);
 
   useEffect(() => {
     if (!navigation || !dialog.current) return;
@@ -501,6 +517,11 @@ export function PluginApp({
               navigate((token) => browse(destination, [], token));
             }}
           >
+            {!spaceId && (
+              <option value="" disabled>
+                Select a space
+              </option>
+            )}
             {spaces?.spaces.map((space) => (
               <option key={space.id} value={space.id}>
                 {space.name}

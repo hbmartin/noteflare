@@ -1,7 +1,7 @@
 import { z } from "zod";
-import { DIAGRAM_PREVIEW_MAX_BYTES } from "../shared/export-format";
-import { DIAGRAM_RENDER_MAX_EDGES, DIAGRAM_RENDER_MAX_NODES, renderDiagramSvg } from "../shared/diagram";
-import { DIAGRAM_NODE_TYPES } from "../shared/types";
+import { DIAGRAM_PREVIEW_MAX_BYTES } from "./export-format";
+import { DIAGRAM_RENDER_MAX_EDGES, DIAGRAM_RENDER_MAX_NODES, tryRenderDiagramSvg } from "./diagram";
+import { DIAGRAM_NODE_TYPES } from "./types";
 
 const id = z.string().min(1).max(100);
 const label = z.string().max(20_000);
@@ -57,12 +57,6 @@ const diagramExport = z.object({
     .max(DIAGRAM_RENDER_MAX_EDGES),
 });
 
-export const hostFileResultSchema = z.object({
-  contents: z.array(
-    z.union([z.object({ uri: z.string(), text: z.string() }), z.object({ uri: z.string(), blob: z.string() })]),
-  ),
-});
-
 function previewTooLarge() {
   return new Error("This diagram exceeds the 8 MiB preview limit.");
 }
@@ -78,9 +72,19 @@ export function previewDiagramFile(content: { text: string } | { blob: string },
     text = content.text;
   } else {
     if (content.blob.length > 4 * Math.ceil(DIAGRAM_PREVIEW_MAX_BYTES / 3)) throw previewTooLarge();
-    const bytes = Uint8Array.from(atob(content.blob), (character) => character.charCodeAt(0));
-    if (bytes.length > DIAGRAM_PREVIEW_MAX_BYTES) throw previewTooLarge();
-    text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    let decoded: string;
+    try {
+      decoded = atob(content.blob);
+    } catch {
+      throw new Error("This diagram export could not be decoded.");
+    }
+    if (decoded.length > DIAGRAM_PREVIEW_MAX_BYTES) throw previewTooLarge();
+    try {
+      const bytes = Uint8Array.from(decoded, (character) => character.charCodeAt(0));
+      text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    } catch {
+      throw new Error("This diagram export could not be decoded.");
+    }
   }
   let value: unknown;
   try {
@@ -88,6 +92,10 @@ export function previewDiagramFile(content: { text: string } | { blob: string },
   } catch {
     throw new Error("This file does not contain valid diagram JSON.");
   }
+  return renderDiagramPreview(value, filename);
+}
+
+export function renderDiagramPreview(value: unknown, filename: string) {
   if (value && typeof value === "object" && "schemaVersion" in value && value.schemaVersion !== 1)
     throw new Error("This diagram export version is unsupported.");
   // Bound collection sizes before traversing untrusted node and edge records.
@@ -97,9 +105,14 @@ export function previewDiagramFile(content: { text: string } | { blob: string },
     (("nodes" in value && Array.isArray(value.nodes) && value.nodes.length > DIAGRAM_RENDER_MAX_NODES) ||
       ("edges" in value && Array.isArray(value.edges) && value.edges.length > DIAGRAM_RENDER_MAX_EDGES))
   )
-    throw new Error("This diagram export exceeds the layout limits.");
+    throw new Error(
+      `The diagram exceeds the layout limits of ${DIAGRAM_RENDER_MAX_NODES.toLocaleString("en-US")} nodes and ${DIAGRAM_RENDER_MAX_EDGES.toLocaleString("en-US")} relationships.`,
+    );
   const diagram = diagramExport.safeParse(value);
   if (!diagram.success)
     throw new Error("This file could not be read as a NoteFlare diagram, or it exceeds the layout limits.");
-  return renderDiagramSvg(diagram.data, { title: filename });
+  const result = tryRenderDiagramSvg(diagram.data, { title: filename });
+  if (result.error === "svg_too_large") throw new Error("The rendered diagram exceeds the 2 MiB preview limit.");
+  if (result.error) throw new Error("This file could not be rendered as a NoteFlare diagram.");
+  return result.svg;
 }

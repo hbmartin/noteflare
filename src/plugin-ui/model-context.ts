@@ -11,17 +11,17 @@ const attachmentMeta = z.object({
 });
 const hostContextSchema = z
   .object({
-    updateId: z.string().optional(),
+    updateId: z.string().min(1).optional(),
     content: z.array(z.unknown()).optional(),
   })
   .nullable();
 const hostText = z.object({
   type: z.literal("text"),
-  text: z.string().max(PLUGIN_CONTEXT_MAX_CHARS),
+  text: z.string(),
   _meta: attachmentMeta,
 });
 const updateResponse = z.object({
-  _meta: z.object({ "openai/modelContext": z.object({ updateId: z.string() }) }),
+  _meta: z.object({ "openai/modelContext": z.object({ updateId: z.string().min(1) }) }),
 });
 
 export function pluginModelContext(app: App) {
@@ -30,15 +30,11 @@ export function pluginModelContext(app: App) {
   let selection = "";
   let queue = Promise.resolve();
   let publishing = false;
-  let pendingHostContext: unknown;
+  const pendingHostContexts: Array<z.infer<typeof hostContextSchema>> = [];
   const ownUpdates = new Set<string>();
   const size = (items: SourceAttachment[]) => items.reduce((sum, item) => sum + item.text.length, 0);
 
-  function applyHostContext(value: unknown, restore = false) {
-    const parsed = hostContextSchema.safeParse(value);
-    if (!parsed.success) return;
-    const context = parsed.data;
-    if (context?.updateId && ownUpdates.has(context.updateId)) return;
+  function hostAttachments(context: z.infer<typeof hostContextSchema>) {
     const confirmed = new Map<string, SourceAttachment>();
     for (const block of context?.content ?? []) {
       const item = hostText.safeParse(block);
@@ -47,55 +43,66 @@ export function pluginModelContext(app: App) {
       const id = _meta[attachmentKey];
       confirmed.set(id, { id, title: _meta["openai/title"], text });
     }
-    if (restore) {
-      const items = [...confirmed.values()];
-      if (size(items) <= PLUGIN_CONTEXT_MAX_CHARS) attachments = items;
-    } else {
-      attachments = attachments.filter((item) => confirmed.has(item.id));
-    }
+    return confirmed;
   }
 
-  async function publish(items: SourceAttachment[], replaceContent = false) {
-    const remaining = PLUGIN_CONTEXT_MAX_CHARS - size(items);
-    if (remaining < 0) throw new Error("Choose fewer items. Chat context can include up to 8,000 characters.");
+  async function publish(items: SourceAttachment[]) {
     if (page === null && !items.length && !selection && !app.getHostCapabilities()?.updateModelContext) return;
-    publishing = true;
-    try {
-      const response = await app.updateModelContext({
-        ...(replaceContent || items.length || attachments.length
-          ? {
-              content: items.map((item) => ({
-                type: "text" as const,
-                text: item.text,
-                _meta: { [attachmentKey]: item.id, "openai/title": item.title },
-              })),
-            }
-          : {}),
-        structuredContent: {
-          page: page && { id: page.id, title: page.title, url: page.url },
-          selectedText: selection.slice(0, remaining),
-        },
-      });
-      attachments = items;
-      const parsed = updateResponse.safeParse(response);
-      if (parsed.success) {
-        ownUpdates.add(parsed.data["_meta"]["openai/modelContext"].updateId);
-        if (ownUpdates.size > 16) ownUpdates.delete(ownUpdates.values().next().value!);
+    let replaceContent = Boolean(items.length || attachments.length);
+    for (;;) {
+      const observed = new Set(attachments.map((item) => item.id));
+      let acknowledgedId: string | undefined;
+      publishing = true;
+      try {
+        const response = await app.updateModelContext({
+          ...(replaceContent
+            ? {
+                content: items.map((item) => ({
+                  type: "text" as const,
+                  text: item.text,
+                  _meta: { [attachmentKey]: item.id, "openai/title": item.title },
+                })),
+              }
+            : {}),
+          structuredContent: {
+            page: page && { id: page.id, title: page.title, url: page.url },
+            selectedText: selection.slice(0, PLUGIN_CONTEXT_MAX_CHARS - size(items)),
+          },
+        });
+        attachments = items;
+        const parsed = updateResponse.safeParse(response);
+        if (parsed.success) {
+          acknowledgedId = parsed.data["_meta"]["openai/modelContext"].updateId;
+          ownUpdates.add(acknowledgedId);
+          if (ownUpdates.size > 16) ownUpdates.delete(ownUpdates.values().next().value!);
+        }
+      } finally {
+        publishing = false;
+        for (const context of pendingHostContexts.splice(0)) {
+          const updateId = context?.updateId;
+          if (updateId && ownUpdates.has(updateId)) {
+            // The current echo proves that the host saw the new items.
+            if (updateId === acknowledgedId) items.forEach((item) => observed.add(item.id));
+            continue;
+          }
+          const confirmed = hostAttachments(context);
+          attachments = attachments.filter((item) => !observed.has(item.id) || confirmed.has(item.id));
+          for (const id of confirmed.keys()) observed.add(id);
+        }
       }
-    } finally {
-      publishing = false;
-      if (pendingHostContext !== undefined) {
-        applyHostContext(pendingHostContext);
-        pendingHostContext = undefined;
-      }
+      if (attachments.length === items.length) return;
+      // Reconcile the host after an acknowledged update raced with a removal.
+      items = attachments;
+      replaceContent = true;
     }
-    // A host removal can arrive before a concurrent context update is acknowledged.
-    if (attachments.length < items.length) await publish(attachments, true);
   }
 
-  function enqueue(update: () => Promise<void>) {
+  function enqueue<T>(update: () => Promise<T>) {
     const task = queue.then(update);
-    queue = task.catch(() => {});
+    queue = task.then(
+      () => {},
+      () => {},
+    );
     return task;
   }
 
@@ -104,18 +111,33 @@ export function pluginModelContext(app: App) {
       enqueue(async () => {
         page = nextPage;
         selection = text;
-        await publish(attachments);
+        if (size(attachments) <= PLUGIN_CONTEXT_MAX_CHARS) await publish(attachments);
       }),
     attach: (items: SourceAttachment[]) =>
       enqueue(async () => {
+        if (size(attachments) > PLUGIN_CONTEXT_MAX_CHARS)
+          throw new Error("Remove attachments in the composer before attaching more items.");
         const merged = new Map(attachments.map((item) => [item.id, item]));
         items.forEach((item) => merged.set(item.id, item));
-        await publish([...merged.values()]);
+        const values = [...merged.values()];
+        if (size(values) > PLUGIN_CONTEXT_MAX_CHARS)
+          throw new Error("Choose fewer items. Chat context can include up to 8,000 characters.");
+        await publish(values);
+        const retained = new Set(attachments.map((item) => item.id));
+        return new Set(items.filter((item) => retained.has(item.id)).map((item) => item.id)).size;
       }),
-    restore: (value: unknown) => applyHostContext(value, true),
+    restore: (value: unknown) => {
+      const parsed = hostContextSchema.safeParse(value);
+      if (parsed.success) attachments = [...hostAttachments(parsed.data).values()];
+    },
     changed: (value: unknown) => {
-      if (publishing) pendingHostContext = value;
-      else applyHostContext(value);
+      const parsed = hostContextSchema.safeParse(value);
+      if (!parsed.success) return;
+      if (publishing) pendingHostContexts.push(parsed.data);
+      else if (!parsed.data?.updateId || !ownUpdates.has(parsed.data.updateId)) {
+        const confirmed = hostAttachments(parsed.data);
+        attachments = attachments.filter((item) => confirmed.has(item.id));
+      }
     },
   };
 }

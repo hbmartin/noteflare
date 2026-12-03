@@ -1,6 +1,6 @@
 import { build, context } from "esbuild";
 import { mkdir, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -19,8 +19,8 @@ const options = {
 async function writeBundle(result) {
   await mkdir(join(root, "public/plugin-ui"), { recursive: true });
   for (const name of Object.keys(options.entryPoints)) {
-    const script = result.outputFiles.find((file) => file.path.endsWith(`/${name}.js`));
-    const style = result.outputFiles.find((file) => file.path.endsWith(`/${name}.css`));
+    const script = result.outputFiles.find((file) => win32.basename(file.path) === `${name}.js`);
+    const style = result.outputFiles.find((file) => win32.basename(file.path) === `${name}.css`);
     if (!script || !style) throw new Error(`The ${name} UI script or stylesheet is missing.`);
     const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="noteflare-plugin-ui" content="0.1.0"><title>NoteFlare</title><style>${style.text}</style></head><body><div id="root"></div><script type="module">${script.text.replaceAll("</script", "<\\/script")}</script></body></html>`;
     await writeFile(join(root, "public/plugin-ui", `${name}.html`), html);
