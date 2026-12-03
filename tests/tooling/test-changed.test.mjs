@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import childProcess, { execFileSync, spawnSync } from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
-import {
+import fs, {
   chmodSync,
   existsSync,
   mkdirSync,
@@ -23,6 +23,7 @@ import { changedPaths, commandsFor, runPnpm, selectTests } from "../../scripts/t
 const root = resolve(import.meta.dirname, "../..");
 const noImports = async () => [];
 const gitIn = (cwd, ...args) => execFileSync("git", args, { cwd, stdio: "pipe" });
+const fetchAttempted = ({ event, argv }) => event === "child_start" && argv?.includes("fetch");
 
 function initRepo(directory) {
   mkdirSync(directory);
@@ -41,6 +42,13 @@ function selectFromCli(directory, ...args) {
       encoding: "utf8",
     },
   );
+}
+
+function gitTrace(path) {
+  return readFileSync(path, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
 }
 
 await test("collects committed, staged, unstaged, untracked, deleted, and renamed paths", (t) => {
@@ -301,6 +309,13 @@ await test("does not select a directory with a distinct Unicode-normalized twin"
   for (const path of [name, `${name}/tracked.ts`]) {
     assert.throws(() => changedPaths(checkout, { paths: [path] }), /No tracked, untracked/);
   }
+
+  gitIn(checkout, "commit", "-m", "record a file under the other Unicode spelling");
+  gitIn(checkout, "rm", "--cached", "--", `${twin}/tracked.ts`);
+  writeFileSync(resolve(physicalRoot, name, "TRACKED.ts"), "");
+  const path = `${name}/tracked.ts`;
+  const error = existsSync(resolve(physicalRoot, path)) ? /Path case does not match/ : /No tracked, untracked/;
+  assert.throws(() => changedPaths(checkout, { paths: [path] }), error);
 });
 
 await test("selects the full indexed path after case-only renames on disk", (t) => {
@@ -479,6 +494,14 @@ await test("keeps exact rename sources and suggests the live untracked spelling 
   gitIn(checkout, "mv", old, "temporary-file");
   gitIn(checkout, "mv", "temporary-file", "FOO[bar].ts");
   assert.deepEqual(changedPaths(checkout, { paths: [old] }), [old]);
+  const savedLiteralPathspecs = process.env.GIT_LITERAL_PATHSPECS;
+  process.env.GIT_LITERAL_PATHSPECS = "1";
+  try {
+    assert.deepEqual(changedPaths(checkout, { paths: [old] }), [old]);
+  } finally {
+    if (savedLiteralPathspecs === undefined) delete process.env.GIT_LITERAL_PATHSPECS;
+    else process.env.GIT_LITERAL_PATHSPECS = savedLiteralPathspecs;
+  }
   gitIn(checkout, "commit", "-m", "rename file by case");
   assert.deepEqual(changedPaths(checkout, { paths: [old] }), [old]);
 
@@ -496,6 +519,57 @@ await test("keeps exact rename sources and suggests the live untracked spelling 
   const retried = selectFromCli(checkout, "--", JSON.parse(hint));
   assert.equal(retried.status, 0, retried.stderr);
   assert(retried.stdout.includes("  HINT.ts\n"));
+});
+
+await test("selects Unicode rename sources by the recorded name from the root and directory aliases", (t) => {
+  const temporary = mkdtempSync(resolve(tmpdir(), "noteflare-unicode-rename-source-"));
+  t.after(() => rmSync(temporary, { recursive: true, force: true }));
+  const checkout = resolve(temporary, "checkout");
+  initRepo(checkout);
+  gitIn(checkout, "config", "core.precomposeUnicode", "true");
+  const oldFile = "Café.ts";
+  const oldDir = resolve(checkout, "Ädir");
+  const newDir = resolve(checkout, "ädir");
+  mkdirSync(oldDir);
+  if (!existsSync(newDir)) {
+    t.skip("Requires a filesystem that folds non-ASCII case.");
+    return;
+  }
+  writeFileSync(resolve(checkout, oldFile), "");
+  writeFileSync(resolve(oldDir, "Fête.ts"), "");
+  gitIn(checkout, "add", ".");
+  gitIn(checkout, "commit", "-m", "record composed names");
+  gitIn(checkout, "switch", "-c", "feature");
+  gitIn(checkout, "mv", oldFile, "temporary-file");
+  gitIn(checkout, "mv", "temporary-file", "CAFÉ.ts");
+  gitIn(checkout, "rm", "--cached", "--", "Ädir/Fête.ts");
+  const intermediate = resolve(checkout, "temporary-directory");
+  renameSync(oldDir, intermediate);
+  renameSync(intermediate, newDir);
+  renameSync(resolve(newDir, "Fête.ts"), resolve(newDir, "temporary-file"));
+  renameSync(resolve(newDir, "temporary-file"), resolve(newDir, "FÊTE.ts"));
+  const alias = resolve(checkout, "alias");
+  symlinkSync(newDir, alias, "junction");
+
+  const assertRenameSources = () => {
+    for (const form of ["NFC", "NFD"]) {
+      const argument = oldFile.normalize(form);
+      const leaf = "Fête.ts".normalize(form);
+      if (existsSync(resolve(newDir, "FÊTE.ts".normalize(form)))) {
+        assert.deepEqual(changedPaths(checkout, { paths: [argument, `alias/${leaf}`] }), [oldFile, "Ädir/Fête.ts"]);
+        for (const cwd of [newDir, alias]) {
+          assert.deepEqual(changedPaths(checkout, { cwd, paths: [leaf] }), ["Ädir/Fête.ts"]);
+        }
+        continue;
+      }
+      // A distinct Unicode spelling can identify a missing file on this filesystem.
+      assert.deepEqual(changedPaths(checkout, { paths: [argument] }), [oldFile]);
+    }
+  };
+  assertRenameSources();
+  gitIn(checkout, "add", "ädir");
+  gitIn(checkout, "commit", "-m", "rename by case");
+  assertRenameSources();
 });
 
 await test("prints a case correction that can be retried from the invocation directory", (t) => {
@@ -520,6 +594,31 @@ await test("prints a case correction that can be retried from the invocation dir
     const retried = selectFromCli(cwd, "--", JSON.parse(hint));
     assert.equal(retried.status, 0, retried.stderr);
     assert(retried.stdout.includes(`  ${selected}\n`));
+  }
+});
+
+await test("retains the indexed case hint when a live hint probe fails", (t) => {
+  const temporary = mkdtempSync(resolve(tmpdir(), "noteflare-inaccessible-case-hint-"));
+  t.after(() => rmSync(temporary, { recursive: true, force: true }));
+  const checkout = resolve(temporary, "checkout");
+  initRepo(checkout);
+  const file = resolve(realpathSync.native(checkout), "Foo.ts");
+  writeFileSync(file, "");
+  gitIn(checkout, "add", "Foo.ts");
+  const originalLstat = fs.lstatSync;
+  let code;
+  t.mock.method(fs, "lstatSync", (path, options) => {
+    if (path === file) throw Object.assign(new Error("Unavailable live hint"), { code });
+    return originalLstat(path, options);
+  });
+  syncBuiltinESMExports();
+  try {
+    for (code of ["EACCES", "EPERM", "ELOOP"]) {
+      assert.throws(() => changedPaths(checkout, { paths: ["foo.ts"] }), /Git tracks "Foo\.ts"/);
+    }
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
   }
 });
 
@@ -565,11 +664,14 @@ await test("selects a submodule root or nested files and gives guidance for nest
   t.after(() => rmSync(temporary, { recursive: true, force: true }));
   const checkout = resolve(temporary, "checkout");
   const source = resolve(temporary, "source");
-  const nested = resolve(checkout, "nested");
+  const nested = resolve(checkout, "pkg/inner");
   initRepo(checkout);
   initRepo(source);
+  mkdirSync(resolve(checkout, "pkg"));
   initRepo(nested);
-  gitIn(checkout, "commit", "--allow-empty", "-m", "base");
+  writeFileSync(resolve(checkout, "pkg/outer.ts"), "");
+  gitIn(checkout, "add", "pkg/outer.ts");
+  gitIn(checkout, "commit", "-m", "base");
   mkdirSync(resolve(source, "subdir"));
   mkdirSync(resolve(nested, "subdir"));
   writeFileSync(resolve(source, "file.ts"), "submodule file");
@@ -580,17 +682,19 @@ await test("selects a submodule root or nested files and gives guidance for nest
   gitIn(checkout, "-c", "protocol.file.allow=always", "submodule", "add", pathToFileURL(source).href, "vendor");
   gitIn(checkout, "commit", "-m", "record initial submodule commit");
 
-  assert.deepEqual(changedPaths(checkout, { paths: ["vendor/file.ts", "nested/file.ts"] }), [
-    "nested/file.ts",
+  assert.deepEqual(changedPaths(checkout, { paths: ["vendor/file.ts", "pkg/inner/file.ts"] }), [
+    "pkg/inner/file.ts",
     "vendor/file.ts",
   ]);
-  for (const path of ["vendor/subdir", "nested", "nested/subdir"])
+  for (const path of ["vendor/subdir", "pkg/inner", "pkg/inner/subdir"])
     assert.throws(
       () => changedPaths(checkout, { paths: [path] }),
       /Name individual files inside this submodule or nested Git worktree/,
     );
-  assert(changedPaths(checkout, { paths: ["."] }).includes("vendor"));
-  for (const path of ["vendor/.git", "nested/.git/HEAD"])
+  assert.deepEqual(changedPaths(checkout, { paths: ["pkg"] }), ["pkg/outer.ts"]);
+  assert.deepEqual(changedPaths(checkout, { paths: ["."] }), [".gitmodules", "pkg/outer.ts", "vendor"]);
+  assert.deepEqual(changedPaths(checkout), []);
+  for (const path of ["vendor/.git", "pkg/inner/.git/HEAD"])
     assert.throws(() => changedPaths(checkout, { paths: [path] }), /Path refers to Git metadata/);
 
   const vendor = resolve(checkout, "vendor");
@@ -718,7 +822,9 @@ await test("accepts outer ignored files even when a parent has unusable Git meta
   ]);
   mkdirSync(resolve(checkout, "bare-pointer"));
   writeFileSync(resolve(checkout, "bare-pointer/.git"), "gitdir: ../bare/.git\n");
-  for (const path of ["bare", "bare-pointer"]) {
+  mkdirSync(resolve(checkout, "nul-pointer"));
+  writeFileSync(resolve(checkout, "nul-pointer/.git"), "gitdir: ../bare/.git\0ignored\n");
+  for (const path of ["bare", "bare-pointer", "nul-pointer"]) {
     const probe = selectFromCli(checkout, "--", path);
     assert.equal(probe.status, 1, `Expected a worktree error for ${path}.`);
     assert(probe.stderr.includes(`Could not verify a nested Git worktree for ${path}.`));
@@ -736,6 +842,48 @@ await test("accepts outer ignored files even when a parent has unusable Git meta
     }
   }
 });
+
+await test(
+  "resolves a gitfile through a symlink before its parent component",
+  { skip: process.platform === "win32" },
+  (t) => {
+    const temporary = mkdtempSync(resolve(tmpdir(), "noteflare-symlink-gitfile-"));
+    t.after(() => rmSync(temporary, { recursive: true, force: true }));
+    const checkout = resolve(temporary, "checkout");
+    initRepo(checkout);
+    const directory = resolve(checkout, "pointer");
+    const marker = resolve(realpathSync.native(checkout), "pointer/.git");
+    const bare = resolve(temporary, "bare");
+    mkdirSync(directory);
+    mkdirSync(resolve(bare, "child"), { recursive: true });
+    gitIn(temporary, "init", "--bare", resolve(bare, ".git"));
+    symlinkSync(resolve(bare, "child"), resolve(directory, "link"), "dir");
+    const verify = () => {
+      for (const ending of ["\n", "\0ignored\n"]) {
+        writeFileSync(marker, `gitdir: link/../.git${ending}`);
+        assert.throws(
+          () => changedPaths(checkout, { paths: ["pointer"] }),
+          /Could not verify a nested Git worktree for pointer\.\n.*must be run in a work tree/,
+        );
+      }
+    };
+    verify();
+
+    const execGit = childProcess.execFileSync;
+    t.mock.method(childProcess, "execFileSync", (file, args, options) => {
+      if (file === "git" && args[0] === "rev-parse" && args[1] === "--resolve-git-dir" && args[2] === marker)
+        throw Object.assign(new Error("Git did not resolve the marker"), { status: 128 });
+      return execGit(file, args, options);
+    });
+    syncBuiltinESMExports();
+    try {
+      verify();
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+  },
+);
 
 await test(
   "selects an ignored link by its own name if its file target is in the checkout",
@@ -809,7 +957,7 @@ await test(
   },
 );
 
-await test("defers history in a treeless clone with an unavailable promisor remote", (t) => {
+await test("defers history in a treeless clone with an unavailable promisor remote", async (t) => {
   const temporary = mkdtempSync(resolve(tmpdir(), "noteflare-treeless-selector-"));
   t.after(() => rmSync(temporary, { recursive: true, force: true }));
   const origin = resolve(temporary, "origin");
@@ -829,6 +977,7 @@ await test("defers history in a treeless clone with an unavailable promisor remo
   writeFileSync(resolve(origin, "Src/old/removed.ts"), "removed");
   gitIn(origin, "add", ".");
   gitIn(origin, "commit", "-m", "base");
+  const baseTree = gitIn(origin, "rev-parse", "HEAD^{tree}").toString().trim();
   gitIn(origin, "switch", "-c", "feature");
   gitIn(origin, "rm", "deleted.ts", "Src/old/removed.ts");
   gitIn(origin, "commit", "-m", "delete files");
@@ -857,19 +1006,29 @@ await test("defers history in a treeless clone with an unavailable promisor remo
     try {
       const typo = selectFromCli(checkout, "--", "Kept.ts");
       assert.equal(typo.status, 1);
+      assert.match(typo.stderr, /^Could not read local Git deletion history/);
+      assert.match(typo.stderr, /bad tree object|unable to read tree|could not fetch/);
       assert.match(typo.stderr, /Path case does not match.*Git tracks "kept.ts"/);
     } finally {
       if (savedTrace === undefined) delete process.env.GIT_TRACE2_EVENT;
       else process.env.GIT_TRACE2_EVENT = savedTrace;
     }
-    const entries = readFileSync(trace, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line));
+    const entries = gitTrace(trace);
     const diffs = entries.filter(({ event, argv }) => event === "start" && argv[1] === "diff");
     assert(diffs.length > 0 && diffs.length <= 2);
     assert(diffs.every(({ argv }) => argv.includes("--cached") && argv.includes(":(icase,literal)Kept.ts")));
-    assert(!entries.some(({ argv }) => argv?.includes("fetch")));
+    const controlTrace = resolve(temporary, "git-capability.jsonl");
+    const control = spawnSync("git", ["cat-file", "-t", baseTree], {
+      cwd: checkout,
+      env: { ...process.env, GIT_NO_LAZY_FETCH: "1", GIT_TRACE2_EVENT: controlTrace },
+      encoding: "utf8",
+    });
+    assert.equal(control.status, 128);
+    await t.test(
+      "local history avoids a lazy-fetch subprocess",
+      { skip: gitTrace(controlTrace).some(fetchAttempted) && "This Git does not honor GIT_NO_LAZY_FETCH" },
+      () => assert(!entries.some(fetchAttempted)),
+    );
 
     const intermediate = resolve(checkout, "temporary-src");
     renameSync(resolve(checkout, "Src"), intermediate);
