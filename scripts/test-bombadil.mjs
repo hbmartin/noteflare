@@ -238,14 +238,16 @@ export async function waitForBrowser(browser, { signal, timeoutMs, mode, redact 
         throw new Error(`Bombadil ${mode} timed out after ${timeoutMs / 1000}s.`, { cause: error });
       throw error;
     });
-    const grace = AbortSignal.timeout(drainMs);
+    const draining = AbortSignal.any([signal, AbortSignal.timeout(drainMs)]);
     try {
-      await abortable(drained, AbortSignal.any([signal, grace]));
+      await abortable(drained, draining);
     } catch (error) {
-      if (error !== grace.reason && error !== signal.reason)
+      if (!draining.aborted || !Object.is(error, draining.reason))
         return {
           outcome,
-          runError: new Error(`Could not forward Bombadil output: ${error.message}`, { cause: error }),
+          runError: new Error(`Could not forward Bombadil output: ${error?.message ?? String(error)}`, {
+            cause: error,
+          }),
         };
     }
     return { outcome };

@@ -115,15 +115,40 @@ function checkoutParent(checkout, directory, input) {
   return { parent, inside, spellings };
 }
 
-function checkedSpelling(parent, leaf, input) {
-  if (!leaf || !entryStatus(resolve(parent, leaf))) return leaf;
-  const spelling = matchingSpelling(new Set(readdirSync(parent)), leaf);
+function directoryListing(parent, listings) {
+  let listing = listings.get(parent);
+  if (!listing) {
+    try {
+      listing = { names: new Set(readdirSync(parent)) };
+    } catch (error) {
+      if (!missingPath(error) && !["EACCES", "EPERM"].includes(error.code)) throw error;
+      listing = missingPath(error) ? {} : { error };
+    }
+    listings.set(parent, listing);
+  }
+  return listing;
+}
+
+function checkedSpelling(parent, leaf, input, listings, indexed = false) {
+  if (!leaf) return leaf;
+  const { names, error } = directoryListing(parent, listings);
+  const spelling = names && matchingSpelling(names, leaf);
   if (spelling !== undefined) return spelling;
+  if (!entryStatus(resolve(parent, leaf))) return leaf;
+  if (error) {
+    if (indexed) return leaf;
+    throw new Error(
+      `Could not verify the spelling of ${input} because ${parent} could not be listed (${error.code}).`,
+      {
+        cause: error,
+      },
+    );
+  }
   throw new Error(`Path case does not match the checkout: ${input}`);
 }
 
-function gitHistoryError(message, cause) {
-  return new Error(`${message}\n${cause.stderr?.trim() || cause.message}`, { cause });
+function gitError(message, cause, hint) {
+  return new Error([message, cause.stderr?.trim() || cause.message, hint].filter(Boolean).join("\n"), { cause });
 }
 
 function explicitPathBase(root, base) {
@@ -135,7 +160,7 @@ function explicitPathBase(root, base) {
     try {
       mergeBase = git(root, ["merge-base", revision, head]).trim();
     } catch (error) {
-      if (error.status !== 1) throw gitHistoryError("Could not read Git history to resolve the merge base.", error);
+      if (error.status !== 1) throw gitError("Could not read Git history to resolve the merge base.", error);
     }
   }
   if (base !== undefined && !mergeBase) throw new Error(`--base ${base} has no merge base with HEAD.`);
@@ -149,7 +174,11 @@ function explicitDeletions(root, { head, mergeBase }) {
   try {
     return [...(head ? deleted("--cached", head) : []), ...deleted(), ...(mergeBase ? deleted(mergeBase, head) : [])];
   } catch (error) {
-    throw gitHistoryError("Could not read Git deletion history for the requested paths.", error);
+    throw gitError(
+      "Could not read Git deletion history for the requested paths.",
+      error,
+      "To avoid the history lookup, name existing files individually and omit --base.",
+    );
   }
 }
 
@@ -163,17 +192,30 @@ function gitIgnored(root, file) {
   }
 }
 
-function nestedRepositoryFile(checkout, file, gitlinks) {
-  for (let directory = dirname(file); relative(checkout, directory); directory = dirname(directory)) {
+function isInSubmodule(gitlinks, name) {
+  const path = name.normalize();
+  for (const link of gitlinks) {
+    const boundary = link.normalize();
+    if (path === boundary || path.startsWith(`${boundary}/`)) return true;
+  }
+  return false;
+}
+
+function isInNestedRepository(checkout, start, input) {
+  for (let directory = start; ; directory = dirname(directory)) {
     const name = slash(relative(checkout, directory));
-    if (matchingSpelling(gitlinks, name) !== undefined) return true;
+    if (!name || outside(name)) return false;
     const marker = entryStatus(resolve(directory, ".git"));
     if (marker?.isDirectory() || marker?.isFile()) {
-      const root = git(directory, ["rev-parse", "--show-toplevel"]).trim();
+      let root;
+      try {
+        root = git(directory, ["rev-parse", "--show-toplevel"]).trim();
+      } catch (error) {
+        throw gitError(`Could not verify a nested Git worktree for ${input}.`, error);
+      }
       if (!relative(directory, realpathSync.native(root))) return true;
     }
   }
-  return false;
 }
 
 function historyMatches(candidates, name) {
@@ -196,33 +238,46 @@ export function changedPaths(root, { base, staged, paths, cwd = root } = {}) {
       if (record.startsWith("160000 ")) gitlinks.add(name);
     }
     const current = new Set([...tracked, ...tokens(git(root, ["ls-files", "-z", "--others", "--exclude-standard"]))]);
+    const checkedParents = new Map();
+    const listings = new Map();
     let history = base === undefined ? undefined : explicitPathBase(root, base);
     let candidates;
     return [
       ...new Set(
         paths.flatMap((path) => {
           const absolute = resolve(invocation, path);
-          const { parent, inside, spellings } = checkoutParent(checkout, dirname(absolute), path);
+          const directory = dirname(absolute);
+          let checked = checkedParents.get(directory);
+          if (!checked) {
+            checked = checkoutParent(checkout, directory, path);
+            checkedParents.set(directory, checked);
+          }
+          const { parent, inside, spellings } = checked;
           const leaf = basename(absolute);
           const entryPath = resolve(parent, leaf);
           const entryName = slash(relative(checkout, entryPath));
           if (inside && gitMetadata(leaf)) throw new Error(`Path refers to Git metadata: ${path}`);
           const entryStat = entryStatus(entryPath);
-          const validateSpelling = () => {
-            for (const [directory, part] of spellings) checkedSpelling(directory, part, path);
-            return inside ? checkedSpelling(parent, leaf, path) : leaf;
+          const validateParents = (indexed = false) => {
+            for (const [ancestor, part] of spellings) checkedSpelling(ancestor, part, path, listings, indexed);
           };
           // The index owns the name of the final entry, including a symlink with an unavailable target.
           const indexed = matchingSpelling(tracked, entryName);
           if (indexed !== undefined && !entryStat?.isDirectory()) {
-            validateSpelling();
+            validateParents(true);
             return [indexed];
           }
           const physicalPath = canonicalPath(entryPath);
           const name = slash(relative(checkout, physicalPath));
           if (outside(name)) throw new Error(`Path is outside the checkout: ${path}`);
           if (gitMetadata(name)) throw new Error(`Path refers to Git metadata: ${path}`);
-          const spelling = validateSpelling();
+          validateParents();
+          const spelling = inside ? checkedSpelling(parent, leaf, path, listings) : leaf;
+          const isDirectory =
+            entryStat?.isDirectory() || (entryStat?.isSymbolicLink() && entryStatus(physicalPath)?.isDirectory());
+          if (isDirectory && (isInSubmodule(gitlinks, name) || isInNestedRepository(checkout, physicalPath, path))) {
+            throw new Error(`Name individual files inside this submodule or nested Git worktree: ${path}`);
+          }
           if (!entryStat?.isDirectory()) {
             const listed = matchingSpelling(current, entryName);
             if (listed !== undefined) return [listed];
@@ -231,7 +286,9 @@ export function changedPaths(root, { base, staged, paths, cwd = root } = {}) {
             if (
               entryStat &&
               fileExists(physicalPath) &&
-              (nestedRepositoryFile(checkout, namedPath, gitlinks) || gitIgnored(root, named))
+              (isInSubmodule(gitlinks, named) ||
+                gitIgnored(root, named) ||
+                isInNestedRepository(checkout, dirname(namedPath), path))
             )
               return [named];
             const target = matchingSpelling(current, name);
