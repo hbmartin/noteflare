@@ -29,6 +29,7 @@ const usage = "Usage: pnpm test:changed [--suite name] [--dry-run] [--staged | [
 const outside = (name) => name === ".." || name.startsWith("../") || isAbsolute(name);
 const gitMetadata = (name) => name.split("/").some((part) => part.toLowerCase() === ".git");
 const missingPath = (error) => ["ENOENT", "ENOTDIR"].includes(error.code);
+const unavailablePath = (error) => ["EACCES", "EPERM", "ELOOP"].includes(error.code);
 const foldCase = (name) => name.normalize().toLowerCase();
 
 function entryStatus(path) {
@@ -64,8 +65,6 @@ function matchingSpelling(names, name, key = (value) => value.normalize()) {
 function directoryNames(files) {
   const names = new Set();
   for (const file of files) {
-    // Nested repositories can appear in Git's inventory as directory placeholders.
-    if (file.endsWith("/")) continue;
     for (let end = file.lastIndexOf("/"); end > 0; end = file.lastIndexOf("/", end - 1)) {
       const name = file.slice(0, end);
       if (names.has(name)) break;
@@ -218,6 +217,11 @@ function gitError(message, cause, hint) {
   return new Error([message, cause.stderr?.trim() || cause.message, hint].filter(Boolean).join("\n"), { cause });
 }
 
+function historyWithSpelling(historyError, spellingError) {
+  if (!spellingError) return historyError;
+  return new Error(`${historyError.message}\n${spellingError.message}`, { cause: historyError });
+}
+
 function explicitPathBase(root, base, env) {
   const head = revisionFor(root, ["HEAD"], env);
   const revision = revisionFor(root, base === undefined ? undefined : [base], env);
@@ -234,10 +238,15 @@ function explicitPathBase(root, base, env) {
   return { head, mergeBase };
 }
 
+function deletedByDiff(root, refs, pathspec = [], env) {
+  return tokens(
+    git(root, ["diff", "--name-only", "-z", "--no-renames", "--diff-filter=D", ...refs, "--", ...pathspec], env),
+  );
+}
+
 function explicitDeletions(root, { head, mergeBase }) {
   // Treat rename sources as deletions. Compare the index as well as the worktree.
-  const deleted = (...refs) =>
-    tokens(git(root, ["diff", "--name-only", "-z", "--no-renames", "--diff-filter=D", ...refs, "--"]));
+  const deleted = (...refs) => deletedByDiff(root, refs);
   try {
     return [...(head ? deleted("--cached", head) : []), ...deleted(), ...(mergeBase ? deleted(mergeBase, head) : [])];
   } catch (error) {
@@ -249,39 +258,36 @@ function explicitDeletions(root, { head, mergeBase }) {
   }
 }
 
-function localDeletion(root, { head, mergeBase }, name, matchesAlias, env) {
+function readLocalDeletions(root, ref, pathspec, env) {
+  try {
+    return { files: new Set(deletedByDiff(root, ["--cached", ref], pathspec, env)) };
+  } catch (error) {
+    return { error };
+  }
+}
+
+function localDeletion(root, { head, mergeBase }, { name, prefix, matchFile, matchesAlias, env, cache }) {
+  // Git pathspecs fold ASCII case. Use JS matching for Unicode names and implicit parent aliases.
+  const unicode = /[^\p{ASCII}]/u.test(name) || /[^\p{ASCII}]/u.test(prefix ?? "");
+  const pathspec = unicode ? [] : [`:(icase,literal)${name}`];
+  let failure;
   for (const ref of new Set([head, mergeBase])) {
     if (!ref) continue;
-    let deleted;
-    try {
-      // The case-insensitive pathspec also finds an old spelling of an implicit parent.
-      // Match the typed suffix exactly before accepting any result.
-      deleted = tokens(
-        git(
-          root,
-          [
-            "diff",
-            "--cached",
-            "--name-only",
-            "-z",
-            "--no-renames",
-            "--diff-filter=D",
-            ref,
-            "--",
-            `:(icase,literal)${name}`,
-          ],
-          env,
-        ),
-      );
-    } catch (error) {
-      if (error.status !== 128) throw error;
-      // A missing promisor object cannot establish a deletion during a local lookup.
+    let result = unicode ? cache.get(ref) : undefined;
+    if (!result) {
+      result = readLocalDeletions(root, ref, pathspec, env);
+      if (unicode) cache.set(ref, result);
+    }
+    if (result.error) {
+      failure ??= result.error;
       continue;
     }
-    if (deleted.includes(name)) return name;
-    const aliases = deleted.filter(matchesAlias);
+    const match = matchFile(result.files, name);
+    if (match !== undefined) return match;
+    const aliases = [...result.files].filter(matchesAlias);
     if (aliases.length === 1) return aliases[0];
   }
+  if (failure) throw gitError("Could not read local Git deletion history for the requested path.", failure);
   return undefined;
 }
 
@@ -347,6 +353,13 @@ function invalidGitDirectory(checkout, target) {
 }
 
 function invalidGitFile(checkout, marker) {
+  try {
+    git(checkout, ["rev-parse", "--resolve-git-dir", slash(marker)]);
+    return false;
+  } catch (error) {
+    if (error.status !== 128) return false;
+  }
+
   let contents;
   try {
     contents = readFileSync(marker, "utf8").replace(/[\r\n]+$/, "");
@@ -354,8 +367,16 @@ function invalidGitFile(checkout, marker) {
     return missingPath(error);
   }
   const prefix = "gitdir: ";
-  if (!contents.startsWith(prefix) || contents.length === prefix.length || contents.includes("\0")) return true;
-  return invalidGitDirectory(checkout, resolve(dirname(marker), contents.slice(prefix.length)));
+  if (!contents.startsWith(prefix)) return true;
+  const target = contents.slice(prefix.length).split("\0", 1)[0];
+  if (!target) return true;
+  // Let the filesystem follow links before processing any parent components.
+  const absolute = isAbsolute(target) ? target : `${dirname(marker)}${sep}${target}`;
+  try {
+    return invalidGitDirectory(checkout, realpathSync.native(absolute));
+  } catch (error) {
+    return missingPath(error);
+  }
 }
 
 function isInNestedRepository(checkout, start, input) {
@@ -390,6 +411,11 @@ function physicalDirectoryPrefixes(directories, name, sameDirectory) {
   return [...directories].filter((prefix) => foldCase(prefix) === folded && sameDirectory(prefix, name));
 }
 
+function untrackedFiles(root) {
+  // Git can list an untracked nested repository as a directory placeholder.
+  return tokens(git(root, ["ls-files", "-z", "--others", "--exclude-standard"])).filter((name) => !name.endsWith("/"));
+}
+
 export function changedPaths(root, { base, staged, paths, cwd = root } = {}) {
   if (paths?.length) {
     const checkout = realpathSync.native(root);
@@ -401,7 +427,7 @@ export function changedPaths(root, { base, staged, paths, cwd = root } = {}) {
       tracked.add(name);
       if (record.startsWith("160000 ")) gitlinks.add(name);
     }
-    const current = new Set([...tracked, ...tokens(git(root, ["ls-files", "-z", "--others", "--exclude-standard"]))]);
+    const current = new Set([...tracked, ...untrackedFiles(root)]);
     const checkedParents = new Map();
     const listings = new Map();
     const realDirectories = new Map();
@@ -411,7 +437,7 @@ export function changedPaths(root, { base, staged, paths, cwd = root } = {}) {
         try {
           realDirectories.set(path, realpathSync.native(path));
         } catch (error) {
-          if (!missingPath(error) && !["EACCES", "EPERM", "ELOOP"].includes(error.code)) throw error;
+          if (!missingPath(error) && !unavailablePath(error)) throw error;
           realDirectories.set(path, undefined);
         }
       }
@@ -443,6 +469,7 @@ export function changedPaths(root, { base, staged, paths, cwd = root } = {}) {
     const listedDirectories = () => (currentDirectories ??= directoryNames(current));
     let history = base === undefined ? undefined : explicitPathBase(root, base);
     let localHistory;
+    const localDeletionCache = new Map();
     let deletions;
     let deletedDirectories;
     let candidates;
@@ -484,9 +511,15 @@ export function changedPaths(root, { base, staged, paths, cwd = root } = {}) {
             const invocationPrefix = outside(invocationName) ? undefined : recover(invocationName);
             const indexedNames = new Set([...tracked, ...existingDirectories()]);
             const folded = foldCase(requestedName);
-            const live = [...new Set([...current, ...listedDirectories()])].filter(
-              (candidate) => foldCase(candidate) === folded && entryStatus(resolve(checkout, candidate)),
-            );
+            const live = [...new Set([...current, ...listedDirectories()])].filter((candidate) => {
+              if (foldCase(candidate) !== folded) return false;
+              try {
+                return entryStatus(resolve(checkout, candidate)) !== undefined;
+              } catch (error) {
+                if (!unavailablePath(error)) throw error;
+                return false;
+              }
+            });
             const recorded = matchingSpelling(indexedNames, requestedName, foldCase);
             if (live.length > 1 && (!recorded || !live.every((name) => sameDirectory(recorded, name)))) return "";
             const known = live.length > 1 ? recorded : (live[0] ?? recorded);
@@ -565,19 +598,33 @@ export function changedPaths(root, { base, staged, paths, cwd = root } = {}) {
           }
 
           if (spellingError && !isDirectory && entryStat && fileExists(physicalPath)) {
-            const env = { ...process.env, GIT_NO_LAZY_FETCH: "1" };
-            const typedSuffix = [suffix, leaf].filter(Boolean).join("/");
+            const env = { ...process.env, GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "", GIT_LITERAL_PATHSPECS: "0" };
+            const typedParts = [...(suffix ? suffix.split("/") : []), leaf];
+            const typedSuffix = typedParts.join("/").normalize();
             const matchesAlias = (deleted) => {
-              if (!inside || !prefix || !deleted.endsWith(`/${typedSuffix}`)) return false;
-              const previousPrefix = deleted.slice(0, -typedSuffix.length - 1);
-              return foldCase(previousPrefix) === foldCase(prefix) && sameDirectory(previousPrefix, prefix);
+              if (!inside || !prefix) return false;
+              const parts = deleted.split("/");
+              if (parts.length <= typedParts.length) return false;
+              const previousPrefix = parts.slice(0, -typedParts.length).join("/");
+              return (
+                parts.slice(-typedParts.length).join("/").normalize() === typedSuffix &&
+                foldCase(previousPrefix) === foldCase(prefix) &&
+                sameDirectory(previousPrefix, prefix)
+              );
             };
             let deleted;
             try {
               localHistory ??= history ?? explicitPathBase(root, undefined, env);
-              deleted = localDeletion(root, localHistory, requestedName, matchesAlias, env);
+              deleted = localDeletion(root, localHistory, {
+                name: requestedName,
+                prefix,
+                matchFile: matchingFile,
+                matchesAlias,
+                env,
+                cache: localDeletionCache,
+              });
             } catch (error) {
-              throw new Error(`${spellingError.message}\n${error.message}`, { cause: error });
+              throw historyWithSpelling(error, spellingError);
             }
             if (deleted === undefined) throw spellingError;
             validateSpelling(true);
@@ -591,7 +638,7 @@ export function changedPaths(root, { base, staged, paths, cwd = root } = {}) {
             if (isDirectory && directorySpelling(existingDirectories(), name, sameDirectory) !== undefined) {
               throw spellingError;
             }
-            throw new Error(`${error.message}\n${spellingError.message}`, { cause: error });
+            throw historyWithSpelling(error, spellingError);
           }
           requestedName = gitName(historicalDirectory);
           let selected;
@@ -637,8 +684,7 @@ export function changedPaths(root, { base, staged, paths, cwd = root } = {}) {
   const revision = revisionFor(root, base === undefined ? undefined : [base]);
   if (!revision) throw new Error(`Cannot resolve ${base ?? "origin/main or main"}. Supply --base or explicit paths.`);
   const mergeBase = git(root, ["merge-base", revision, "HEAD"]).trim();
-  const untracked = tokens(git(root, ["ls-files", "-z", "--others", "--exclude-standard"]));
-  return [...new Set([...diff(mergeBase, "HEAD"), ...index, ...diff(), ...untracked])].sort(compare);
+  return [...new Set([...diff(mergeBase, "HEAD"), ...index, ...diff(), ...untrackedFiles(root)])].sort(compare);
 }
 
 function checkoutFileName(checkout, file) {
@@ -647,7 +693,7 @@ function checkoutFileName(checkout, file) {
     const name = slash(relative(checkout, physicalPath));
     if (!outside(name) && !gitMetadata(name) && fileExists(physicalPath)) return name;
   } catch (error) {
-    if (!missingPath(error) && !["ELOOP", "EACCES", "EPERM"].includes(error.code)) throw error;
+    if (!missingPath(error) && !unavailablePath(error)) throw error;
   }
   return undefined;
 }

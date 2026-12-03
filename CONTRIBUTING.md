@@ -88,12 +88,15 @@ history-only suggestion as previously tracked.
 
 Tracked symlinks keep their Git names, and Vitest traces resolved file targets inside the checkout. You can explicitly
 name ignored files and ignored links to files inside the checkout. Name a submodule root to select its recorded commit
-entry. Name individual files to select paths within a submodule or nested repository. Directory selections include
-deleted files, even beneath a malformed `.git` file or one that points to missing or invalid metadata. A missing path
-must match a deletion in the branch, index, or working tree.
+entry. Name individual files to select paths within a submodule or nested repository. Directory and default selections
+omit untracked nested repository placeholders. Directory selections include deleted files, even beneath a malformed
+`.git` file or one that points to missing or invalid metadata. A missing path must match a deletion in the branch, index,
+or working tree.
 Git history errors include the underlying Git diagnostic. Naming exact existing files individually skips the deletion
 scan, which can require missing trees in an offline treeless clone. Spelling checks for an existing file use local
-history to recognize an old name after a case-only rename. An explicit `--base` still requires a valid merge base.
+history to recognize an old name after a case-only rename, including equivalent Unicode spellings. If the local objects
+needed to verify a rename are missing, the selector reports the Git error alongside the spelling correction. An explicit
+`--base` still requires a valid merge base.
 
 The selector uses Vitest's import graph for source and test helpers, and the runtime
 mappings in [test-impact.mjs](tests/tooling/test-impact.mjs) for file-backed fixtures, plugin inputs, and dependencies
