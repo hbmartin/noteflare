@@ -312,31 +312,37 @@ function checkAccessIfPresent(path, mode) {
   }
 }
 
-function gitDirectoryAccessible(checkout, target) {
+function invalidGitDirectory(checkout, target) {
   try {
     const status = statSync(target);
     accessSync(target, constants.R_OK | (status.isDirectory() ? constants.X_OK : 0));
-    if (status.isDirectory()) {
-      // Git also reports inaccessible repository metadata as an invalid target.
-      checkAccessIfPresent(resolve(target, "HEAD"), constants.R_OK);
-      let common = target;
-      if (process.env.GIT_COMMON_DIR) {
-        common = resolve(checkout, process.env.GIT_COMMON_DIR);
-      } else {
-        const pointer = resolve(target, "commondir");
-        const pointerStatus = statSync(pointer, { throwIfNoEntry: false });
-        if (pointerStatus && !pointerStatus.isFile()) return false;
-        if (pointerStatus) common = resolve(target, readFileSync(pointer, "utf8").replace(/[\r\n]+$/, ""));
-      }
-      const objects = process.env.GIT_OBJECT_DIRECTORY
-        ? resolve(checkout, process.env.GIT_OBJECT_DIRECTORY)
-        : resolve(common, "objects");
-      checkAccessIfPresent(objects, constants.X_OK);
-      checkAccessIfPresent(resolve(common, "refs"), constants.X_OK);
+    if (!status.isDirectory()) return true;
+    // Git also reports inaccessible repository metadata as an invalid target.
+    checkAccessIfPresent(resolve(target, "HEAD"), constants.R_OK);
+    let common = target;
+    if (process.env.GIT_COMMON_DIR) {
+      common = resolve(checkout, process.env.GIT_COMMON_DIR);
+    } else {
+      const pointer = resolve(target, "commondir");
+      const pointerStatus = statSync(pointer, { throwIfNoEntry: false });
+      if (pointerStatus && !pointerStatus.isFile()) return false;
+      if (pointerStatus) common = resolve(target, readFileSync(pointer, "utf8").replace(/[\r\n]+$/, ""));
     }
-    return true;
+    const objects = process.env.GIT_OBJECT_DIRECTORY
+      ? resolve(checkout, process.env.GIT_OBJECT_DIRECTORY)
+      : resolve(common, "objects");
+    checkAccessIfPresent(objects, constants.X_OK);
+    checkAccessIfPresent(resolve(common, "refs"), constants.X_OK);
   } catch (error) {
     return missingPath(error);
+  }
+
+  // Check the resolved target so Git does not have to resolve a relative gitdir through the marker path.
+  try {
+    git(checkout, ["rev-parse", "--resolve-git-dir", slash(target)]);
+    return false;
+  } catch (error) {
+    return error.status === 128;
   }
 }
 
@@ -349,15 +355,7 @@ function invalidGitFile(checkout, marker) {
   }
   const prefix = "gitdir: ";
   if (!contents.startsWith(prefix) || contents.length === prefix.length || contents.includes("\0")) return true;
-  const target = resolve(dirname(marker), contents.slice(prefix.length));
-  if (!gitDirectoryAccessible(checkout, target)) return false;
-
-  try {
-    git(checkout, ["rev-parse", "--resolve-git-dir", marker]);
-    return false;
-  } catch (error) {
-    return error.status === 128;
-  }
+  return invalidGitDirectory(checkout, resolve(dirname(marker), contents.slice(prefix.length)));
 }
 
 function isInNestedRepository(checkout, start, input) {
@@ -616,7 +614,9 @@ export function changedPaths(root, { base, staged, paths, cwd = root } = {}) {
             if (deleted !== undefined || removedDirectory !== undefined) {
               validateSpelling(true);
               if (removedDirectory === undefined) return [deleted];
-              return [...deletions].filter((entry) => entry === deleted || entry.startsWith(`${removedDirectory}/`));
+              return candidates.filter(
+                (entry) => entry === deleted || entry === removedDirectory || entry.startsWith(`${removedDirectory}/`),
+              );
             }
             if (spellingError) validateSpelling();
             selected = historyMatches(candidates, name, matchingFile);

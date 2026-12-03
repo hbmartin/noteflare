@@ -660,7 +660,7 @@ await test("selects outer files and deletions beneath a stale Git marker", (t) =
     } catch (error) {
       if (file === "git" && args.includes("--resolve-git-dir") && error.status === 128) {
         // Git 2.56.1 reports the marker path. A preceding warning can also vary by installation.
-        error.stderr = `warning: example warning\nfatal: gitfile does not point to a valid repository: ${args.at(-1)}\n`;
+        error.stderr = `warning: example warning\nfatal: gitfile does not point to a valid repository: ${resolve(checkout, "stale/.git")}\n`;
       }
       throw error;
     }
@@ -720,7 +720,7 @@ await test("accepts outer ignored files even when a parent has unusable Git meta
   writeFileSync(resolve(checkout, "bare-pointer/.git"), "gitdir: ../bare/.git\n");
   for (const path of ["bare", "bare-pointer"]) {
     const probe = selectFromCli(checkout, "--", path);
-    assert.equal(probe.status, 1);
+    assert.equal(probe.status, 1, `Expected a worktree error for ${path}.`);
     assert(probe.stderr.includes(`Could not verify a nested Git worktree for ${path}.`));
     assert.match(probe.stderr, /must be run in a work tree/);
   }
