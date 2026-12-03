@@ -224,6 +224,11 @@ test("Desktop diagram viewer reads the host file and ignores an older response",
         params: { arguments: { file: { name: `${name}.noteflare-diagram`, resourceUri: `host-resource://${name}` } } },
       });
     }
+    const reopen = document.createElement("button");
+    reopen.textContent = "Open renamed diagram";
+    const longerName = "x".repeat(255 - ".noteflare-diagram".length);
+    reopen.addEventListener("click", () => open(longerName));
+    document.body.append(reopen);
     window.addEventListener("message", (event) => {
       if (event.source !== iframe.contentWindow) return;
       const msg = event.data;
@@ -284,6 +289,10 @@ test("Desktop diagram viewer reads the host file and ignores an older response",
   const ui = page.frameLocator('iframe[title="NoteFlare diagram"]');
   await expect(ui.getByRole("heading", { name: "latest.noteflare-diagram" })).toBeVisible();
   await expect(ui.locator("svg g[data-node-id='node']")).toBeVisible();
+  const svg = await ui.locator("svg").evaluate((diagram) => diagram.outerHTML);
+  await page.getByRole("button", { name: "Open renamed diagram" }).click();
+  await expect(ui.getByRole("heading", { name: /^x+\.noteflare-diagram$/ })).toBeVisible();
+  expect(await ui.locator("svg").evaluate((diagram) => diagram.outerHTML)).toBe(svg);
   await expect(ui.locator("svg image, script[src], iframe")).toHaveCount(0);
   expect(externalRequests).toEqual([]);
 });

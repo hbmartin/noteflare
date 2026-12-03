@@ -556,7 +556,9 @@ await test("selects Unicode rename sources by the recorded name from the root an
       const argument = oldFile.normalize(form);
       const leaf = "Fête.ts".normalize(form);
       if (existsSync(resolve(newDir, "FÊTE.ts".normalize(form)))) {
-        assert.deepEqual(changedPaths(checkout, { paths: [argument, `alias/${leaf}`] }), [oldFile, "Ädir/Fête.ts"]);
+        for (const path of [`ädir/${leaf}`, `alias/${leaf}`, resolve(newDir, leaf)]) {
+          assert.deepEqual(changedPaths(checkout, { paths: [argument, path] }), [oldFile, "Ädir/Fête.ts"]);
+        }
         for (const cwd of [newDir, alias]) {
           assert.deepEqual(changedPaths(checkout, { cwd, paths: [leaf] }), ["Ädir/Fête.ts"]);
         }
@@ -570,6 +572,34 @@ await test("selects Unicode rename sources by the recorded name from the root an
   gitIn(checkout, "add", "ädir");
   gitIn(checkout, "commit", "-m", "rename by case");
   assertRenameSources();
+
+  // Simulate oversized command output without putting tens of megabytes in the fixture.
+  const bufferSizes = [];
+  const realExec = childProcess.execFileSync;
+  let outputMiB = 17;
+  t.mock.method(childProcess, "execFileSync", (file, args, options) => {
+    if (file === "git" && args[0] === "diff" && args.includes("--diff-filter=D")) {
+      bufferSizes.push(options.maxBuffer / (1024 * 1024));
+      if (options.maxBuffer < outputMiB * 1024 * 1024)
+        throw Object.assign(new Error("spawnSync git ENOBUFS"), { code: "ENOBUFS" });
+      return `${oldFile}\0`;
+    }
+    return realExec(file, args, options);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.deepEqual(changedPaths(checkout, { paths: [oldFile] }), [oldFile]);
+    assert.deepEqual(bufferSizes.slice(0, 2), [16, 64]);
+    outputMiB = 65;
+    assert.throws(
+      () => changedPaths(checkout, { paths: [oldFile] }),
+      /Local Git deletion history exceeds the output limit/,
+    );
+    assert.deepEqual(changedPaths(checkout, { paths: ["CAFÉ.ts"] }), ["CAFÉ.ts"]);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
 });
 
 await test("prints a case correction that can be retried from the invocation directory", (t) => {
@@ -693,7 +723,14 @@ await test("selects a submodule root or nested files and gives guidance for nest
     );
   assert.deepEqual(changedPaths(checkout, { paths: ["pkg"] }), ["pkg/outer.ts"]);
   assert.deepEqual(changedPaths(checkout, { paths: ["."] }), [".gitmodules", "pkg/outer.ts", "vendor"]);
-  assert.deepEqual(changedPaths(checkout), []);
+  assert.deepEqual(changedPaths(checkout), ["pkg/inner/"]);
+  assert.deepEqual(changedPaths(checkout, { staged: true }), []);
+  mkdirSync(resolve(checkout, "empty-parent"));
+  initRepo(resolve(checkout, "empty-parent/inner"));
+  writeFileSync(resolve(checkout, "empty-parent/inner/file.ts"), "nested input");
+  const empty = selectFromCli(checkout, "--", "empty-parent");
+  assert.equal(empty.status, 1);
+  assert.match(empty.stderr, /Name individual files inside this submodule or nested Git worktree/);
   for (const path of ["vendor/.git", "pkg/inner/.git/HEAD"])
     assert.throws(() => changedPaths(checkout, { paths: [path] }), /Path refers to Git metadata/);
 
@@ -730,6 +767,28 @@ await test("selects a submodule root or nested files and gives guidance for nest
     renameSync(vendor, intermediate);
     renameSync(intermediate, alternate);
     assert.deepEqual(changedPaths(checkout, { paths: ["Vendor"] }), ["vendor"]);
+  }
+});
+
+await test("uses untracked nested directories to select default suites", async (t) => {
+  const temporary = mkdtempSync(resolve(tmpdir(), "noteflare-nested-impact-"));
+  t.after(() => rmSync(temporary, { recursive: true, force: true }));
+  const checkout = resolve(temporary, "checkout");
+  initRepo(checkout);
+  gitIn(checkout, "commit", "--allow-empty", "-m", "base");
+  for (const { path, expected } of [
+    { path: "src/worker/vendor-lib", expected: ["unit", "worker", "e2e", "bombadil"] },
+    { path: "tests/vendor-lib", expected: ["unit", "worker"] },
+  ]) {
+    mkdirSync(resolve(checkout, path, ".."), { recursive: true });
+    const nested = resolve(checkout, path);
+    initRepo(nested);
+    writeFileSync(resolve(nested, "file.ts"), "nested input");
+    const paths = changedPaths(checkout);
+    assert.deepEqual(paths, [`${path}/`]);
+    const suites = await selectTests(checkout, paths, expected, noImports);
+    for (const lane of expected) assert.equal(suites.get(lane).all, true, lane);
+    rmSync(nested, { recursive: true, force: true });
   }
 });
 

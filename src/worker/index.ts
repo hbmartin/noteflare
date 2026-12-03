@@ -36,7 +36,7 @@ import { disconnectSlackIdentity } from "./slack-identity";
 import { wakeRound2Mapping } from "./slack-delivery";
 import { activityMutationStart, activityMutationEnd, activePageSelectionSql } from "./activity-mutations";
 import { DOCX_MIME } from "../shared/docx-metadata";
-import { EXPORT_CAPABILITIES } from "../shared/export-format";
+import { EXPORT_CAPABILITIES, exportDownloadFilename } from "../shared/export-format";
 import { dueRound2Digests } from "./slack-digests";
 import { verifySlackMapping } from "./slack-verification";
 import { listActivity } from "./activity";
@@ -2757,9 +2757,10 @@ app.get("/api/jobs/:id/download", async (c) => {
   artifact.writeHttpMetadata(headers);
   headers.set("cache-control", "private, max-age=0, must-revalidate");
   headers.set("x-content-type-options", "nosniff");
+  const filename = artifact.customMetadata?.filename ?? `notes-${job.type}`;
   headers.set(
     "content-disposition",
-    attachmentDisposition(artifact.customMetadata?.filename ?? `notes-${job.type}`, false),
+    attachmentDisposition(job.type === "export" ? exportDownloadFilename(filename) : filename, false),
   );
   return new Response(artifact.body, { headers });
 });
@@ -3383,7 +3384,7 @@ app.post("/api/pages", async (c) => {
     ? await readInitialPageCreateReplay(c.env, member, requested, requestHash, conflictMessage)
     : null;
   if (initialReplay) {
-    const hidden = await sidebarHiddenPageIds(c.env, member.workspace.id, [initialReplay[0]!.id]);
+    const hidden = await sidebarHiddenPageIds(c.env.DB, member.workspace.id, [initialReplay[0]!.id]);
     return c.json({ page: initialReplay[0]!, sidebarHidden: hidden.length > 0 });
   }
   await validatePageCreateParents(c.env, member, requested);
@@ -3440,7 +3441,7 @@ app.post("/api/pages", async (c) => {
     // known inside this invocation, so its receipt can still recover the result.
     const replay = await readPageCreateReplay(c.env.DB, member.workspace.id, requested, requestHash, conflictMessage);
     if (replay) {
-      const hidden = await sidebarHiddenPageIds(c.env, member.workspace.id, [replay[0]!.id]);
+      const hidden = await sidebarHiddenPageIds(c.env.DB, member.workspace.id, [replay[0]!.id]);
       return c.json({ page: replay[0]!, sidebarHidden: hidden.length > 0 });
     }
     if (clientProvidedId && (await requestedPageIdsExist(c.env.DB, requested))) {
@@ -3452,7 +3453,7 @@ app.post("/api/pages", async (c) => {
     ? pageJson(createdRow)
     : (await readPageCreateReplay(c.env.DB, member.workspace.id, requested, requestHash, conflictMessage))?.[0];
   if (!created) throw new Error("The created page was not returned by its insert or its committed receipt.");
-  const sidebarHidden = await sidebarHiddenPageIds(c.env, member.workspace.id, [created.id]);
+  const sidebarHidden = await sidebarHiddenPageIds(c.env.DB, member.workspace.id, [created.id]);
   sendMutationEvent(c, member.workspace.id, {
     type: "pages-upserted",
     pages: [created],
@@ -3605,7 +3606,7 @@ app.post("/api/pages/batch", async (c) => {
     throw new Error("The created page batch was not returned completely by its inserts or committed receipts.");
   }
   const sidebarHidden = await sidebarHiddenPageIds(
-    c.env,
+    c.env.DB,
     member.workspace.id,
     createdPages.map((page) => page.id),
   );
@@ -3620,7 +3621,7 @@ app.post("/api/pages/batch", async (c) => {
 app.get("/api/pages/:id", async (c) => {
   const member = await requireMember(c.req.raw, c.env);
   const page = await pageForMember(c.env, member, c.req.param("id"), true);
-  const hidden = await sidebarHiddenPageIds(c.env, member.workspace.id, [page.id]);
+  const hidden = await sidebarHiddenPageIds(c.env.DB, member.workspace.id, [page.id]);
   return c.json({ page: pageJson(page), sidebarHidden: hidden.length > 0 });
 });
 
@@ -4804,7 +4805,7 @@ app.post("/api/pages/:id/restore", async (c) => {
       .all<PageRow>();
     const pages = active.results.map(pageJson);
     const hidden = await sidebarHiddenPageIds(
-      c.env,
+      c.env.DB,
       member.workspace.id,
       pages.map((item) => item.id),
     );
@@ -4828,7 +4829,7 @@ app.post("/api/pages/:id/restore", async (c) => {
       .all<PageRow>();
     const restoredPages = restored.results.map(pageJson);
     const hidden = await sidebarHiddenPageIds(
-      c.env,
+      c.env.DB,
       member.workspace.id,
       restoredPages.map((item) => item.id),
     );
@@ -4893,7 +4894,7 @@ app.post("/api/pages/:id/restore", async (c) => {
   }
   const restoredPages = restored.results.map(pageJson);
   const hidden = await sidebarHiddenPageIds(
-    c.env,
+    c.env.DB,
     member.workspace.id,
     restoredPages.map((item) => item.id),
   );

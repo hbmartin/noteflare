@@ -1,0 +1,16 @@
+export const TABLE_COLUMN_TYPES = [
+  "text",
+  "number",
+  "checkbox",
+  "date",
+  "select",
+  "multi_select",
+  "person",
+  "url",
+  "status",
+  "created_time",
+  "created_by",
+  "last_edited_time",
+  "last_edited_by",
+  "formula",
+] as const;

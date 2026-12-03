@@ -2411,7 +2411,7 @@ describe("job execution", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           kind: "diagram",
-          title: format === "diagram-preview" ? "Service map ".repeat(15) : "Service map",
+          title: "a".repeat(179) + "😀 Service map",
         }),
       }),
       env,
@@ -2462,6 +2462,10 @@ describe("job execution", () => {
     expect(download.headers.get("content-type")).toContain("application/json");
     const actualFilename = download.headers.get("content-disposition")?.match(/filename="([^"]+)"/)?.[1];
     expect(actualFilename?.endsWith(extension)).toBe(true);
+    const stored = await env.DB.prepare("SELECT result_json,output_key FROM jobs WHERE id=?")
+      .bind(job.id)
+      .first<{ result_json: string; output_key: string }>();
+    expect(JSON.parse(stored!.result_json).filename).toBe(actualFilename);
     const text = await download.text();
     const exported = JSON.parse(text) as DiagramContentEnvelope;
     expect(exported).toMatchObject({
@@ -2469,7 +2473,19 @@ describe("job execution", () => {
       pageId: page.id,
       nodes: [{ id: "service-node", label: "API", x: 10, y: 20 }],
     });
-    expect(format === "diagram-preview" ? previewDiagramFile({ text }, actualFilename!) : text).toContain("API");
+    expect(format === "diagram-preview" ? previewDiagramFile({ text }) : text).toContain("API");
+
+    // Stored downloads predate the new filename budget and retain their original artifact keys.
+    await env.BUCKET.put(stored!.output_key, text, {
+      customMetadata: { filename: `${"b".repeat(180)}${extension}` },
+    });
+    const legacyDownload = await worker.fetch(
+      request(installed.cookie, `/api/jobs/${job.id}/download`),
+      env,
+      createExecutionContext(),
+    );
+    expect(legacyDownload.headers.get("content-disposition")).toContain(`${extension}";`);
+    expect(await legacyDownload.text()).toBe(text);
   });
 
   it("fails a Desktop diagram export that cannot fit the viewer", async () => {
@@ -3362,7 +3378,7 @@ describe("job execution", () => {
     const pageId = (await env.DB.prepare(`SELECT id FROM pages WHERE parent_id = ? AND title = 'child'`)
       .bind(installed.pageId)
       .first<{ id: string }>())!.id;
-    expect(await sidebarHiddenPageIds(env, installed.workspaceId, [pageId])).toEqual([pageId]);
+    expect(await sidebarHiddenPageIds(env.DB, installed.workspaceId, [pageId])).toEqual([pageId]);
     const tree = await worker.fetch(request(installed.cookie, "/api/pages/tree"), env, createExecutionContext());
     expect((await tree.json<{ pages: Array<{ id: string }> }>()).pages.map((page) => page.id)).not.toContain(pageId);
   });

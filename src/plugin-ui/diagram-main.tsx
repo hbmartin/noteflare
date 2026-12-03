@@ -50,7 +50,7 @@ async function showFile(args: unknown) {
   }
   let svg: string;
   try {
-    svg = previewDiagramFile(content, name);
+    svg = previewDiagramFile(content);
   } catch (error) {
     const message = error instanceof Error ? error.message : "This diagram export could not be previewed.";
     root.render(<p role="alert">{message}</p>);

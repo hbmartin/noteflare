@@ -3,6 +3,8 @@ import { z } from "zod";
 import { PLUGIN_CONTEXT_MAX_CHARS, type PluginDocument } from "../shared/plugin-contracts";
 
 export type SourceAttachment = { id: string; title: string; text: string };
+export type AttachmentResult = { retained: number; updated: number };
+export type ContextStatus = "synced" | "over-budget" | "failed";
 type ContextPage = Pick<PluginDocument, "id" | "title" | "url">;
 const attachmentKey = "noteflare/sourceItem";
 const attachmentMeta = z.object({
@@ -30,9 +32,16 @@ export function pluginModelContext(app: App) {
   let selection = "";
   let queue = Promise.resolve();
   let publishing = false;
+  let status: ContextStatus = "synced";
+  const listeners = new Set<(status: ContextStatus) => void>();
   const pendingHostContexts: Array<z.infer<typeof hostContextSchema>> = [];
   const ownUpdates = new Set<string>();
   const size = (items: SourceAttachment[]) => items.reduce((sum, item) => sum + item.text.length, 0);
+
+  function setStatus(next: ContextStatus) {
+    status = next;
+    for (const listen of listeners) listen(status);
+  }
 
   function hostAttachments(context: z.infer<typeof hostContextSchema>) {
     const confirmed = new Map<string, SourceAttachment>();
@@ -106,25 +115,48 @@ export function pluginModelContext(app: App) {
     return task;
   }
 
+  async function publishContext() {
+    await publish(attachments);
+    setStatus("synced");
+  }
+
   return {
+    subscribe: (listen: (status: ContextStatus) => void) => {
+      listeners.add(listen);
+      listen(status);
+      return () => {
+        listeners.delete(listen);
+      };
+    },
     update: (nextPage: ContextPage | null, text = "") =>
       enqueue(async () => {
         page = nextPage;
         selection = text;
-        if (size(attachments) <= PLUGIN_CONTEXT_MAX_CHARS) await publish(attachments);
+        if (size(attachments) > PLUGIN_CONTEXT_MAX_CHARS) {
+          setStatus("over-budget");
+          return;
+        }
+        await publishContext();
       }),
     attach: (items: SourceAttachment[]) =>
       enqueue(async () => {
         if (size(attachments) > PLUGIN_CONTEXT_MAX_CHARS)
           throw new Error("Remove attachments in the composer before attaching more items.");
         const merged = new Map(attachments.map((item) => [item.id, item]));
-        items.forEach((item) => merged.set(item.id, item));
+        const requested = new Map(items.map((item) => [item.id, item]));
+        const updated = new Set<string>();
+        for (const [id, item] of requested) {
+          const previous = merged.get(id);
+          if (previous && (previous.title !== item.title || previous.text !== item.text)) updated.add(id);
+          merged.set(id, item);
+        }
         const values = [...merged.values()];
         if (size(values) > PLUGIN_CONTEXT_MAX_CHARS)
           throw new Error("Choose fewer items. Chat context can include up to 8,000 characters.");
         await publish(values);
-        const retained = new Set(attachments.map((item) => item.id));
-        return new Set(items.filter((item) => retained.has(item.id)).map((item) => item.id)).size;
+        setStatus("synced");
+        const retained = attachments.filter((item) => requested.has(item.id));
+        return { retained: retained.length, updated: retained.filter((item) => updated.has(item.id)).length };
       }),
     restore: (value: unknown) => {
       const parsed = hostContextSchema.safeParse(value);
@@ -137,6 +169,16 @@ export function pluginModelContext(app: App) {
       else if (!parsed.data?.updateId || !ownUpdates.has(parsed.data.updateId)) {
         const confirmed = hostAttachments(parsed.data);
         attachments = attachments.filter((item) => confirmed.has(item.id));
+        if (status === "over-budget" && size(attachments) <= PLUGIN_CONTEXT_MAX_CHARS) {
+          void enqueue(async () => {
+            if (status !== "over-budget") return;
+            try {
+              await publishContext();
+            } catch {
+              setStatus("failed");
+            }
+          });
+        }
       }
     },
   };

@@ -1,8 +1,7 @@
 import { escapeHtml } from "./html";
 import { DOCX_MIME } from "../shared/docx-metadata";
-import { DIAGRAM_PREVIEW_EXTENSION, DIAGRAM_PREVIEW_MAX_BYTES, EXPORT_CAPABILITIES } from "../shared/export-format";
+import { DIAGRAM_PREVIEW_MAX_BYTES, EXPORT_CAPABILITIES, exportFilename } from "../shared/export-format";
 import { renderDiagramPreview } from "../shared/diagram-preview";
-import { NORMALIZED_FILENAME_MAX_LENGTH } from "../shared/filename";
 import type { WorkflowStep } from "cloudflare:workers";
 import { tracing } from "cloudflare:workers";
 import { correlationHeaders, traced } from "./observability";
@@ -81,13 +80,6 @@ function exportOptions(job: JobRow): ExportOptions {
 
 function escapeMarkdownCell(value: string) {
   return value.replaceAll("\\", "\\\\").replaceAll("|", "\\|").replaceAll("\r", "").replaceAll("\n", "<br>");
-}
-
-function fileStem(title: string) {
-  const normalized = normalizeFilename(title)
-    .replace(/\.(md|html|json|svg|png|pdf|docx|zip)$/i, "")
-    .trim();
-  return normalized || "Untitled";
 }
 
 async function assertExportActive(env: Env, job: Pick<JobRow, "id" | "attempt">) {
@@ -348,7 +340,7 @@ async function tableExport(env: Env, page: ExportPage): Promise<SerializedExport
   return { markdown: markdown.join(""), html: html.join(""), linkedDiagramAssets: [] };
 }
 
-async function diagramExport(env: Env, page: ExportPage, previewFilename?: string): Promise<SerializedExport> {
+async function diagramExport(env: Env, page: ExportPage, preview: boolean): Promise<SerializedExport> {
   const response = await env.DOCUMENT.getByName(`${page.id}~${page.content_epoch}`).fetch(
     new Request("https://document.internal/content", {
       headers: { "x-notes-internal": env.BETTER_AUTH_SECRET, ...correlationHeaders() },
@@ -359,9 +351,9 @@ async function diagramExport(env: Env, page: ExportPage, previewFilename?: strin
   if (envelope.pageId !== page.id || envelope.contentEpoch !== page.content_epoch) {
     throw new Error("The diagram projection did not match the requested page.");
   }
-  if (previewFilename) {
+  if (preview) {
     try {
-      renderDiagramPreview(envelope, previewFilename);
+      renderDiagramPreview(envelope);
     } catch (error) {
       const message = error instanceof Error ? error.message : "The diagram could not be previewed.";
       throw new HttpError(422, "job_failed", `${message} Export it as JSON instead.`);
@@ -453,7 +445,7 @@ async function portableExport(
       bytes: new TextEncoder().encode(
         JSON.stringify({
           schema: "noteflare-page-v1",
-          page: `${fileStem(page.title)}.${format === "markdown" ? "md" : format}`,
+          page: exportFilename(page.title, format),
           cover: { path: coverPath, x: page.cover_x ?? 0.5, y: page.cover_y ?? 0.5 },
         }),
       ),
@@ -465,7 +457,7 @@ async function portableExport(
     });
   }
   entries.unshift({
-    path: `${fileStem(page.title)}.${format === "markdown" ? "md" : format}`,
+    path: exportFilename(page.title, format),
     bytes: new TextEncoder().encode(rewritten),
   });
   try {
@@ -547,13 +539,7 @@ async function runExportObserved(env: Env, job: JobRow, step: Pick<WorkflowStep,
     if (!page) throw new HttpError(409, "job_failed", "The page is no longer available for export.");
     if (!EXPORT_CAPABILITIES[options.format].kinds.includes(page.kind))
       throw new HttpError(422, "job_failed", "That format is not available for this page kind.");
-    const previewFilename =
-      options.format === "diagram-preview"
-        ? fileStem(page.title)
-            .slice(0, NORMALIZED_FILENAME_MAX_LENGTH - DIAGRAM_PREVIEW_EXTENSION.length)
-            .replace(/[\uD800-\uDBFF]$/, "")
-            .trimEnd() + DIAGRAM_PREVIEW_EXTENSION
-        : undefined;
+    const filename = exportFilename(page.title, options.format, options.portable);
     const serialized =
       page.kind === "document"
         ? await documentExport(
@@ -570,7 +556,7 @@ async function runExportObserved(env: Env, job: JobRow, step: Pick<WorkflowStep,
             options.format !== "docx",
           )
         : page.kind === "diagram"
-          ? await diagramExport(env, page, previewFilename)
+          ? await diagramExport(env, page, options.format === "diagram-preview")
           : await tableExport(env, page);
     if (page.cover_attachment_id) {
       const coverUrl = `/api/attachments/${page.cover_attachment_id}`;
@@ -608,7 +594,6 @@ async function runExportObserved(env: Env, job: JobRow, step: Pick<WorkflowStep,
     await assertExportActive(env, job);
     let bytes: Uint8Array;
     let contentType: string;
-    let filename: string;
     let warnings: string[] = [];
     if (options.format === "docx") {
       if (page.kind !== "document" || !serialized.document)
@@ -643,7 +628,6 @@ async function runExportObserved(env: Env, job: JobRow, step: Pick<WorkflowStep,
       bytes = result.bytes;
       warnings = result.warnings;
       contentType = DOCX_MIME;
-      filename = `${fileStem(page.title)}.docx`;
     } else if (options.format === "pdf") {
       if (!env.BROWSER) throw new Error("PDF export is not configured.");
       const response = await env.BROWSER.quickAction("pdf", {
@@ -658,7 +642,6 @@ async function runExportObserved(env: Env, job: JobRow, step: Pick<WorkflowStep,
       if (!response.ok) throw new Error(`PDF rendering failed (${response.status}).`);
       bytes = new Uint8Array(await response.arrayBuffer());
       contentType = "application/pdf";
-      filename = `${fileStem(page.title)}.pdf`;
     } else if (options.format === "png") {
       if (!env.BROWSER || page.kind !== "diagram") throw new Error("PNG export is not configured.");
       const response = await env.BROWSER.quickAction("screenshot", {
@@ -668,15 +651,12 @@ async function runExportObserved(env: Env, job: JobRow, step: Pick<WorkflowStep,
       if (!response.ok) throw new Error(`PNG rendering failed (${response.status}).`);
       bytes = new Uint8Array(await response.arrayBuffer());
       contentType = "image/png";
-      filename = `${fileStem(page.title)}.png`;
     } else if (options.format === "diagram-preview") {
-      if (!previewFilename || !serialized.json)
-        throw new HttpError(422, "job_failed", "The diagram could not be exported.");
+      if (!serialized.json) throw new HttpError(422, "job_failed", "The diagram could not be exported.");
       bytes = new TextEncoder().encode(serialized.json);
       if (bytes.byteLength > DIAGRAM_PREVIEW_MAX_BYTES)
         throw new HttpError(413, "job_failed", "The ChatGPT diagram preview exceeds 8 MiB. Export it as JSON instead.");
       contentType = "application/json; charset=utf-8";
-      filename = previewFilename;
     } else {
       const content =
         options.format === "markdown"
@@ -702,7 +682,6 @@ async function runExportObserved(env: Env, job: JobRow, step: Pick<WorkflowStep,
           diagramAssets.flatMap((asset) => (asset.bytes ? [{ path: asset.path, bytes: asset.bytes }] : [])),
         );
         contentType = "application/zip";
-        filename = `${fileStem(page.title)}-${options.format}.zip`;
       } else {
         bytes = new TextEncoder().encode(content);
         contentType =
@@ -713,7 +692,6 @@ async function runExportObserved(env: Env, job: JobRow, step: Pick<WorkflowStep,
               : options.format === "json"
                 ? "application/json; charset=utf-8"
                 : "image/svg+xml; charset=utf-8";
-        filename = `${fileStem(page.title)}.${options.format === "markdown" ? "md" : options.format}`;
       }
     }
     if (!bytes.byteLength) throw new Error("The export produced an empty file.");

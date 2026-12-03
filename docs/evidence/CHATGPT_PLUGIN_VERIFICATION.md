@@ -1,5 +1,11 @@
 # ChatGPT plugin verification — 8 October 2026
 
+## Selector and plugin follow-up — 3 December 2026
+
+Installed ChatGPT acceptance is pending for startup links, repeated citation clicks, and composer removal notifications. This environment has ChatGPT Desktop `26.1120.50957`, and computer-use access to it was denied. Plugin discovery found no NoteFlare installation, and the local Worker configuration has no plugin ID. The local Chromium host suite provides coverage of the application bridge.
+
+Use the [private pilot setup](../OPERATIONS.md#chatgpt-plugin-setup) with two synthetic pages. Record the host event order when opening a citation and then requesting the other page, when clicking the same citation again after navigating away, and when removing an attachment before the next context update. Record whether ChatGPT sends a separate navigation signal or an empty context update ID. The existing startup precedence and ID validation remain in place pending this evidence.
+
 ## PR #234 expired-create and Markdown follow-up
 
 This follow-up fixes the two confirmed regressions from [PR #234](https://github.com/hbmartin/cloudflare-realtime-workers-wiki/pull/234), based on merged `main` commit `1f8b7e17ccf97f75d2ceccd89fd56d636eaca5b8`. The tested source commit is `d28fbd2dd1b0755f7925bf40ca3300013c2ba47a`. Its implementation fingerprint is `e780696e30079a0052c4db31de56d78401306f281d459a48b382587f9f367580`: SHA-256 of the compact, key-sorted JSON object mapping all 10 changed non-Markdown paths, relative to that base, to their file SHA-256 digests. Source and lockfile hashes remained unchanged through acceptance. The subsequent verification commit changes this document only.

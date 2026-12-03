@@ -13,7 +13,7 @@ import { beginReadSession, type ReadDatabase } from "./read-session";
 import { semanticMatches, type RetrievalStatus } from "./semantic";
 import { seal, unseal } from "./ai-auth";
 import { sha256 } from "./http";
-import { pageForMember, SIDEBAR_HIDDEN_ANCESTORS_SQL } from "./page-access";
+import { pageForMember, sidebarHiddenPageIds, SIDEBAR_HIDDEN_ANCESTORS_SQL } from "./page-access";
 import { HttpError } from "./http";
 import { ACCEPTED_PAGE_DELETION_SQL } from "./deletion-policy";
 import { pageJson, type PageJsonRow } from "./page-row";
@@ -319,19 +319,10 @@ export async function searchTitles(
   const limit = integerParameter(parameters.get("limit"), "limit", 10, 1, 20);
   const kind = oneOf<PageKind>(parameters.get("kind"), "kind", PAGE_KINDS);
   if (!query) return { suggestions: [] as SearchTitleSuggestion[] };
-  const sidebarFilter = excludeSidebarHidden
-    ? `AND NOT EXISTS (
-        WITH RECURSIVE ancestors(id,parent_id) AS (
-          SELECT p.id,p.parent_id
-          UNION
-          SELECT parent.id,parent.parent_id FROM pages parent
-            JOIN ancestors ON parent.id=ancestors.parent_id WHERE parent.workspace_id=p.workspace_id
-        ) SELECT 1 ${SIDEBAR_HIDDEN_ANCESTORS_SQL}
-      )`
-    : "";
-  const rows = await database
-    .prepare(
-      `SELECT p.*, s.name space_name, s.icon space_icon
+  const selectTitles = (count: number, sidebarFilter = "") =>
+    database
+      .prepare(
+        `SELECT p.*, s.name space_name, s.icon space_icon
          FROM pages p JOIN spaces s ON s.id = p.space_id
          LEFT JOIN space_members sm ON sm.space_id = s.id AND sm.user_id = ?
         WHERE p.workspace_id = ? AND p.import_job_id IS NULL AND p.is_template = 0
@@ -343,11 +334,38 @@ export async function searchTitles(
                       WHEN instr(lower(p.title), lower(?)) = 1 THEN 1 ELSE 2 END,
                  p.updated_at DESC, p.id
         LIMIT ?`,
-    )
-    .bind(member.user.id, member.workspace.id, query, kind ?? null, kind ?? null, member.role, query, query, limit)
-    .all<TitleRow>();
+      )
+      .bind(member.user.id, member.workspace.id, query, kind ?? null, kind ?? null, member.role, query, query, count)
+      .all<TitleRow>();
+  const batchSize = 32;
+  const candidates = await selectTitles(excludeSidebarHidden ? batchSize : limit);
+  let rows = candidates.results;
+  if (excludeSidebarHidden) {
+    const hidden = new Set(
+      await sidebarHiddenPageIds(
+        database,
+        member.workspace.id,
+        rows.map((row) => row.id),
+      ),
+    );
+    rows = rows.filter((row) => !hidden.has(row.id));
+    if (rows.length < limit && candidates.results.length === batchSize) {
+      const visible = await selectTitles(
+        limit,
+        `AND NOT EXISTS (
+        WITH RECURSIVE ancestors(id,parent_id) AS (
+          SELECT p.id,p.parent_id
+          UNION
+          SELECT parent.id,parent.parent_id FROM pages parent
+            JOIN ancestors ON parent.id=ancestors.parent_id WHERE parent.workspace_id=p.workspace_id
+        ) SELECT 1 ${SIDEBAR_HIDDEN_ANCESTORS_SQL}
+      )`,
+      );
+      rows = visible.results;
+    }
+  }
   return {
-    suggestions: rows.results.map((row) => ({
+    suggestions: rows.slice(0, limit).map((row) => ({
       page: {
         id: row.id,
         spaceId: row.space_id!,

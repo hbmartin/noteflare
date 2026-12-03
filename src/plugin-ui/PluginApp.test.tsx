@@ -58,8 +58,9 @@ function fixture(overrides: Partial<PluginDocument> = {}, permissions = true) {
       };
     }),
     context: vi.fn().mockResolvedValue(undefined),
+    subscribeContext: vi.fn().mockReturnValue(() => {}),
     canAttach: vi.fn().mockReturnValue(false),
-    attach: vi.fn().mockResolvedValue(1),
+    attach: vi.fn().mockResolvedValue({ retained: 1, updated: 0 }),
     link: vi.fn().mockResolvedValue(undefined),
   } satisfies PluginApi;
   return { api, page };
@@ -177,6 +178,27 @@ describe("NoteFlare embedded editor", () => {
     expect(await screen.findByText("Selection attached to the conversation.")).toBeVisible();
     expect(api.table).toHaveBeenLastCalledWith(table.id, "", undefined, ["status"]);
     expect(api.attach).toHaveBeenCalledWith([expect.objectContaining({ text: "Wide table\nStatus: Closed" })]);
+
+    const pendingCatalog = deferred<Awaited<ReturnType<PluginApi["tableColumns"]>>>();
+    api.tableColumns
+      .mockReturnValueOnce(pendingCatalog.promise)
+      .mockRejectedValueOnce(new Error("Column list offline"));
+    fireEvent.click(screen.getByRole("button", { name: "Choose columns" }));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.getByRole("button", { name: "Choose columns" })).toHaveFocus();
+    await act(async () => pendingCatalog.reject(new Error("Canceled request")));
+    expect(screen.queryByRole("alert")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Choose columns" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Column list offline");
+    expect(screen.getByRole("button", { name: "Reload columns" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Refresh source" })).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.getByRole("cell", { name: "Closed" })).toBeVisible();
+    expect(screen.getByRole("checkbox", { name: "Select row 2" })).toBeChecked();
+    api.table.mockResolvedValueOnce(snapshot);
+    api.attach.mockResolvedValueOnce({ retained: 1, updated: 1 });
+    fireEvent.click(screen.getByRole("button", { name: "Attach selected" }));
+    expect(await screen.findByText("Updated 1 existing attachment.")).toBeVisible();
   });
 
   it("opens source previews in their own spaces and resolves an older source result", async () => {
@@ -230,11 +252,16 @@ describe("NoteFlare embedded editor", () => {
     expect(await screen.findByRole("heading", { name: /^Table$/ })).toBeVisible();
     expect(screen.getByLabelText("Space")).toHaveValue("other");
     expect(api.pages).toHaveBeenCalledExactlyOnceWith("other");
+    fireEvent.change(screen.getByLabelText("Search wiki"), { target: { value: "Project" } });
+    fireEvent.click(screen.getByRole("button", { name: "Search" }));
+    expect(await screen.findByRole("button", { name: "Back to pages" })).toBeVisible();
     view.rerender(<PluginApp api={api} target={diagram} />);
     expect(await screen.findByRole("heading", { name: /^Diagram$/ })).toBeVisible();
     expect(api.resolve).toHaveBeenCalledExactlyOnceWith("diagram");
     expect(screen.getByLabelText("Space")).toHaveValue("space");
     expect(api.pages).toHaveBeenLastCalledWith("space");
+    expect(screen.getByRole("button", { name: "Back to pages" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Project notes" })).toBeVisible();
   });
 
   it("browses and searches documents and shares page identity on open", async () => {

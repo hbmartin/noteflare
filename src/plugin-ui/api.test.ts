@@ -218,7 +218,10 @@ describe("MCP Apps data bridge", () => {
       if (echo) notify({ "openai/modelContext": { updateId: "attach-b", content: update.content } });
       return { _meta: { "openai/modelContext": { updateId: "attach-b" } } };
     });
-    await expect(api.attach([{ id: "b", title: "B", text: "New entry" }])).resolves.toBe(1);
+    await expect(api.attach([{ id: "b", title: "B", text: "New entry" }])).resolves.toEqual({
+      retained: 1,
+      updated: 0,
+    });
     const finalContent = host.updateModelContext.mock.lastCall![0].content;
     expect(finalContent.map((entry: { text: string }) => entry.text)).toEqual(["Kept entry", "New entry"]);
     await api.context(null);
@@ -234,7 +237,10 @@ describe("MCP Apps data bridge", () => {
       notify({ "openai/modelContext": null });
       return { _meta: { "openai/modelContext": { updateId: "attach" } } };
     });
-    await expect(api.attach([{ id: "row", title: "Row", text: "Status: Open" }])).resolves.toBe(0);
+    await expect(api.attach([{ id: "row", title: "Row", text: "Status: Open" }])).resolves.toEqual({
+      retained: 0,
+      updated: 0,
+    });
     expect(host.updateModelContext.mock.lastCall![0].content).toEqual([]);
   });
 
@@ -248,16 +254,33 @@ describe("MCP Apps data bridge", () => {
     const { host, api } = bridge({
       "openai/modelContext": { updateId: "restored", content: [kept, block("b", 4001)] },
     });
-    await api.context(null, "selection");
+    const listen = vi.fn();
+    const unsubscribe = api.subscribeContext(listen);
+    await api.context(null, "previous selection");
+    const page = { id: "latest", title: "Latest page", url: "https://notes.example/" };
+    await api.context(page, "latest selection");
+    expect(listen).toHaveBeenLastCalledWith("over-budget");
     await expect(api.attach([{ id: "c", title: "C", text: "Do not add yet" }])).rejects.toThrow(
       "Remove attachments in the composer",
     );
     expect(host.updateModelContext).not.toHaveBeenCalled();
     host.addEventListener.mock.lastCall![1]({ "openai/modelContext": { updateId: "removed-b", content: [kept] } });
-    await api.context(null, "selection");
+    await vi.waitFor(() => expect(listen).toHaveBeenLastCalledWith("synced"));
+    unsubscribe();
+    expect(host.updateModelContext).toHaveBeenCalledTimes(1);
     expect(host.updateModelContext.mock.lastCall![0]).toEqual({
       content: [kept],
-      structuredContent: { page: null, selectedText: "selection" },
+      structuredContent: { page, selectedText: "latest selection" },
     });
+  });
+
+  it("reports which existing attachments were updated and retained", async () => {
+    const { host, api } = bridge();
+    await api.attach([{ id: "row", title: "Row", text: "Status: Open" }]);
+    const result = await api.attach([{ id: "row", title: "Row", text: "Owner: Lee" }]);
+    expect(result).toEqual({ retained: 1, updated: 1 });
+    expect(host.updateModelContext.mock.lastCall![0].content).toEqual([
+      expect.objectContaining({ text: "Owner: Lee" }),
+    ]);
   });
 });

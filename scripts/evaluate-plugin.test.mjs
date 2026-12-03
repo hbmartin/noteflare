@@ -42,9 +42,12 @@ describe("synthetic tool-selection scoring", () => {
     },
   );
 
-  it.each(["unknown_tool", "__proto__", "toString"])("rejects unknown tool %s", (name) => {
-    expect(scoreCase(search, selected(name))).toMatchObject({ passed: false, failureReason: "unknown_tool" });
-  });
+  it.each(["unknown_tool", "__proto__", "toString", "list_noteflare_table_columns", "search_noteflare_mentions"])(
+    "rejects unavailable tool %s",
+    (name) => {
+      expect(scoreCase(search, selected(name))).toMatchObject({ passed: false, failureReason: "unknown_tool" });
+    },
+  );
 
   it.each([null, {}, { query: 12 }])("rejects schema-invalid arguments: %j", (args) => {
     expect(scoreCase(search, selected("search_pages", args))).toMatchObject({
@@ -213,7 +216,10 @@ describe("synthetic evaluation reporting", () => {
     let index = 0;
     const fetchImpl = vi.fn(async (url, request) => {
       expect(url).toBe("https://api.openai.com/v1/responses");
-      expect(JSON.parse(request.body)).toMatchObject({ store: false, parallel_tool_calls: false });
+      const body = JSON.parse(request.body);
+      expect(body).toMatchObject({ store: false, parallel_tool_calls: false });
+      expect(body.tools.map(({ name }) => name)).not.toContain("list_noteflare_table_columns");
+      expect(body.tools.map(({ name }) => name)).not.toContain("search_noteflare_mentions");
       const example = cases[index++];
       const name = example.expected[0];
       return Response.json(

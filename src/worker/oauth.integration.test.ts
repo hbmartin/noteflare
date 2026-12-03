@@ -2812,7 +2812,7 @@ describe("ChatGPT plugin contracts", () => {
     const hidden = "hidden-row-detail";
     await env.DB.batch([
       env.DB.prepare("UPDATE pages SET title='Deploy guide', updated_at=1 WHERE id=?").bind(page.id),
-      ...[hidden, ...Array.from({ length: 11 }, (_, index) => `hidden-child-${index}`)].map((id, index) =>
+      ...[hidden, ...Array.from({ length: 35 }, (_, index) => `hidden-child-${index}`)].map((id, index) =>
         env.DB.prepare(
           `INSERT INTO pages(id,workspace_id,space_id,parent_id,kind,position,title,created_by,updated_by,created_at,updated_at)
            VALUES(?,?,?,?,'document',?,'Deploy guide',?,?,1,2)`,

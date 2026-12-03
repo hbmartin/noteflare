@@ -1697,7 +1697,7 @@ async function publishImport(env: Env, job: JobRow, bundle: ImportBundle, option
       .all<PageJsonRow>();
     if (published.results.length !== bundle.pages.length)
       throw new Error("Published pages were not available for the sidebar event.");
-    const hiddenPageIds = new Set(await sidebarHiddenPageIds(env, job.workspace_id, pageIdValues));
+    const hiddenPageIds = new Set(await sidebarHiddenPageIds(env.DB, job.workspace_id, pageIdValues));
     const sidebarPages = published.results.filter((page) => !hiddenPageIds.has(page.id));
     if (sidebarPages.length) await broadcast({ type: "pages-upserted", pages: sidebarPages.map(pageJson) });
   } catch (error) {
