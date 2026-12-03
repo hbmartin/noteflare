@@ -150,8 +150,15 @@ await test("keeps browser status and replay hints when post-exit log forwarding 
   t.after(() => rmSync(output, { recursive: true, force: true }));
   const signal = new AbortController().signal;
   const trace = resolve(output, "tables.bin");
-  const message = "Could not forward Bombadil output: log stream failed";
-  for (const code of [0, 2]) {
+  const cases = [
+    [0, new Error("log stream failed"), "log stream failed"],
+    [2, new Error("log stream failed"), "log stream failed"],
+    [0, "stream closed", "stream closed"],
+    [0, null, "null"],
+    [0, undefined, "undefined"],
+  ];
+  for (const [code, failure, detail] of cases) {
+    const message = `Could not forward Bombadil output: ${detail}`;
     const stdout = new PassThrough();
     const stderr = new PassThrough();
     const errors = [];
@@ -160,7 +167,7 @@ await test("keeps browser status and replay hints when post-exit log forwarding 
       { scenarios: ["tables"], output, signal, replay: true },
       async (_, traceFile) => {
         writeFileSync(traceFile, "trace already written");
-        setImmediate(() => stdout.destroy(new Error("log stream failed")));
+        setImmediate(() => stdout.emit("error", failure));
         return waitForBrowser(
           { child: { stdout, stderr }, exited: Promise.resolve({ code, signal: null }) },
           { signal, timeoutMs: 1000, mode: "replay" },

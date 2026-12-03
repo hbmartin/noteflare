@@ -59,7 +59,8 @@ only to the staging load-check step.
 
 ### Local test exploration
 
-Run each suite separately. These commands are on demand and are outside `pnpm check` and the GitHub Actions workflows.
+Run these commands on demand alongside `pnpm check`. Windows CI runs the changed-test selector tests. Use
+`pnpm test:tooling` for the full tooling suite locally.
 
 ```sh
 pnpm test:property
@@ -78,13 +79,15 @@ staged and unstaged changes, and untracked files. Supply `--base`, `--staged`, o
 change set. Combine `--base` with explicit paths to look for deletions against a different branch. Repeat `--suite` to
 limit selection to `unit`, `worker`, `e2e`, `property`, `bombadil`, `mutation`, or `tooling`. The selector prints the
 reason and command for each choice. Explicit paths are relative to the invocation directory and accept absolute paths
-through checkout aliases. Use the correct case for components inside the checkout. Equivalent Unicode spellings
-match the Git name. Tracked symlinks keep their Git names, and Vitest traces resolved file targets inside the checkout.
-You can explicitly name ignored files, ignored links to files inside the checkout, and files in submodules or nested
-repositories. Directories include deleted files. Exact current files work without deletion history. A missing path
-must match a deletion in the branch, index, or working tree. Git history errors include the underlying Git diagnostic.
-The selector uses
-Vitest's import graph for source and test helpers, and the runtime
+through checkout aliases. Use Git's indexed filename for tracked files and the on-disk case for other components
+inside the checkout. Equivalent Unicode spellings match the Git name. Tracked symlinks keep their Git names, and
+Vitest traces resolved file targets inside the checkout. You can explicitly name ignored files and ignored links to
+files inside the checkout. Name individual files when selecting paths inside a submodule or nested repository.
+Directory selections include deleted files. A missing path must match a deletion in the branch, index, or working tree.
+Git history errors include the underlying Git diagnostic. If a treeless clone cannot fetch history, you can name
+exact existing files individually and omit `--base` to avoid the history lookup.
+
+The selector uses Vitest's import graph for source and test helpers, and the runtime
 mappings in [test-impact.mjs](tests/tooling/test-impact.mjs) for file-backed fixtures, plugin inputs, and dependencies
 that cross the Worker or browser boundary. Shared auth changes select all Playwright runs. Shared page access, share
 access, and public response code select the full Worker suite. Deleted property helpers and file-backed property
