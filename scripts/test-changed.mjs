@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { accessSync, constants, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, normalize, parse, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 import crossSpawn from "cross-spawn";
@@ -13,8 +13,14 @@ import {
   suites,
 } from "../tests/tooling/test-impact.mjs";
 
-const git = (cwd, args) =>
-  execFileSync("git", args, { cwd, encoding: "utf8", maxBuffer: 16 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] });
+const git = (cwd, args, env) =>
+  execFileSync("git", args, {
+    cwd,
+    env,
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
 const slash = (path) => path.split(sep).join("/");
 const tokens = (output) => output.split("\0").slice(0, -1);
 /** @param {string} left @param {string} right */
@@ -67,10 +73,12 @@ function directoryNames(files) {
   return names;
 }
 
-function indexedCaseHint(tracked, directories, name, checkout, invocation) {
-  const candidate = matchingSpelling(new Set([...tracked, ...directories]), name, foldCase);
+function indexedCaseHint(names, name, checkout, invocation, invocationPrefix) {
+  const candidate = matchingSpelling(names, name, foldCase);
   if (!candidate || candidate.normalize() === name.normalize()) return "";
-  const retry = slash(relative(invocation, resolve(checkout, candidate))) || ".";
+  const from =
+    invocationPrefix && candidate.startsWith(`${invocationPrefix}/`) ? resolve(checkout, invocationPrefix) : invocation;
+  const retry = slash(relative(from, resolve(checkout, candidate))) || ".";
   return ` Git tracks ${JSON.stringify(retry)}.`;
 }
 
@@ -121,20 +129,12 @@ function relativeAnchor(invocation, path) {
   return anchor;
 }
 
-function indexedDirectoryName(checkout, name, directories) {
-  if (!name || directories.has(name)) return name;
+function directorySpelling(directories, name, sameDirectory) {
   const candidate = matchingSpelling(directories, name, foldCase);
-  if (candidate !== undefined) {
-    try {
-      if (realpathSync.native(resolve(checkout, candidate)) === resolve(checkout, name)) return candidate;
-    } catch (error) {
-      if (!missingPath(error) && !["EACCES", "EPERM", "ELOOP"].includes(error.code)) throw error;
-    }
-  }
-  return name;
+  return candidate !== undefined && sameDirectory(candidate, name) ? candidate : undefined;
 }
 
-function checkoutParent(checkout, directory, input, anchor, indexedDirectory) {
+function checkoutParent(checkout, directory, input, anchor) {
   const ancestors = [];
   for (let ancestor = directory; ; ancestor = dirname(ancestor)) {
     ancestors.push(ancestor);
@@ -144,7 +144,8 @@ function checkoutParent(checkout, directory, input, anchor, indexedDirectory) {
   let aliasDepth = 0;
   let inside = false;
   let parent;
-  let indexedParent;
+  let prefix;
+  let suffixStart = 0;
   // An ancestor can alias the checkout. Once inside, every directory must stay inside.
   for (const ancestor of ancestors.toReversed()) {
     const physical = canonicalPath(ancestor);
@@ -158,21 +159,27 @@ function checkoutParent(checkout, directory, input, anchor, indexedDirectory) {
       const entry = resolve(parent, leaf);
       if (entry !== physical && entryStatus(entry)?.isSymbolicLink()) {
         // A directory alias changes the index lookup prefix. Its spelling must still be checked.
-        indexedParent = indexedDirectory(name);
+        prefix = name;
+        suffixStart = spellings.length;
         aliasDepth = spellings.length;
       } else if (ancestor === anchor) {
-        indexedParent = indexedDirectory(name);
-      } else {
-        indexedParent = indexedParent ? `${indexedParent}/${leaf}` : leaf;
+        prefix = name;
+        suffixStart = spellings.length;
       }
     } else {
-      indexedParent = outside(name) ? name : indexedDirectory(name);
+      prefix = name;
     }
     inside = !outside(name);
     parent = physical;
   }
-  return { parent, inside, spellings, indexedParent, aliasDepth };
+  const suffix = spellings
+    .slice(suffixStart)
+    .map(([, leaf]) => leaf)
+    .join("/");
+  return { parent, inside, spellings, prefix, suffix, aliasDepth };
 }
+
+class PathCaseError extends Error {}
 
 function directoryListing(parent, listings) {
   let listing = listings.get(parent);
@@ -203,7 +210,7 @@ function checkedSpelling(parent, leaf, input, listings, { indexed = false, caseH
       },
     );
   }
-  throw new Error(`Path case does not match the checkout: ${input}.${caseHint()}`);
+  throw new PathCaseError(`Path case does not match the checkout: ${input}.${caseHint()}`);
 }
 
 function gitError(message, cause, hint) {
@@ -251,22 +258,61 @@ function gitIgnored(root, file) {
   }
 }
 
-function isInSubmodule(gitlinks, name) {
-  const path = name.normalize();
+function isInSubmodule(gitlinks, name, sameDirectory) {
+  const parts = name.split("/");
   for (const link of gitlinks) {
-    const boundary = link.normalize();
-    if (path === boundary || path.startsWith(`${boundary}/`)) return true;
+    const boundary = parts.slice(0, link.split("/").length).join("/");
+    if (foldCase(boundary) === foldCase(link) && sameDirectory(link, boundary)) return true;
   }
   return false;
 }
 
-function staleGitFile(marker) {
+function checkAccessIfPresent(path, mode) {
   try {
-    const target = /^gitdir: ([^\r\n]+)[\r\n]*$/.exec(readFileSync(marker, "utf8"))?.[1];
-    if (target !== undefined) statSync(resolve(dirname(marker), target));
-    return false;
+    accessSync(path, mode);
+  } catch (error) {
+    if (!missingPath(error)) throw error;
+  }
+}
+
+function gitDirectoryAccessible(checkout, target) {
+  try {
+    const status = statSync(target);
+    accessSync(target, constants.R_OK | (status.isDirectory() ? constants.X_OK : 0));
+    if (status.isDirectory()) {
+      // Git also reports inaccessible repository metadata as an invalid target.
+      checkAccessIfPresent(resolve(target, "HEAD"), constants.R_OK);
+      let common = target;
+      if (process.env.GIT_COMMON_DIR) {
+        common = resolve(checkout, process.env.GIT_COMMON_DIR);
+      } else {
+        const pointer = resolve(target, "commondir");
+        const pointerStatus = statSync(pointer, { throwIfNoEntry: false });
+        if (pointerStatus && !pointerStatus.isFile()) return false;
+        if (pointerStatus) common = resolve(target, readFileSync(pointer, "utf8").replace(/[\r\n]+$/, ""));
+      }
+      const objects = process.env.GIT_OBJECT_DIRECTORY
+        ? resolve(checkout, process.env.GIT_OBJECT_DIRECTORY)
+        : resolve(common, "objects");
+      checkAccessIfPresent(objects, constants.X_OK);
+      checkAccessIfPresent(resolve(common, "refs"), constants.X_OK);
+    }
+    return true;
   } catch (error) {
     return missingPath(error);
+  }
+}
+
+function invalidGitFile(checkout, marker) {
+  try {
+    git(checkout, ["rev-parse", "--resolve-git-dir", marker], { ...process.env, LC_ALL: "C" });
+    return false;
+  } catch (error) {
+    if (error.status !== 128) return false;
+    const diagnostic = error.stderr?.replace(/\r?\n$/, "") ?? "";
+    if (/^fatal: (invalid gitfile format|no path in gitfile): /.test(diagnostic)) return true;
+    const target = /^fatal: not a git repository: ([\s\S]+)$/.exec(diagnostic)?.[1];
+    return !!target && isAbsolute(target) && gitDirectoryAccessible(checkout, target);
   }
 }
 
@@ -281,7 +327,7 @@ function isInNestedRepository(checkout, start, input) {
       try {
         root = git(directory, ["rev-parse", "--show-toplevel"]).trim();
       } catch (error) {
-        if (marker.isFile() && staleGitFile(markerPath)) continue;
+        if (marker.isFile() && invalidGitFile(checkout, markerPath)) continue;
         throw gitError(`Could not verify a nested Git worktree for ${input}.`, error);
       }
       if (!relative(directory, realpathSync.native(root))) return true;
@@ -289,18 +335,18 @@ function isInNestedRepository(checkout, start, input) {
   }
 }
 
-function historyMatches(candidates, name) {
+function historyMatches(candidates, name, matchPrefix) {
   if (!name) return candidates;
   const depth = name.split("/").length;
   const prefixes = new Set(candidates.map((entry) => entry.split("/", depth).join("/")));
-  const prefix = matchingSpelling(prefixes, name);
+  const prefix = matchPrefix(prefixes, name);
   return prefix === undefined ? [] : candidates.filter((entry) => entry === prefix || entry.startsWith(`${prefix}/`));
 }
 
 function hasListedDescendant(current, name) {
-  const prefix = name ? `${name.normalize()}/` : "";
+  const prefix = name ? `${name}/` : "";
   // Git can list an untracked nested repository as a directory placeholder.
-  for (const entry of current) if (!entry.endsWith("/") && entry.normalize().startsWith(prefix)) return true;
+  for (const entry of current) if (!entry.endsWith("/") && entry.startsWith(prefix)) return true;
   return false;
 }
 
@@ -318,23 +364,50 @@ export function changedPaths(root, { base, staged, paths, cwd = root } = {}) {
     const current = new Set([...tracked, ...tokens(git(root, ["ls-files", "-z", "--others", "--exclude-standard"]))]);
     const checkedParents = new Map();
     const listings = new Map();
-    const recoveredDirectories = new Map();
+    const realDirectories = new Map();
+    const realDirectory = (name) => {
+      const path = resolve(checkout, name);
+      if (!realDirectories.has(path)) {
+        try {
+          realDirectories.set(path, realpathSync.native(path));
+        } catch (error) {
+          if (!missingPath(error) && !["EACCES", "EPERM", "ELOOP"].includes(error.code)) throw error;
+          realDirectories.set(path, undefined);
+        }
+      }
+      return realDirectories.get(path);
+    };
+    const sameDirectory = (left, right) => {
+      if (left === right) return true;
+      const physical = realDirectory(left);
+      return physical !== undefined && physical === realDirectory(right);
+    };
+    const matchingFile = (files, name) => {
+      const match = matchingSpelling(files, name);
+      if (match === undefined || dirname(match) === dirname(name)) return match;
+      if (!realDirectory(dirname(name)) || sameDirectory(dirname(match), dirname(name))) return match;
+      return undefined;
+    };
+    const directoryLookup = (directories) => {
+      const recovered = new Map();
+      return (name) => {
+        if (!name) return name;
+        if (!recovered.has(name)) recovered.set(name, directorySpelling(directories(), name, sameDirectory) ?? name);
+        return recovered.get(name);
+      };
+    };
     let indexedDirectories;
     const existingDirectories = () => (indexedDirectories ??= directoryNames(tracked));
-    const indexedDirectory = (name) => {
-      if (!name) return name;
-      if (!recoveredDirectories.has(name)) {
-        recoveredDirectories.set(name, indexedDirectoryName(checkout, name, existingDirectories()));
-      }
-      return recoveredDirectories.get(name);
-    };
+    const indexedDirectory = directoryLookup(existingDirectories);
     let history = base === undefined ? undefined : explicitPathBase(root, base);
+    let deletions;
     let candidates;
     let historyDirectories;
+    const historicalDirectory = directoryLookup(() => historyDirectories);
     const loadHistory = () => {
       if (candidates) return;
       history ??= explicitPathBase(root, base);
-      const deletions = explicitDeletions(root, history);
+      deletions = new Set(explicitDeletions(root, history));
       candidates = [...new Set([...current, ...deletions])];
       historyDirectories = new Set([...existingDirectories(), ...directoryNames(deletions)]);
     };
@@ -347,18 +420,24 @@ export function changedPaths(root, { base, staged, paths, cwd = root } = {}) {
           const parentKey = `${directory}\0${anchor ?? ""}`;
           let checked = checkedParents.get(parentKey);
           if (!checked) {
-            checked = checkoutParent(checkout, directory, path, anchor, indexedDirectory);
+            checked = checkoutParent(checkout, directory, path, anchor);
             checkedParents.set(parentKey, checked);
           }
-          const { parent, inside, spellings, indexedParent, aliasDepth } = checked;
+          const { parent, inside, spellings, prefix, suffix, aliasDepth } = checked;
           const leaf = basename(absolute);
           const entryPath = resolve(parent, leaf);
           const entryName = slash(relative(checkout, entryPath));
           if (inside && gitMetadata(leaf)) throw new Error(`Path refers to Git metadata: ${path}`);
           const entryStat = entryStatus(entryPath);
-          const requestedName = inside && indexedParent ? `${indexedParent}/${leaf}` : entryName;
-          const caseHint = () =>
-            indexedCaseHint(tracked, historyDirectories ?? existingDirectories(), requestedName, checkout, invocation);
+          const gitName = (recover) => (inside ? [recover(prefix), suffix, leaf].filter(Boolean).join("/") : entryName);
+          let requestedName = gitName(indexedDirectory);
+          const caseHint = () => {
+            const invocationName = slash(relative(checkout, invocation));
+            const recover = deletions ? historicalDirectory : indexedDirectory;
+            const invocationPrefix = outside(invocationName) ? undefined : recover(invocationName);
+            const names = new Set([...tracked, ...(deletions ?? []), ...(historyDirectories ?? existingDirectories())]);
+            return indexedCaseHint(names, requestedName, checkout, invocation, invocationPrefix);
+          };
           const validateSpelling = (indexed = false) => {
             const components = indexed ? spellings.slice(0, aliasDepth) : spellings;
             for (const [ancestor, part] of components)
@@ -366,8 +445,11 @@ export function changedPaths(root, { base, staged, paths, cwd = root } = {}) {
             return inside && !indexed ? checkedSpelling(parent, leaf, path, listings, { caseHint }) : leaf;
           };
           // The full Git name takes precedence over on-disk case, including for tracked symlinks and gitlinks.
-          const indexed = matchingSpelling(tracked, requestedName);
-          if (indexed !== undefined && (!entryStat?.isDirectory() || gitlinks.has(indexed))) {
+          const indexed = matchingFile(tracked, requestedName);
+          if (
+            indexed !== undefined &&
+            (!entryStat?.isDirectory() || (gitlinks.has(indexed) && sameDirectory(indexed, entryName)))
+          ) {
             validateSpelling(true);
             return [indexed];
           }
@@ -377,54 +459,87 @@ export function changedPaths(root, { base, staged, paths, cwd = root } = {}) {
           if (gitMetadata(name)) throw new Error(`Path refers to Git metadata: ${path}`);
           const isDirectory =
             entryStat?.isDirectory() || (entryStat?.isSymbolicLink() && entryStatus(physicalPath)?.isDirectory());
-          let indexedFolder;
-          if (isDirectory) {
-            const gitlink = matchingSpelling(gitlinks, name);
-            if (gitlink !== undefined) {
-              validateSpelling();
-              return [gitlink];
-            }
+          const requestedDirectory = (directories) => {
+            if (!entryStat?.isDirectory()) return undefined;
+            const candidate = matchingSpelling(directories, requestedName);
+            return candidate !== undefined && sameDirectory(candidate, name) ? candidate : undefined;
+          };
+          const directoryGitlink = () => {
+            const gitlink = directorySpelling(gitlinks, name, sameDirectory);
+            if (gitlink !== undefined) return gitlink;
             const indexedName = indexedDirectory(name);
             const hasOuterFiles =
               hasListedDescendant(current, name) || (indexedName !== name && hasListedDescendant(current, indexedName));
             if (
-              isInSubmodule(gitlinks, name) ||
+              isInSubmodule(gitlinks, name, sameDirectory) ||
               (!hasOuterFiles && isInNestedRepository(checkout, physicalPath, path))
             ) {
-              validateSpelling();
               throw new Error(`Name individual files inside this submodule or nested Git worktree: ${path}`);
             }
+            return undefined;
+          };
+          let spelling;
+          let spellingError;
+          try {
+            spelling = validateSpelling(isDirectory && requestedDirectory(existingDirectories()) !== undefined);
+          } catch (error) {
+            if (!(error instanceof PathCaseError)) throw error;
+            spellingError = error;
           }
-          if (entryStat?.isDirectory()) {
-            loadHistory();
-            indexedFolder = matchingSpelling(historyDirectories, requestedName);
-            validateSpelling(indexedFolder !== undefined);
-          } else {
-            const spelling = validateSpelling();
-            const listed = matchingSpelling(current, entryName);
+          if (isDirectory && !spellingError) {
+            const gitlink = directoryGitlink();
+            if (gitlink !== undefined) return [gitlink];
+          }
+          if (!entryStat?.isDirectory() && !spellingError) {
+            const listed = matchingFile(current, entryName);
             if (listed !== undefined) return [listed];
             const namedPath = inside ? resolve(parent, spelling) : physicalPath;
             const named = slash(relative(checkout, namedPath));
             if (
               entryStat &&
               fileExists(physicalPath) &&
-              (isInSubmodule(gitlinks, named) ||
+              (isInSubmodule(gitlinks, named, sameDirectory) ||
                 gitIgnored(root, named) ||
                 isInNestedRepository(checkout, dirname(namedPath), path))
             )
               return [named];
-            const target = matchingSpelling(current, name);
+            const target = matchingFile(current, name);
             if (target !== undefined) return [target];
           }
 
-          loadHistory();
-          const folder = isDirectory
-            ? (indexedFolder ?? indexedDirectoryName(checkout, name, historyDirectories))
-            : name;
-          const selected =
-            folder === name
-              ? historyMatches(candidates, name)
-              : [name, folder].flatMap((prefix) => historyMatches(candidates, prefix));
+          try {
+            loadHistory();
+          } catch (error) {
+            throw spellingError ?? error;
+          }
+          requestedName = gitName(historicalDirectory);
+          let selected;
+          if (isDirectory) {
+            const indexedFolder = requestedDirectory(historyDirectories);
+            if (spellingError) {
+              validateSpelling(indexedFolder !== undefined);
+              const gitlink = directoryGitlink();
+              if (gitlink !== undefined) return [gitlink];
+            }
+            const folder = indexedFolder ?? historicalDirectory(name);
+            selected = !name
+              ? candidates
+              : candidates.filter(
+                  (entry) =>
+                    entry === name ||
+                    entry.startsWith(`${name}/`) ||
+                    entry === folder ||
+                    entry.startsWith(`${folder}/`),
+                );
+          } else {
+            const deleted = matchingFile(deletions, requestedName);
+            if (deleted !== undefined) {
+              validateSpelling(true);
+              return [deleted];
+            }
+            if (spellingError) validateSpelling();
+            selected = historyMatches(candidates, name, matchingFile);
+          }
           if (selected.length) return selected;
           const hint = history.mergeBase ? "" : " Supply --base <ref> to look for committed deletions.";
           throw new Error(
