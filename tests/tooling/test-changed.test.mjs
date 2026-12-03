@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import childProcess, { execFileSync, spawnSync } from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import {
   chmodSync,
   existsSync,
@@ -245,6 +246,30 @@ await test("matches equivalent Unicode spellings and keeps the Git name", (t) =>
   assert.deepEqual(changedPaths(checkout, { cwd: resolve(checkout, decomposed), paths: ["kept.ts"] }), [kept]);
 });
 
+await test(
+  "selects an untracked macOS directory when Git precomposes its name",
+  { skip: process.platform !== "darwin" },
+  (t) => {
+    const temporary = mkdtempSync(resolve(tmpdir(), "noteflare-untracked-unicode-"));
+    t.after(() => rmSync(temporary, { recursive: true, force: true }));
+    const checkout = resolve(temporary, "checkout");
+    initRepo(checkout);
+    gitIn(checkout, "config", "core.precomposeUnicode", "true");
+    const composed = "caf\u00e9";
+    const decomposed = composed.normalize("NFD");
+    const folder = resolve(checkout, decomposed);
+    mkdirSync(folder);
+    writeFileSync(resolve(folder, "untracked.ts"), "");
+
+    assert.equal(basename(realpathSync.native(folder)), decomposed);
+    const expected = [`${composed}/untracked.ts`];
+    assert.equal(gitIn(checkout, "ls-files", "--others", "--exclude-standard", "-z").toString(), `${expected[0]}\0`);
+    for (const name of [composed, decomposed]) {
+      assert.deepEqual(changedPaths(checkout, { paths: [name] }), expected);
+    }
+  },
+);
+
 await test("does not select a directory with a distinct Unicode-normalized twin", (t) => {
   const temporary = mkdtempSync(resolve(tmpdir(), "noteflare-distinct-unicode-"));
   t.after(() => rmSync(temporary, { recursive: true, force: true }));
@@ -383,14 +408,17 @@ await test("selects staged and committed deletions under a case-renamed director
     t.skip("Requires a case-insensitive filesystem.");
     return;
   }
-  for (const file of ["Keep.ts", "Staged.ts", "Committed.ts"]) writeFileSync(resolve(indexed, file), "");
+  for (const directory of ["old", "staged"]) mkdirSync(resolve(indexed, directory));
+  for (const file of ["Keep.ts", "Staged.ts", "Committed.ts", "old/a.ts", "staged/b.ts"]) {
+    writeFileSync(resolve(indexed, file), "");
+  }
   gitIn(checkout, "config", "core.ignorecase", "true");
   gitIn(checkout, "add", ".");
   gitIn(checkout, "commit", "-m", "base");
   gitIn(checkout, "switch", "-c", "feature");
-  gitIn(checkout, "rm", "Src/Committed.ts");
+  gitIn(checkout, "rm", "Src/Committed.ts", "Src/old/a.ts");
   gitIn(checkout, "commit", "-m", "delete committed file");
-  gitIn(checkout, "rm", "Src/Staged.ts");
+  gitIn(checkout, "rm", "Src/Staged.ts", "Src/staged/b.ts");
   const intermediate = resolve(checkout, "temporary-name");
   renameSync(indexed, intermediate);
   renameSync(intermediate, folder);
@@ -404,14 +432,23 @@ await test("selects staged and committed deletions under a case-renamed director
       for (const cwd of [folder, alias]) {
         assert.deepEqual(changedPaths(checkout, { cwd, paths: [file] }), selected);
       }
-      assert.throws(() => changedPaths(checkout, { paths: [`src/${file}`] }), /Git tracks "Src\//);
+      assert.throws(() => changedPaths(checkout, { paths: [`src/${file}`] }), /Previously tracked "Src\//);
+    }
+    for (const { directory, selected } of [
+      { directory: "old", selected: ["Src/old/a.ts"] },
+      { directory: "staged", selected: ["Src/staged/b.ts"] },
+    ]) {
+      assert.deepEqual(changedPaths(checkout, { paths: [`Src/${directory}`] }), selected);
+      assert.deepEqual(changedPaths(checkout, { paths: [`folder-alias/${directory}`] }), selected);
+      assert.deepEqual(changedPaths(checkout, { cwd: folder, paths: [directory] }), selected);
     }
   };
   assertDeletions();
   for (const file of ["Keep.ts", "Staged.ts", "Committed.ts"]) {
     const failed = selectFromCli(folder, "--", file.toLowerCase());
     assert.equal(failed.status, 1);
-    const hint = /Git tracks ("[^"\r\n]+")./.exec(failed.stderr)?.[1];
+    const [, label, hint] = /(Git tracks|Previously tracked) ("[^"\r\n]+")\./.exec(failed.stderr) ?? [];
+    assert.equal(label, file === "Keep.ts" ? "Git tracks" : "Previously tracked");
     assert.equal(hint, JSON.stringify(file));
     const retried = selectFromCli(folder, "--", JSON.parse(hint));
     assert.equal(retried.status, 0, retried.stderr);
@@ -420,6 +457,45 @@ await test("selects staged and committed deletions under a case-renamed director
   gitIn(checkout, "rm", "--cached", "--", "Src/Keep.ts");
   rmSync(resolve(folder, "Keep.ts"));
   assertDeletions();
+});
+
+await test("keeps exact rename sources and suggests the live untracked spelling for a typo", (t) => {
+  const temporary = mkdtempSync(resolve(tmpdir(), "noteflare-rename-case-hint-"));
+  t.after(() => rmSync(temporary, { recursive: true, force: true }));
+  const checkout = resolve(temporary, "checkout");
+  initRepo(checkout);
+  const old = "Foo[bar].ts";
+  writeFileSync(resolve(checkout, old), "");
+  if (!existsSync(resolve(checkout, old.toLowerCase()))) {
+    t.skip("Requires a case-insensitive filesystem.");
+    return;
+  }
+  writeFileSync(resolve(checkout, "Hint.ts"), "");
+  mkdirSync(resolve(checkout, "Src"));
+  writeFileSync(resolve(checkout, "Src/Last.ts"), "");
+  gitIn(checkout, "add", ".");
+  gitIn(checkout, "commit", "-m", "base");
+  gitIn(checkout, "switch", "-c", "feature");
+  gitIn(checkout, "mv", old, "temporary-file");
+  gitIn(checkout, "mv", "temporary-file", "FOO[bar].ts");
+  assert.deepEqual(changedPaths(checkout, { paths: [old] }), [old]);
+  gitIn(checkout, "commit", "-m", "rename file by case");
+  assert.deepEqual(changedPaths(checkout, { paths: [old] }), [old]);
+
+  gitIn(checkout, "rm", "Src/Last.ts");
+  mkdirSync(resolve(checkout, "src"), { recursive: true });
+  writeFileSync(resolve(checkout, "src/LAST.ts"), "");
+  assert.deepEqual(changedPaths(checkout, { cwd: resolve(checkout, "src"), paths: ["Last.ts"] }), ["Src/Last.ts"]);
+
+  gitIn(checkout, "rm", "Hint.ts");
+  writeFileSync(resolve(checkout, "HINT.ts"), "");
+  const failed = selectFromCli(checkout, "--", "hint.ts");
+  assert.equal(failed.status, 1);
+  const hint = /On disk ("[^"\r\n]+")\./.exec(failed.stderr)?.[1];
+  assert.equal(hint, '"HINT.ts"');
+  const retried = selectFromCli(checkout, "--", JSON.parse(hint));
+  assert.equal(retried.status, 0, retried.stderr);
+  assert(retried.stdout.includes("  HINT.ts\n"));
 });
 
 await test("prints a case correction that can be retried from the invocation directory", (t) => {
@@ -577,16 +653,34 @@ await test("selects outer files and deletions beneath a stale Git marker", (t) =
   rmSync(resolve(checkout, "stale/outer.ts"));
   rmSync(resolve(checkout, "stale/sub/inner.ts"));
   mkdirSync(resolve(temporary, "not-a-repo"));
-  for (const marker of [
-    "gitdir: ../.git/modules/removed-submodule\n",
-    "invalid gitfile\n",
-    "gitdir: \n",
-    "gitdir: ../../not-a-repo\n",
-  ]) {
-    writeFileSync(resolve(checkout, "stale/.git"), marker);
-    for (const path of ["stale", "stale/sub"]) {
-      assert.deepEqual(changedPaths(checkout, { paths: [path] }), ["stale/sub/removed.ts"]);
+  const execGit = childProcess.execFileSync;
+  t.mock.method(childProcess, "execFileSync", (file, args, options) => {
+    try {
+      return execGit(file, args, options);
+    } catch (error) {
+      if (file === "git" && args.includes("--resolve-git-dir") && error.status === 128) {
+        // Git 2.56.1 reports the marker path. A preceding warning can also vary by installation.
+        error.stderr = `warning: example warning\nfatal: gitfile does not point to a valid repository: ${args.at(-1)}\n`;
+      }
+      throw error;
     }
+  });
+  syncBuiltinESMExports();
+  try {
+    for (const marker of [
+      "gitdir: ../.git/modules/removed-submodule\n",
+      "invalid gitfile\n",
+      "gitdir: \n",
+      "gitdir: ../../not-a-repo\n",
+    ]) {
+      writeFileSync(resolve(checkout, "stale/.git"), marker);
+      for (const path of ["stale", "stale/sub"]) {
+        assert.deepEqual(changedPaths(checkout, { paths: [path] }), ["stale/sub/removed.ts"]);
+      }
+    }
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
   }
 
   rmSync(resolve(checkout, "stale/.git"));
@@ -730,11 +824,14 @@ await test("defers history in a treeless clone with an unavailable promisor remo
   writeFileSync(resolve(origin, "deleted.ts"), "deleted");
   mkdirSync(resolve(origin, "Docs"));
   writeFileSync(resolve(origin, "Docs/kept.md"), "kept");
+  mkdirSync(resolve(origin, "Src/old"), { recursive: true });
+  writeFileSync(resolve(origin, "Src/kept.ts"), "kept");
+  writeFileSync(resolve(origin, "Src/old/removed.ts"), "removed");
   gitIn(origin, "add", ".");
   gitIn(origin, "commit", "-m", "base");
   gitIn(origin, "switch", "-c", "feature");
-  gitIn(origin, "rm", "deleted.ts");
-  gitIn(origin, "commit", "-m", "delete file");
+  gitIn(origin, "rm", "deleted.ts", "Src/old/removed.ts");
+  gitIn(origin, "commit", "-m", "delete files");
   gitIn(temporary, "clone", "--filter=tree:0", pathToFileURL(origin).href, checkout);
   gitIn(checkout, "remote", "set-url", "origin", pathToFileURL(resolve(temporary, "offline")).href);
   writeFileSync(resolve(checkout, "untracked.ts"), "untracked");
@@ -753,6 +850,37 @@ await test("defers history in a treeless clone with an unavailable promisor remo
     assert.equal(mistyped.status, 1);
     assert.match(mistyped.stderr, /Path case does not match.*Git tracks "Docs"/);
     assert.doesNotMatch(mistyped.stderr, /Could not read Git deletion history/);
+
+    const trace = resolve(temporary, "trace.jsonl");
+    const savedTrace = process.env.GIT_TRACE2_EVENT;
+    process.env.GIT_TRACE2_EVENT = trace;
+    try {
+      const typo = selectFromCli(checkout, "--", "Kept.ts");
+      assert.equal(typo.status, 1);
+      assert.match(typo.stderr, /Path case does not match.*Git tracks "kept.ts"/);
+    } finally {
+      if (savedTrace === undefined) delete process.env.GIT_TRACE2_EVENT;
+      else process.env.GIT_TRACE2_EVENT = savedTrace;
+    }
+    const entries = readFileSync(trace, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    const diffs = entries.filter(({ event, argv }) => event === "start" && argv[1] === "diff");
+    assert(diffs.length > 0 && diffs.length <= 2);
+    assert(diffs.every(({ argv }) => argv.includes("--cached") && argv.includes(":(icase,literal)Kept.ts")));
+    assert(!entries.some(({ argv }) => argv?.includes("fetch")));
+
+    const intermediate = resolve(checkout, "temporary-src");
+    renameSync(resolve(checkout, "Src"), intermediate);
+    renameSync(intermediate, resolve(checkout, "src"));
+    for (const path of ["Src/old", "Src/old/removed.ts"]) {
+      const missing = selectFromCli(checkout, "--", path);
+      assert.equal(missing.status, 1);
+      assert.match(missing.stderr, /^Could not read Git deletion history/);
+      assert.match(missing.stderr, /offline/);
+      assert.match(missing.stderr, /Path case does not match the checkout/);
+    }
   }
   assert.throws(() => changedPaths(checkout, { paths: ["Docs"] }), /Could not read Git deletion history/);
   assert.throws(() => changedPaths(checkout, { paths: ["deleted.ts"] }), /Could not read Git deletion history/);
