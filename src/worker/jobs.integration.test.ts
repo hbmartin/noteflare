@@ -2399,7 +2399,10 @@ describe("job execution", () => {
     });
   });
 
-  it("exports a diagram as structured JSON", async () => {
+  it.each([
+    ["json", ".json"],
+    ["diagram-preview", ".noteflare-diagram"],
+  ])("exports a diagram as %s with its saved layout", async (format, extension) => {
     const installed = await bootstrap();
     const created = await worker.fetch(
       request(installed.cookie, "/api/pages", {
@@ -2438,7 +2441,7 @@ describe("job execution", () => {
       request(installed.cookie, `/api/pages/${page.id}/exports`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ format: "json", portable: false }),
+        body: JSON.stringify({ format, portable: false }),
       }),
       inlineBindings(),
       context,
@@ -2453,8 +2456,13 @@ describe("job execution", () => {
       createExecutionContext(),
     );
     expect(download.headers.get("content-type")).toContain("application/json");
+    expect(download.headers.get("content-disposition")).toContain(extension);
     const exported = await download.json<DiagramContentEnvelope>();
-    expect(exported).toMatchObject({ pageId: page.id, nodes: [{ id: "service-node", label: "API" }] });
+    expect(exported).toMatchObject({
+      schemaVersion: 1,
+      pageId: page.id,
+      nodes: [{ id: "service-node", label: "API", x: 10, y: 20 }],
+    });
   });
 
   it("reports PDF configuration and renders through the Browser Run binding", async () => {

@@ -403,7 +403,7 @@ export type ImportPreview = {
   warnings: string[];
 };
 
-export type ExportFormat = "markdown" | "html" | "pdf" | "json" | "svg" | "png" | "docx";
+export type ExportFormat = "markdown" | "html" | "pdf" | "json" | "diagram-preview" | "svg" | "png" | "docx";
 
 export type SearchArchiveState = "active" | "archived" | "all";
 export type SearchSnippetSource = "title" | "tag" | "body" | "comment" | "attachment";

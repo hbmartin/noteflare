@@ -445,6 +445,10 @@ The wiki connector uses NoteFlare OAuth and `/mcp`; it is independent of ChatGPT
 
 Apply pending migrations through [Upgrading](UPGRADING.md) and build the Worker and embedded UI before installation. Complete installed-client consent, refresh/revocation, search/read/create/update/comment, private-space filtering, read-only access, stale revisions, duplicate retries, and save recovery before private publication. The source package and local browser tests do not certify installed ChatGPT acceptance. See [the plugin guide](CHATGPT_PLUGIN.md), [integrator setup](INTEGRATIONS.md), and [plugin contracts](specs/chatgpt-plugin.md).
 
+To enable citation deep links, set `CHATGPT_PLUGIN_ID` to the installed plugin ID from its ChatGPT plugin URL. For a plugin installed from a custom marketplace, set `CHATGPT_PLUGIN_MARKETPLACE` to the marketplace name for native links. Test the configured ID and marketplace on the installed client. Without this configuration, citation results carry the regular NoteFlare page URL.
+
+For extensions acceptance, also verify composer title search on Desktop and Work web, sidebar deep links from citations on supported clients, and opening a `.noteflare-diagram` file in ChatGPT Desktop. Use synthetic pages and verify that a private source becomes unavailable to the pilot account after access is removed.
+
 ## System model
 
 Three durable planes hold state. Knowing which one is authoritative for a given fact determines every

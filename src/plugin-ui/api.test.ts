@@ -4,6 +4,11 @@ import { pluginApi, requestFits } from "./api";
 
 function bridge() {
   const host = {
+    addEventListener: vi.fn(),
+    getHostContext: vi.fn().mockReturnValue({}),
+    getHostCapabilities: vi
+      .fn()
+      .mockReturnValue({ updateModelContext: {}, experimental: { "openai/modelContext": {} } }),
     callServerTool: vi.fn().mockResolvedValue({
       content: [],
       structuredContent: { workspace: { id: "wiki", name: "Wiki" }, scopes: ["pages:read"], spaces: [] },
@@ -162,5 +167,41 @@ describe("MCP Apps data bridge", () => {
     expect(host.callServerTool).not.toHaveBeenCalled();
     await api.link("javascript:alert(1)");
     expect(host.openLink).not.toHaveBeenCalled();
+  });
+
+  it("preserves staged source attachments on navigation and honors composer removals", async () => {
+    const { host, api } = bridge();
+    const removed = { id: "row-one", title: "Row 1", text: "Decision: Ship" };
+    const kept = { id: "row-two", title: "Row 2", text: "Decision: Defer" };
+    await api.attach([removed, kept]);
+    await api.context({ id: "next-page", title: "Next page", url: "https://notes.example/" });
+    const content = host.updateModelContext.mock.calls.at(-1)![0].content;
+    expect(content).toHaveLength(2);
+    const onHostContext = host.addEventListener.mock.calls[0]![1];
+    onHostContext({ "openai/modelContext": { updateId: "host-removal", content: [content[1]] } });
+    await api.context(null);
+    expect(host.updateModelContext).toHaveBeenLastCalledWith({
+      content: [expect.objectContaining({ text: kept.text })],
+      structuredContent: { page: null, selectedText: "" },
+    });
+    await expect(api.attach([{ id: "oversized", title: "Oversized", text: "x".repeat(8_001) }])).rejects.toThrow(
+      "8,000",
+    );
+    expect(host.updateModelContext).toHaveBeenCalledTimes(3);
+  });
+
+  it("reconciles a host removal received during an in-flight context update", async () => {
+    const { host, api } = bridge();
+    const onHostContext = host.addEventListener.mock.calls[0]![1];
+    await api.attach([{ id: "row", title: "Row", text: "Status: Open" }]);
+    host.updateModelContext.mockImplementationOnce(async () => {
+      onHostContext({ "openai/modelContext": null });
+      return { _meta: { "openai/modelContext": { updateId: "late-update" } } };
+    });
+    await api.context({ id: "table", title: "Table", url: "https://notes.example/" });
+    expect(host.updateModelContext).toHaveBeenLastCalledWith({
+      content: [],
+      structuredContent: { page: { id: "table", title: "Table", url: "https://notes.example/" }, selectedText: "" },
+    });
   });
 });

@@ -42,8 +42,13 @@ test("bundled MCP App connects through the host bridge and preserves a conflicte
         result = {
           protocolVersion: msg.params.protocolVersion,
           hostInfo: { name: "Acceptance test host", version: "1.0.0" },
-          hostCapabilities: { serverTools: {}, updateModelContext: {}, openLinks: {} },
-          hostContext: { theme: "light", displayMode: "inline" },
+          hostCapabilities: {
+            serverTools: {},
+            updateModelContext: {},
+            openLinks: {},
+            experimental: { "openai/modelContext": {} },
+          },
+          hostContext: { theme: "light", displayMode: "inline", "openai/deepLink": { url: "/pages/doc" } },
         };
       else if (msg.method === "tools/call") {
         const input = msg.params as { name: string; arguments: Record<string, unknown> };
@@ -57,6 +62,37 @@ test("bundled MCP App connects through the host bridge and preserves a conflicte
           };
         else if (input.name === "list_pages") data = { pages: [{ ...doc, kind: "document" }], nextCursor: null };
         else if (input.name === "fetch_page") data = doc;
+        else if (input.name === "open_noteflare")
+          data = {
+            workspace: { id: "wiki", name: "Private acceptance wiki" },
+            initialPageId: input.arguments.page_id === "doc" ? "doc" : null,
+            linkedPage:
+              input.arguments.page_id === "doc"
+                ? null
+                : { id: "table", title: "Table test", kind: "table", url: "https://notes.example/?page=table" },
+          };
+        else if (input.name === "fetch_table")
+          data = {
+            id: "table",
+            title: "Table test",
+            url: "https://notes.example/?page=table",
+            revision: 1,
+            contentEpoch: 1,
+            complete: true,
+            nextCursor: null,
+            filter: input.arguments.filter ?? "",
+            totalRows: 1,
+            columns: [
+              {
+                id: "status",
+                name: "Status",
+                type: "select",
+                position: 1,
+                options: [{ id: "open", label: "Open", position: 1 }],
+              },
+            ],
+            rows: [{ id: "row", position: 1, cells: { status: "open" } }],
+          };
         else if (input.name === "update_page")
           result = {
             isError: true,
@@ -76,7 +112,6 @@ test("bundled MCP App connects through the host bridge and preserves a conflicte
     );
   }, html);
   const ui = page.frameLocator('iframe[title="NoteFlare"]');
-  await ui.getByRole("button", { name: "Private test document", exact: true }).click();
   await expect(ui.getByRole("heading", { name: "Private test document" })).toBeVisible();
   await expect(ui.locator("script[src],img,iframe")).toHaveCount(0);
   await ui.getByRole("button", { name: "Edit Markdown" }).click();
@@ -93,23 +128,23 @@ test("bundled MCP App connects through the host bridge and preserves a conflicte
     document.querySelector("iframe")!.contentWindow!.postMessage(
       {
         jsonrpc: "2.0",
-        method: "ui/notifications/tool-result",
+        method: "ui/notifications/host-context-changed",
         params: {
-          content: [],
-          structuredContent: {
-            workspace: { id: "wiki", name: "Private acceptance wiki" },
-            initialPageId: null,
-            linkedPage: { id: "table", title: "Table test", kind: "table", url: "https://notes.example/?page=table" },
-          },
+          "openai/deepLink": { url: "/pages/table" },
         },
       },
       "*",
     );
   });
-  const linkedPage = ui.locator(".message").filter({ hasText: "Table test is a table" });
-  await expect(linkedPage).toBeVisible();
-  await linkedPage.getByRole("button", { name: /Open in NoteFlare/ }).click();
+  await expect(ui.getByRole("dialog")).toBeVisible();
   await expect(ui.getByLabel("Markdown draft")).toHaveValue("My local draft");
+  await ui.getByRole("button", { name: "Discard and continue" }).click();
+  await expect(ui.getByRole("heading", { name: "Table test" })).toBeVisible();
+  await expect(ui.getByRole("cell", { name: "Open", exact: true })).toBeVisible();
+  await ui.getByRole("checkbox", { name: "Select row 1" }).check();
+  await ui.getByRole("button", { name: "Attach selected" }).click();
+  await expect(ui.getByText("Selection attached to the conversation.")).toBeVisible();
+  await ui.getByRole("button", { name: /Open in NoteFlare/ }).click();
   const record = JSON.parse(await page.locator("#bridge-record").innerText()) as {
     calls: Array<{ name: string; arguments: Record<string, unknown> }>;
     contexts: unknown[];
@@ -121,7 +156,95 @@ test("bundled MCP App connects through the host bridge and preserves a conflicte
   });
   expect(JSON.stringify(record.contexts)).toContain('"id":"doc"');
   expect(JSON.stringify(record.contexts)).not.toContain("My local draft");
+  expect(JSON.stringify(record.contexts)).toContain("Status: Open");
+  expect(record.calls.filter((call) => call.name === "open_noteflare").map((call) => call.arguments)).toEqual([
+    { page_id: "doc" },
+    { page_id: "table" },
+  ]);
   expect(record.openedLinks).toEqual(["https://notes.example/?page=table"]);
+  expect(externalRequests).toEqual([]);
+});
+
+test("Desktop diagram viewer reads the host file and ignores an older response", async ({ page, request }) => {
+  const resource = await request.get("/plugin-ui/noteflare-diagram.html");
+  expect(resource.ok()).toBe(true);
+  const html = await resource.text();
+  const externalRequests: string[] = [];
+  page.on("request", (req) => {
+    if (req.url().startsWith("https://unsafe.example")) externalRequests.push(req.url());
+  });
+  await page.goto("/api/health");
+  await page.setContent('<iframe title="NoteFlare diagram" style="width:100%;height:800px"></iframe>');
+  await page.evaluate((bundle) => {
+    const iframe = document.querySelector("iframe")!;
+    const send = (message: object) => iframe.contentWindow!.postMessage({ jsonrpc: "2.0", ...message }, "*");
+    function open(name: string) {
+      send({
+        method: "ui/notifications/tool-input",
+        params: { arguments: { file: { name: `${name}.noteflare-diagram`, resourceUri: `host-resource://${name}` } } },
+      });
+    }
+    window.addEventListener("message", (event) => {
+      if (event.source !== iframe.contentWindow) return;
+      const msg = event.data;
+      if (msg.method === "ui/initialize")
+        send({
+          id: msg.id,
+          result: {
+            protocolVersion: msg.params.protocolVersion,
+            hostInfo: { name: "Desktop test host", version: "1.0.0" },
+            hostCapabilities: { experimental: { "openai/resource": {} } },
+            hostContext: { platform: "desktop" },
+          },
+        });
+      if (msg.method === "ui/notifications/initialized") open("older");
+      if (msg.method === "resources/read") {
+        const uri = msg.params.uri as string;
+        const older = uri.endsWith("older");
+        const node = {
+          id: "node",
+          type: "image",
+          label: older ? "First layout" : '<image href="https://unsafe.example/asset">',
+          notes: "",
+          color: "blue",
+          x: 10,
+          y: 20,
+          width: 120,
+          height: 80,
+          zIndex: 1,
+          parentId: null,
+          assetId: "image-id",
+          linkedPageId: null,
+          linkedViewId: null,
+          references: [],
+          mentions: [],
+        };
+        const text = JSON.stringify({
+          schemaVersion: 1,
+          pageId: "diagram",
+          contentEpoch: 1,
+          sequence: 3,
+          nodes: [node],
+          edges: [],
+        });
+        const content = older ? { uri, text } : { uri, blob: btoa(text) };
+        if (older) {
+          open("latest");
+          setTimeout(() => send({ id: msg.id, result: { contents: [content] } }), 100);
+        } else {
+          send({ id: msg.id, result: { contents: [content] } });
+        }
+      }
+    });
+    iframe.srcdoc = bundle.replace(
+      "<head>",
+      "<head><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'none'\">",
+    );
+  }, html);
+  const ui = page.frameLocator('iframe[title="NoteFlare diagram"]');
+  await expect(ui.getByRole("heading", { name: "latest.noteflare-diagram" })).toBeVisible();
+  await expect(ui.locator("svg g[data-node-id='node']")).toBeVisible();
+  await expect(ui.locator("svg image, script[src], iframe")).toHaveCount(0);
   expect(externalRequests).toEqual([]);
 });
 

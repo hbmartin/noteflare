@@ -30,6 +30,8 @@ import {
   documentResultSchema,
   pagesResultSchema,
   spacesResultSchema,
+  MENTION_SEARCH_TOOL,
+  PLUGIN_DIAGRAM_UI_URI,
   PLUGIN_UI_URI,
   pluginToolContracts,
 } from "../shared/plugin-contracts";
@@ -1809,7 +1811,9 @@ async function discoveryCall(token: string, method: string, params: Record<strin
   await waitOnExecutionContext(context);
   expect(response.status).toBe(200);
   return response.json<{
+    error?: { code: number; data?: unknown };
     result: {
+      capabilities?: { extensions?: object };
       tools?: Array<{
         name: string;
         inputSchema: unknown;
@@ -2596,6 +2600,8 @@ describe("ChatGPT plugin contracts", () => {
       "list_pages",
       "list_spaces",
       "open_noteflare",
+      "preview_noteflare_diagram_file",
+      MENTION_SEARCH_TOOL,
       "search_pages",
       "update_page",
     ]);
@@ -2615,6 +2621,11 @@ describe("ChatGPT plugin contracts", () => {
     const open = result.tools!.find((tool) => tool.name === "open_noteflare")!;
     expect(open["_meta"].ui).toMatchObject({ resourceUri: PLUGIN_UI_URI });
     expect(open["_meta"]["openai/ui"]).toEqual({ entrypoints: [{ type: "global" }, { type: "thread" }] });
+    const file = result.tools!.find((tool) => tool.name === "preview_noteflare_diagram_file")!;
+    expect(file["_meta"]).toMatchObject({
+      ui: { resourceUri: PLUGIN_DIAGRAM_UI_URI, visibility: ["app"] },
+      "openai/ui": { entrypoints: [{ type: "file", extensions: [".noteflare-diagram"] }] },
+    });
     const update = result.tools!.find((tool) => tool.name === "update_page")!;
     expect(update.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true });
     for (const type of ["replace_content", "insert_content", "update_content", "replace_content_range"])
@@ -2625,6 +2636,49 @@ describe("ChatGPT plugin contracts", () => {
       workspace: { id: connection.workspace.id },
       spaces: [{ id: connection.page.spaceId, canEdit: true }],
     });
+  });
+
+  it("discovers composer mentions and resolves page references with current authorization", async () => {
+    const connection = await connect(await bootstrap());
+    const { id } = connection.page;
+    const uri = `noteflare://pages/${id}`;
+    const bindings = { ...env, CHATGPT_PLUGIN_ID: "noteflare-test", CHATGPT_PLUGIN_MARKETPLACE: "pilot" };
+    const discovery = await discoveryCall(connection.token, "server/discover", {}, bindings);
+    expect(discovery.result.capabilities?.extensions).toMatchObject({
+      "openai/mentions": { searchTool: MENTION_SEARCH_TOOL },
+    });
+    const blank = await toolCall(connection.token, MENTION_SEARCH_TOOL, { query: " " }, bindings);
+    expect(blank.result).toMatchObject({ content: [], structuredContent: { items: [] } });
+    await env.DB.prepare("UPDATE pages SET title='Pilot Runbook' WHERE id=?").bind(id).run();
+    const mentions = await toolCall(connection.token, MENTION_SEARCH_TOOL, { query: "pilot" }, bindings);
+    expect(mentions.result).toMatchObject({
+      content: [],
+      structuredContent: { items: [{ type: "resource_link", name: "Pilot Runbook", uri }] },
+    });
+    const resource = await discoveryCall(connection.token, "resources/read", { uri }, bindings);
+    const descriptor = JSON.parse(resource.result.contents![0]!.text);
+    expect(descriptor).toEqual({
+      id,
+      title: "Pilot Runbook",
+      kind: "document",
+      url: `${ORIGIN}/?page=${id}`,
+      readTool: "fetch_page",
+      chatgptLinks: {
+        web: `https://chatgpt.com/plugins/noteflare-test/app/open_noteflare?path=%2Fpages%2F${id}`,
+        desktop: `codex://plugins/noteflare-test@pilot/app/open_noteflare?path=%2Fpages%2F${id}`,
+        ios: `chatgpt://plugins/noteflare-test@pilot/app/open_noteflare?path=%2Fpages%2F${id}`,
+      },
+    });
+    const fetched = await toolCall(connection.token, "fetch_page", { page_id: id }, bindings);
+    expect(fetched.result.structuredContent).toMatchObject({ chatgptLinks: descriptor.chatgptLinks });
+    await env.DB.prepare("UPDATE pages SET archived_at=1 WHERE id=?").bind(id).run();
+    expect((await discoveryCall(connection.token, "resources/read", { uri }, bindings)).error?.code).toBe(-32602);
+    expect(
+      (await toolCall(connection.token, MENTION_SEARCH_TOOL, { query: "pilot" })).result.structuredContent,
+    ).toEqual({ items: [] });
+    await env.DB.prepare("UPDATE oauth_grants SET scopes='pages:write' WHERE id=?").bind(connection.grantId).run();
+    const writeOnly = await discoveryCall(connection.token, "server/discover");
+    expect(writeOnly.result.capabilities?.extensions ?? {}).not.toHaveProperty("openai/mentions");
   });
 
   it("serves a self-contained UI resource through assets with an empty external resource policy", async () => {
@@ -2653,6 +2707,7 @@ describe("ChatGPT plugin contracts", () => {
   it("filters private spaces and hidden navigation pages and applies effective write permissions", async () => {
     const connection = await connect(await bootstrap());
     const privateId = crypto.randomUUID();
+    const privatePage = crypto.randomUUID();
     const hiddenId = crypto.randomUUID();
     const replacementOwner = crypto.randomUUID();
     await env.DB.batch([
@@ -2670,6 +2725,9 @@ describe("ChatGPT plugin contracts", () => {
       env.DB.prepare(
         "INSERT INTO spaces(id,workspace_id,name,slug,visibility,position,created_at,updated_at) VALUES (?,?,'Secret','secret','private','b0',1,1)",
       ).bind(privateId, connection.workspace.id),
+      env.DB.prepare(
+        "INSERT INTO pages(id,workspace_id,space_id,kind,position,title,created_by,updated_by,created_at,updated_at) VALUES (?,?,?,'document','a0','Private runbook',?,?,1,1)",
+      ).bind(privatePage, connection.workspace.id, privateId, connection.user.id, connection.user.id),
       env.DB.prepare("UPDATE pages SET is_template=1 WHERE id=?").bind(connection.page.id),
       env.DB.prepare(
         "INSERT INTO pages(id,workspace_id,space_id,kind,position,title,created_by,updated_by,created_at,updated_at,archived_at) VALUES (?,?,?,'document','a1','Archived',?,?,1,1,2)",
@@ -2679,6 +2737,9 @@ describe("ChatGPT plugin contracts", () => {
       (await toolCall(connection.token, "list_spaces", {})).result.structuredContent,
     );
     expect(spaces.spaces.map((space) => space.id)).not.toContain(privateId);
+    expect(
+      (await toolCall(connection.token, MENTION_SEARCH_TOOL, { query: "runbook" })).result.structuredContent,
+    ).toEqual({ items: [] });
     expect((await toolCall(connection.token, "list_pages", { space_id: privateId })).result).toMatchObject({
       isError: true,
       structuredContent: { error: { code: "space_not_found" } },
@@ -2695,6 +2756,11 @@ describe("ChatGPT plugin contracts", () => {
       (await toolCall(connection.token, "list_spaces", {})).result.structuredContent,
     );
     expect(granted.spaces.find((space) => space.id === privateId)?.canEdit).toBe(false);
+    const uri = `noteflare://pages/${privatePage}`;
+    expect(
+      (await toolCall(connection.token, MENTION_SEARCH_TOOL, { query: "runbook" })).result.structuredContent,
+    ).toMatchObject({ items: [{ uri, title: "Private runbook · Secret · document" }] });
+    expect((await discoveryCall(connection.token, "resources/read", { uri })).result.contents).toHaveLength(1);
     expect(
       (
         await toolCall(connection.token, "create_page", {
@@ -2705,6 +2771,10 @@ describe("ChatGPT plugin contracts", () => {
         })
       ).result.isError,
     ).toBe(true);
+    await env.DB.prepare("DELETE FROM space_members WHERE space_id=? AND user_id=?")
+      .bind(privateId, connection.user.id)
+      .run();
+    expect((await discoveryCall(connection.token, "resources/read", { uri })).error?.code).toBe(-32602);
   });
 
   it("paginates roots without duplicates and rejects cursors or parents from another destination", async () => {

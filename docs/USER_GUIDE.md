@@ -34,7 +34,7 @@ Public document/table share links expose the content explicitly shared through t
 
 ## Import export and capture
 
-Import Markdown, sanitized HTML, Word, or a Notion ZIP. Export documents as Markdown, HTML, Word, portable ZIP, or PDF; diagrams export JSON/SVG/PNG/PDF. PDF needs the optional browser service. Long jobs continue through resumable Workflows and appear in activity/job status.
+Import Markdown, sanitized HTML, Word, or a Notion ZIP. Export documents as Markdown, HTML, Word, portable ZIP, or PDF. Diagrams export as JSON, SVG, PNG, PDF, or a ChatGPT Desktop preview file. PDF needs the optional browser service. Long jobs continue through resumable Workflows and appear in activity/job status.
 
 Configured Slack offers Save to Notes and New page from thread with a verified linked identity. Rich channel digests, share refresh, and document comparison summaries require additional controls. Diff digests show comparison unavailable when there is no valid historical baseline.
 

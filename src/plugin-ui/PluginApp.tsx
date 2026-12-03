@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { PluginDocument, PluginPages, PluginSearch, PluginSpaces } from "../shared/plugin-contracts";
+import type { PluginDocument, PluginPages, PluginSearch, PluginSource, PluginSpaces } from "../shared/plugin-contracts";
 import { PAGE_TITLE_MAX } from "../shared/validation";
 import { PluginToolError, requestFits, type CreateInput, type PluginApi, type SaveInput } from "./api";
 import { MarkdownPreview } from "./MarkdownPreview";
+import { SourcePreview } from "./SourcePreview";
 
 type Destination = { id: string; title: string };
 type Navigation = { token: number; run: () => void | Promise<void> };
+export type PluginTarget = { id: string; kind: "document" | "resolve" } | PluginSource;
 type PendingMutation = {
   session: number;
   markdown: string;
@@ -15,7 +17,15 @@ type PendingMutation = {
   acknowledgement?: Awaited<ReturnType<PluginApi["create"]>>;
 } & ({ kind: "create"; input: CreateInput } | { kind: "update"; input: SaveInput });
 
-export function PluginApp({ api, initialPageId }: { api: PluginApi; initialPageId?: string }) {
+export function PluginApp({
+  api,
+  initialPageId,
+  target,
+}: {
+  api: PluginApi;
+  initialPageId?: string;
+  target?: PluginTarget;
+}) {
   const [spaces, setSpaces] = useState<PluginSpaces | null>(null);
   const [spaceId, setSpaceId] = useState("");
   const [parents, setParents] = useState<Destination[]>([]);
@@ -23,6 +33,7 @@ export function PluginApp({ api, initialPageId }: { api: PluginApi; initialPageI
   const [search, setSearch] = useState<PluginSearch | null>(null);
   const [query, setQuery] = useState("");
   const [page, setPage] = useState<PluginDocument | null>(null);
+  const [source, setSource] = useState<PluginSource | null>(null);
   const [draft, setDraft] = useState("");
   const [title, setTitle] = useState("");
   const [creating, setCreating] = useState(false);
@@ -41,7 +52,7 @@ export function PluginApp({ api, initialPageId }: { api: PluginApi; initialPageI
   const inFlight = useRef<PendingMutation | null>(null);
   const draftSession = useRef(0);
   const draftValue = useRef("");
-  const initialHandled = useRef<string | undefined>(undefined);
+  const initialHandled = useRef<PluginTarget | string | undefined>(undefined);
   const initializing = useRef(true);
   const loadedApi = useRef<PluginApi | null>(null);
   const mounted = useRef(false);
@@ -77,7 +88,7 @@ export function PluginApp({ api, initialPageId }: { api: PluginApi; initialPageI
   }, [nextSession]);
   const share = useCallback(
     async (
-      next: PluginDocument | null,
+      next: Pick<PluginDocument, "id" | "title" | "url"> | null,
       selection = "",
       token = navigationToken.current,
       session = draftSession.current,
@@ -94,6 +105,7 @@ export function PluginApp({ api, initialPageId }: { api: PluginApi; initialPageI
   );
   function acceptPage(next: PluginDocument, token: number) {
     if (!current(token)) return;
+    setSource(null);
     setPage(next);
     changeDraft(next.markdown);
     setCreating(false);
@@ -135,20 +147,49 @@ export function PluginApp({ api, initialPageId }: { api: PluginApi; initialPageI
     setBusy(false);
     setNavigation(null);
   }
-  async function openPage(id: string, token: number) {
+  async function openTarget(destination: PluginTarget, token: number) {
     await task(async () => {
-      const next = await api.document(id);
-      if (!current(token)) return;
-      if (!listing) {
-        const nextPages = await api.pages(next.spaceId);
+      let next = destination;
+      if (destination.kind === "resolve") {
+        const resolved = await api.resolve(destination.id);
         if (!current(token)) return;
-        setSpaceId(next.spaceId);
+        if (resolved.linkedPage?.id === destination.id) next = resolved.linkedPage;
+        else if (resolved.initialPageId === destination.id) next = { id: destination.id, kind: "document" };
+        else throw new Error("The linked page could not be opened.");
+      }
+      if ("url" in next) {
+        if (!listing && spaces?.spaces[0]) {
+          const firstSpace = spaces.spaces[0].id;
+          const firstPages = await api.pages(firstSpace);
+          if (!current(token)) return;
+          setSpaceId(firstSpace);
+          setParents([]);
+          setListing(firstPages);
+        }
+        setSource(next);
+        setPage(null);
+        changeDraft("");
+        setTitle("");
+        setCreating(false);
+        setEditing(false);
+        setConflict(false);
+        setLatest(null);
+        void share(next, "", token);
+        return;
+      }
+      const document = await api.document(next.id);
+      if (!current(token)) return;
+      if (!listing || spaceId !== document.spaceId) {
+        const nextPages = await api.pages(document.spaceId);
+        if (!current(token)) return;
+        setSpaceId(document.spaceId);
         setParents([]);
         setListing(nextPages);
       }
-      acceptPage(next, token);
+      acceptPage(document, token);
     }, token);
   }
+  const openPage = (id: string, token: number) => openTarget({ id, kind: "document" }, token);
   async function browse(nextSpace: string, nextParents: Destination[], token: number) {
     await task(async () => {
       const next = nextSpace ? await api.pages(nextSpace, nextParents.at(-1)?.id) : null;
@@ -158,6 +199,7 @@ export function PluginApp({ api, initialPageId }: { api: PluginApi; initialPageI
       setListing(next);
       setSearch(null);
       setPage(null);
+      setSource(null);
       setCreating(false);
       setEditing(false);
       changeDraft("");
@@ -177,6 +219,7 @@ export function PluginApp({ api, initialPageId }: { api: PluginApi; initialPageI
     const token = nextToken();
     abandonDraft();
     setPage(null);
+    setSource(null);
     changeDraft("");
     setTitle("");
     setCreating(false);
@@ -219,20 +262,24 @@ export function PluginApp({ api, initialPageId }: { api: PluginApi; initialPageI
 
   useEffect(() => {
     if (!spaces || loadedApi.current !== api) return;
+    const intent = target ?? initialPageId;
+    const open = (token: number) => {
+      if (typeof intent === "string") return openPage(intent, token);
+      if (intent) return openTarget(intent, token);
+      return browse(spaces.spaces[0]?.id ?? "", [], token);
+    };
     if (initializing.current) {
       initializing.current = false;
-      initialHandled.current = initialPageId;
-      navigate((token) =>
-        initialPageId ? openPage(initialPageId, token) : browse(spaces.spaces[0]?.id ?? "", [], token),
-      );
+      initialHandled.current = intent;
+      navigate(open);
       return;
     }
-    if (!initialPageId || initialHandled.current === initialPageId) return;
-    initialHandled.current = initialPageId;
-    navigate((token) => openPage(initialPageId, token));
+    if (!intent || initialHandled.current === intent) return;
+    initialHandled.current = intent;
+    navigate(open);
     // Host intent and the draft guard trigger navigation; helpers use this render's state.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [api, initialPageId, spaces, dirty]);
+  }, [api, initialPageId, target, spaces, dirty]);
 
   useEffect(() => {
     if (!navigation || !dialog.current) return;
@@ -395,6 +442,7 @@ export function PluginApp({ api, initialPageId }: { api: PluginApi; initialPageI
   function newDocument() {
     navigate((token) => {
       setPage(null);
+      setSource(null);
       changeDraft("");
       setTitle("");
       setCreating(true);
@@ -507,13 +555,17 @@ export function PluginApp({ api, initialPageId }: { api: PluginApi; initialPageI
                 <button
                   type="button"
                   disabled={busy}
-                  aria-current={page?.id === item.id ? "page" : undefined}
-                  onClick={() =>
-                    item.kind === "document" ? navigate((token) => openPage(item.id, token)) : openLink(item.url)
-                  }
+                  aria-current={(page?.id ?? source?.id) === item.id ? "page" : undefined}
+                  onClick={() => {
+                    if (item.kind === "document") navigate((token) => openPage(item.id, token));
+                    else {
+                      const next = { ...item, kind: item.kind };
+                      navigate((token) => openTarget(next, token));
+                    }
+                  }}
                 >
                   {item.title || "Untitled"}
-                  <small>{item.kind === "document" ? "" : `Open ${item.kind} in NoteFlare`}</small>
+                  {item.kind !== "document" && <small>{item.kind === "table" ? "Table" : "Diagram"}</small>}
                 </button>
                 {!search ? (
                   <button
@@ -721,10 +773,12 @@ export function PluginApp({ api, initialPageId }: { api: PluginApi; initialPageI
                 <MarkdownPreview markdown={editing ? draft : (page?.markdown ?? "")} openLink={openLink} />
               </section>
             </>
+          ) : source ? (
+            <SourcePreview key={source.id} source={source} api={api} openLink={openLink} />
           ) : (
             <div className="empty">
               <h1>Your wiki, beside your chat</h1>
-              <p>Choose a document or search your workspace. Select text to share it with ChatGPT.</p>
+              <p>Choose a document, table, or diagram, or search your workspace.</p>
             </div>
           )}
         </main>

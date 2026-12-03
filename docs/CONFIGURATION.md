@@ -59,6 +59,8 @@ Workspace API writing and ChatGPT plan connections are independent funding paths
 | `CHATGPT_CLIENT_ID`          | unset   | Actual provisioned hosted client ID beginning with `oaiapp_`; other prefixes fail the connection gate.            |
 | `CHATGPT_TOKEN_AUTH_METHOD`  | unset   | Provisioned `none` or `client_secret_basic` contract; the latter needs `CHATGPT_CLIENT_SECRET`.                   |
 | `CHATGPT_SCOPES`             | unset   | Exact approved hosted inference scopes. Identity-only scopes cannot fund inference.                               |
+| `CHATGPT_PLUGIN_ID`          | unset   | Installed NoteFlare plugin ID from its ChatGPT plugin URL. Enables citation deep links into the sidebar app.      |
+| `CHATGPT_PLUGIN_MARKETPLACE` | unset   | Marketplace name for native deep links to a privately installed plugin. Leave unset for direct publication.       |
 
 Never substitute a local/loopback identity for a hosted Worker client. The exact callback is the configured HTTPS `BETTER_AUTH_URL` followed by `/api/ai/chatgpt/callback`. Secret values belong in Worker secrets or the local example's private copy, not in client forms or tracked files.
 

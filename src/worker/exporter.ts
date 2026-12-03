@@ -1,6 +1,6 @@
 import { escapeHtml } from "./html";
 import { DOCX_MIME } from "../shared/docx-metadata";
-import { EXPORT_CAPABILITIES } from "../shared/export-format";
+import { DIAGRAM_PREVIEW_EXTENSION, DIAGRAM_PREVIEW_MAX_BYTES, EXPORT_CAPABILITIES } from "../shared/export-format";
 import type { WorkflowStep } from "cloudflare:workers";
 import { tracing } from "cloudflare:workers";
 import { correlationHeaders, traced } from "./observability";
@@ -651,6 +651,13 @@ async function runExportObserved(env: Env, job: JobRow, step: Pick<WorkflowStep,
       bytes = new Uint8Array(await response.arrayBuffer());
       contentType = "image/png";
       filename = `${fileStem(page.title)}.png`;
+    } else if (options.format === "diagram-preview") {
+      if (!serialized.json) throw new HttpError(422, "job_failed", "The diagram could not be exported.");
+      bytes = new TextEncoder().encode(serialized.json);
+      if (bytes.byteLength > DIAGRAM_PREVIEW_MAX_BYTES)
+        throw new HttpError(413, "job_failed", "The ChatGPT diagram preview exceeds 8 MiB. Export it as JSON instead.");
+      contentType = "application/json; charset=utf-8";
+      filename = `${fileStem(page.title)}${DIAGRAM_PREVIEW_EXTENSION}`;
     } else {
       const content =
         options.format === "markdown"

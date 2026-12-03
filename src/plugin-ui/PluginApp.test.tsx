@@ -34,6 +34,9 @@ function fixture(overrides: Partial<PluginDocument> = {}, permissions = true) {
       .fn()
       .mockResolvedValue({ pages: [{ ...page, kind: "document", snippet: "Original" }], nextCursor: null }),
     document: vi.fn().mockImplementation(async (_id: string) => stored),
+    resolve: vi.fn(),
+    table: vi.fn(),
+    diagram: vi.fn(),
     create: vi.fn().mockImplementation(async (input: CreateInput) => {
       stored = { ...page, title: input.title, markdown: input.markdown, revision: 1, contentEpoch: 1 };
       return { id: page.id, title: input.title, url: page.url, revision: 1, operationId: input.operation_id };
@@ -54,6 +57,8 @@ function fixture(overrides: Partial<PluginDocument> = {}, permissions = true) {
       };
     }),
     context: vi.fn().mockResolvedValue(undefined),
+    canAttach: vi.fn().mockReturnValue(false),
+    attach: vi.fn().mockResolvedValue(undefined),
     link: vi.fn().mockResolvedValue(undefined),
   } satisfies PluginApi;
   return { api, page };
@@ -79,6 +84,47 @@ function deferred<T>() {
 }
 
 describe("NoteFlare embedded editor", () => {
+  it("clears a table preview when a continuation changes snapshot", async () => {
+    const { api } = fixture();
+    const table = {
+      id: "table",
+      title: "Runbook index",
+      url: "https://notes.example/?page=table",
+      kind: "table" as const,
+    };
+    api.canAttach.mockReturnValue(true);
+    api.resolve.mockResolvedValue({
+      workspace: { id: "wiki", name: "Test wiki" },
+      initialPageId: null,
+      linkedPage: table,
+    });
+    const first = {
+      ...table,
+      revision: 2,
+      contentEpoch: 1,
+      nextCursor: "cursor",
+      complete: false,
+      filter: "",
+      totalRows: 2,
+      columns: [{ id: "status", name: "Status", type: "text", position: 1, options: [] }],
+      rows: [{ id: "old", position: 1, cells: { status: "Pending" } }],
+    };
+    api.table.mockResolvedValueOnce(first).mockResolvedValueOnce({
+      ...first,
+      revision: 3,
+      nextCursor: null,
+      complete: true,
+      rows: [{ id: "new", position: 2, cells: { status: "Closed" } }],
+    });
+    render(<PluginApp api={api} target={{ id: table.id, kind: "resolve" }} />);
+    fireEvent.click(await screen.findByRole("checkbox", { name: "Select row 1" }));
+    fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("The source changed");
+    expect(screen.queryByText("Pending")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Attach selected" })).toBeNull();
+    expect(api.table).toHaveBeenLastCalledWith("table", "", "cursor");
+  });
+
   it("browses and searches documents and shares page identity on open", async () => {
     const { api, page } = fixture();
     render(<PluginApp api={api} />);
