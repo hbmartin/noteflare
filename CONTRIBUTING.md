@@ -79,12 +79,17 @@ staged and unstaged changes, and untracked files. Supply `--base`, `--staged`, o
 change set. Combine `--base` with explicit paths to look for deletions against a different branch. Repeat `--suite` to
 limit selection to `unit`, `worker`, `e2e`, `property`, `bombadil`, `mutation`, or `tooling`. The selector prints the
 reason and command for each choice. Explicit paths are relative to the invocation directory and accept absolute paths
-through checkout aliases. Use the full path recorded in Git for tracked files, including the case of parent
-directories. Use the on-disk case for untracked paths and directory aliases. Equivalent Unicode spellings match the
-Git name. Tracked symlinks keep their Git names, and Vitest traces resolved file targets inside the checkout. You can
-explicitly name ignored files and ignored links to files inside the checkout. Name a submodule root to select its
-recorded commit entry. Name individual files to select paths within a submodule or nested repository.
-Directory selections include deleted files. A missing path must match a deletion in the branch, index, or working tree.
+through checkout aliases. Use Git's spelling for the components you type in a tracked file path. The selector can
+recover Git's spelling for the invocation directory or the target of a directory alias. Use the on-disk case for
+untracked paths and alias names. A directory argument accepts Git's spelling or the on-disk spelling when both
+resolve to the same directory. Equivalent Unicode spellings match the Git name. Case corrections are printed relative
+to the invocation directory.
+
+Tracked symlinks keep their Git names, and Vitest traces resolved file targets inside the checkout. You can explicitly
+name ignored files and ignored links to files inside the checkout. Name a submodule root to select its recorded commit
+entry. Name individual files to select paths within a submodule or nested repository. Directory selections include
+deleted files, even beneath a stale `.git` file that points to missing metadata. A missing path must match a deletion
+in the branch, index, or working tree.
 Git history errors include the underlying Git diagnostic. Naming exact existing files individually skips the deletion
 scan, which can require missing trees in an offline treeless clone. An explicit `--base` still requires a valid merge base.
 

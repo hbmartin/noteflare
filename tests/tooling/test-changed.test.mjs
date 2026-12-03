@@ -241,6 +241,7 @@ await test("matches equivalent Unicode spellings and keeps the Git name", (t) =>
     assert.deepEqual(changedPaths(checkout, { paths: [`${name}/kept.ts`] }), [kept]);
     assert.deepEqual(changedPaths(checkout, { paths: [name] }), names);
   }
+  assert.deepEqual(changedPaths(checkout, { cwd: resolve(checkout, decomposed), paths: ["kept.ts"] }), [kept]);
 });
 
 await test("selects the full indexed path after case-only renames on disk", (t) => {
@@ -256,11 +257,12 @@ await test("selects the full indexed path after case-only renames on disk", (t) 
     t.skip("Requires a case-insensitive filesystem.");
     return;
   }
-  mkdirSync(resolve(checkout, "Src"));
+  mkdirSync(resolve(checkout, "Src/nested"), { recursive: true });
   writeFileSync(resolve(checkout, "Src/item.ts"), "");
+  writeFileSync(resolve(checkout, "Src/removed.ts"), "");
   symlinkSync(checkout, alias, "junction");
   gitIn(checkout, "config", "core.ignorecase", "true");
-  gitIn(checkout, "add", "Foo.ts", "Src/item.ts");
+  gitIn(checkout, "add", "Foo.ts", "Src");
   gitIn(checkout, "commit", "-m", "track uppercase spelling");
   assert.throws(() => changedPaths(checkout, { paths: ["foo.ts"] }), /Path case does not match.*Git tracks "Foo\.ts"/);
   const intermediate = resolve(checkout, "temporary-name");
@@ -283,6 +285,81 @@ await test("selects the full indexed path after case-only renames on disk", (t) 
     () => changedPaths(checkout, { paths: ["src/item.ts"] }),
     /No tracked, untracked.*Git tracks "Src\/item\.ts"/,
   );
+
+  const folder = resolve(checkout, "src");
+  const folderAlias = resolve(checkout, "folder-alias");
+  symlinkSync(folder, folderAlias, "junction");
+  for (const cwd of [resolve(checkout, "Src"), folderAlias]) {
+    assert.deepEqual(changedPaths(checkout, { cwd, paths: ["item.ts"] }), ["Src/item.ts"]);
+  }
+  assert.deepEqual(changedPaths(checkout, { cwd: resolve(folder, "nested"), paths: ["../item.ts"] }), ["Src/item.ts"]);
+  assert.deepEqual(changedPaths(checkout, { paths: ["folder-alias/item.ts"] }), ["Src/item.ts"]);
+  assert.throws(
+    () => changedPaths(checkout, { cwd: folder, paths: ["item.ts", "../src/item.ts"] }),
+    /No tracked, untracked.*Git tracks/,
+  );
+
+  rmSync(resolve(folder, "removed.ts"));
+  writeFileSync(resolve(folder, "extra.ts"), "");
+  const contents = ["Src/item.ts", "Src/removed.ts", "src/extra.ts"];
+  for (const path of ["Src", "src"]) {
+    assert.deepEqual(changedPaths(checkout, { paths: [path] }), contents);
+  }
+  assert.deepEqual(changedPaths(checkout, { cwd: folder, paths: ["."] }), contents);
+  assert.throws(() => changedPaths(checkout, { paths: ["sRc"] }), /Path case does not match.*Git tracks "Src"/);
+
+  gitIn(checkout, "rm", "--cached", "--", "Src/item.ts", "Src/removed.ts");
+  rmSync(resolve(folder, "item.ts"));
+  for (const path of ["Src", "src"]) {
+    assert.deepEqual(changedPaths(checkout, { paths: [path] }), contents);
+  }
+});
+
+await test("keeps distinct checkout directories with different casing separate", (t) => {
+  const checkout = mkdtempSync(resolve(tmpdir(), "noteflare-distinct-case-"));
+  t.after(() => rmSync(checkout, { recursive: true, force: true }));
+  mkdirSync(resolve(checkout, "Src"));
+  if (existsSync(resolve(checkout, "src"))) {
+    t.skip("Requires a case-sensitive filesystem.");
+    return;
+  }
+  mkdirSync(resolve(checkout, "src"));
+  writeFileSync(resolve(checkout, "Src/item.ts"), "");
+  writeFileSync(resolve(checkout, "src/extra.ts"), "");
+  gitIn(checkout, "init", "-b", "main");
+  gitIn(checkout, "add", "Src/item.ts");
+
+  assert.deepEqual(changedPaths(checkout, { paths: ["Src"] }), ["Src/item.ts"]);
+  assert.deepEqual(changedPaths(checkout, { paths: ["src"] }), ["src/extra.ts"]);
+  assert.throws(
+    () => changedPaths(checkout, { cwd: resolve(checkout, "src"), paths: ["item.ts"] }),
+    /No tracked, untracked/,
+  );
+});
+
+await test("prints a case correction that can be retried from the invocation directory", (t) => {
+  const temporary = mkdtempSync(resolve(tmpdir(), "noteflare-case-hint-"));
+  t.after(() => rmSync(temporary, { recursive: true, force: true }));
+  const checkout = resolve(temporary, "checkout");
+  initRepo(checkout);
+  const cwd = resolve(checkout, "sub");
+  mkdirSync(resolve(cwd, "Docs"), { recursive: true });
+  writeFileSync(resolve(cwd, "Foo.ts"), "");
+  writeFileSync(resolve(cwd, "Docs/page.md"), "");
+  gitIn(checkout, "add", "sub");
+
+  for (const [argument, path, selected] of [
+    ["foo.ts", "Foo.ts", "sub/Foo.ts"],
+    ["docs", "Docs", "sub/Docs/page.md"],
+  ]) {
+    const failure = selectFromCli(cwd, "--", argument);
+    assert.equal(failure.status, 1);
+    const hint = /Git tracks ("[^"\r\n]+")./.exec(failure.stderr)?.[1];
+    assert.equal(hint, JSON.stringify(path));
+    const retried = selectFromCli(cwd, "--", JSON.parse(hint));
+    assert.equal(retried.status, 0, retried.stderr);
+    assert(retried.stdout.includes(`  ${selected}\n`));
+  }
 });
 
 await test(
@@ -395,6 +472,21 @@ await test("selects outer files and deletions beneath a stale Git marker", (t) =
     "stale/sub/removed.ts",
   ]);
   assert.deepEqual(changedPaths(checkout, { paths: ["stale/sub"] }), ["stale/sub/inner.ts", "stale/sub/removed.ts"]);
+
+  rmSync(resolve(checkout, "stale/outer.ts"));
+  rmSync(resolve(checkout, "stale/sub/inner.ts"));
+  for (const path of ["stale", "stale/sub"]) {
+    assert.deepEqual(changedPaths(checkout, { paths: [path] }), ["stale/sub/removed.ts"]);
+  }
+
+  rmSync(resolve(checkout, "stale/.git"));
+  gitIn(resolve(checkout, "stale"), "init", "-b", "main");
+  writeFileSync(resolve(checkout, ".git/info/exclude"), "/stale/\n");
+  writeFileSync(resolve(checkout, "stale/sub/.git"), "gitdir: ../missing-metadata\n");
+  assert.throws(
+    () => changedPaths(checkout, { paths: ["stale/sub"] }),
+    /Name individual files inside this submodule or nested Git worktree/,
+  );
 });
 
 await test("accepts outer ignored files even when a parent has unusable Git metadata", (t) => {
