@@ -484,7 +484,7 @@ function renderDiagramSvgUnchecked(
   return `<svg xmlns="http://www.w3.org/2000/svg"${width}${height} viewBox="${bounds.x} ${bounds.y} ${bounds.width} ${bounds.height}" role="img" aria-label="${escapeXml(options.title ?? "Diagram")}"><title>${escapeXml(options.title ?? "Diagram")}</title><defs><marker id="diagram-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#475569"/></marker></defs><rect x="${bounds.x}" y="${bounds.y}" width="${bounds.width}" height="${bounds.height}" fill="#fff"/>${message}${edges}${shapes}</svg>`;
 }
 
-export function renderDiagramSvg(
+export function tryRenderDiagramSvg(
   diagram: Pick<DiagramContentEnvelope, "nodes" | "edges">,
   options: DiagramRenderOptions = {},
 ) {
@@ -503,23 +503,34 @@ export function renderDiagramSvg(
         }
       : {}),
   };
-  const fallback = () =>
-    renderDiagramSvgUnchecked(
-      { nodes: [], edges: [] },
-      {
-        ...(width === undefined ? {} : { width }),
-        ...(height === undefined ? {} : { height }),
-        title: "Diagram preview unavailable",
-        message: "Diagram preview unavailable",
-      },
-    );
   try {
-    if (!renderableDiagram(diagram)) return fallback();
+    if (!renderableDiagram(diagram)) return { error: "invalid_layout" } as const;
     const rendered = renderDiagramSvgUnchecked(diagram, safeOptions);
-    return new TextEncoder().encode(rendered).byteLength <= DIAGRAM_RENDER_MAX_SVG_BYTES ? rendered : fallback();
+    if (new TextEncoder().encode(rendered).byteLength > DIAGRAM_RENDER_MAX_SVG_BYTES)
+      return { error: "svg_too_large" } as const;
+    return { svg: rendered } as const;
   } catch {
-    return fallback();
+    return { error: "invalid_layout" } as const;
   }
+}
+
+export function renderDiagramSvg(
+  diagram: Pick<DiagramContentEnvelope, "nodes" | "edges">,
+  options: DiagramRenderOptions = {},
+) {
+  const result = tryRenderDiagramSvg(diagram, options);
+  if (result.svg !== undefined) return result.svg;
+  const width = diagramDimension(options.width);
+  const height = diagramDimension(options.height);
+  return renderDiagramSvgUnchecked(
+    { nodes: [], edges: [] },
+    {
+      ...(width === undefined ? {} : { width }),
+      ...(height === undefined ? {} : { height }),
+      title: "Diagram preview unavailable",
+      message: "Diagram preview unavailable",
+    },
+  );
 }
 
 export function renderEmptyDiagramSvg(options: DiagramRenderOptions = {}) {

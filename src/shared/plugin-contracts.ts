@@ -7,10 +7,16 @@ export const PLUGIN_DIAGRAM_UI_URI = "ui://noteflare/v1/diagram.html";
 export const MCP_MAX_REQUEST_BYTES = 64 * 1024;
 export const PLUGIN_CONTEXT_MAX_CHARS = 8_000;
 export const MENTION_SEARCH_TOOL = "search_noteflare_mentions";
+export const TABLE_COLUMNS_TOOL = "list_noteflare_table_columns";
+export const PLUGIN_TABLE_MAX_COLUMN_SELECTION = 200;
 
 const chatgptLinks = z.object({ web: z.url(), desktop: z.url(), ios: z.url() });
 const pageIdentity = { id: z.string(), title: z.string(), url: z.url(), chatgptLinks: chatgptLinks.optional() };
-export const pluginSourceSchema = z.object({ ...pageIdentity, kind: z.enum(["diagram", "table"]) });
+export const pluginSourceSchema = z.object({
+  ...pageIdentity,
+  kind: z.enum(["diagram", "table"]),
+  spaceId: z.string().optional(),
+});
 export const pluginFileInputSchema = z.object({
   file: z.object({ name: z.string().min(1).max(255), resourceUri: z.string().min(1).max(4096) }),
 });
@@ -46,7 +52,14 @@ const commentResultSchema = z.object({
   url: z.string().url(),
 });
 export const searchResultSchema = z.object({
-  pages: z.array(z.object({ ...pageIdentity, kind: z.enum(["document", "diagram", "table"]), snippet: z.string() })),
+  pages: z.array(
+    z.object({
+      ...pageIdentity,
+      kind: z.enum(["document", "diagram", "table"]),
+      spaceId: z.string().optional(),
+      snippet: z.string(),
+    }),
+  ),
   nextCursor: z.string().nullable(),
 });
 export type PluginSearch = z.infer<typeof searchResultSchema>;
@@ -170,13 +183,24 @@ export const pluginToolContracts = {
       ),
     }),
   },
+  [TABLE_COLUMNS_TOOL]: {
+    description: "List column names and IDs for the NoteFlare table preview.",
+    inputSchema: z.object({ page_id: z.string().regex(ID_PATTERN), cursor: z.string().max(2048).optional() }),
+    outputSchema: z.object({
+      id: z.string(),
+      revision: z.number().int().nonnegative(),
+      contentEpoch: z.number().int().nonnegative(),
+      columns: z.array(z.object({ id: z.string(), name: z.string() })),
+      nextCursor: z.string().nullable(),
+    }),
+  },
   fetch_table: {
     description:
       "Read typed table schema and rows, with an optional text filter or column subset. Follow nextCursor with identical arguments until complete; restart if the revision changes. Select values are option IDs from the schema. Attachment bytes and editor leases are excluded. Tables are read-only through this tool.",
     inputSchema: z.object({
       page_id: z.string().regex(ID_PATTERN),
       filter: z.string().max(200).optional(),
-      column_ids: z.array(z.string().regex(ID_PATTERN)).min(1).max(200).optional(),
+      column_ids: z.array(z.string().regex(ID_PATTERN)).min(1).max(PLUGIN_TABLE_MAX_COLUMN_SELECTION).optional(),
       cursor: z.string().max(2048).optional(),
     }),
     outputSchema: z.object({

@@ -1,6 +1,8 @@
 import { escapeHtml } from "./html";
 import { DOCX_MIME } from "../shared/docx-metadata";
 import { DIAGRAM_PREVIEW_EXTENSION, DIAGRAM_PREVIEW_MAX_BYTES, EXPORT_CAPABILITIES } from "../shared/export-format";
+import { renderDiagramPreview } from "../shared/diagram-preview";
+import { NORMALIZED_FILENAME_MAX_LENGTH } from "../shared/filename";
 import type { WorkflowStep } from "cloudflare:workers";
 import { tracing } from "cloudflare:workers";
 import { correlationHeaders, traced } from "./observability";
@@ -346,7 +348,7 @@ async function tableExport(env: Env, page: ExportPage): Promise<SerializedExport
   return { markdown: markdown.join(""), html: html.join(""), linkedDiagramAssets: [] };
 }
 
-async function diagramExport(env: Env, page: ExportPage): Promise<SerializedExport> {
+async function diagramExport(env: Env, page: ExportPage, previewFilename?: string): Promise<SerializedExport> {
   const response = await env.DOCUMENT.getByName(`${page.id}~${page.content_epoch}`).fetch(
     new Request("https://document.internal/content", {
       headers: { "x-notes-internal": env.BETTER_AUTH_SECRET, ...correlationHeaders() },
@@ -356,6 +358,15 @@ async function diagramExport(env: Env, page: ExportPage): Promise<SerializedExpo
   const envelope = await response.json<DiagramContentEnvelope>();
   if (envelope.pageId !== page.id || envelope.contentEpoch !== page.content_epoch) {
     throw new Error("The diagram projection did not match the requested page.");
+  }
+  if (previewFilename) {
+    try {
+      renderDiagramPreview(envelope, previewFilename);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "The diagram could not be previewed.";
+      throw new HttpError(422, "job_failed", `${message} Export it as JSON instead.`);
+    }
+    return { json: JSON.stringify(envelope, null, 2), html: "", linkedDiagramAssets: [] };
   }
   const svg = renderDiagramSvg(envelope, {
     width: 1920,
@@ -536,6 +547,13 @@ async function runExportObserved(env: Env, job: JobRow, step: Pick<WorkflowStep,
     if (!page) throw new HttpError(409, "job_failed", "The page is no longer available for export.");
     if (!EXPORT_CAPABILITIES[options.format].kinds.includes(page.kind))
       throw new HttpError(422, "job_failed", "That format is not available for this page kind.");
+    const previewFilename =
+      options.format === "diagram-preview"
+        ? fileStem(page.title)
+            .slice(0, NORMALIZED_FILENAME_MAX_LENGTH - DIAGRAM_PREVIEW_EXTENSION.length)
+            .replace(/[\uD800-\uDBFF]$/, "")
+            .trimEnd() + DIAGRAM_PREVIEW_EXTENSION
+        : undefined;
     const serialized =
       page.kind === "document"
         ? await documentExport(
@@ -552,7 +570,7 @@ async function runExportObserved(env: Env, job: JobRow, step: Pick<WorkflowStep,
             options.format !== "docx",
           )
         : page.kind === "diagram"
-          ? await diagramExport(env, page)
+          ? await diagramExport(env, page, previewFilename)
           : await tableExport(env, page);
     if (page.cover_attachment_id) {
       const coverUrl = `/api/attachments/${page.cover_attachment_id}`;
@@ -652,12 +670,13 @@ async function runExportObserved(env: Env, job: JobRow, step: Pick<WorkflowStep,
       contentType = "image/png";
       filename = `${fileStem(page.title)}.png`;
     } else if (options.format === "diagram-preview") {
-      if (!serialized.json) throw new HttpError(422, "job_failed", "The diagram could not be exported.");
+      if (!previewFilename || !serialized.json)
+        throw new HttpError(422, "job_failed", "The diagram could not be exported.");
       bytes = new TextEncoder().encode(serialized.json);
       if (bytes.byteLength > DIAGRAM_PREVIEW_MAX_BYTES)
         throw new HttpError(413, "job_failed", "The ChatGPT diagram preview exceeds 8 MiB. Export it as JSON instead.");
       contentType = "application/json; charset=utf-8";
-      filename = `${fileStem(page.title)}${DIAGRAM_PREVIEW_EXTENSION}`;
+      filename = previewFilename;
     } else {
       const content =
         options.format === "markdown"

@@ -9,7 +9,7 @@ import { correlationHeaders } from "./observability";
 import { pageForMember, type PageRow } from "./page-access";
 import { buildTableRowQuery, collectRowCells, stableTableSnapshot, tableRowBinds } from "./table-read";
 import { seal, unseal } from "./ai-auth";
-import { collaborativeTable, queryTable } from "./table-service";
+import { collaborativeTable, queryTable, queryTableCoverage } from "./table-service";
 
 function sourceUrl(env: Env, pageId: string) {
   return `${new URL(env.BETTER_AUTH_URL).origin}/?page=${encodeURIComponent(pageId)}`;
@@ -277,6 +277,59 @@ async function decodeCursor(env: Env, binding: string, cursor?: string): Promise
     );
   }
 }
+function columnCatalogChanged() {
+  return new HttpError(409, "source_changed", "The table changed. Reload its columns.");
+}
+
+export async function listTableSourceColumns(
+  env: Env,
+  member: MemberContext,
+  actor: string,
+  input: { page_id: string; cursor?: string | undefined },
+) {
+  const id = input.page_id;
+  const page = await pageForMember(env, member, id, false, "live");
+  if (page.kind !== "table") throw new HttpError(422, "table_required", "Choose a table page.");
+  const binding = `table-columns:${member.workspace.id}:${member.user.id}:${actor}:${id}`;
+  const cursor = await decodeCursor(env, binding, input.cursor);
+  if (cursor && cursor.epoch !== page.content_epoch) throw columnCatalogChanged();
+  const read = async () => {
+    if (await collaborativeTable(env, id)) {
+      const { revision, columns } = await queryTableCoverage(env, member, id);
+      return { revision, columns: columns.map(({ id: columnId, name }) => ({ id: columnId, name })) };
+    }
+    const { revision, snapshot } = await stableTableSnapshot(env, id, false, async () =>
+      env.DB.prepare("SELECT id,name FROM table_columns WHERE page_id=? ORDER BY position,id")
+        .bind(id)
+        .all<{ id: string; name: string }>(),
+    );
+    return { revision, columns: snapshot.results };
+  };
+  const { columns, revision } = await read().catch((error: unknown) => {
+    if (error instanceof HttpError && ["table_revision_conflict", "table_snapshot_changed"].includes(error.code))
+      throw columnCatalogChanged();
+    throw error;
+  });
+  if (cursor && cursor.revision !== revision) throw columnCatalogChanged();
+  const offset = cursor?.offset ?? 0;
+  const end = offset + 25;
+  return {
+    id,
+    revision,
+    contentEpoch: page.content_epoch,
+    columns: columns.slice(offset, end),
+    nextCursor:
+      end < columns.length
+        ? await seal(env.BETTER_AUTH_SECRET, binding, {
+            offset: end,
+            revision,
+            epoch: page.content_epoch,
+            expiresAt: Date.now() + 15 * 60_000,
+          } satisfies Cursor)
+        : null,
+  };
+}
+
 export async function fetchTableSource(
   env: Env,
   member: MemberContext,

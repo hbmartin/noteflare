@@ -4,7 +4,8 @@ import { docxDocument, docxPng } from "../../tests/helpers/docx";
 import { applyD1Migrations, createExecutionContext, env, reset, waitOnExecutionContext } from "cloudflare:test";
 import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import * as Y from "yjs";
-import { diagramNodeMap, diagramRoots } from "../shared/diagram";
+import { DIAGRAM_RENDER_MAX_NODES, diagramNodeMap, diagramRoots } from "../shared/diagram";
+import { previewDiagramFile } from "../shared/diagram-preview";
 import { PERSISTED_ERROR_MESSAGE_LIMIT } from "../shared/error-log";
 import { sha256Hex } from "../shared/import-integrity";
 import type { DiagramContentEnvelope, Job, Page } from "../shared/types";
@@ -2408,7 +2409,10 @@ describe("job execution", () => {
       request(installed.cookie, "/api/pages", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ kind: "diagram", title: "Service map" }),
+        body: JSON.stringify({
+          kind: "diagram",
+          title: format === "diagram-preview" ? "Service map ".repeat(15) : "Service map",
+        }),
       }),
       env,
       createExecutionContext(),
@@ -2456,13 +2460,76 @@ describe("job execution", () => {
       createExecutionContext(),
     );
     expect(download.headers.get("content-type")).toContain("application/json");
-    expect(download.headers.get("content-disposition")).toContain(extension);
-    const exported = await download.json<DiagramContentEnvelope>();
+    const actualFilename = download.headers.get("content-disposition")?.match(/filename="([^"]+)"/)?.[1];
+    expect(actualFilename?.endsWith(extension)).toBe(true);
+    const text = await download.text();
+    const exported = JSON.parse(text) as DiagramContentEnvelope;
     expect(exported).toMatchObject({
       schemaVersion: 1,
       pageId: page.id,
       nodes: [{ id: "service-node", label: "API", x: 10, y: 20 }],
     });
+    expect(format === "diagram-preview" ? previewDiagramFile({ text }, actualFilename!) : text).toContain("API");
+  });
+
+  it("fails a Desktop diagram export that cannot fit the viewer", async () => {
+    const installed = await bootstrap();
+    const created = await worker.fetch(
+      request(installed.cookie, "/api/pages", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ kind: "diagram", title: "Large service map" }),
+      }),
+      env,
+      createExecutionContext(),
+    );
+    expect(created.status).toBe(201);
+    const { page } = await created.json<{ page: Page }>();
+    const diagram = new Y.Doc();
+    const { nodes } = diagramRoots(diagram);
+    diagram.transact(() => {
+      for (let index = 0; index <= DIAGRAM_RENDER_MAX_NODES; index++) {
+        const id = `node-${index}`;
+        nodes.set(
+          id,
+          diagramNodeMap({
+            id,
+            type: "process",
+            color: "blue",
+            x: index,
+            y: 0,
+            width: 120,
+            height: 60,
+            zIndex: index,
+            label: "Step",
+            notes: "",
+            assetId: null,
+            parentId: null,
+            mentions: [],
+            references: [],
+          }),
+        );
+      }
+    });
+    await env.BUCKET.put(`diagrams/${page.id}/epochs/1/current.bin`, Y.encodeStateAsUpdate(diagram));
+    const context = createExecutionContext();
+    const queued = await worker.fetch(
+      request(installed.cookie, `/api/pages/${page.id}/exports`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ format: "diagram-preview", portable: false }),
+      }),
+      inlineBindings(),
+      context,
+    );
+    expect(queued.status).toBe(202);
+    const { job } = await queued.json<{ job: Job }>();
+    await waitOnExecutionContext(context);
+    const result = await worker.fetch(request(installed.cookie, `/api/jobs/${job.id}`), env, createExecutionContext());
+    expect(await result.json()).toMatchObject({
+      job: { status: "failed", error: { message: expect.stringContaining("Export it as JSON instead.") } },
+    });
+    expect((await env.BUCKET.list({ prefix: `job-artifacts/${job.id}/` })).objects).toEqual([]);
   });
 
   it("reports PDF configuration and renders through the Browser Run binding", async () => {

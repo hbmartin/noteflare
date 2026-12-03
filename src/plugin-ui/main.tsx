@@ -14,36 +14,45 @@ const root = createRoot(container);
 const app = new App({ name: "NoteFlare", version: "0.1.0" }, {});
 let api: ReturnType<typeof pluginApi> | undefined;
 let target: PluginTarget | undefined;
-let sawToolResult = false;
-let startupDeepLink = false;
+let navigationRequest = 0;
+let deepLinkId: string | undefined;
+let sawExplicitOpen = false;
+let startupLinkRequest: number | undefined;
 const deepLinkSchema = z.object({ url: z.string() });
 
 function render() {
   if (api)
     root.render(
       <RenderBoundary resetKey={target?.id} label="The page could not be displayed">
-        <PluginApp api={api} {...(target ? { target } : {})} />
+        <PluginApp api={api} navigationRequest={navigationRequest} {...(target ? { target } : {})} />
       </RenderBoundary>,
     );
 }
 function applyDeepLink(value: unknown) {
+  if (value === null) deepLinkId = undefined;
   const parsed = deepLinkSchema.safeParse(value);
   if (!parsed.success || !parsed.data.url.startsWith("/pages/")) return;
   const id = parsed.data.url.slice("/pages/".length);
-  if (!ID_PATTERN.test(id)) return;
+  if (!ID_PATTERN.test(id) || id === deepLinkId) return;
+  deepLinkId = id;
+  // The initial host state can arrive after an explicit open result.
+  if (!api && sawExplicitOpen) return;
   target = { id, kind: "resolve" };
-  if (!api) startupDeepLink = true;
+  navigationRequest++;
+  if (!api) startupLinkRequest = navigationRequest;
   render();
 }
 app.ontoolresult = (result) => {
   const parsed = openResultSchema.safeParse(result.structuredContent);
   if (!parsed.success) return;
-  if (sawToolResult || !startupDeepLink) {
-    const { initialPageId, linkedPage } = parsed.data;
-    if (linkedPage) target = linkedPage;
-    else if (initialPageId) target = { id: initialPageId, kind: "document" };
-  }
-  sawToolResult = true;
+  const { initialPageId, linkedPage } = parsed.data;
+  const next = linkedPage ?? (initialPageId ? { id: initialPageId, kind: "document" as const } : null);
+  if (!next) return;
+  const sameStartupLink = !sawExplicitOpen && startupLinkRequest === navigationRequest && target?.id === next.id;
+  sawExplicitOpen = true;
+  if (sameStartupLink) return;
+  target = next;
+  navigationRequest++;
   render();
 };
 app.onhostcontextchanged = (context) => {

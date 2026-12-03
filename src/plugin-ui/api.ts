@@ -3,6 +3,7 @@ import type { App } from "@modelcontextprotocol/ext-apps";
 import { pluginModelContext, type SourceAttachment } from "./model-context";
 import {
   MCP_MAX_REQUEST_BYTES,
+  TABLE_COLUMNS_TOOL,
   documentResultSchema,
   openResultSchema,
   pluginToolContracts,
@@ -38,13 +39,17 @@ export interface PluginApi {
   search(query: string, cursor?: string): Promise<PluginSearch>;
   document(id: string): Promise<PluginDocument>;
   resolve(id: string): Promise<z.infer<typeof openResultSchema>>;
-  table(id: string, filter: string, cursor?: string): Promise<PluginTable>;
+  table(id: string, filter: string, cursor?: string, columnIds?: string[]): Promise<PluginTable>;
+  tableColumns(
+    id: string,
+    cursor?: string,
+  ): Promise<z.infer<(typeof pluginToolContracts)[typeof TABLE_COLUMNS_TOOL]["outputSchema"]>>;
   diagram(id: string, cursor?: string): Promise<PluginDiagram>;
   create(input: CreateInput): Promise<z.infer<typeof pageMutationResultSchema>>;
   save(input: SaveInput): Promise<z.infer<typeof pageMutationResultSchema>>;
   context(page: Pick<PluginDocument, "id" | "title" | "url"> | null, selectedText?: string): Promise<void>;
   canAttach(): boolean;
-  attach(items: SourceAttachment[]): Promise<void>;
+  attach(items: SourceAttachment[]): Promise<number>;
   link(url: string): Promise<void>;
 }
 export class PluginToolError extends Error {
@@ -135,11 +140,17 @@ export function pluginApi(app: App): PluginApi {
     search: (query, cursor) => call("search_pages", { query, ...(cursor ? { cursor } : {}) }, searchResultSchema),
     document,
     resolve: (page_id) => call("open_noteflare", { page_id }, openResultSchema),
-    table: (page_id, filter, cursor) =>
+    table: (page_id, filter, cursor, column_ids) =>
       call(
         "fetch_table",
-        { page_id, filter, ...(cursor ? { cursor } : {}) },
+        { page_id, filter, ...(cursor ? { cursor } : {}), ...(column_ids ? { column_ids } : {}) },
         pluginToolContracts.fetch_table.outputSchema,
+      ),
+    tableColumns: (page_id, cursor) =>
+      call(
+        TABLE_COLUMNS_TOOL,
+        { page_id, ...(cursor ? { cursor } : {}) },
+        pluginToolContracts[TABLE_COLUMNS_TOOL].outputSchema,
       ),
     diagram: (page_id, cursor) =>
       call("fetch_diagram", { page_id, ...(cursor ? { cursor } : {}) }, pluginToolContracts.fetch_diagram.outputSchema),

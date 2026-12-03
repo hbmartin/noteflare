@@ -203,6 +203,14 @@ nav button {
   flex-wrap: wrap;
   margin-block-start: 12px;
 }
+
+.source-column-option {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-block-size: 2.75rem;
+  overflow-wrap: anywhere;
+}
 .diagram-file h1 {
   margin-block-end: 12px;
 }

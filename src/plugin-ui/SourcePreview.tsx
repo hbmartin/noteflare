@@ -1,9 +1,24 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { PluginDiagram, PluginSource, PluginTable } from "../shared/plugin-contracts";
+import {
+  PLUGIN_TABLE_MAX_COLUMN_SELECTION,
+  type PluginDiagram,
+  type PluginSource,
+  type PluginTable,
+} from "../shared/plugin-contracts";
 import { PluginToolError, type PluginApi } from "./api";
 import type { SourceAttachment } from "./model-context";
 
 type Snapshot = PluginTable | PluginDiagram;
+type TableRequest = { filter: string; columnIds?: string[] };
+type ColumnCatalog = Awaited<ReturnType<PluginApi["tableColumns"]>>;
+
+function columnError(cause: unknown) {
+  if (!(cause instanceof PluginToolError)) return null;
+  if (cause.code === "invalid_column") return "The table columns changed. Choose columns again.";
+  if (cause.code === "table_schema_too_large" || cause.code === "table_row_too_large")
+    return "This preview is too large. Choose fewer columns or open the table in NoteFlare.";
+  return null;
+}
 type Row = PluginTable["rows"][number];
 
 function sameSnapshot(first: Snapshot, next: Snapshot) {
@@ -84,28 +99,74 @@ export function SourcePreview({
   openLink: (url: string) => void;
 }) {
   const [filter, setFilter] = useState("");
-  const [request, setRequest] = useState({ filter: "" });
+  const [request, setRequest] = useState<TableRequest>({ filter: "" });
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [selected, setSelected] = useState(new Set<string>());
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [choosingColumns, setChoosingColumns] = useState(false);
+  const [catalog, setCatalog] = useState<ColumnCatalog | null>(null);
+  const [columnSelection, setColumnSelection] = useState(new Set<string>());
+  const [catalogError, setCatalogError] = useState("");
   const generation = useRef(0);
   const nextGeneration = useCallback(() => ++generation.current, []);
   const canAttach = api.canAttach();
   const { id, kind } = source;
 
+  const loadColumns = useCallback(
+    async (previous?: ColumnCatalog) => {
+      const token = nextGeneration();
+      setBusy(true);
+      setCatalogError("");
+      if (!previous) setCatalog(null);
+      try {
+        const next = await api.tableColumns(id, previous?.nextCursor ?? undefined);
+        if (token !== generation.current) return;
+        if (
+          next.id !== id ||
+          (previous && (next.revision !== previous.revision || next.contentEpoch !== previous.contentEpoch))
+        )
+          throw new PluginToolError("The table changed. Reload its columns.", "source_changed", true);
+        setCatalog(previous ? { ...next, columns: [...previous.columns, ...next.columns] } : next);
+      } catch (cause) {
+        if (token !== generation.current) return;
+        setCatalog(null);
+        if (cause instanceof PluginToolError && cause.code === "source_changed") setColumnSelection(new Set());
+        setCatalogError(cause instanceof Error ? cause.message : "The table columns could not be read.");
+      } finally {
+        if (token === generation.current) setBusy(false);
+      }
+    },
+    [api, id, nextGeneration],
+  );
+
+  const chooseColumns = useCallback(
+    (columnIds?: string[]) => {
+      setChoosingColumns(true);
+      setColumnSelection(new Set(columnIds));
+      void loadColumns();
+    },
+    [loadColumns],
+  );
+
   useEffect(() => {
     const token = nextGeneration();
     async function read() {
       try {
-        const first = kind === "table" ? await api.table(id, request.filter) : await api.diagram(id);
+        const first =
+          kind === "table" ? await api.table(id, request.filter, undefined, request.columnIds) : await api.diagram(id);
         if (token !== generation.current) return;
         if (first.id !== id) throw new Error("NoteFlare did not return the requested source.");
         setSnapshot(first);
       } catch (cause) {
-        if (token === generation.current)
-          setError(cause instanceof Error ? cause.message : "The source could not be read.");
+        if (token !== generation.current) return;
+        const message = kind === "table" ? columnError(cause) : null;
+        setError(message ?? (cause instanceof Error ? cause.message : "The source could not be read."));
+        if (message)
+          chooseColumns(
+            cause instanceof PluginToolError && cause.code === "invalid_column" ? undefined : request.columnIds,
+          );
       } finally {
         if (token === generation.current) setBusy(false);
       }
@@ -114,16 +175,17 @@ export function SourcePreview({
     return () => {
       nextGeneration();
     };
-  }, [api, id, kind, nextGeneration, request]);
+  }, [api, chooseColumns, id, kind, nextGeneration, request]);
 
-  function restart(nextFilter: string) {
+  function restart(nextFilter: string, columnIds = request.columnIds) {
     nextGeneration();
     setBusy(true);
     setError("");
     setNotice("");
     setSnapshot(null);
     setSelected(new Set());
-    setRequest({ filter: nextFilter });
+    setChoosingColumns(false);
+    setRequest({ filter: nextFilter, ...(columnIds ? { columnIds } : {}) });
   }
 
   async function act(action: "more" | "attach") {
@@ -134,15 +196,26 @@ export function SourcePreview({
     setNotice("");
     try {
       const cursor = action === "more" ? (snapshot.nextCursor ?? undefined) : undefined;
-      const next = kind === "table" ? await api.table(id, request.filter, cursor) : await api.diagram(id, cursor);
+      const next =
+        kind === "table"
+          ? await api.table(id, request.filter, cursor, request.columnIds)
+          : await api.diagram(id, cursor);
       if (token !== generation.current) return;
       if (!sameSnapshot(snapshot, next))
         throw new PluginToolError("The source changed. Refresh before continuing.", "source_changed", true);
       if (action === "attach") {
         const items = selectionAttachments(snapshot, selected);
         if (items.length) {
-          await api.attach(items);
-          if (token === generation.current) setNotice("Selection attached to the conversation.");
+          const count = await api.attach(items);
+          if (token === generation.current) {
+            setNotice(
+              count === items.length
+                ? "Selection attached to the conversation."
+                : count
+                  ? `Attached ${count} of ${items.length} selected items.`
+                  : "The selected items are no longer attached to the conversation.",
+            );
+          }
         }
       } else if ("rows" in snapshot && "rows" in next) {
         setSnapshot({ ...next, rows: [...snapshot.rows, ...next.rows] });
@@ -151,6 +224,16 @@ export function SourcePreview({
       }
     } catch (cause) {
       if (token !== generation.current) return;
+      const message = kind === "table" ? columnError(cause) : null;
+      if (message) {
+        setSnapshot(null);
+        setSelected(new Set());
+        setError(message);
+        chooseColumns(
+          cause instanceof PluginToolError && cause.code === "invalid_column" ? undefined : request.columnIds,
+        );
+        return;
+      }
       if (
         cause instanceof PluginToolError &&
         ["source_changed", "invalid_source_cursor", "page_not_found", "mcp_access_denied"].includes(cause.code)
@@ -181,7 +264,7 @@ export function SourcePreview({
           Open in NoteFlare ↗
         </button>
       </div>
-      {kind === "table" && (
+      {kind === "table" && !choosingColumns && (
         <form
           onSubmit={(event) => {
             event.preventDefault();
@@ -204,7 +287,69 @@ export function SourcePreview({
       {busy && <output>Loading source…</output>}
       {error && <p role="alert">{error}</p>}
       {notice && <output>{notice}</output>}
-      {snapshot && "rows" in snapshot && (
+      {choosingColumns && (
+        <>
+          {catalogError && <p role="alert">{catalogError}</p>}
+          {catalog ? (
+            <form
+              aria-label="Table preview columns"
+              onSubmit={(event) => {
+                event.preventDefault();
+                const columnIds = [...columnSelection].sort();
+                if (!columnIds.length || columnIds.length > PLUGIN_TABLE_MAX_COLUMN_SELECTION) {
+                  setCatalogError(`Choose between 1 and ${PLUGIN_TABLE_MAX_COLUMN_SELECTION} columns.`);
+                  return;
+                }
+                restart(request.filter, columnIds);
+              }}
+            >
+              <fieldset disabled={busy}>
+                <legend>Choose columns</legend>
+                {catalog.columns.map(({ id: columnId, name }) => (
+                  <label className="source-column-option" key={columnId}>
+                    <input
+                      type="checkbox"
+                      name="column_ids"
+                      value={columnId}
+                      checked={columnSelection.has(columnId)}
+                      onChange={(event) => {
+                        const next = new Set(columnSelection);
+                        if (event.target.checked) next.add(columnId);
+                        else next.delete(columnId);
+                        setColumnSelection(next);
+                        setCatalogError("");
+                      }}
+                    />
+                    {name}
+                  </label>
+                ))}
+              </fieldset>
+              <div className="source-actions">
+                <button type="submit" disabled={busy}>
+                  Apply columns
+                </button>
+                {catalog.nextCursor && (
+                  <button type="button" disabled={busy} onClick={() => void loadColumns(catalog)}>
+                    More columns
+                  </button>
+                )}
+                {snapshot && (
+                  <button type="button" disabled={busy} onClick={() => setChoosingColumns(false)}>
+                    Cancel
+                  </button>
+                )}
+              </div>
+            </form>
+          ) : (
+            !busy && (
+              <button type="button" onClick={() => void loadColumns()}>
+                Reload columns
+              </button>
+            )
+          )}
+        </>
+      )}
+      {!choosingColumns && snapshot && "rows" in snapshot && (
         <>
           <p>
             {snapshot.rows.length} of {snapshot.totalRows} rows
@@ -252,21 +397,28 @@ export function SourcePreview({
       {snapshot && "items" in snapshot && (
         <DiagramRelationships diagram={snapshot} {...{ canAttach, selected, toggle }} />
       )}
-      <div className="source-actions">
-        {snapshot?.nextCursor && (
-          <button type="button" disabled={busy} onClick={() => void act("more")}>
-            Load more
+      {!choosingColumns && (
+        <div className="source-actions">
+          {kind === "table" && request.columnIds && (
+            <button type="button" disabled={busy} onClick={() => chooseColumns(request.columnIds)}>
+              Choose columns
+            </button>
+          )}
+          {snapshot?.nextCursor && (
+            <button type="button" disabled={busy} onClick={() => void act("more")}>
+              Load more
+            </button>
+          )}
+          {snapshot && canAttach && (
+            <button type="button" disabled={busy || !selected.size} onClick={() => void act("attach")}>
+              Attach selected
+            </button>
+          )}
+          <button type="button" disabled={busy} onClick={() => restart(request.filter)}>
+            Refresh source
           </button>
-        )}
-        {snapshot && canAttach && (
-          <button type="button" disabled={busy || !selected.size} onClick={() => void act("attach")}>
-            Attach selected
-          </button>
-        )}
-        <button type="button" disabled={busy} onClick={() => restart(request.filter)}>
-          Refresh source
-        </button>
-      </div>
+        </div>
+      )}
     </section>
   );
 }

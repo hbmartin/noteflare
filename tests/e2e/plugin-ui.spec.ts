@@ -58,10 +58,14 @@ test("bundled MCP App connects through the host bridge and preserves a conflicte
           data = {
             workspace: { id: "wiki", name: "Private acceptance wiki" },
             scopes: ["pages:read", "pages:write"],
-            spaces: [{ id: "space", name: "Plugin test", canEdit: true }],
+            spaces: [
+              { id: "space", name: "Plugin test", canEdit: true },
+              { id: "data", name: "Data space", canEdit: true },
+            ],
           };
         else if (input.name === "list_pages") data = { pages: [{ ...doc, kind: "document" }], nextCursor: null };
-        else if (input.name === "fetch_page") data = doc;
+        else if (input.name === "fetch_page")
+          data = input.arguments.page_id === "other" ? { ...doc, id: "other", title: "Other document" } : doc;
         else if (input.name === "open_noteflare")
           data = {
             workspace: { id: "wiki", name: "Private acceptance wiki" },
@@ -69,7 +73,13 @@ test("bundled MCP App connects through the host bridge and preserves a conflicte
             linkedPage:
               input.arguments.page_id === "doc"
                 ? null
-                : { id: "table", title: "Table test", kind: "table", url: "https://notes.example/?page=table" },
+                : {
+                    id: "table",
+                    title: "Table test",
+                    kind: "table",
+                    spaceId: "data",
+                    url: "https://notes.example/?page=table",
+                  },
           };
         else if (input.name === "fetch_table")
           data = {
@@ -113,6 +123,20 @@ test("bundled MCP App connects through the host bridge and preserves a conflicte
   }, html);
   const ui = page.frameLocator('iframe[title="NoteFlare"]');
   await expect(ui.getByRole("heading", { name: "Private test document" })).toBeVisible();
+  await page.evaluate(() => {
+    document.querySelector("iframe")!.contentWindow!.postMessage(
+      {
+        jsonrpc: "2.0",
+        method: "ui/notifications/tool-result",
+        params: {
+          content: [],
+          structuredContent: { workspace: { id: "wiki", name: "Wiki" }, initialPageId: "other", linkedPage: null },
+        },
+      },
+      "*",
+    );
+  });
+  await expect(ui.getByRole("heading", { name: "Other document" })).toBeVisible();
   await expect(ui.locator("script[src],img,iframe")).toHaveCount(0);
   await ui.getByRole("button", { name: "Edit Markdown" }).click();
   await ui.getByLabel("Markdown draft").fill("My local draft");
@@ -123,6 +147,20 @@ test("bundled MCP App connects through the host bridge and preserves a conflicte
   await ui.getByRole("button", { name: "Space roots" }).click();
   await expect(ui.getByRole("dialog")).toBeVisible();
   await ui.getByRole("button", { name: "Keep editing" }).click();
+  await expect(ui.getByLabel("Markdown draft")).toHaveValue("My local draft");
+  await page.evaluate(() => {
+    document.querySelector("iframe")!.contentWindow!.postMessage(
+      {
+        jsonrpc: "2.0",
+        method: "ui/notifications/host-context-changed",
+        params: { theme: "dark", "openai/deepLink": { url: "/pages/doc" } },
+      },
+      "*",
+    );
+  });
+  await expect(ui.locator("html")).toHaveAttribute("data-theme", "dark");
+  await expect(ui.getByRole("heading", { name: "Other document" })).toBeVisible();
+  await expect(ui.getByRole("dialog")).not.toBeVisible();
   await expect(ui.getByLabel("Markdown draft")).toHaveValue("My local draft");
   await page.evaluate(() => {
     document.querySelector("iframe")!.contentWindow!.postMessage(
@@ -140,15 +178,18 @@ test("bundled MCP App connects through the host bridge and preserves a conflicte
   await expect(ui.getByLabel("Markdown draft")).toHaveValue("My local draft");
   await ui.getByRole("button", { name: "Discard and continue" }).click();
   await expect(ui.getByRole("heading", { name: "Table test" })).toBeVisible();
+  await expect(ui.getByLabel("Space")).toHaveValue("data");
   await expect(ui.getByRole("cell", { name: "Open", exact: true })).toBeVisible();
   await ui.getByRole("checkbox", { name: "Select row 1" }).check();
   await ui.getByRole("button", { name: "Attach selected" }).click();
   await expect(ui.getByText("Selection attached to the conversation.")).toBeVisible();
   await ui.getByRole("button", { name: /Open in NoteFlare/ }).click();
+  await expect
+    .poll(async () => JSON.parse(await page.locator("#bridge-record").innerText()).openedLinks)
+    .toEqual(["https://notes.example/?page=table"]);
   const record = JSON.parse(await page.locator("#bridge-record").innerText()) as {
     calls: Array<{ name: string; arguments: Record<string, unknown> }>;
     contexts: unknown[];
-    openedLinks: unknown[];
   };
   expect(record.calls.find((call) => call.name === "update_page")?.arguments).toMatchObject({
     expected_revision: 7,
@@ -161,7 +202,6 @@ test("bundled MCP App connects through the host bridge and preserves a conflicte
     { page_id: "doc" },
     { page_id: "table" },
   ]);
-  expect(record.openedLinks).toEqual(["https://notes.example/?page=table"]);
   expect(externalRequests).toEqual([]);
 });
 
