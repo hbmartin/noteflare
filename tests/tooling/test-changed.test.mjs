@@ -154,13 +154,14 @@ await test("accepts symlinked checkout paths and explicitly named ignored files 
   mkdirSync(resolve(checkout, "src"), { recursive: true });
   mkdirSync(outside);
   symlinkSync(checkout, alias, "junction");
+  symlinkSync(resolve(checkout, "src"), resolve(checkout, "src-alias"), "junction");
   symlinkSync(outside, resolve(checkout, "escape"), "junction");
   symlinkSync(resolve(checkout, "src"), resolve(outside, "return"), "junction");
   const git = (...args) => execFileSync("git", args, { cwd: checkout, stdio: "pipe" });
   git("init", "-b", "main");
   git("config", "user.email", "tests@example.test");
   git("config", "user.name", "Selector Test");
-  writeFileSync(resolve(checkout, ".gitignore"), "/src/generated.html\n/escape\n");
+  writeFileSync(resolve(checkout, ".gitignore"), "/src/generated.html\n/src-alias\n/escape\n");
   for (const name of ["kept.ts", "removed.ts", "generated.html"]) writeFileSync(resolve(checkout, "src", name), "");
   writeFileSync(resolve(outside, "escape.ts"), "");
   git("add", ".");
@@ -172,6 +173,7 @@ await test("accepts symlinked checkout paths and explicitly named ignored files 
     ["src/kept.ts", "src/removed.ts"],
   );
   const cwd = resolve(alias, "src");
+  assert.deepEqual(changedPaths(checkout, { paths: ["src-alias/kept.ts"] }), ["src/kept.ts"]);
   assert.deepEqual(changedPaths(checkout, { cwd, paths: ["."] }), ["src/kept.ts", "src/removed.ts"]);
   assert.deepEqual(changedPaths(checkout, { cwd, paths: ["generated.html"] }), ["src/generated.html"]);
   if (process.platform === "win32" && /^[a-z]:/i.test(alias)) {
@@ -183,6 +185,7 @@ await test("accepts symlinked checkout paths and explicitly named ignored files 
     const error = existsSync(resolve(checkout, path)) ? /Path case does not match/ : /No tracked, untracked/;
     assert.throws(() => changedPaths(checkout, { paths: [path] }), error);
   }
+  assert.throws(() => changedPaths(checkout, { paths: ["src/Kept.ts"] }), /Git tracks "src\/kept\.ts"/);
   assert.throws(() => changedPaths(checkout, { paths: [".git/HEAD"] }), /Path refers to Git metadata/);
   assert.throws(() => changedPaths(checkout, { paths: [resolve(alias, ".git/HEAD")] }), /Path refers to Git metadata/);
   assert.deepEqual(changedPaths(checkout), ["src/removed.ts"]);
@@ -240,10 +243,11 @@ await test("matches equivalent Unicode spellings and keeps the Git name", (t) =>
   }
 });
 
-await test("selects the indexed spelling after a case-only rename on disk", (t) => {
+await test("selects the full indexed path after case-only renames on disk", (t) => {
   const temporary = mkdtempSync(resolve(tmpdir(), "noteflare-indexed-case-"));
   t.after(() => rmSync(temporary, { recursive: true, force: true }));
   const checkout = resolve(temporary, "checkout");
+  const alias = resolve(temporary, "alias");
   initRepo(checkout);
   const upper = resolve(checkout, "Foo.ts");
   const lower = resolve(checkout, "foo.ts");
@@ -252,17 +256,33 @@ await test("selects the indexed spelling after a case-only rename on disk", (t) 
     t.skip("Requires a case-insensitive filesystem.");
     return;
   }
+  mkdirSync(resolve(checkout, "Src"));
+  writeFileSync(resolve(checkout, "Src/item.ts"), "");
+  symlinkSync(checkout, alias, "junction");
   gitIn(checkout, "config", "core.ignorecase", "true");
-  gitIn(checkout, "add", "Foo.ts");
+  gitIn(checkout, "add", "Foo.ts", "Src/item.ts");
   gitIn(checkout, "commit", "-m", "track uppercase spelling");
-  const intermediate = resolve(checkout, "temporary-name.ts");
-  renameSync(upper, intermediate);
-  renameSync(intermediate, lower);
+  assert.throws(() => changedPaths(checkout, { paths: ["foo.ts"] }), /Path case does not match.*Git tracks "Foo\.ts"/);
+  const intermediate = resolve(checkout, "temporary-name");
+  for (const [from, to] of [
+    [upper, lower],
+    [resolve(checkout, "Src"), resolve(checkout, "src")],
+  ]) {
+    renameSync(from, intermediate);
+    renameSync(intermediate, to);
+  }
 
   assert(readdirSync(checkout).includes("foo.ts"));
   assert.equal(gitIn(checkout, "status", "--porcelain").toString(), "");
-  assert.deepEqual(changedPaths(checkout, { paths: ["Foo.ts"] }), ["Foo.ts"]);
-  assert.throws(() => changedPaths(checkout, { paths: ["foo.ts"] }), /No tracked, untracked/);
+  assert.deepEqual(changedPaths(checkout, { paths: ["Foo.ts", "Src/item.ts", resolve(alias, "Src/item.ts")] }), [
+    "Foo.ts",
+    "Src/item.ts",
+  ]);
+  assert.throws(() => changedPaths(checkout, { paths: ["foo.ts"] }), /No tracked, untracked.*Git tracks "Foo\.ts"/);
+  assert.throws(
+    () => changedPaths(checkout, { paths: ["src/item.ts"] }),
+    /No tracked, untracked.*Git tracks "Src\/item\.ts"/,
+  );
 });
 
 await test(
@@ -302,7 +322,7 @@ await test(
   },
 );
 
-await test("accepts nested repository files and asks for individual paths when given a directory", (t) => {
+await test("selects a submodule root or nested files and gives guidance for nested directories", (t) => {
   const temporary = mkdtempSync(resolve(tmpdir(), "noteflare-nested-repositories-"));
   t.after(() => rmSync(temporary, { recursive: true, force: true }));
   const checkout = resolve(temporary, "checkout");
@@ -320,12 +340,13 @@ await test("accepts nested repository files and asks for individual paths when g
   gitIn(source, "add", ".");
   gitIn(source, "commit", "-m", "source");
   gitIn(checkout, "-c", "protocol.file.allow=always", "submodule", "add", pathToFileURL(source).href, "vendor");
+  gitIn(checkout, "commit", "-m", "record initial submodule commit");
 
   assert.deepEqual(changedPaths(checkout, { paths: ["vendor/file.ts", "nested/file.ts"] }), [
     "nested/file.ts",
     "vendor/file.ts",
   ]);
-  for (const path of ["vendor", "vendor/subdir", "nested", "nested/subdir"])
+  for (const path of ["vendor/subdir", "nested", "nested/subdir"])
     assert.throws(
       () => changedPaths(checkout, { paths: [path] }),
       /Name individual files inside this submodule or nested Git worktree/,
@@ -333,6 +354,47 @@ await test("accepts nested repository files and asks for individual paths when g
   assert(changedPaths(checkout, { paths: ["."] }).includes("vendor"));
   for (const path of ["vendor/.git", "nested/.git/HEAD"])
     assert.throws(() => changedPaths(checkout, { paths: [path] }), /Path refers to Git metadata/);
+
+  const vendor = resolve(checkout, "vendor");
+  gitIn(
+    vendor,
+    "-c",
+    "user.name=Selector Test",
+    "-c",
+    "user.email=tests@example.test",
+    "commit",
+    "--allow-empty",
+    "-m",
+    "new revision",
+  );
+  gitIn(checkout, "add", "vendor");
+  assert.deepEqual(changedPaths(checkout, { staged: true }), ["vendor"]);
+  assert.deepEqual(changedPaths(checkout, { paths: ["vendor"] }), ["vendor"]);
+  gitIn(checkout, "submodule", "deinit", "-f", "vendor");
+  assert(!existsSync(resolve(vendor, "file.ts")));
+  assert.deepEqual(changedPaths(checkout, { paths: ["vendor"] }), ["vendor"]);
+});
+
+await test("selects outer files and deletions beneath a stale Git marker", (t) => {
+  const temporary = mkdtempSync(resolve(tmpdir(), "noteflare-stale-git-directory-"));
+  t.after(() => rmSync(temporary, { recursive: true, force: true }));
+  const checkout = resolve(temporary, "checkout");
+  initRepo(checkout);
+  mkdirSync(resolve(checkout, "stale/sub"), { recursive: true });
+  writeFileSync(resolve(checkout, "stale/sub/removed.ts"), "");
+  gitIn(checkout, "add", ".");
+  gitIn(checkout, "commit", "-m", "track original file");
+  writeFileSync(resolve(checkout, "stale/outer.ts"), "");
+  writeFileSync(resolve(checkout, "stale/sub/inner.ts"), "");
+  gitIn(checkout, "rm", "stale/sub/removed.ts");
+  writeFileSync(resolve(checkout, "stale/.git"), "gitdir: ../.git/modules/removed-submodule\n");
+
+  assert.deepEqual(changedPaths(checkout, { paths: ["stale"] }), [
+    "stale/outer.ts",
+    "stale/sub/inner.ts",
+    "stale/sub/removed.ts",
+  ]);
+  assert.deepEqual(changedPaths(checkout, { paths: ["stale/sub"] }), ["stale/sub/inner.ts", "stale/sub/removed.ts"]);
 });
 
 await test("accepts outer ignored files even when a parent has unusable Git metadata", (t) => {
@@ -458,8 +520,18 @@ await test("defers history in a treeless clone with an unavailable promisor remo
   assert.equal(directory.status, 1);
   assert.match(directory.stderr, /Could not read Git deletion history/);
   assert.match(directory.stderr, /offline/);
-  assert.match(directory.stderr, /name existing files individually and omit --base/);
+  assert.match(directory.stderr, /Name exact existing files individually to skip the deletion scan/);
+  assert.match(directory.stderr, /Supplying --base still requires a valid merge base/);
   assert.throws(() => changedPaths(checkout, { paths: ["deleted.ts"] }), /Could not read Git deletion history/);
+
+  const shallow = resolve(temporary, "shallow");
+  gitIn(temporary, "clone", "--depth=1", "--no-single-branch", "--filter=tree:0", pathToFileURL(origin).href, shallow);
+  gitIn(shallow, "remote", "set-url", "origin", pathToFileURL(resolve(temporary, "offline")).href);
+  assert.deepEqual(changedPaths(shallow, { paths: ["kept.ts"] }), ["kept.ts"]);
+  assert.throws(
+    () => changedPaths(shallow, { base: "origin/main", paths: ["kept.ts"] }),
+    /--base origin\/main has no merge base with HEAD/,
+  );
 });
 
 await test("prints Git stderr when historical objects cannot be read", (t) => {
