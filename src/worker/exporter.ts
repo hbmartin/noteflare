@@ -27,6 +27,7 @@ import { isErrorCell, prepareFormulaEvaluation } from "../shared/formula";
 
 const EXPORT_MAX_BYTES = 64 * 1024 * 1024;
 const LINKED_DIAGRAM_ASSET_LIMIT = 64;
+const PORTABLE_COVER_METADATA_PATH = ".noteflare-page.json";
 // Browser Rendering loads the HTML from about:blank, so session-gated attachment URLs never resolve there.
 const PDF_INLINE_ASSET_LIMIT = 24 * 1024 * 1024;
 
@@ -416,6 +417,8 @@ async function portableExport(
   const attachments = await env.DB.prepare(`SELECT id, r2_key, name, mime FROM attachments WHERE page_id = ?`)
     .bind(page.id)
     .all<ExportAttachment>();
+  const filename = exportFilename(page.title, format);
+  const pagePath = filename.toLowerCase() === PORTABLE_COVER_METADATA_PATH ? "diagram.json" : filename;
   const entries: ZipEntry[] = [...extraEntries];
   const assetManifest: Array<{ id: string; path: string; name: string; mime: string }> = [];
   const used = new Set<string>();
@@ -441,11 +444,11 @@ async function portableExport(
   }
   if (coverPath)
     entries.push({
-      path: ".noteflare-page.json",
+      path: PORTABLE_COVER_METADATA_PATH,
       bytes: new TextEncoder().encode(
         JSON.stringify({
           schema: "noteflare-page-v1",
-          page: exportFilename(page.title, format),
+          page: pagePath,
           cover: { path: coverPath, x: page.cover_x ?? 0.5, y: page.cover_y ?? 0.5 },
         }),
       ),
@@ -457,7 +460,7 @@ async function portableExport(
     });
   }
   entries.unshift({
-    path: exportFilename(page.title, format),
+    path: pagePath,
     bytes: new TextEncoder().encode(rewritten),
   });
   try {
@@ -697,7 +700,7 @@ async function runExportObserved(env: Env, job: JobRow, step: Pick<WorkflowStep,
     if (!bytes.byteLength) throw new Error("The export produced an empty file.");
     if (bytes.byteLength > EXPORT_MAX_BYTES)
       throw new HttpError(413, "job_failed", "The export exceeds the 64 MiB limit.");
-    const outputKey = `jobs/${job.id}/attempts/${job.attempt}/output/${encodeURIComponent(filename)}`;
+    const outputKey = `jobs/${job.id}/attempts/${job.attempt}/output/artifact`;
     await env.BUCKET.put(outputKey, bytes, {
       httpMetadata: { contentType },
       customMetadata: { filename, pageId: page.id, jobId: job.id },

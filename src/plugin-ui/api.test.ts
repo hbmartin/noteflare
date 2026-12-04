@@ -18,6 +18,10 @@ function bridge(initialHostContext: Record<string, unknown> = {}) {
   };
   return { host, api: pluginApi(host as unknown as App) };
 }
+
+function attachmentBlock(id: string, length: number) {
+  return { type: "text", text: id.repeat(length), _meta: { "noteflare/sourceItem": id, "openai/title": id } };
+}
 describe("MCP Apps data bridge", () => {
   it("assembles only a consistent complete snapshot before enabling edits", async () => {
     const { host, api } = bridge();
@@ -245,20 +249,14 @@ describe("MCP Apps data bridge", () => {
   });
 
   it("preserves restored attachments above budget until the user removes some", async () => {
-    const block = (id: string, length: number) => ({
-      type: "text",
-      text: id.repeat(length),
-      _meta: { "noteflare/sourceItem": id, "openai/title": id },
-    });
-    const kept = block("a", 4000);
+    const kept = attachmentBlock("a", 4000);
     const { host, api } = bridge({
-      "openai/modelContext": { updateId: "restored", content: [kept, block("b", 4001)] },
+      "openai/modelContext": { updateId: "restored", content: [kept, attachmentBlock("b", 4001)] },
     });
     const listen = vi.fn();
-    const unsubscribe = api.subscribeContext(listen);
     await api.context(null, "previous selection");
     const page = { id: "latest", title: "Latest page", url: "https://notes.example/" };
-    await api.context(page, "latest selection");
+    await api.context(page, "latest selection", listen);
     expect(listen).toHaveBeenLastCalledWith("over-budget");
     await expect(api.attach([{ id: "c", title: "C", text: "Do not add yet" }])).rejects.toThrow(
       "Remove attachments in the composer",
@@ -266,13 +264,48 @@ describe("MCP Apps data bridge", () => {
     expect(host.updateModelContext).not.toHaveBeenCalled();
     host.addEventListener.mock.lastCall![1]({ "openai/modelContext": { updateId: "removed-b", content: [kept] } });
     await vi.waitFor(() => expect(listen).toHaveBeenLastCalledWith("synced"));
-    unsubscribe();
     expect(host.updateModelContext).toHaveBeenCalledTimes(1);
     expect(host.updateModelContext.mock.lastCall![0]).toEqual({
       content: [kept],
       structuredContent: { page, selectedText: "latest selection" },
     });
   });
+
+  it.each([false, true])(
+    "retries failed composer recovery after a distinct removal, during publish %s",
+    async (during) => {
+      const first = attachmentBlock("a", 4000);
+      const second = attachmentBlock("b", 4001);
+      const kept = attachmentBlock("c", 1);
+      const { host, api } = bridge({
+        "openai/modelContext": { updateId: "restored", content: [first, second, kept] },
+      });
+      const notify = host.addEventListener.mock.lastCall![1];
+      const firstRemoval = { "openai/modelContext": { updateId: "removed-b", content: [first, kept] } };
+      const secondRemoval = { "openai/modelContext": { updateId: "removed-a", content: [kept] } };
+      host.updateModelContext.mockImplementationOnce(async () => {
+        if (during) notify(secondRemoval);
+        throw new Error("Host temporarily unavailable");
+      });
+      const listen = vi.fn();
+      const page = { id: "current", title: "Current page", url: "https://notes.example/" };
+      await api.context(page, "latest selection", listen);
+      notify(firstRemoval);
+      await vi.waitFor(() => expect(listen).toHaveBeenCalledWith("failed"));
+      if (!during) {
+        notify(firstRemoval);
+        await Promise.resolve();
+        notify(secondRemoval);
+        notify(secondRemoval);
+      }
+      await vi.waitFor(() => expect(listen).toHaveBeenLastCalledWith("synced"));
+      expect(host.updateModelContext).toHaveBeenCalledTimes(2);
+      expect(host.updateModelContext).toHaveBeenLastCalledWith({
+        content: [kept],
+        structuredContent: { page, selectedText: "latest selection" },
+      });
+    },
+  );
 
   it("reports which existing attachments were updated and retained", async () => {
     const { host, api } = bridge();

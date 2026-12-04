@@ -4,6 +4,7 @@ import { PAGE_TITLE_MAX } from "../shared/validation";
 import { PluginToolError, requestFits, type CreateInput, type PluginApi, type SaveInput } from "./api";
 import { MarkdownPreview } from "./MarkdownPreview";
 import { SourcePreview } from "./SourcePreview";
+import type { ContextStatus } from "./model-context";
 
 type Destination = { id: string; title: string };
 type Navigation = { token: number; run: () => void | Promise<void> };
@@ -54,6 +55,7 @@ export function PluginApp({
   const pending = useRef<PendingMutation | null>(null);
   const inFlight = useRef<PendingMutation | null>(null);
   const draftSession = useRef(0);
+  const contextRequest = useRef<symbol | null>(null);
   const draftValue = useRef("");
   const initialHandled = useRef<string | undefined>(undefined);
   const initializing = useRef(true);
@@ -62,19 +64,6 @@ export function PluginApp({
   const navigationToken = useRef(0);
   const dirty = creating ? !!draft || !!title : editing && draft !== page?.markdown;
 
-  useEffect(
-    () =>
-      api.subscribeContext((status) => {
-        setContextNotice(
-          status === "over-budget"
-            ? "Remove attachments in the composer to share the current page and selection."
-            : status === "failed"
-              ? "Chat context could not be updated. You can still use the document tools."
-              : "",
-        );
-      }),
-    [api],
-  );
   const writable = spaces?.spaces.find((space) => space.id === spaceId)?.canEdit === true;
   const parentId = parents.at(-1)?.id;
 
@@ -111,11 +100,22 @@ export function PluginApp({
       session = draftSession.current,
     ) => {
       if (!current(token) || !currentSession(session)) return;
+      const request = Symbol();
+      contextRequest.current = request;
+      const reportContext = (status: ContextStatus) => {
+        if (contextRequest.current !== request || !currentSession(session)) return;
+        setContextNotice(
+          status === "over-budget"
+            ? "Remove attachments in the composer to share the current page and selection."
+            : status === "failed"
+              ? "Chat context could not be updated. You can still use the document tools."
+              : "",
+        );
+      };
       try {
-        await api.context(next, selection);
+        await api.context(next, selection, reportContext);
       } catch {
-        if (current(token) && currentSession(session))
-          setContextNotice("Chat context could not be updated. You can still use the document tools.");
+        reportContext("failed");
       }
     },
     [api, current, currentSession],
@@ -149,6 +149,8 @@ export function PluginApp({
     const token = nextToken();
     const leave = () => {
       abandonDraft();
+      contextRequest.current = null;
+      setContextNotice("");
       return run(token);
     };
     if (dirty || pending.current) {
@@ -252,6 +254,8 @@ export function PluginApp({
     setNavigation(null);
     setError("");
     setNotice("");
+    contextRequest.current = null;
+    setContextNotice("");
     setSpaces(null);
     setSpaceId("");
     setParents([]);

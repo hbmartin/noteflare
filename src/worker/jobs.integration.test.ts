@@ -2405,13 +2405,14 @@ describe("job execution", () => {
     ["diagram-preview", ".noteflare-diagram"],
   ])("exports a diagram as %s with its saved layout", async (format, extension) => {
     const installed = await bootstrap();
+    const title = format === "json" ? "図".repeat(150) : "a".repeat(179) + "😀 Service map";
     const created = await worker.fetch(
       request(installed.cookie, "/api/pages", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           kind: "diagram",
-          title: "a".repeat(179) + "😀 Service map",
+          title,
         }),
       }),
       env,
@@ -2459,9 +2460,12 @@ describe("job execution", () => {
       env,
       createExecutionContext(),
     );
+    expect(download.status).toBe(200);
     expect(download.headers.get("content-type")).toContain("application/json");
-    const actualFilename = download.headers.get("content-disposition")?.match(/filename="([^"]+)"/)?.[1];
-    expect(actualFilename?.endsWith(extension)).toBe(true);
+    const encodedFilename = download.headers.get("content-disposition")?.match(/filename\*=UTF-8''(.+)$/)?.[1];
+    const actualFilename = decodeURIComponent(encodedFilename!);
+    const expectedStem = format === "json" ? title : "a".repeat(180 - extension.length);
+    expect(actualFilename).toBe(expectedStem + extension);
     const stored = await env.DB.prepare("SELECT result_json,output_key FROM jobs WHERE id=?")
       .bind(job.id)
       .first<{ result_json: string; output_key: string }>();
@@ -2486,6 +2490,80 @@ describe("job execution", () => {
     );
     expect(legacyDownload.headers.get("content-disposition")).toContain(`${extension}";`);
     expect(await legacyDownload.text()).toBe(text);
+  });
+
+  it.each([
+    [".noteflare-page", "diagram.json"],
+    [".NOTEFLARE-PAGE", "diagram.json"],
+    ["Service.noteflare-page", "Service.noteflare-page.json"],
+  ])("exports portable diagram %s with a distinct content and cover metadata path", async (title, contentPath) => {
+    const installed = await bootstrap();
+    const created = await worker.fetch(
+      request(installed.cookie, "/api/pages", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ kind: "diagram", title }),
+      }),
+      env,
+      createExecutionContext(),
+    );
+    expect(created.status).toBe(201);
+    const { page } = await created.json<{ page: Page }>();
+    const coverId = "cover-fixture";
+    const coverPath = `assets/${coverId}/cover.png`;
+    const key = `assets/${installed.workspaceId}/${coverId}/cover.png`;
+    await env.BUCKET.put(key, docxPng);
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO attachments (id, workspace_id, page_id, r2_key, name, mime, size, created_by, created_at)
+         VALUES (?, ?, ?, ?, 'cover.png', 'image/png', ?, ?, ?)`,
+      ).bind(coverId, installed.workspaceId, page.id, key, docxPng.byteLength, installed.userId, Date.now()),
+      env.DB.prepare("UPDATE pages SET cover_attachment_id = ?, cover_x = 0.2, cover_y = 0.7 WHERE id = ?").bind(
+        coverId,
+        page.id,
+      ),
+    ]);
+    const context = createExecutionContext();
+    const queued = await worker.fetch(
+      request(installed.cookie, `/api/pages/${page.id}/exports`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ format: "json", portable: true }),
+      }),
+      inlineBindings(),
+      context,
+    );
+    expect(queued.status).toBe(202);
+    const { job } = await queued.json<{ job: Job }>();
+    await waitOnExecutionContext(context);
+    const download = await worker.fetch(
+      request(installed.cookie, `/api/jobs/${job.id}/download`),
+      env,
+      createExecutionContext(),
+    );
+    expect(download.status).toBe(200);
+    expect(download.headers.get("content-disposition")).toContain(`filename="${title}-json.zip"`);
+    const entries = await readZip(new Uint8Array(await download.arrayBuffer()));
+    expect(entries.map((entry) => entry.path)).toEqual([
+      contentPath,
+      coverPath,
+      ".noteflare-page.json",
+      "assets/manifest.json",
+    ]);
+    const decoder = new TextDecoder();
+    expect(JSON.parse(decoder.decode(entries[0]!.bytes))).toMatchObject({
+      schemaVersion: 1,
+      pageId: page.id,
+      nodes: [],
+      edges: [],
+      cover: { attachmentId: coverId },
+    });
+    expect(entries[1]!.bytes).toEqual(docxPng);
+    expect(JSON.parse(decoder.decode(entries[2]!.bytes))).toEqual({
+      schema: "noteflare-page-v1",
+      page: contentPath,
+      cover: { path: coverPath, x: 0.2, y: 0.7 },
+    });
   });
 
   it("fails a Desktop diagram export that cannot fit the viewer", async () => {
