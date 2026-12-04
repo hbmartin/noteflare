@@ -66,8 +66,9 @@ export class PluginToolError extends Error {
     message: string,
     readonly code: string,
     readonly retryable: boolean,
+    options?: ErrorOptions,
   ) {
-    super(message);
+    super(message, options);
     this.name = "PluginToolError";
   }
 }

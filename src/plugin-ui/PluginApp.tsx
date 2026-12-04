@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { PluginDocument, PluginSearch, PluginSource, PluginSpaces } from "../shared/plugin-contracts";
 import { PAGE_TITLE_MAX } from "../shared/validation";
 import { PluginToolError, requestFits, type CreateInput, type PluginApi, type SaveInput } from "./api";
@@ -14,8 +14,17 @@ type SaveMode = "standalone" | "navigation";
 type Navigation = {
   token: number;
   pageId?: string;
+  noticeTrigger?: HTMLButtonElement;
   run: (view: SavedView, discardSelection?: boolean) => Promise<void>;
 };
+type CreationOutcome = { operationId: string; title: string } & (
+  | { kind: "created"; pageId: string }
+  | { kind: "rejected" }
+);
+type NoticeFocus = { token: number; trigger: HTMLButtonElement } & (
+  | { target: "heading" | "trigger" }
+  | { target: "next"; next?: HTMLButtonElement }
+);
 export type PluginTarget = { id: string; kind: "document" | "resolve" } | PluginSource;
 type MutationReceipt = Awaited<ReturnType<PluginApi["save"]>>;
 type DocumentVersion = Pick<PluginDocument, "revision" | "contentEpoch">;
@@ -35,6 +44,10 @@ function discardBlocked(mode: SaveMode | null | undefined, staysOnPage: boolean)
 
 function compareVersion(page: DocumentVersion, version: DocumentVersion) {
   return page.contentEpoch - version.contentEpoch || page.revision - version.revision;
+}
+
+function creationMessage(creation: CreationOutcome) {
+  return creation.kind === "created" ? `Created ${creation.title}.` : `Couldn’t create “${creation.title}”.`;
 }
 
 function rejectedMutation(cause: unknown, kind: PendingMutation["kind"]) {
@@ -58,8 +71,17 @@ export function PluginApp({
   target?: PluginTarget;
   navigationRequest?: number;
 }) {
-  const { listing, listingNotice, recent, replaceListing, showCreated, loadMore, resetListing, invalidateListing } =
-    usePageListing(api);
+  const {
+    listing,
+    listingNotice,
+    recent,
+    replaceListing,
+    refreshNavigation,
+    showCreated,
+    loadMore,
+    resetListing,
+    invalidateListing,
+  } = usePageListing(api);
   const recentHeading = useId();
   const [spaces, setSpaces] = useState<PluginSpaces | null>(null);
   const [spaceId, setSpaceId] = useState("");
@@ -80,7 +102,7 @@ export function PluginApp({
   const [readStatus, setReadStatus] = useState<ReadStatus>(null);
   const [leavingDocument, setLeavingDocument] = useState(false);
   const [creationWarnings, setCreationWarnings] = useState<ReadonlySet<string>>(new Set());
-  const [createdNotices, setCreatedNotices] = useState<Destination[]>([]);
+  const [creationOutcomes, setCreationOutcomes] = useState<CreationOutcome[]>([]);
   const [discardedSaveNotice, setDiscardedSaveNotice] = useState<DiscardedSaveResult["kind"] | null>(null);
   const [contextNotice, setContextNotice] = useState("");
   const [conflict, setConflict] = useState(false);
@@ -88,6 +110,12 @@ export function PluginApp({
   const [navigation, setNavigation] = useState<Navigation | null>(null);
   const preview = useRef<HTMLElement>(null);
   const dialog = useRef<HTMLDialogElement>(null);
+  const documentHeading = useRef<HTMLHeadingElement>(null);
+  const searchField = useRef<HTMLInputElement>(null);
+  const creationNotices = useRef<HTMLDivElement>(null);
+  const warningDismiss = useRef<HTMLButtonElement>(null);
+  const noticeFocus = useRef<NoticeFocus | null>(null);
+  const deferredCreationOutcomes = useRef<CreationOutcome[]>([]);
   const pending = useRef<PendingMutation | null>(null);
   const inFlight = useRef<{ mode: SaveMode } | null>(null);
   const updateWrites = useRef(new Map<string, Promise<MutationReceipt>>());
@@ -225,7 +253,19 @@ export function PluginApp({
     changeDraft(document.markdown);
     void share(document, "", token);
   }
-  function navigate(load?: "new-document" | ((token: number) => Promise<void>), targetPageId?: string) {
+
+  function clearSupersededSaveNotice(document: PluginDocument) {
+    const result = discardedSaveResults.current.get(document.id);
+    if (result?.kind === "unconfirmed" && compareVersion(document, result.baseline) > 0) {
+      discardedSaveResults.current.delete(document.id);
+    }
+  }
+
+  function navigate(
+    load?: "new-document" | ((token: number) => Promise<void>),
+    targetPageId?: string,
+    noticeTrigger?: HTMLButtonElement,
+  ) {
     if (!load && discardBlocked(inFlight.current?.mode, page !== null)) return;
     const pageId = load ? targetPageId : page?.id;
     const token = nextToken();
@@ -305,14 +345,16 @@ export function PluginApp({
     };
     if (dirty || pending.current) {
       setBusy(false);
-      setNavigation({ token, pageId, run: leave });
+      setNavigation({ token, pageId, noticeTrigger, run: leave });
     } else {
       setNavigation(null);
       void leave({ page, source });
     }
   }
   function keepEditing() {
-    nextToken();
+    const token = nextToken();
+    if (navigation?.noticeTrigger)
+      noticeFocus.current = { token, trigger: navigation.noticeTrigger, target: "trigger" };
     setBusy(false);
     setNavigation(null);
   }
@@ -361,6 +403,22 @@ export function PluginApp({
   }
   const navigateTo = (destination: PluginTarget) => navigate((token) => openTarget(destination, token), destination.id);
   const openPage = (id: string) => navigateTo({ id, kind: "document" });
+
+  function openCreatedNotice(id: string, trigger: HTMLButtonElement) {
+    navigate(
+      async (token) => {
+        try {
+          await openTarget({ id, kind: "document" }, token);
+          if (current(token)) noticeFocus.current = { token, trigger, target: "heading" };
+        } catch (cause) {
+          if (current(token)) noticeFocus.current = { token, trigger, target: "trigger" };
+          throw cause;
+        }
+      },
+      id,
+      trigger,
+    );
+  }
   async function browse(nextSpace: string, nextParents: Destination[], token: number) {
     const parent = nextParents.at(-1)?.id;
     const next = nextSpace ? await api.pages(nextSpace, parent) : null;
@@ -398,7 +456,7 @@ export function PluginApp({
     setReadStatus(null);
     setLeavingDocument(false);
     setCreationWarnings(new Set());
-    setCreatedNotices([]);
+    setCreationOutcomes([]);
     setDiscardedSaveNotice(null);
     contextRequest.current = null;
     setContextNotice("");
@@ -433,6 +491,8 @@ export function PluginApp({
       unconfirmedUpdates.current = new Map();
       discardedCreates.current = new Set();
       discardedSaveResults.current = new Map();
+      noticeFocus.current = null;
+      deferredCreationOutcomes.current = [];
       connection.current = Symbol();
       invalidateListing();
     };
@@ -472,6 +532,26 @@ export function PluginApp({
     if (typeof dialog.current.showModal === "function") dialog.current.showModal();
     else dialog.current.setAttribute("open", "");
   }, [navigation]);
+
+  useEffect(() => {
+    if (navigation || deferredCreationOutcomes.current.length === 0) return;
+    const outcomes = deferredCreationOutcomes.current;
+    deferredCreationOutcomes.current = [];
+    setCreationOutcomes((previous) => [...previous, ...outcomes]);
+  }, [navigation]);
+
+  useLayoutEffect(() => {
+    const focus = noticeFocus.current;
+    if (!focus || navigation || (busy && focus.target !== "next")) return;
+    noticeFocus.current = null;
+    if (!current(focus.token)) return;
+    if (focus.target === "next" && focus.trigger.isConnected) return;
+    if (document.activeElement !== focus.trigger && document.activeElement !== document.body) return;
+    const destination =
+      focus.target === "next" ? focus.next : focus.target === "heading" ? documentHeading.current : focus.trigger;
+    if (destination?.isConnected) destination.focus();
+    else searchField.current?.focus();
+  });
 
   useEffect(() => {
     function selected(event: MouseEvent | KeyboardEvent) {
@@ -562,6 +642,7 @@ export function PluginApp({
                 "The document changed. The previous save could not be confirmed.",
                 rejection.code,
                 rejection.retryable,
+                { cause: rejection },
               );
             }
           } else {
@@ -575,16 +656,42 @@ export function PluginApp({
     return write;
   }
 
-  function dismissCreatedNotice(id: string) {
-    setCreatedNotices((previous) =>
-      previous.some((creation) => creation.id === id) ? previous.filter((creation) => creation.id !== id) : previous,
+  function restoreFocusAfterDismiss(trigger: HTMLButtonElement | null) {
+    if (!trigger || document.activeElement !== trigger) return;
+    const actions = Array.from(
+      creationNotices.current?.querySelectorAll<HTMLButtonElement>("[data-dismiss-creation]") ?? [],
     );
+    const row = trigger.closest(".creation-notice");
+    const index = actions.findIndex((action) => row?.contains(action));
+    noticeFocus.current = { token: navigationToken.current, trigger, target: "next", next: actions[index + 1] };
+  }
+
+  function dismissCreatedNotice(id: string) {
+    const active = document.activeElement;
+    if (
+      active instanceof HTMLButtonElement &&
+      active.closest<HTMLElement>("[data-created-page]")?.dataset.createdPage === id
+    ) {
+      restoreFocusAfterDismiss(active);
+    }
+    const matches = (creation: CreationOutcome) => creation.kind === "created" && creation.pageId === id;
+    deferredCreationOutcomes.current = deferredCreationOutcomes.current.filter((creation) => !matches(creation));
+    setCreationOutcomes((previous) =>
+      previous.some(matches) ? previous.filter((creation) => !matches(creation)) : previous,
+    );
+  }
+
+  function announceCreation(creation: CreationOutcome) {
+    // The native draft dialog makes the surrounding notice region inert until it closes.
+    if (dialog.current?.open) deferredCreationOutcomes.current.push(creation);
+    else setCreationOutcomes((previous) => [...previous, creation]);
   }
 
   async function submitCreate(input: CreateInput) {
     const submittedOn = connection.current;
     function settleWarning() {
       if (!discardedCreates.current.delete(input.operation_id)) return false;
+      restoreFocusAfterDismiss(warningDismiss.current);
       setCreationWarnings((previous) => {
         if (!previous.has(input.operation_id)) return previous;
         const next = new Set(previous);
@@ -597,7 +704,12 @@ export function PluginApp({
       const receipt = await api.create(input);
       if (connection.current === submittedOn) {
         if (settleWarning()) {
-          setCreatedNotices((previous) => [...previous, { id: receipt.id, title: receipt.title }]);
+          announceCreation({
+            kind: "created",
+            pageId: receipt.id,
+            title: receipt.title,
+            operationId: input.operation_id,
+          });
         }
         showCreated({
           id: receipt.id,
@@ -608,7 +720,9 @@ export function PluginApp({
       }
       return receipt;
     } catch (cause) {
-      if (connection.current === submittedOn && rejectedMutation(cause, "create")) settleWarning();
+      if (connection.current === submittedOn && rejectedMutation(cause, "create") && settleWarning()) {
+        announceCreation({ kind: "rejected", title: input.title, operationId: input.operation_id });
+      }
       throw cause;
     }
   }
@@ -666,6 +780,7 @@ export function PluginApp({
       });
       if (order < 0) throw new Error("The saved version is not available yet. Try refreshing the saved document.");
       const newerDraft = draftValue.current !== mutation.markdown;
+      clearSupersededSaveNotice(refreshed);
       setPage(refreshed);
       setReadStatus(reconcileUpdates(refreshed));
       setCreating(false);
@@ -744,45 +859,66 @@ export function PluginApp({
       ) : null}
       {notice ? <output className="message">{notice}</output> : null}
       {listingNotice ? <output className="message">{listingNotice}</output> : null}
-      <div className={creationWarnings.size ? "message creation-notice" : undefined}>
-        <output>
-          {creationWarnings.size
-            ? "The submitted creation may still complete. Check the wiki before creating it again."
-            : null}
-        </output>
-        {creationWarnings.size ? (
-          <button type="button" aria-label="Dismiss creation warning" onClick={() => setCreationWarnings(new Set())}>
-            Dismiss
-          </button>
-        ) : null}
-      </div>
-      <output className="visually-hidden" aria-atomic="false">
-        {createdNotices.map((creation) => (
-          <span key={creation.id}>Document {creation.title} created. Open and dismiss actions are available.</span>
-        ))}
-      </output>
-      {createdNotices.map((creation) => (
-        <div className="message creation-notice" key={creation.id}>
-          <span>
-            Created <strong>{creation.title}</strong>.
-          </span>
-          <button
-            type="button"
-            disabled={busy}
-            aria-label={`Open document ${creation.title}`}
-            onClick={() => openPage(creation.id)}
-          >
-            Open document
-          </button>
-          <button
-            type="button"
-            aria-label={`Dismiss creation confirmation for ${creation.title}`}
-            onClick={() => dismissCreatedNotice(creation.id)}
-          >
-            Dismiss
-          </button>
+      <div ref={creationNotices}>
+        <div className={creationWarnings.size ? "message creation-notice" : undefined}>
+          <output>
+            {creationWarnings.size
+              ? "The submitted creation may still complete. Check the wiki before creating it again."
+              : null}
+          </output>
+          {creationWarnings.size ? (
+            <button
+              ref={warningDismiss}
+              type="button"
+              data-dismiss-creation
+              aria-label="Dismiss creation warning"
+              onClick={(event) => {
+                restoreFocusAfterDismiss(event.currentTarget);
+                setCreationWarnings(new Set());
+              }}
+            >
+              Dismiss
+            </button>
+          ) : null}
         </div>
-      ))}
+        <output className="visually-hidden" aria-atomic="false">
+          {creationOutcomes.map((creation) => (
+            <span key={creation.operationId}>{creationMessage(creation)} </span>
+          ))}
+        </output>
+        {creationOutcomes.map((creation) => (
+          <div
+            className="message creation-notice"
+            key={creation.operationId}
+            data-created-page={creation.kind === "created" ? creation.pageId : undefined}
+          >
+            <span aria-hidden="true">{creationMessage(creation)}</span>
+            {creation.kind === "created" ? (
+              <button
+                type="button"
+                disabled={busy}
+                aria-label={`Open document ${creation.title}`}
+                onClick={(event) => openCreatedNotice(creation.pageId, event.currentTarget)}
+              >
+                Open document
+              </button>
+            ) : null}
+            <button
+              type="button"
+              data-dismiss-creation
+              aria-label={`Dismiss creation ${creation.kind === "created" ? "confirmation" : "failure"} for ${creation.title}`}
+              onClick={(event) => {
+                restoreFocusAfterDismiss(event.currentTarget);
+                setCreationOutcomes((previous) =>
+                  previous.filter((outcome) => outcome.operationId !== creation.operationId),
+                );
+              }}
+            >
+              Dismiss
+            </button>
+          </div>
+        ))}
+      </div>
       <output className={!leavingDocument && discardedSaveNotice ? "message" : undefined}>
         {!leavingDocument && discardedSaveNotice === "rejected"
           ? "A discarded save attempt was rejected. Showing the current document."
@@ -831,6 +967,7 @@ export function PluginApp({
             <label htmlFor="search">Search wiki</label>
             <div className="search">
               <input
+                ref={searchField}
                 id="search"
                 type="search"
                 maxLength={200}
@@ -861,6 +998,11 @@ export function PluginApp({
                   {parent.title}
                 </button>
               ))}
+              {listing ? (
+                <button type="button" disabled={busy} onClick={refreshNavigation}>
+                  Refresh navigation
+                </button>
+              ) : null}
             </nav>
           )}
           {!search && recentInFolder.length ? (
@@ -929,7 +1071,9 @@ export function PluginApp({
           {page || creating ? (
             <>
               <div className="document-heading">
-                <h1>{creating ? "New document" : page?.title}</h1>
+                <h1 ref={documentHeading} tabIndex={-1}>
+                  {creating ? "New document" : page?.title}
+                </h1>
                 {page ? (
                   <button type="button" onClick={() => openLink(page.url)}>
                     Open in NoteFlare ↗
@@ -1043,6 +1187,7 @@ export function PluginApp({
                             type="button"
                             disabled={busy || !latest.canEdit || latest.truncated}
                             onClick={() => {
+                              clearSupersededSaveNotice(latest);
                               setReadStatus(reconcileUpdates(latest));
                               setPage(latest);
                               setLatest(null);

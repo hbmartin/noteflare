@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
 
 test("bundled MCP App connects through the host bridge and preserves a conflicted draft", async ({ page, request }) => {
   const resource = await request.get("/plugin-ui/noteflare.html");
@@ -297,10 +297,7 @@ test("Desktop diagram viewer reads the host file and ignores an older response",
   expect(externalRequests).toEqual([]);
 });
 
-test("native Escape keeps an in-flight create attached to its draft and the next save updates that page", async ({
-  page,
-  request,
-}) => {
+async function mountCreateBridge(page: Page, request: APIRequestContext) {
   const resource = await request.get("/plugin-ui/noteflare.html");
   expect(resource.ok()).toBe(true);
   await page.goto("/api/health");
@@ -315,12 +312,12 @@ test("native Escape keeps an in-flight create attached to its draft and the next
       const complete = document.createElement("button");
       complete.textContent = "Complete submitted create";
       complete.disabled = true;
-      document.body.append(complete, output);
-      let submitted: { id: number; input: Record<string, unknown> } | undefined;
-      let saved = {
-        id: "created",
-        title: "Created notes",
-        url: "https://notes.example/?page=created",
+      const failRead = document.createElement("input");
+      failRead.type = "checkbox";
+      failRead.id = "fail-next-load";
+      document.body.append(complete, failRead, output);
+      const submitted: Array<{ id: number; input: Record<string, unknown> }> = [];
+      const template = {
         spaceId: "space",
         parentId: null,
         markdown: "",
@@ -330,6 +327,7 @@ test("native Escape keeps an in-flight create attached to its draft and the next
         unknownBlockIds: [],
         canEdit: true,
       };
+      const saved = new Map<string, typeof template & { id: string; title: string; url: string }>();
       const record = () => {
         output.textContent = JSON.stringify({ calls, contexts });
       };
@@ -339,15 +337,18 @@ test("native Escape keeps an in-flight create attached to its draft and the next
           "*",
         );
       complete.addEventListener("click", () => {
-        if (!submitted) return;
-        saved = { ...saved, title: String(submitted.input.title), markdown: String(submitted.input.markdown) };
-        reply(submitted.id, {
-          id: saved.id,
-          title: saved.title,
-          url: saved.url,
-          revision: 1,
-          operationId: submitted.input.operation_id,
-        });
+        for (const { id: requestId, input } of submitted.splice(0)) {
+          const id = saved.size === 0 ? "created" : `created-${saved.size + 1}`;
+          const document = {
+            ...template,
+            id,
+            title: String(input.title),
+            markdown: String(input.markdown),
+            url: `https://notes.example/?page=${id}`,
+          };
+          saved.set(id, document);
+          reply(requestId, { ...document, operationId: input.operation_id });
+        }
         complete.disabled = true;
       });
       window.addEventListener("message", (event) => {
@@ -382,19 +383,35 @@ test("native Escape keeps an in-flight create attached to its draft and the next
             });
           else if (input.name === "list_pages") reply(msg.id, { pages: [], nextCursor: null });
           else if (input.name === "create_page") {
-            submitted = { id: msg.id, input: input.arguments };
+            submitted.push({ id: msg.id, input: input.arguments });
             complete.disabled = false;
-          } else if (input.name === "fetch_page") reply(msg.id, saved);
-          else if (input.name === "update_page") {
+          } else if (input.name === "fetch_page") {
+            const document = saved.get(String(input.arguments.page_id));
+            if (failRead.checked || !document) {
+              failRead.checked = false;
+              iframe.contentWindow!.postMessage(
+                {
+                  jsonrpc: "2.0",
+                  id: msg.id,
+                  result: {
+                    isError: true,
+                    content: [{ type: "text", text: "Page not found." }],
+                    structuredContent: { error: { code: "page_not_found", retryable: false } },
+                  },
+                },
+                "*",
+              );
+            } else reply(msg.id, document);
+          } else if (input.name === "update_page") {
             const command = input.arguments.command as { replace_content: { new_str: string } };
-            saved = { ...saved, markdown: command.replace_content.new_str, revision: saved.revision + 1 };
-            reply(msg.id, {
-              id: saved.id,
-              title: saved.title,
-              url: saved.url,
-              revision: saved.revision,
-              operationId: input.arguments.operation_id,
-            });
+            const previous = saved.get(String(input.arguments.page_id))!;
+            const document = {
+              ...previous,
+              markdown: command.replace_content.new_str,
+              revision: previous.revision + 1,
+            };
+            saved.set(document.id, document);
+            reply(msg.id, { ...document, operationId: input.arguments.operation_id });
           }
         } else {
           if (msg.method === "ui/update-model-context") contexts.push(msg.params);
@@ -409,7 +426,14 @@ test("native Escape keeps an in-flight create attached to its draft and the next
     },
     await resource.text(),
   );
-  const ui = page.frameLocator('iframe[title="NoteFlare"]');
+  return page.frameLocator('iframe[title="NoteFlare"]');
+}
+
+test("native Escape keeps an in-flight create attached to its draft and the next save updates that page", async ({
+  page,
+  request,
+}) => {
+  const ui = await mountCreateBridge(page, request);
   await ui.getByRole("button", { name: "New document", exact: true }).click();
   await ui.getByLabel("Title").fill("Created notes");
   await ui.getByLabel("Markdown draft").fill("Submitted text");
@@ -468,4 +492,48 @@ test("native Escape keeps an in-flight create attached to its draft and the next
     command: { replace_content: { new_str: "Newer text after Escape" } },
   });
   expect(record.calls.some((call) => call.name === "fetch_page" && call.arguments.page_id === "host-next")).toBe(false);
+});
+
+test("late creation notices announce separately and keep keyboard focus when dismissed or opened", async ({
+  page,
+  request,
+}) => {
+  const ui = await mountCreateBridge(page, request);
+  const button = (name: string) => ui.getByRole("button", { name, exact: true });
+  const dialog = ui.getByRole("dialog");
+  const search = ui.getByRole("searchbox", { name: "Search wiki" });
+  for (const title of ["First notes", "Second notes"]) {
+    await button("New document").click();
+    await ui.getByLabel("Title").fill(title);
+    await button("Save").click();
+    await button("Cancel").click();
+    await dialog.getByRole("button", { name: "Discard and continue" }).press("Enter");
+  }
+  await button("Dismiss creation warning").press("Enter");
+  await expect(search).toBeFocused();
+  await page.getByRole("button", { name: "Complete submitted create" }).click();
+  const announcements = ui.locator("output.visually-hidden");
+  await expect(announcements).toHaveText("Created First notes. Created Second notes.");
+  await expect(announcements.getByRole("button")).toHaveCount(0);
+
+  const open = button("Open document First notes");
+  await page.locator("#fail-next-load").check();
+  await open.press("Enter");
+  await expect(ui.getByRole("alert")).toHaveText("Page not found.");
+  await expect(open).toBeFocused();
+
+  await button("New document").click();
+  await ui.getByLabel("Title").fill("Unsaved draft");
+  await open.press("Enter");
+  await dialog.getByRole("button", { name: "Keep editing" }).press("Enter");
+  await expect(ui.getByLabel("Title")).toHaveValue("Unsaved draft");
+  await expect(open).toBeFocused();
+
+  await open.press("Enter");
+  await dialog.getByRole("button", { name: "Discard and continue" }).press("Enter");
+  await expect(ui.getByRole("heading", { name: "First notes" })).toBeFocused();
+  await expect(open).toHaveCount(0);
+  await button("Dismiss creation confirmation for Second notes").press("Enter");
+  await expect(search).toBeFocused();
+  await expect(announcements).toBeEmpty();
 });
