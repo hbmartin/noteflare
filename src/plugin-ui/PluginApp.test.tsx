@@ -530,6 +530,179 @@ describe("NoteFlare embedded editor", () => {
     expect(await screen.findByText("Document saved.")).toBeVisible();
   });
 
+  it.each(["sidebar", "host"] as const)(
+    "guards a same-page request from the %s during a standalone save",
+    async (entry) => {
+      const { api } = fixture();
+      const view = render(<PluginApp api={api} initialPageId="doc" />);
+      fireEvent.click(await screen.findByRole("button", { name: "Edit Markdown" }));
+      fireEvent.change(screen.getByLabelText("Markdown draft"), { target: { value: "Submitted content" } });
+      const write = deferred<void>();
+      const commit = api.save.getMockImplementation()!;
+      api.save.mockImplementationOnce(async (input) => {
+        await write.promise;
+        return commit(input);
+      });
+
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      if (entry === "sidebar") fireEvent.click(screen.getByRole("button", { name: "Project notes" }));
+      else view.rerender(<PluginApp api={api} target={{ id: "doc", kind: "document" }} navigationRequest={1} />);
+      const discard = await screen.findByRole("button", { name: "Discard and continue" });
+      expect(discard).toBeDisabled();
+      fireEvent.click(discard);
+      expect(api.document).toHaveBeenCalledExactlyOnceWith("doc");
+
+      await act(async () => write.resolve());
+      expect(discard).toBeEnabled();
+      fireEvent.click(discard);
+      await waitFor(() => expect(screen.getByRole("button", { name: "Edit Markdown" })).toBeEnabled());
+      expect(screen.getByText("Submitted content")).toBeVisible();
+      fireEvent.click(screen.getByRole("button", { name: "Edit Markdown" }));
+      fireEvent.change(screen.getByLabelText("Markdown draft"), { target: { value: "Next edit" } });
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      expect(api.save).toHaveBeenLastCalledWith(expect.objectContaining({ expected_revision: 5 }));
+      expect(await screen.findByText("Document saved.")).toBeVisible();
+    },
+  );
+
+  it.each(["return", "failed destination"] as const)(
+    "waits for a detached write before reopening the page after %s",
+    async (destination) => {
+      const { api, page } = fixture();
+      const other = { ...page, id: "other", title: "Other document", markdown: "Other content" };
+      const read = api.document.getMockImplementation()!;
+      api.document.mockImplementation((id) => {
+        if (id === "doc") return read(id);
+        return destination === "return" ? Promise.resolve(other) : Promise.reject(new Error("Page unavailable"));
+      });
+      const view = render(<PluginApp api={api} initialPageId="doc" />);
+      fireEvent.click(await screen.findByRole("button", { name: "Edit Markdown" }));
+      fireEvent.change(screen.getByLabelText("Markdown draft"), { target: { value: "Submitted content" } });
+      const write = deferred<void>();
+      const commit = api.save.getMockImplementation()!;
+      api.save.mockImplementationOnce(async (input) => {
+        await write.promise;
+        return commit(input);
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      view.rerender(<PluginApp api={api} initialPageId="other" />);
+      const discard = await screen.findByRole("button", { name: "Discard and continue" });
+      expect(discard).toBeEnabled();
+      fireEvent.click(discard);
+      if (destination === "return") {
+        await screen.findByRole("heading", { name: "Other document" });
+        view.rerender(<PluginApp api={api} initialPageId="doc" navigationRequest={1} />);
+      } else {
+        await screen.findByRole("alert");
+      }
+      expect(screen.queryByRole("alert")?.textContent ?? null).toBe(
+        destination === "failed destination" ? "Page unavailable" : null,
+      );
+      expect(screen.getByRole("button", { name: "Edit Markdown" })).toBeDisabled();
+      expect(api.document.mock.calls).toEqual([["doc"], ["other"]]);
+
+      await act(async () => write.resolve());
+      expect(await screen.findByText("Submitted content")).toBeVisible();
+      expect(api.document.mock.calls).toEqual([["doc"], ["other"], ["doc"]]);
+      expect(api.save).toHaveBeenCalledTimes(1);
+      fireEvent.click(screen.getByRole("button", { name: "Edit Markdown" }));
+      fireEvent.change(screen.getByLabelText("Markdown draft"), { target: { value: "Next edit" } });
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      expect(api.save).toHaveBeenLastCalledWith(expect.objectContaining({ expected_revision: 5 }));
+      await screen.findByText("Document saved.");
+    },
+  );
+
+  it.each(["available", "failed read", "old revision"] as const)(
+    "recovers an acknowledged save on discard when the next read returns %s",
+    async (nextRead) => {
+      const { api, page } = fixture();
+      await edit(api);
+      api.document.mockRejectedValueOnce(new Error("Refresh failed"));
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      expect(await screen.findByRole("alert")).toHaveTextContent("Refresh failed");
+      if (nextRead === "failed read") api.document.mockRejectedValueOnce(new Error("Still unavailable"));
+      if (nextRead === "old revision") api.document.mockResolvedValueOnce(page);
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      fireEvent.click(screen.getByRole("button", { name: "Discard and continue" }));
+
+      const failed = nextRead !== "available";
+      if (failed) await screen.findByRole("alert");
+      else await screen.findByText("My unsaved draft");
+      expect(screen.queryByText(page.markdown) !== null).toBe(failed);
+      expect(screen.getByRole("button", { name: "Edit Markdown" })).toHaveProperty("disabled", failed);
+      if (failed) {
+        fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+      }
+      expect(await screen.findByText("My unsaved draft")).toBeVisible();
+      expect(screen.queryByLabelText("Markdown draft")).not.toBeInTheDocument();
+      expect(api.save).toHaveBeenCalledTimes(1);
+      fireEvent.click(screen.getByRole("button", { name: "Edit Markdown" }));
+      fireEvent.change(screen.getByLabelText("Markdown draft"), { target: { value: "Next edit" } });
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      expect(api.save).toHaveBeenLastCalledWith(
+        expect.objectContaining({ expected_revision: 5, expected_content_epoch: 2 }),
+      );
+      await screen.findByText("Document saved.");
+    },
+  );
+
+  it.each(["unchanged", "committed", "read failed"] as const)(
+    "checks a timed-out save on discard without replaying it (%s)",
+    async (outcome) => {
+      const { api } = fixture();
+      await edit(api);
+      const committed = outcome === "committed";
+      const commit = api.save.getMockImplementation()!;
+      api.save.mockImplementationOnce(async (input) => {
+        if (committed) await commit(input);
+        throw new Error("Save timed out");
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      expect(await screen.findByRole("alert")).toHaveTextContent("Save timed out");
+      if (outcome === "read failed") api.document.mockRejectedValueOnce(new Error("Cannot check the saved version"));
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      fireEvent.click(screen.getByRole("button", { name: "Discard and continue" }));
+      const editButton = await screen.findByRole("button", { name: "Edit Markdown" });
+      const warning = /The submitted save may still complete/;
+      const failed = outcome === "read failed";
+      if (failed) await screen.findByRole("alert");
+      await waitFor(() => expect(editButton).toHaveProperty("disabled", failed));
+      expect(screen.queryByRole("alert")?.textContent ?? null).toBe(failed ? "Cannot check the saved version" : null);
+      expect(screen.queryByText(warning) !== null).toBe(!committed);
+      if (failed) {
+        fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+      }
+      await waitFor(() => expect(editButton).toBeEnabled());
+      expect(screen.queryByText(warning) !== null).toBe(!committed);
+      expect(screen.getByText(committed ? "My unsaved draft" : "Original text")).toBeVisible();
+      expect(api.save).toHaveBeenCalledTimes(1);
+      fireEvent.click(editButton);
+      fireEvent.change(screen.getByLabelText("Markdown draft"), { target: { value: "Next edit" } });
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      expect(api.save).toHaveBeenLastCalledWith(
+        expect.objectContaining({ expected_revision: committed ? 5 : 4, expected_content_epoch: 2 }),
+      );
+      await screen.findByText("Document saved.");
+      expect(screen.queryByText(warning)).not.toBeInTheDocument();
+    },
+  );
+
+  it("keeps a warning after discarding a creation with an unknown outcome", async () => {
+    const { api } = fixture();
+    render(<PluginApp api={api} />);
+    await beginCreate();
+    fireEvent.change(screen.getByLabelText("Title"), { target: { value: "New notes" } });
+    api.create.mockRejectedValueOnce(new Error("Creation timed out"));
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Creation timed out");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(screen.getByRole("button", { name: "Discard and continue" }));
+    expect(screen.getByText(/The submitted creation may still complete/)).toBeVisible();
+    expect(screen.queryByLabelText("Title")).not.toBeInTheDocument();
+    expect(api.create).toHaveBeenCalledTimes(1);
+  });
+
   it("clears the discarded draft's save error when cancelling", async () => {
     const { api } = fixture();
     api.save.mockRejectedValueOnce(new PluginToolError("Invalid Markdown", "invalid_markdown", false));
@@ -903,13 +1076,19 @@ describe("NoteFlare embedded editor", () => {
     await screen.findByText("Unknown outcome");
     fireEvent.change(screen.getByLabelText("Markdown draft"), { target: { value: "Newer text" } });
     fireEvent.click(screen.getByRole("button", { name: "Space roots" }));
+    const list = deferred<Awaited<ReturnType<PluginApi["pages"]>>>();
+    api.pages.mockReturnValueOnce(list.promise);
     fireEvent.click(await screen.findByRole("button", { name: "Save and continue" }));
     await screen.findByText("Previous save confirmed. Your newer changes are still unsaved.");
     expect(screen.getByRole("dialog")).toBeVisible();
     expect(screen.getByLabelText("Markdown draft")).toHaveValue("Newer text");
     expect(api.pages).toHaveBeenCalledTimes(2); // Bootstrap and refresh, without running the pending browse.
+    expect(screen.getByRole("button", { name: "Discard and continue" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Save and continue" })).toBeEnabled();
     fireEvent.click(screen.getByRole("button", { name: "Save and continue" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    await act(async () => list.resolve({ pages: [], nextCursor: null }));
+    expect(screen.getByRole("button", { name: "Project notes" })).toBeVisible();
     expect(api.save).toHaveBeenCalledTimes(3);
     expect(api.save.mock.calls[2]![0]).toMatchObject({
       expected_revision: 5,
@@ -1465,6 +1644,49 @@ describe("NoteFlare embedded editor", () => {
       expect.any(Function),
     );
   });
+
+  it.each(["late success", "late failure", "early failure"] as const)(
+    "continues before a source list refresh and keeps the destination list on %s",
+    async (outcome) => {
+      const { api, page } = fixture();
+      const other = { ...page, id: "other", spaceId: "other-space", title: "Other document" };
+      const spaces = await api.spaces();
+      api.spaces.mockResolvedValue({
+        ...spaces,
+        spaces: [...spaces.spaces, { id: other.spaceId, name: "Other space", canEdit: true }],
+      });
+      const view = render(<PluginApp api={api} initialPageId={page.id} />);
+      fireEvent.click(await screen.findByRole("button", { name: "Edit Markdown" }));
+      fireEvent.change(screen.getByLabelText("Markdown draft"), { target: { value: "Saved text" } });
+      const read = api.document.getMockImplementation()!;
+      api.document.mockImplementation((id) => (id === other.id ? Promise.resolve(other) : read(id)));
+      const sourceList = deferred<Awaited<ReturnType<PluginApi["pages"]>>>();
+      const targetList = deferred<Awaited<ReturnType<PluginApi["pages"]>>>();
+      api.pages
+        .mockImplementationOnce(() =>
+          outcome === "early failure" ? Promise.reject(new Error("List unavailable")) : sourceList.promise,
+        )
+        .mockReturnValueOnce(targetList.promise);
+      view.rerender(<PluginApp api={api} initialPageId={other.id} />);
+      fireEvent.click(await screen.findByRole("button", { name: "Save and continue" }));
+      await waitFor(() => expect(api.pages).toHaveBeenLastCalledWith(other.spaceId));
+      const warning = "Refresh navigation to see the updated list.";
+      expect(screen.queryByText(warning) !== null).toBe(outcome === "early failure");
+      await act(async () => targetList.resolve({ pages: [{ ...other, kind: "document" }], nextCursor: null }));
+      expect(screen.getByRole("heading", { name: other.title })).toBeVisible();
+      expect(screen.getByRole("button", { name: other.title })).toBeVisible();
+
+      await act(async () => {
+        if (outcome === "late success")
+          sourceList.resolve({ pages: [{ ...page, kind: "document" }], nextCursor: null });
+        if (outcome === "late failure") sourceList.reject(new Error("List unavailable"));
+      });
+      expect(screen.getByRole("button", { name: other.title })).toBeVisible();
+      expect(screen.queryByRole("button", { name: page.title })).not.toBeInTheDocument();
+      expect(screen.queryByText(warning)).not.toBeInTheDocument();
+      expect(screen.getByText("Document saved.")).toBeVisible();
+    },
+  );
 });
 
 it("renders unsafe Markdown as inert text and never loads external images or executes HTML", () => {
