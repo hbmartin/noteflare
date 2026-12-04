@@ -2278,7 +2278,7 @@ app.post("/api/import-uploads", async (c) => {
     spaceId,
     options: { filename, format, confirmed: false, ...(parentId ? { parentId } : {}) },
   });
-  const inputKey = `jobs/${job.id}/input/${encodeURIComponent(filename)}`;
+  const inputKey = `jobs/${job.id}/input/source`;
   try {
     await c.env.BUCKET.put(inputKey, file.stream(), {
       httpMetadata: {

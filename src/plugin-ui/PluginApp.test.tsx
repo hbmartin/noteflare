@@ -1,11 +1,13 @@
 // @vitest-environment jsdom
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import type { App } from "@modelcontextprotocol/ext-apps";
 import type { PluginDocument, PluginSpaces } from "../shared/plugin-contracts";
 import { PluginToolError, type CreateInput, type PluginApi, type SaveInput } from "./api";
 import { PluginApp } from "./PluginApp";
 import { MarkdownPreview } from "./MarkdownPreview";
 import { SourcePreview } from "./SourcePreview";
+import { pluginModelContext } from "./model-context";
 
 const document: PluginDocument = {
   id: "doc",
@@ -286,6 +288,12 @@ describe("NoteFlare embedded editor", () => {
     expect(await screen.findByRole("heading", { name: /^Table$/ })).toBeVisible();
     expect(screen.getByLabelText("Space")).toHaveValue("other");
     expect(api.pages).toHaveBeenCalledExactlyOnceWith("other");
+    api.pages.mockRejectedValueOnce(new Error("Pages unavailable"));
+    fireEvent.click(screen.getByRole("button", { name: "Space roots" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Pages unavailable");
+    expect(screen.getByRole("heading", { name: /^Table$/ })).toBeVisible();
+    expect(api.context).toHaveBeenCalledTimes(2);
+    expect(api.context).toHaveBeenLastCalledWith(table, "", expect.any(Function));
     fireEvent.change(screen.getByLabelText("Search wiki"), { target: { value: "Project" } });
     fireEvent.click(screen.getByRole("button", { name: "Search" }));
     expect(await screen.findByRole("button", { name: "Back to pages" })).toBeVisible();
@@ -419,7 +427,7 @@ describe("NoteFlare embedded editor", () => {
     expect(screen.getByRole("button", { name: /Open in NoteFlare/ })).toBeEnabled();
   });
 
-  it("shares selected text but does not share subsequent typing", async () => {
+  it("shares only selected draft text, retains it while editing, and clears it on discard", async () => {
     const { api, page } = fixture();
     await edit(api);
     expect(api.context).toHaveBeenCalledTimes(1);
@@ -427,6 +435,51 @@ describe("NoteFlare embedded editor", () => {
     draft.setSelectionRange(3, 10);
     fireEvent.select(draft);
     await waitFor(() => expect(api.context).toHaveBeenLastCalledWith(page, "unsaved", expect.any(Function)));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
+    expect(draft).toHaveValue("My unsaved draft");
+    expect(api.context).toHaveBeenLastCalledWith(page, "unsaved", expect.any(Function));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(screen.getByRole("button", { name: "Discard and continue" }));
+    expect(screen.queryByLabelText("Markdown draft")).not.toBeInTheDocument();
+    expect(screen.getByText("Original text")).toBeVisible();
+    expect(api.context).toHaveBeenLastCalledWith(page, "", expect.any(Function));
+  });
+
+  it("reports a failed composer retry after cancelling a clean edit", async () => {
+    const { api, page } = fixture();
+    const updateModelContext = vi.fn<App["updateModelContext"]>().mockResolvedValue({});
+    const context = pluginModelContext({
+      getHostCapabilities: () => ({ updateModelContext: {} }),
+      updateModelContext,
+    });
+    const removed = {
+      type: "text",
+      text: "x".repeat(5_000),
+      _meta: { "noteflare/sourceItem": "removed", "openai/title": "Removed" },
+    };
+    const retained = {
+      type: "text",
+      text: "x".repeat(4_000),
+      _meta: { "noteflare/sourceItem": "retained", "openai/title": "Retained" },
+    };
+    context.restore({ content: [removed, retained] });
+    api.context.mockImplementation(context.update);
+    render(<PluginApp api={api} initialPageId="doc" />);
+    const budgetNotice = /Remove attachments in the composer/;
+    await screen.findByText(budgetNotice);
+    fireEvent.click(screen.getByRole("button", { name: "Edit Markdown" }));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByLabelText("Markdown draft")).not.toBeInTheDocument();
+    expect(await screen.findByText(budgetNotice)).toBeVisible();
+    expect(updateModelContext).not.toHaveBeenCalled();
+    updateModelContext.mockRejectedValueOnce(new Error("Composer offline"));
+    await act(async () => context.changed({ updateId: "user-removal", content: [retained] }));
+    expect(await screen.findByText(/Chat context could not be updated/)).toBeVisible();
+    expect(updateModelContext).toHaveBeenCalledExactlyOnceWith({
+      content: [retained],
+      structuredContent: { page: { id: page.id, title: page.title, url: page.url }, selectedText: "" },
+    });
   });
 
   it("starts a fresh edit from the saved content after Cancel then Save and continue", async () => {
@@ -441,6 +494,28 @@ describe("NoteFlare embedded editor", () => {
     expect(screen.getByLabelText("Markdown draft")).toHaveValue("My unsaved draft");
     expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
   });
+
+  it.each(["Discard and continue", "Save and continue"])(
+    "shares the resulting page when cancelling a creation with %s",
+    async (choice) => {
+      const { api, page } = fixture();
+      render(<PluginApp api={api} />);
+      await beginCreate();
+      fireEvent.change(screen.getByLabelText("Title"), { target: { value: "New notes" } });
+      fireEvent.change(screen.getByLabelText("Markdown draft"), { target: { value: "New content" } });
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      api.context.mockClear();
+      fireEvent.click(screen.getByRole("button", { name: choice }));
+      await waitFor(() => expect(screen.queryByLabelText("Markdown draft")).not.toBeInTheDocument());
+      const saved = choice === "Save and continue";
+      expect(screen.getByRole("heading", { name: saved ? "New notes" : "Your wiki, beside your chat" })).toBeVisible();
+      expect(api.context).toHaveBeenLastCalledWith(
+        saved ? { ...page, title: "New notes", markdown: "New content", revision: 1, contentEpoch: 1 } : null,
+        "",
+        expect.any(Function),
+      );
+    },
+  );
 
   it("ignores an older host response after the current page has an unsaved draft", async () => {
     const { api, page } = fixture();
@@ -483,7 +558,7 @@ describe("NoteFlare embedded editor", () => {
     expect(screen.getByRole("button", { name: "Edit Markdown" })).toBeEnabled();
   });
 
-  it("ignores an old error after the latest host page opens", async () => {
+  it("keeps the current context when a superseded page load fails", async () => {
     const { api, page } = fixture();
     const view = render(<PluginApp api={api} initialPageId="doc" />);
     await screen.findByRole("button", { name: "Edit Markdown" });
@@ -494,9 +569,13 @@ describe("NoteFlare embedded editor", () => {
     view.rerender(<PluginApp api={api} initialPageId="earlier" />);
     view.rerender(<PluginApp api={api} initialPageId="later" />);
     await screen.findByRole("heading", { name: "Latest document" });
+    const currentContext = api.context.mock.lastCall;
+    const contextCalls = api.context.mock.calls.length;
     await act(async () => earlier.reject(new Error("Old request failed")));
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Edit Markdown" })).toBeEnabled();
+    expect(api.context).toHaveBeenCalledTimes(contextCalls);
+    expect(api.context.mock.lastCall).toBe(currentContext);
   });
 
   it("uses the latest host page when the spaces bootstrap finishes", async () => {
@@ -1235,11 +1314,15 @@ describe("NoteFlare embedded editor", () => {
     expect(screen.queryByText(/Chat context could not be updated/)).not.toBeInTheDocument();
   });
 
-  it("clears the previous context notice only when guarded navigation proceeds", async () => {
-    const { api } = fixture();
+  it("republishes the saved page and reports fresh context failures when guarded navigation fails", async () => {
+    const { api, page } = fixture();
     const view = render(<PluginApp api={api} initialPageId="doc" />);
     fireEvent.click(await screen.findByRole("button", { name: "Edit Markdown" }));
-    fireEvent.change(screen.getByLabelText("Markdown draft"), { target: { value: "Keep this draft" } });
+    const draft = screen.getByLabelText<HTMLTextAreaElement>("Markdown draft");
+    fireEvent.change(draft, { target: { value: "Keep this draft" } });
+    draft.setSelectionRange(0, 4);
+    fireEvent.select(draft);
+    await waitFor(() => expect(api.context).toHaveBeenLastCalledWith(page, "Keep", expect.any(Function)));
     const reportStatus = api.context.mock.lastCall![2];
     await act(async () => reportStatus("failed"));
     const contextWarning = /Chat context could not be updated/;
@@ -1249,13 +1332,52 @@ describe("NoteFlare embedded editor", () => {
     expect(screen.getByText(contextWarning)).toBeVisible();
     expect(screen.getByLabelText("Markdown draft")).toHaveValue("Keep this draft");
 
-    api.document.mockRejectedValueOnce(new Error("The destination could not be loaded."));
+    const destination = deferred<PluginDocument>();
+    api.document.mockReturnValueOnce(destination.promise);
     view.rerender(<PluginApp api={api} initialPageId="other" navigationRequest={1} />);
     fireEvent.click(await screen.findByRole("button", { name: "Discard and continue" }));
+    expect(screen.queryByLabelText("Markdown draft")).not.toBeInTheDocument();
+    expect(screen.getByText(page.markdown)).toBeVisible();
+    expect(api.context).toHaveBeenLastCalledWith(page, "", expect.any(Function));
+    await act(async () => destination.reject(new Error("The destination could not be loaded.")));
     expect(await screen.findByRole("alert")).toHaveTextContent("The destination could not be loaded.");
+    expect(api.context).toHaveBeenLastCalledWith(page, "", expect.any(Function));
     expect(screen.queryByText(contextWarning)).not.toBeInTheDocument();
     await act(async () => reportStatus("failed"));
     expect(screen.queryByText(contextWarning)).not.toBeInTheDocument();
+    await act(async () => api.context.mock.lastCall![2]("failed"));
+    expect(screen.getByText(contextWarning)).toBeVisible();
+  });
+
+  it("clears the composer when the initial page fails to load", async () => {
+    const { api } = fixture();
+    api.document.mockRejectedValueOnce(new Error("Page unavailable"));
+    render(<PluginApp api={api} initialPageId="doc" />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Page unavailable");
+    expect(screen.getByRole("heading", { name: "Your wiki, beside your chat" })).toBeVisible();
+    expect(api.context).toHaveBeenCalledExactlyOnceWith(null, "", expect.any(Function));
+  });
+
+  it("keeps a just-created page in context if Save and continue cannot open the destination", async () => {
+    const { api, page } = fixture();
+    const read = api.document.getMockImplementation()!;
+    api.document.mockImplementation((id) =>
+      id === "other" ? Promise.reject(new Error("Page unavailable")) : read(id),
+    );
+    const view = render(<PluginApp api={api} />);
+    await beginCreate();
+    fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Created notes" } });
+    fireEvent.change(screen.getByLabelText("Markdown draft"), { target: { value: "Saved content" } });
+    view.rerender(<PluginApp api={api} initialPageId="other" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Save and continue" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Page unavailable");
+    expect(screen.getByRole("heading", { name: "Created notes" })).toBeVisible();
+    expect(screen.getByText("Saved content")).toBeVisible();
+    expect(api.context).toHaveBeenLastCalledWith(
+      expect.objectContaining({ id: page.id, title: "Created notes" }),
+      "",
+      expect.any(Function),
+    );
   });
 });
 

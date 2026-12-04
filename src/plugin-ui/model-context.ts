@@ -27,7 +27,7 @@ const updateResponse = z.object({
   _meta: z.object({ "openai/modelContext": z.object({ updateId: z.string().min(1) }) }),
 });
 
-export function pluginModelContext(app: App) {
+export function pluginModelContext(app: Pick<App, "getHostCapabilities" | "updateModelContext">) {
   let attachments: SourceAttachment[] = [];
   let page: ContextPage | null = null;
   let selection = "";

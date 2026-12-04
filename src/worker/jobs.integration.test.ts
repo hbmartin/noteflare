@@ -3344,13 +3344,15 @@ describe("job execution", () => {
     expect([410, 503]).toContain(purged.status);
   });
 
-  it("previews and confirms a Markdown import without exposing staged pages", async () => {
+  it("previews and confirms a Markdown import with a long Unicode filename without exposing staged pages", async () => {
     const installed = await bootstrap();
+    const title = "漢".repeat(150);
+    const filename = `${title}.md`;
     const upload = new FormData();
     upload.set("spaceId", `${installed.workspaceId}-general`);
     upload.set(
       "file",
-      new File(["# Imported heading\n\nHello **team**.\n\n- [x] Verified\n"], "brief.md", {
+      new File(["# Imported heading\n\nHello **team**.\n\n- [x] Verified\n"], filename, {
         type: "text/markdown",
       }),
     );
@@ -3363,6 +3365,13 @@ describe("job execution", () => {
     expect(response.status).toBe(202);
     const queued = (await response.json<{ job: Job }>()).job;
     await waitOnExecutionContext(uploadContext);
+    const inputKey = `jobs/${queued.id}/input/source`;
+    const stored = await env.DB.prepare("SELECT input_key, options_json FROM jobs WHERE id = ?")
+      .bind(queued.id)
+      .first<Pick<JobRow, "input_key" | "options_json">>();
+    expect(stored?.input_key).toBe(inputKey);
+    expect(JSON.parse(stored!.options_json)).toMatchObject({ filename });
+    expect((await env.BUCKET.head(inputKey))?.customMetadata).toMatchObject({ filename });
 
     const preview = (
       await (
@@ -3371,12 +3380,12 @@ describe("job execution", () => {
     ).job;
     expect(preview).toMatchObject({
       status: "awaiting_confirmation",
-      result: { preview: { format: "markdown", filename: "brief.md", pages: 1, tables: 0, assets: 0 } },
+      result: { preview: { format: "markdown", filename, pages: 1, tables: 0, assets: 0 } },
     });
     const hiddenTree = await worker.fetch(request(installed.cookie, "/api/pages/tree"), env, createExecutionContext());
     expect(
       (await hiddenTree.json<{ pages: Array<{ title: string }> }>()).pages.map((page) => page.title),
-    ).not.toContain("brief");
+    ).not.toContain(title);
 
     const confirmContext = createExecutionContext();
     const confirmed = await worker.fetch(
