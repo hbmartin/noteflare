@@ -125,7 +125,7 @@ nav {
   gap: 4px;
   margin: 14px 0;
 }
-nav button {
+.page-location button {
   font-size: 12px;
 }
 .recent-pages {
@@ -279,6 +279,24 @@ textarea {
 }
 .message {
   background: var(--surface);
+}
+.creation-notice {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+.creation-notice > span,
+.creation-notice > output {
+  overflow-wrap: anywhere;
+}
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  clip-path: inset(50%);
+  overflow: hidden;
+  white-space: nowrap;
 }
 .error {
   border-left: 3px solid #cf4b4b;

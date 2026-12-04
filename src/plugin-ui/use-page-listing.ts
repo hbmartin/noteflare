@@ -7,13 +7,14 @@ type Folder = {
   spaceId: string;
   parentId?: string;
   listing: PluginPages;
-  loaded: number;
+  earlierPages: PluginPages["pages"];
+  lastBatchCursor?: string;
   loadingMore: boolean;
   refresh?: symbol;
 };
 
-function appendPages(listing: PluginPages, next: PluginPages): PluginPages {
-  const pages = new Map(listing.pages.map((page) => [page.id, page]));
+function appendPages(earlierPages: PluginPages["pages"], next: PluginPages): PluginPages {
+  const pages = new Map(earlierPages.map((page) => [page.id, page]));
   for (const page of next.pages) pages.set(page.id, page);
   return { pages: [...pages.values()], nextCursor: next.nextCursor };
 }
@@ -41,23 +42,20 @@ export function usePageListing(api: PluginApi) {
   }
 
   function replaceListing(spaceId: string, parentId: string | undefined, next: PluginPages | null) {
-    folder.current = next ? { spaceId, parentId, listing: next, loaded: 1, loadingMore: false } : null;
+    folder.current = next ? { spaceId, parentId, listing: next, earlierPages: [], loadingMore: false } : null;
     if (next) showListing(next);
     else setListing(null);
     setListingNotice("");
   }
 
   async function refreshListing(location: Folder, request: symbol) {
-    const { spaceId, parentId, loaded } = location;
+    const { spaceId, parentId, earlierPages, lastBatchCursor } = location;
     const current = () => folder.current === location && location.refresh === request;
     try {
-      let next = await api.pages(spaceId, parentId);
-      for (let count = 1; current() && count < loaded && next.nextCursor; count++) {
-        next = appendPages(next, await api.pages(spaceId, parentId, next.nextCursor));
-      }
+      const next = await api.pages(spaceId, parentId, lastBatchCursor);
       if (!current()) return;
-      location.listing = next;
-      showListing(next);
+      location.listing = appendPages(earlierPages, next);
+      showListing(location.listing);
       setListingNotice("");
     } catch {
       if (current()) setListingNotice("Refresh navigation to see the updated list.");
@@ -82,13 +80,14 @@ export function usePageListing(api: PluginApi) {
     const cursor = location?.listing.nextCursor;
     if (!location || !cursor || location.loadingMore) return;
     location.loadingMore = true;
-    // Keep the continuation stable and replay any interrupted refresh with the new window.
+    // Keep the continuation stable and replay any interrupted refresh against the final batch.
     if (location.refresh) location.refresh = Symbol();
     try {
       const next = await api.pages(location.spaceId, location.parentId, cursor);
       if (folder.current === location && current()) {
-        location.loaded++;
-        location.listing = appendPages(location.listing, next);
+        location.earlierPages = location.listing.pages;
+        location.lastBatchCursor = cursor;
+        location.listing = appendPages(location.earlierPages, next);
         showListing(location.listing);
       }
     } finally {
