@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import type { PluginDocument, PluginPages, PluginSearch, PluginSource, PluginSpaces } from "../shared/plugin-contracts";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
+import type { PluginDocument, PluginSearch, PluginSource, PluginSpaces } from "../shared/plugin-contracts";
 import { PAGE_TITLE_MAX } from "../shared/validation";
 import { PluginToolError, requestFits, type CreateInput, type PluginApi, type SaveInput } from "./api";
 import { MarkdownPreview } from "./MarkdownPreview";
 import { SourcePreview } from "./SourcePreview";
 import type { ContextStatus } from "./model-context";
+import { usePageListing } from "./use-page-listing";
 
 type Destination = { id: string; title: string };
 type SaveResult = { page: PluginDocument | null; saveNotice?: string };
@@ -24,8 +25,6 @@ type PendingMutation = {
   session: number;
   markdown: string;
   expectedEpoch: number;
-  spaceId: string;
-  parentId?: string;
   acknowledgement?: MutationReceipt;
 } & ({ kind: "create"; input: CreateInput } | { kind: "update"; input: SaveInput });
 
@@ -38,13 +37,13 @@ function compareVersion(page: DocumentVersion, version: DocumentVersion) {
 }
 
 function rejectedMutation(cause: unknown, kind: PendingMutation["kind"]) {
-  return (
-    cause instanceof PluginToolError &&
+  return cause instanceof PluginToolError &&
     (["page_changed", "invalid_markdown", "request_too_large", "too_many_blocks", "document_limit"].includes(
       cause.code,
     ) ||
       (kind === "create" && cause.code === "page_creation_expired"))
-  );
+    ? cause
+    : null;
 }
 
 export function PluginApp({
@@ -58,10 +57,12 @@ export function PluginApp({
   target?: PluginTarget;
   navigationRequest?: number;
 }) {
+  const { listing, listingNotice, recent, replaceListing, showCreated, loadMore, resetListing, invalidateListing } =
+    usePageListing(api);
+  const recentHeading = useId();
   const [spaces, setSpaces] = useState<PluginSpaces | null>(null);
   const [spaceId, setSpaceId] = useState("");
   const [parents, setParents] = useState<Destination[]>([]);
-  const [listing, setListing] = useState<PluginPages | null>(null);
   const [search, setSearch] = useState<PluginSearch | null>(null);
   const [query, setQuery] = useState("");
   const [page, setPage] = useState<PluginDocument | null>(null);
@@ -75,8 +76,10 @@ export function PluginApp({
   const [recovery, setRecovery] = useState<"uncertain" | "acknowledged" | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-  const [listingNotice, setListingNotice] = useState("");
   const [readStatus, setReadStatus] = useState<ReadStatus>(null);
+  const [leavingDocument, setLeavingDocument] = useState(false);
+  const [discardedCreations, setDiscardedCreations] = useState<ReadonlySet<string>>(new Set());
+  const [discardedSaveNotice, setDiscardedSaveNotice] = useState(false);
   const [contextNotice, setContextNotice] = useState("");
   const [conflict, setConflict] = useState(false);
   const [latest, setLatest] = useState<PluginDocument | null>(null);
@@ -86,8 +89,9 @@ export function PluginApp({
   const pending = useRef<PendingMutation | null>(null);
   const inFlight = useRef<{ mode: SaveMode } | null>(null);
   const updateWrites = useRef(new Map<string, Promise<MutationReceipt>>());
-  const unconfirmedUpdates = useRef(new Map<string, UpdateRecovery>());
-  const listingRequest = useRef(Symbol());
+  const unconfirmedUpdates = useRef(new Map<string, Map<string, UpdateRecovery>>());
+  const discardedRejections = useRef(new Set<string>());
+  const connection = useRef(Symbol());
   const draftSession = useRef(0);
   const contextRequest = useRef<symbol | null>(null);
   const draftValue = useRef("");
@@ -101,6 +105,7 @@ export function PluginApp({
 
   const writable = spaces?.spaces.find((space) => space.id === spaceId)?.canEdit === true;
   const parentId = parents.at(-1)?.id;
+  const recentInFolder = recent.filter((item) => item.spaceId === spaceId && item.parentId === (parentId ?? null));
 
   function report(cause: unknown, hasDraft = editing) {
     setError(cause instanceof Error ? cause.message : "NoteFlare is temporarily unavailable.");
@@ -158,7 +163,7 @@ export function PluginApp({
   async function task(
     action: (token: number) => Promise<void>,
     token = navigationToken.current,
-    onError: (cause: unknown) => void | Promise<void> = report,
+    onError: (cause: unknown) => void = report,
     saveNotice = "",
   ) {
     if (!current(token)) return;
@@ -168,29 +173,9 @@ export function PluginApp({
     try {
       await action(token);
     } catch (cause) {
-      if (current(token)) await onError(cause);
+      if (current(token)) onError(cause);
     } finally {
       if (current(token)) setBusy(false);
-    }
-  }
-  function loadPages(...args: Parameters<PluginApi["pages"]>) {
-    listingRequest.current = Symbol();
-    return api.pages(...args);
-  }
-  function replaceListing(next: PluginPages | null) {
-    listingRequest.current = Symbol();
-    setListing(next);
-    setListingNotice("");
-  }
-  async function refreshListing(space: string, parent?: string) {
-    const request = Symbol();
-    listingRequest.current = request;
-    const currentListing = () => mounted.current && request === listingRequest.current;
-    try {
-      const next = await api.pages(space, parent);
-      if (currentListing()) replaceListing(next);
-    } catch {
-      if (currentListing()) setListingNotice("Refresh navigation to see the updated list.");
     }
   }
   async function readDocument(id: string, token: number) {
@@ -199,18 +184,34 @@ export function PluginApp({
     if (!current(token)) return null;
     const document = await api.document(id);
     if (!current(token)) return null;
-    const update = unconfirmedUpdates.current.get(id);
-    if (!update) return { document, status: null };
-    const order = compareVersion(document, update);
-    if (order < 0) throw new Error("The latest document version is not available yet. Try Refresh again.");
-    if (update.acknowledged || order > 0) return { document, status: null };
-    return { document, status: { refreshRequired: false, uncertain: true } };
+    const operations = unconfirmedUpdates.current.get(id);
+    if (operations && [...operations.values()].some((update) => compareVersion(document, update) < 0)) {
+      throw new Error("The latest document version is not available yet. Try Refresh again.");
+    }
+    return document;
   }
-  function showDocument(document: PluginDocument, status: ReadStatus, token: number) {
-    if (status === null) unconfirmedUpdates.current.delete(document.id);
+  function reconcileUpdates(document: PluginDocument) {
+    const operations = unconfirmedUpdates.current.get(document.id);
+    if (!operations) return null;
+    for (const [id, update] of operations) {
+      const order = compareVersion(document, update);
+      if (order > 0 || (order === 0 && update.acknowledged)) operations.delete(id);
+    }
+    if (operations.size === 0) {
+      unconfirmedUpdates.current.delete(document.id);
+      return null;
+    }
+    const remaining = [...operations.values()];
+    return {
+      refreshRequired: remaining.some((update) => compareVersion(document, update) < 0),
+      uncertain: remaining.some((update) => !update.acknowledged),
+    };
+  }
+  function showDocument(document: PluginDocument, token: number) {
     setSource(null);
     setPage(document);
-    setReadStatus(status);
+    setReadStatus(reconcileUpdates(document));
+    setDiscardedSaveNotice(discardedRejections.current.delete(document.id));
     changeDraft(document.markdown);
     void share(document, "", token);
   }
@@ -220,14 +221,12 @@ export function PluginApp({
     const token = nextToken();
     const leave = async (view: SavedView, discardSelection = false) => {
       const creatingNew = load === "new-document";
-      const discardedCreate = !inFlight.current && pending.current?.kind === "create" ? pending.current : null;
-      const saveNotice =
-        view.saveNotice ??
-        (discardedCreate
-          ? discardedCreate.acknowledgement
-            ? "Document created."
-            : "The submitted creation may still complete. Check the wiki before creating it again."
-          : "");
+      const discardedCreate = pending.current?.kind === "create" ? pending.current : null;
+      const saveNotice = view.saveNotice ?? (discardedCreate?.acknowledgement ? "Document created." : "");
+      if (discardedCreate && !discardedCreate.acknowledgement) {
+        const operation = discardedCreate.input.operation_id;
+        setDiscardedCreations((previous) => new Set(previous).add(operation));
+      }
       abandonDraft();
       changeDraft(creatingNew ? "" : (view.page?.markdown ?? ""));
       setCreating(creatingNew);
@@ -239,20 +238,23 @@ export function PluginApp({
       setContextNotice("");
       const shareRetained = () => void share(view.page ?? view.source, "", token);
       const retainedId = view.page?.id;
+      const changingDocument = typeof load === "function" && retainedId !== targetPageId;
+      setLeavingDocument(changingDocument);
       const needsRefresh =
         retainedId && (updateWrites.current.has(retainedId) || unconfirmedUpdates.current.has(retainedId));
       const requireRefresh = () => {
         if (needsRefresh && current(token)) {
-          const update = unconfirmedUpdates.current.get(retainedId);
-          setReadStatus({ refreshRequired: true, uncertain: update?.acknowledged === false });
+          const operations = unconfirmedUpdates.current.get(retainedId);
+          const uncertain = operations ? [...operations.values()].some((update) => !update.acknowledged) : false;
+          setReadStatus({ refreshRequired: true, uncertain });
         }
       };
       requireRefresh();
       const refreshRetained = async () => {
         if (!needsRefresh) return;
         try {
-          const result = await readDocument(retainedId, token);
-          if (result) showDocument(result.document, result.status, token);
+          const document = await readDocument(retainedId, token);
+          if (document) showDocument(document, token);
         } catch (cause) {
           requireRefresh();
           throw cause;
@@ -264,16 +266,17 @@ export function PluginApp({
         await task(
           load,
           token,
-          async (cause) => {
+          (cause) => {
             report(cause, false);
             if (!discardSelection) shareRetained();
             if (retainedId !== targetPageId) {
-              // Keep the destination error and leave the retained preview read-only if its refresh also fails.
-              await refreshRetained().catch(() => {});
+              // Retained-document recovery must not hold the sidebar's navigation lock.
+              void refreshRetained().catch(() => {});
             } else requireRefresh();
           },
           saveNotice,
         );
+        if (current(token)) setLeavingDocument(false);
         return;
       }
       setError("");
@@ -282,6 +285,7 @@ export function PluginApp({
         setPage(null);
         setSource(null);
         setReadStatus(null);
+        setDiscardedSaveNotice(false);
         void share(null, "", token);
         return;
       }
@@ -319,43 +323,45 @@ export function PluginApp({
         next = resolved.linkedPage;
       }
       if (!listing || spaceId !== next.spaceId) {
-        const sourcePages = next.spaceId ? await loadPages(next.spaceId) : null;
+        const sourcePages = next.spaceId ? await api.pages(next.spaceId) : null;
         if (!current(token)) return;
         setSpaceId(next.spaceId ?? "");
         setParents([]);
-        replaceListing(sourcePages);
+        replaceListing(next.spaceId ?? "", undefined, sourcePages);
       }
       setSource(next);
       setPage(null);
       setReadStatus(null);
+      setDiscardedSaveNotice(false);
       changeDraft("");
       void share(next, "", token);
       return;
     }
-    const result = await readDocument(next.id, token);
-    if (!result || !current(token)) return;
-    const { document, status } = result;
+    const document = await readDocument(next.id, token);
+    if (!document || !current(token)) return;
     if (!listing || spaceId !== document.spaceId) {
-      const nextPages = await loadPages(document.spaceId);
+      const nextPages = await api.pages(document.spaceId);
       if (!current(token)) return;
       setSpaceId(document.spaceId);
       setParents([]);
-      replaceListing(nextPages);
+      replaceListing(document.spaceId, undefined, nextPages);
     }
-    showDocument(document, status, token);
+    showDocument(document, token);
   }
   const navigateTo = (destination: PluginTarget) => navigate((token) => openTarget(destination, token), destination.id);
   const openPage = (id: string) => navigateTo({ id, kind: "document" });
   async function browse(nextSpace: string, nextParents: Destination[], token: number) {
-    const next = nextSpace ? await loadPages(nextSpace, nextParents.at(-1)?.id) : null;
+    const parent = nextParents.at(-1)?.id;
+    const next = nextSpace ? await api.pages(nextSpace, parent) : null;
     if (!current(token)) return;
     setSpaceId(nextSpace);
     setParents(nextParents);
-    replaceListing(next);
+    replaceListing(nextSpace, parent, next);
     setSearch(null);
     setPage(null);
     setSource(null);
     setReadStatus(null);
+    setDiscardedSaveNotice(false);
     changeDraft("");
     void share(null, "", token);
   }
@@ -378,14 +384,16 @@ export function PluginApp({
     setNavigation(null);
     setError("");
     setNotice("");
-    setListingNotice("");
     setReadStatus(null);
+    setLeavingDocument(false);
+    setDiscardedCreations(new Set());
+    setDiscardedSaveNotice(false);
     contextRequest.current = null;
     setContextNotice("");
     setSpaces(null);
     setSpaceId("");
     setParents([]);
-    setListing(null);
+    resetListing();
     setSearch(null);
     setQuery("");
     setBusy(true);
@@ -411,10 +419,12 @@ export function PluginApp({
       inFlight.current = null;
       updateWrites.current = new Map();
       unconfirmedUpdates.current = new Map();
-      listingRequest.current = Symbol();
+      discardedRejections.current = new Set();
+      connection.current = Symbol();
+      invalidateListing();
     };
     // Load spaces once; the navigation effect uses the latest host page after bootstrap.
-  }, [api, current, nextToken, nextSession, abandonDraft]);
+  }, [api, current, nextToken, nextSession, abandonDraft, resetListing, invalidateListing]);
 
   useEffect(() => {
     if (!spaces || loadedApi.current !== api) return;
@@ -500,29 +510,38 @@ export function PluginApp({
     : saveInput("00000000-0000-0000-0000-000000000000");
   const fits = !previewInput || requestFits(creating ? "create_page" : "update_page", previewInput);
 
-  function submitUpdate(input: SaveInput) {
+  function submitUpdate(input: SaveInput, session: number) {
     // A standalone write can outlive its draft. Reopening its page must wait for the write before reading.
     const activeWrites = updateWrites.current;
     const unresolved = unconfirmedUpdates.current;
+    const rejections = discardedRejections.current;
     const id = input.page_id;
+    const operation = input.operation_id;
+    const baseline = { revision: input.expected_revision, contentEpoch: input.expected_content_epoch };
+    function record(update: UpdateRecovery) {
+      const operations = unresolved.get(id) ?? new Map();
+      operations.set(operation, update);
+      unresolved.set(id, operations);
+    }
     const write = api
       .save(input)
       .then(
         (receipt) => {
-          unresolved.set(id, {
-            acknowledged: true,
-            revision: receipt.revision,
-            contentEpoch: input.expected_content_epoch,
-          });
+          record({ ...baseline, acknowledged: true, revision: receipt.revision });
           return receipt;
         },
         (cause: unknown) => {
-          if (!rejectedMutation(cause, "update")) {
-            unresolved.set(id, {
-              acknowledged: false,
-              revision: input.expected_revision,
-              contentEpoch: input.expected_content_epoch,
-            });
+          const rejection = rejectedMutation(cause, "update");
+          if (rejection) {
+            if (!currentSession(session)) rejections.add(id);
+            // A conflict on retry can race the earlier request. Let a fresh read resolve that operation.
+            if (rejection.code !== "page_changed") {
+              const operations = unresolved.get(id);
+              operations?.delete(operation);
+              if (operations?.size === 0) unresolved.delete(id);
+            }
+          } else {
+            record({ ...baseline, acknowledged: false });
           }
           throw cause;
         },
@@ -530,6 +549,34 @@ export function PluginApp({
       .finally(() => activeWrites.delete(id));
     activeWrites.set(id, write);
     return write;
+  }
+
+  async function submitCreate(input: CreateInput) {
+    const submittedOn = connection.current;
+    function settleWarning() {
+      setDiscardedCreations((previous) => {
+        if (!previous.has(input.operation_id)) return previous;
+        const next = new Set(previous);
+        next.delete(input.operation_id);
+        return next;
+      });
+    }
+    try {
+      const receipt = await api.create(input);
+      if (connection.current === submittedOn) {
+        settleWarning();
+        showCreated({
+          id: receipt.id,
+          title: receipt.title,
+          spaceId: input.space_id,
+          parentId: input.parent_id ?? null,
+        });
+      }
+      return receipt;
+    } catch (cause) {
+      if (connection.current === submittedOn && rejectedMutation(cause, "create")) settleWarning();
+      throw cause;
+    }
   }
 
   async function save(token = navigationToken.current, mode: SaveMode = "standalone"): Promise<SaveResult | null> {
@@ -540,11 +587,11 @@ export function PluginApp({
     let mutation = pending.current;
     if (!mutation) {
       const operationId = crypto.randomUUID();
-      const destination = { session, markdown: draftValue.current, spaceId, ...(parentId ? { parentId } : {}) };
+      const draftState = { session, markdown: draftValue.current };
       if (creating) {
         if (!title.trim() || !writable) return null;
         mutation = {
-          ...destination,
+          ...draftState,
           kind: "create",
           // create_page inserts a fresh page with the schema's initial content_epoch of 1.
           expectedEpoch: 1,
@@ -559,21 +606,21 @@ export function PluginApp({
       } else {
         const input = saveInput(operationId, draftValue.current);
         if (!input || !page?.canEdit || page.truncated) return null;
-        mutation = { ...destination, kind: "update", expectedEpoch: input.expected_content_epoch, input };
+        mutation = { ...draftState, kind: "update", expectedEpoch: input.expected_content_epoch, input };
       }
       pending.current = mutation;
       setRecovery("uncertain");
     }
     const activeSave = { mode };
-    const listingAtSave = listingRequest.current;
     inFlight.current = activeSave;
     setSaveMode(mode);
     setError("");
     setNotice("");
+    setDiscardedSaveNotice(false);
     try {
       if (!mutation.acknowledgement) {
         mutation.acknowledgement =
-          mutation.kind === "create" ? await api.create(mutation.input) : await submitUpdate(mutation.input);
+          mutation.kind === "create" ? await submitCreate(mutation.input) : await submitUpdate(mutation.input, session);
         if (!currentSession(session)) return null;
         setRecovery("acknowledged");
       }
@@ -585,9 +632,8 @@ export function PluginApp({
       });
       if (order < 0) throw new Error("The saved version is not available yet. Try refreshing the saved document.");
       const newerDraft = draftValue.current !== mutation.markdown;
-      unconfirmedUpdates.current.delete(refreshed.id);
       setPage(refreshed);
-      setReadStatus(null);
+      setReadStatus(reconcileUpdates(refreshed));
       setCreating(false);
       pending.current = null;
       setRecovery(null);
@@ -607,9 +653,6 @@ export function PluginApp({
         : "Document saved.";
       setNotice(saveNotice);
       void share(refreshed, "", navigationToken.current, session);
-      if (mutation.spaceId && listingAtSave === listingRequest.current) {
-        void refreshListing(mutation.spaceId, mutation.parentId);
-      }
       return draftValue.current === refreshed.markdown ? { page: refreshed, saveNotice } : null;
     } catch (cause) {
       if (currentSession(session)) {
@@ -618,6 +661,7 @@ export function PluginApp({
           pending.current = null;
           setRecovery(null);
         }
+        if (mutation.kind === "update" && !unconfirmedUpdates.current.has(mutation.input.page_id)) setReadStatus(null);
         report(cause);
       }
       return null;
@@ -666,10 +710,20 @@ export function PluginApp({
       ) : null}
       {notice ? <output className="message">{notice}</output> : null}
       {listingNotice ? <output className="message">{listingNotice}</output> : null}
-      {readStatus?.refreshRequired ? (
+      <output className={discardedCreations.size ? "message" : undefined}>
+        {discardedCreations.size
+          ? "The submitted creation may still complete. Check the wiki before creating it again."
+          : null}
+      </output>
+      <output className={!leavingDocument && discardedSaveNotice ? "message" : undefined}>
+        {!leavingDocument && discardedSaveNotice
+          ? "A discarded save attempt was rejected. Showing the current document."
+          : null}
+      </output>
+      {!leavingDocument && readStatus?.refreshRequired ? (
         <output className="message">Refresh the document before editing. This preview may be out of date.</output>
       ) : null}
-      {readStatus?.uncertain ? (
+      {!leavingDocument && readStatus?.uncertain ? (
         <output className="message">The submitted save may still complete. Refresh to check for changes.</output>
       ) : null}
       {contextNotice ? <output className="message">{contextNotice}</output> : null}
@@ -739,6 +793,25 @@ export function PluginApp({
               ))}
             </nav>
           )}
+          {!search && recentInFolder.length ? (
+            <nav className="recent-pages" aria-labelledby={recentHeading}>
+              <h2 id={recentHeading}>Recently created</h2>
+              <ul className="page-list">
+                {recentInFolder.map((item) => (
+                  <li key={item.id}>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      aria-current={page?.id === item.id ? "page" : undefined}
+                      onClick={() => openPage(item.id)}
+                    >
+                      {item.title}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </nav>
+          ) : null}
           <ul className="page-list">
             {(search?.pages ?? listing?.pages ?? []).map((item) => (
               <li key={item.id}>
@@ -776,16 +849,7 @@ export function PluginApp({
             </button>
           ) : null}
           {!search && listing?.nextCursor ? (
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() =>
-                void task(async (token) => {
-                  const more = await loadPages(spaceId, parentId, listing.nextCursor ?? undefined);
-                  if (current(token)) setListing({ ...more, pages: [...listing.pages, ...more.pages] });
-                })
-              }
-            >
+            <button type="button" disabled={busy} onClick={() => void task((token) => loadMore(() => current(token)))}>
               More pages
             </button>
           ) : null}
@@ -882,8 +946,8 @@ export function PluginApp({
                         onClick={() =>
                           void task(async (token) => {
                             if (page) {
-                              const next = await api.document(page.id);
-                              if (current(token)) setLatest(next);
+                              const next = await readDocument(page.id, token);
+                              if (next && current(token)) setLatest(next);
                             }
                           })
                         }
@@ -909,11 +973,7 @@ export function PluginApp({
                             type="button"
                             disabled={busy || !latest.canEdit || latest.truncated}
                             onClick={() => {
-                              const update = unconfirmedUpdates.current.get(latest.id);
-                              if (update && compareVersion(latest, update) > 0) {
-                                unconfirmedUpdates.current.delete(latest.id);
-                                setReadStatus(null);
-                              }
+                              setReadStatus(reconcileUpdates(latest));
                               setPage(latest);
                               setLatest(null);
                               setConflict(false);
