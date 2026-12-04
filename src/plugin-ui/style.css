@@ -128,6 +128,14 @@ nav {
 nav button {
   font-size: 12px;
 }
+.recent-pages {
+  display: block;
+  margin: 12px 0 0;
+}
+.recent-pages h2 {
+  font-size: 14px;
+  margin: 0;
+}
 .page-list {
   list-style: none;
   padding: 0;
