@@ -36,6 +36,7 @@ export function pluginModelContext(app: Pick<App, "getHostCapabilities" | "updat
   let reportStatus: ContextStatusListener | undefined;
   let contextPending = false;
   let retryQueued = false;
+  let lastPublished: string | undefined;
   const pendingHostContexts: Array<z.infer<typeof hostContextSchema>> = [];
   const ownUpdates = new Set<string>();
   const size = (items: SourceAttachment[]) => items.reduce((sum, item) => sum + item.text.length, 0);
@@ -52,29 +53,31 @@ export function pluginModelContext(app: Pick<App, "getHostCapabilities" | "updat
     return confirmed;
   }
 
-  async function publish(items: SourceAttachment[]) {
+  async function publish(items: SourceAttachment[], skipUnchanged = false) {
     if (page === null && !items.length && !selection && !app.getHostCapabilities()?.updateModelContext) return;
     let replaceContent = Boolean(items.length || attachments.length);
     for (;;) {
+      const content = items.map((item) => ({
+        type: "text" as const,
+        text: item.text,
+        _meta: { [attachmentKey]: item.id, "openai/title": item.title },
+      }));
+      const structuredContent = {
+        page: page && { id: page.id, title: page.title, url: page.url },
+        selectedText: selection.slice(0, PLUGIN_CONTEXT_MAX_CHARS - size(items)),
+      };
+      const snapshot = JSON.stringify({ content, structuredContent });
+      if (skipUnchanged && snapshot === lastPublished) return;
+      lastPublished = undefined;
       const observed = new Set(attachments.map((item) => item.id));
       let acknowledgedId: string | undefined;
       publishing = true;
       try {
         const response = await app.updateModelContext({
-          ...(replaceContent
-            ? {
-                content: items.map((item) => ({
-                  type: "text" as const,
-                  text: item.text,
-                  _meta: { [attachmentKey]: item.id, "openai/title": item.title },
-                })),
-              }
-            : {}),
-          structuredContent: {
-            page: page && { id: page.id, title: page.title, url: page.url },
-            selectedText: selection.slice(0, PLUGIN_CONTEXT_MAX_CHARS - size(items)),
-          },
+          ...(replaceContent ? { content } : {}),
+          structuredContent,
         });
+        lastPublished = snapshot;
         attachments = items;
         const parsed = updateResponse.safeParse(response);
         if (parsed.success) {
@@ -92,6 +95,7 @@ export function pluginModelContext(app: Pick<App, "getHostCapabilities" | "updat
             if (updateId === acknowledgedId) items.forEach((item) => observed.add(item.id));
             continue;
           }
+          lastPublished = undefined;
           const confirmed = hostAttachments(context);
           attachments = attachments.filter((item) => !observed.has(item.id) || confirmed.has(item.id));
           for (const id of confirmed.keys()) observed.add(id);
@@ -121,7 +125,7 @@ export function pluginModelContext(app: Pick<App, "getHostCapabilities" | "updat
 
   async function publishContext() {
     try {
-      await publish(attachments);
+      await publish(attachments, true);
     } catch (cause) {
       reportStatus?.("failed");
       throw cause;
@@ -148,6 +152,7 @@ export function pluginModelContext(app: Pick<App, "getHostCapabilities" | "updat
         reportStatus = onStatus;
         contextPending = true;
         if (size(attachments) > PLUGIN_CONTEXT_MAX_CHARS) {
+          lastPublished = undefined;
           reportStatus?.("over-budget");
           return;
         }
@@ -175,13 +180,17 @@ export function pluginModelContext(app: Pick<App, "getHostCapabilities" | "updat
       }),
     restore: (value: unknown) => {
       const parsed = hostContextSchema.safeParse(value);
-      if (parsed.success) attachments = [...hostAttachments(parsed.data).values()];
+      if (parsed.success) {
+        lastPublished = undefined;
+        attachments = [...hostAttachments(parsed.data).values()];
+      }
     },
     changed: (value: unknown) => {
       const parsed = hostContextSchema.safeParse(value);
       if (!parsed.success) return;
       if (publishing) pendingHostContexts.push(parsed.data);
       else if (!parsed.data?.updateId || !ownUpdates.has(parsed.data.updateId)) {
+        lastPublished = undefined;
         const confirmed = hostAttachments(parsed.data);
         const count = attachments.length;
         attachments = attachments.filter((item) => confirmed.has(item.id));

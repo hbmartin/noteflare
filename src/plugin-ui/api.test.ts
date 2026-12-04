@@ -248,6 +248,48 @@ describe("MCP Apps data bridge", () => {
     expect(host.updateModelContext.mock.lastCall![0].content).toEqual([]);
   });
 
+  it("reuses accepted context, transfers status ownership, and resends after a host context change", async () => {
+    const kept = attachmentBlock("a", 6_000);
+    const { host, api } = bridge({ "openai/modelContext": { updateId: "restored", content: [kept] } });
+    host.updateModelContext.mockResolvedValueOnce({ _meta: { "openai/modelContext": { updateId: "publish-1" } } });
+    const notify = host.addEventListener.mock.lastCall![1];
+    const page = { id: "doc", title: "Notes", url: "https://notes.example/doc" };
+    const first = vi.fn();
+    const replacement = vi.fn();
+    const selection = "x".repeat(2_000);
+    await api.context(page, selection, first);
+    notify({ "openai/modelContext": { updateId: "publish-1", content: [kept] } });
+    await api.context({ ...page }, selection + "outside budget", replacement);
+    expect(host.updateModelContext).toHaveBeenCalledExactlyOnceWith({
+      content: [kept],
+      structuredContent: { page, selectedText: selection },
+    });
+    expect(first).toHaveBeenCalledExactlyOnceWith("synced");
+    expect(replacement).toHaveBeenCalledExactlyOnceWith("synced");
+
+    notify({ "openai/modelContext": { updateId: "external", content: [kept] } });
+    await api.context(page, selection);
+    expect(host.updateModelContext).toHaveBeenCalledTimes(2);
+    await api.context({ ...page, title: "Renamed" }, selection);
+    expect(host.updateModelContext).toHaveBeenCalledTimes(3);
+  });
+
+  it("sends a real update after failure even if the desired context matches an earlier success", async () => {
+    const { host, api } = bridge();
+    const page = { id: "doc", title: "Notes", url: "https://notes.example/doc" };
+    await api.context(page);
+    host.updateModelContext.mockRejectedValueOnce(new Error("Host temporarily unavailable"));
+    const first = vi.fn();
+    await expect(api.context(page, "selected", first)).rejects.toThrow("Host temporarily unavailable");
+    expect(first).toHaveBeenCalledExactlyOnceWith("failed");
+
+    const replacement = vi.fn();
+    await api.context(page, "", replacement);
+    expect(host.updateModelContext).toHaveBeenCalledTimes(3);
+    expect(host.updateModelContext).toHaveBeenLastCalledWith({ structuredContent: { page, selectedText: "" } });
+    expect(replacement).toHaveBeenCalledExactlyOnceWith("synced");
+  });
+
   it("preserves restored attachments above budget until the user removes some", async () => {
     const kept = attachmentBlock("a", 4000);
     const { host, api } = bridge({

@@ -3346,13 +3346,13 @@ describe("job execution", () => {
 
   it("previews and confirms a Markdown import with a long Unicode filename without exposing staged pages", async () => {
     const installed = await bootstrap();
-    const title = "漢".repeat(150);
-    const filename = `${title}.md`;
+    const title = "漢".repeat(176);
+    const filename = `${title}.mD`;
     const upload = new FormData();
     upload.set("spaceId", `${installed.workspaceId}-general`);
     upload.set(
       "file",
-      new File(["# Imported heading\n\nHello **team**.\n\n- [x] Verified\n"], filename, {
+      new File(["# Imported heading\n\nHello **team**.\n\n- [x] Verified\n"], `${title}😀${"漢".repeat(24)}.mD`, {
         type: "text/markdown",
       }),
     );
@@ -3409,6 +3409,22 @@ describe("job execution", () => {
     );
     expect(content.status).toBe(200);
     expect(JSON.stringify((await content.json<{ document: unknown }>()).document)).toContain("Imported heading");
+  });
+
+  it("rejects an import whose unsupported suffix would be removed by filename truncation", async () => {
+    const installed = await bootstrap();
+    const upload = new FormData();
+    upload.set("spaceId", `${installed.workspaceId}-general`);
+    upload.set("file", new File(["# Markdown"], `${"a".repeat(177)}.md.txt`, { type: "text/markdown" }));
+    const context = createExecutionContext();
+    const response = await worker.fetch(
+      request(installed.cookie, "/api/import-uploads", { method: "POST", body: upload }),
+      inlineBindings(),
+      context,
+    );
+    await waitOnExecutionContext(context);
+    expect(response.status).toBe(415);
+    expect(await response.json()).toMatchObject({ error: { code: "unsupported_import" } });
   });
 
   it("keeps a parented import detached until verification and attaches it at publication", async () => {

@@ -495,6 +495,88 @@ describe("NoteFlare embedded editor", () => {
     expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
   });
 
+  it("waits for a guarded write and confirmation before allowing the draft to be cancelled", async () => {
+    const { api, page } = fixture();
+    await edit(api);
+    const write = deferred<void>();
+    const refresh = deferred<PluginDocument>();
+    const commit = api.save.getMockImplementation()!;
+    api.save.mockImplementationOnce(async (input) => {
+      await write.promise;
+      return commit(input);
+    });
+    api.document.mockReturnValueOnce(refresh.promise);
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save and continue" }));
+    const discard = screen.getByRole("button", { name: "Discard and continue" });
+    expect(discard).toBeDisabled();
+    fireEvent.click(discard);
+    expect(screen.getByRole("dialog")).toBeVisible();
+    await act(async () => write.resolve());
+    expect(api.document).toHaveBeenCalledTimes(2);
+    expect(discard).toBeDisabled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
+    expect(screen.getByLabelText("Markdown draft")).toHaveValue("My unsaved draft");
+    await act(async () => refresh.resolve({ ...page, markdown: "My unsaved draft", revision: 5 }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit Markdown" }));
+    fireEvent.change(screen.getByLabelText("Markdown draft"), { target: { value: "Next edit" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(api.save).toHaveBeenLastCalledWith(expect.objectContaining({ expected_revision: 5 }));
+    expect(await screen.findByText("Document saved.")).toBeVisible();
+  });
+
+  it("clears the discarded draft's save error when cancelling", async () => {
+    const { api } = fixture();
+    api.save.mockRejectedValueOnce(new PluginToolError("Invalid Markdown", "invalid_markdown", false));
+    await edit(api);
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Invalid Markdown");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("Invalid Markdown");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(screen.getByRole("button", { name: "Discard and continue" }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByText("Original text")).toBeVisible();
+  });
+
+  it("avoids publishing unchanged context on Cancel and sending the same saved page twice", async () => {
+    const { api } = fixture();
+    const updateModelContext = vi.fn<App["updateModelContext"]>().mockResolvedValue({});
+    const context = pluginModelContext({
+      getHostCapabilities: () => ({ updateModelContext: {} }),
+      updateModelContext,
+    });
+    context.restore({
+      content: [
+        { type: "text", text: "Attached row", _meta: { "noteflare/sourceItem": "row", "openai/title": "Row" } },
+      ],
+    });
+    api.context.mockImplementation(context.update);
+    render(<PluginApp api={api} initialPageId="doc" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Edit Markdown" }));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Cancel" })));
+    expect(updateModelContext).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit Markdown" }));
+    const draft = screen.getByLabelText<HTMLTextAreaElement>("Markdown draft");
+    fireEvent.change(draft, { target: { value: "New draft" } });
+    draft.setSelectionRange(0, 3);
+    await act(async () => fireEvent.select(draft));
+    expect(updateModelContext.mock.lastCall?.[0].structuredContent?.selectedText).toBe("New");
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Save and continue" })));
+    expect(screen.getByText("Document saved.")).toBeVisible();
+    expect(updateModelContext).toHaveBeenCalledTimes(3);
+    expect(updateModelContext.mock.lastCall?.[0].structuredContent?.selectedText).toBe("");
+  });
+
   it.each(["Discard and continue", "Save and continue"])(
     "shares the resulting page when cancelling a creation with %s",
     async (choice) => {
@@ -910,8 +992,11 @@ describe("NoteFlare embedded editor", () => {
     api.document.mockReturnValueOnce(refresh.promise);
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(api.document).toHaveBeenCalledTimes(2));
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: "Space roots" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Discard and continue" }));
+    const discard = await screen.findByRole("button", { name: "Discard and continue" });
+    expect(discard).toBeEnabled();
+    fireEvent.click(discard);
     await screen.findByRole("heading", { name: "Your wiki, beside your chat" });
     const contexts = api.context.mock.calls.length;
     await act(async () => refresh.resolve({ ...page, revision: 5, markdown: "My unsaved draft" }));
@@ -1371,6 +1456,7 @@ describe("NoteFlare embedded editor", () => {
     view.rerender(<PluginApp api={api} initialPageId="other" />);
     fireEvent.click(await screen.findByRole("button", { name: "Save and continue" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("Page unavailable");
+    expect(screen.getByText("Document saved.")).toBeVisible();
     expect(screen.getByRole("heading", { name: "Created notes" })).toBeVisible();
     expect(screen.getByText("Saved content")).toBeVisible();
     expect(api.context).toHaveBeenLastCalledWith(

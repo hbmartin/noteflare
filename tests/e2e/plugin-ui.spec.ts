@@ -439,6 +439,7 @@ test("native Escape keeps an in-flight create attached to its draft and the next
   await dialog.press("Escape");
   await expect(dialog).toHaveCount(0);
   await expect(ui.getByLabel("Title")).toBeDisabled();
+  await expect(ui.getByRole("button", { name: "Cancel", exact: true })).toBeEnabled();
   await expect(ui.getByLabel("Markdown draft")).toBeEnabled();
   await ui.getByLabel("Markdown draft").fill("Newer text after Escape");
   await expect(ui.getByRole("button", { name: "Retry previous save" })).toBeDisabled();

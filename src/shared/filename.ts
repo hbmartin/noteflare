@@ -1,6 +1,6 @@
 export const NORMALIZED_FILENAME_MAX_LENGTH = 180;
 
-function sanitizeFilename(name: string) {
+export function sanitizeFilename(name: string) {
   return name.replace(/[\r\n"\\/]/g, "_").trim();
 }
 

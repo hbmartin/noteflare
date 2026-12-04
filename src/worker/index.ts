@@ -36,6 +36,7 @@ import { disconnectSlackIdentity } from "./slack-identity";
 import { wakeRound2Mapping } from "./slack-delivery";
 import { activityMutationStart, activityMutationEnd, activePageSelectionSql } from "./activity-mutations";
 import { DOCX_MIME } from "../shared/docx-metadata";
+import { NORMALIZED_FILENAME_MAX_LENGTH, filenameWithSuffix, sanitizeFilename } from "../shared/filename";
 import { EXPORT_CAPABILITIES, exportDownloadFilename } from "../shared/export-format";
 import { dueRound2Digests } from "./slack-digests";
 import { verifySlackMapping } from "./slack-verification";
@@ -2254,8 +2255,8 @@ app.post("/api/import-uploads", async (c) => {
   if (effectiveSpaceRole(member.role, space.visibility, space.space_role) === "viewer") {
     throw new HttpError(403, "read_only", "Your role in this space is read-only.");
   }
-  const filename = normalizeFilename(file.name);
-  const lower = filename.toLowerCase();
+  const name = sanitizeFilename(file.name);
+  const lower = name.toLowerCase();
   const format =
     lower.endsWith(".md") || lower.endsWith(".markdown")
       ? "markdown"
@@ -2269,6 +2270,11 @@ app.post("/api/import-uploads", async (c) => {
   if (!format) {
     throw new HttpError(415, "unsupported_import", "Choose a Markdown, HTML, Word (.docx), or Notion ZIP file.");
   }
+  const suffixStart = name.lastIndexOf(".");
+  const filename =
+    name.length <= NORMALIZED_FILENAME_MAX_LENGTH
+      ? name
+      : filenameWithSuffix(name.slice(0, suffixStart), name.slice(suffixStart));
   if (parentId && format === "notion_zip")
     throw new HttpError(422, "import_parent_invalid", "A parent can only be selected for a single-page import.");
   if (parentId) await validateImportParent(c.env, member, parentId, spaceId);
