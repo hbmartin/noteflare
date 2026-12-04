@@ -712,7 +712,8 @@ describe("NoteFlare embedded editor", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await screen.findByText("Save timed out");
     fireEvent.click(screen.getByRole("button", { name: "Retry previous save" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("The document changed");
+    expect(await screen.findByRole("alert")).toHaveTextContent("The previous save could not be confirmed.");
+    expect(screen.getByRole("button", { name: "Review current version" })).toBeVisible();
     expect(api.save.mock.calls[1]?.[0].operation_id).toBe(api.save.mock.calls[0]?.[0].operation_id);
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     fireEvent.click(screen.getByRole("button", { name: "Discard and continue" }));
@@ -723,6 +724,47 @@ describe("NoteFlare embedded editor", () => {
     expect(await screen.findByText("Current revision")).toBeVisible();
     expect(screen.queryByText(warning)).not.toBeInTheDocument();
   });
+
+  it.each(["unchanged first", "updated immediately"] as const)(
+    "uses neutral feedback when a discarded retry conflicts and the document is %s",
+    async (read) => {
+      const { api, page } = fixture();
+      const other = { ...page, id: "other", title: "Other document" };
+      const retry = deferred<Awaited<ReturnType<PluginApi["save"]>>>();
+      api.save.mockRejectedValueOnce(new Error("Save timed out")).mockReturnValueOnce(retry.promise);
+      const view = render(<PluginApp api={api} initialPageId={page.id} />);
+      fireEvent.click(await screen.findByRole("button", { name: "Edit Markdown" }));
+      fireEvent.change(screen.getByLabelText("Markdown draft"), { target: { value: "Original write's content" } });
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await screen.findByText("Save timed out");
+      fireEvent.click(screen.getByRole("button", { name: "Retry previous save" }));
+      expect(api.save.mock.calls[1]?.[0]).toEqual(api.save.mock.calls[0]?.[0]);
+      api.document.mockResolvedValueOnce(other);
+      view.rerender(<PluginApp api={api} initialPageId={other.id} />);
+      fireEvent.click(await screen.findByRole("button", { name: "Discard and continue" }));
+      await screen.findByRole("heading", { name: other.title });
+      await act(async () => retry.reject(new PluginToolError("The document changed", "page_changed", false)));
+
+      const committed = { ...page, markdown: "Original write's content", revision: 5 };
+      const notice = "The previous save could not be confirmed. Showing the current document.";
+      const warning = /The submitted save may still complete/;
+      api.document.mockResolvedValueOnce(read === "unchanged first" ? page : committed);
+      fireEvent.click(screen.getByRole("button", { name: page.title }));
+      await screen.findByText(read === "unchanged first" ? warning : notice);
+      expect(screen.queryByText(/A discarded save attempt was rejected/)).not.toBeInTheDocument();
+      expect(screen.queryByText(notice) !== null).toBe(read === "updated immediately");
+      if (read === "unchanged first") {
+        api.document.mockResolvedValueOnce(committed);
+        fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+      }
+      expect(await screen.findByText(notice)).toBeVisible();
+      expect(screen.getByText(committed.markdown)).toBeVisible();
+      expect(screen.queryByText(warning)).not.toBeInTheDocument();
+      api.document.mockResolvedValueOnce(committed);
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: "Refresh" })));
+      expect(screen.queryByText(notice)).not.toBeInTheDocument();
+    },
+  );
 
   it("unlocks navigation after a failed destination while the retained document recovers", async () => {
     const { api, page } = fixture();
@@ -806,7 +848,7 @@ describe("NoteFlare embedded editor", () => {
     },
   );
 
-  it("keeps a warning after discarding a creation with an unknown outcome", async () => {
+  it("can dismiss a timed-out creation warning even after a later successful create", async () => {
     const { api } = fixture();
     render(<PluginApp api={api} />);
     await beginCreate();
@@ -816,9 +858,17 @@ describe("NoteFlare embedded editor", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("Creation timed out");
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     fireEvent.click(screen.getByRole("button", { name: "Discard and continue" }));
-    expect(screen.getByText(/The submitted creation may still complete/)).toBeVisible();
+    const warning = /The submitted creation may still complete/;
+    expect(screen.getByText(warning)).toBeVisible();
     expect(screen.queryByLabelText("Title")).not.toBeInTheDocument();
-    expect(api.create).toHaveBeenCalledTimes(1);
+    await createDraft("Another document");
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await screen.findByText("Document saved.");
+    expect(screen.getByText(warning)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss creation warning" }));
+    expect(screen.queryByText(warning)).not.toBeInTheDocument();
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Refresh" })));
+    expect(screen.queryByText(warning)).not.toBeInTheDocument();
   });
 
   it("clears the discarded draft's save error when cancelling", async () => {
@@ -1282,8 +1332,62 @@ describe("NoteFlare embedded editor", () => {
     expect(api.pages).toHaveBeenCalledTimes(listings + Number(outcome === "success"));
     expect(screen.queryByText(warning) !== null).toBe(outcome === "timeout");
     expect(screen.queryByRole("button", { name: "Abandoned" }) !== null).toBe(outcome === "success");
+    const confirmation = screen.queryByRole("button", { name: "Dismiss creation confirmation for Abandoned" });
+    expect(confirmation !== null).toBe(outcome === "success");
+    if (confirmation) fireEvent.click(confirmation);
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(screen.queryByText("Document saved.")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Open document Abandoned" })).not.toBeInTheDocument();
+  });
+
+  it("announces a late create after dismissal in another folder and opens it through the draft guard", async () => {
+    const { api, page } = fixture();
+    const other = { ...page, id: "other", spaceId: "elsewhere", title: "Other document" };
+    const created = { ...page, id: "late", title: "Late-created notes", contentEpoch: 1, revision: 1 };
+    api.spaces.mockResolvedValue({
+      workspace: { id: "wiki", name: "Test wiki" },
+      scopes: ["pages:read", "pages:write"],
+      spaces: [
+        { id: page.spaceId, name: "Private test", canEdit: true },
+        { id: other.spaceId, name: "Elsewhere", canEdit: true },
+      ],
+    });
+    api.pages.mockImplementation(async (space) => ({
+      pages: [{ ...(space === other.spaceId ? other : page), kind: "document" }],
+      nextCursor: null,
+    }));
+    api.document.mockImplementation(async (id) => (id === created.id ? created : other));
+    const write = deferred<Awaited<ReturnType<PluginApi["create"]>>>();
+    api.create.mockReturnValueOnce(write.promise);
+    const view = render(<PluginApp api={api} />);
+    await createDraft(created.title);
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    view.rerender(<PluginApp api={api} initialPageId={other.id} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Discard and continue" }));
+    await screen.findByRole("heading", { name: other.title });
+    const warning = /The submitted creation may still complete/;
+    expect(screen.getByText(warning)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss creation warning" }));
+    expect(screen.queryByText(warning)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit Markdown" }));
+    fireEvent.change(screen.getByLabelText("Markdown draft"), { target: { value: "Active draft" } });
+    await act(async () => write.resolve({ ...created, operationId: api.create.mock.calls[0]![0].operation_id }));
+    const open = screen.getByRole("button", { name: `Open document ${created.title}` });
+    expect(screen.queryByRole("navigation", { name: "Recently created" })).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Markdown draft")).toHaveValue("Active draft");
+    expect(api.document).toHaveBeenCalledExactlyOnceWith(other.id);
+
+    fireEvent.click(open);
+    fireEvent.click(await screen.findByRole("button", { name: "Keep editing" }));
+    expect(open).toBeVisible();
+    expect(screen.getByLabelText("Markdown draft")).toHaveValue("Active draft");
+    fireEvent.click(open);
+    fireEvent.click(await screen.findByRole("button", { name: "Discard and continue" }));
+    expect(await screen.findByRole("heading", { name: created.title })).toBeVisible();
+    expect(open).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: created.title })).toBeVisible();
+    expect(api.document).toHaveBeenLastCalledWith(created.id);
   });
 
   it("ignores the saved-page refresh when its draft session was discarded", async () => {
@@ -1895,7 +1999,7 @@ describe("NoteFlare embedded editor", () => {
       expect(screen.getByRole("navigation", { name: "Recently created" })).toBeVisible();
 
       if (trigger === "pagination") {
-        api.pages.mockResolvedValueOnce(second).mockResolvedValueOnce(first).mockReturnValueOnce(replay.promise);
+        api.pages.mockResolvedValueOnce(second).mockReturnValueOnce(replay.promise);
         fireEvent.click(screen.getByRole("button", { name: "More pages" }));
         await screen.findByRole("button", { name: next.title });
         await act(async () => refresh.resolve({ pages: [], nextCursor: null }));
@@ -1910,6 +2014,11 @@ describe("NoteFlare embedded editor", () => {
       expect(screen.getByRole("button", { name: created.title })).toBeVisible();
       expect(screen.getByRole("button", { name: page.title })).toBeVisible();
       expect(screen.queryByRole("button", { name: next.title }) !== null).toBe(trigger === "pagination");
+      expect(api.pages).toHaveBeenLastCalledWith(
+        page.spaceId,
+        trigger === "pagination" ? undefined : page.id,
+        ...(trigger === "pagination" ? ["second"] : []),
+      );
 
       api.pages.mockResolvedValueOnce({ pages: [{ ...created, kind: "document" }], nextCursor: null });
       fireEvent.click(screen.getByRole("button", { name: "More pages" }));
@@ -1924,6 +2033,62 @@ describe("NoteFlare embedded editor", () => {
       );
     },
   );
+
+  it("refreshes one batch per create while keeping eleven loaded batches and their continuation", async () => {
+    const { api, page } = fixture();
+    const batches = Array.from({ length: 11 }, (_, index) => ({
+      ...page,
+      id: `page-${index}`,
+      title: `Batch ${index}`,
+      kind: "document" as const,
+    }));
+    api.pages.mockImplementation(async (_space, _parent, cursor) => {
+      const index = Number(cursor ?? "0");
+      return { pages: [batches[index]!], nextCursor: String(index + 1) };
+    });
+    render(<PluginApp api={api} />);
+    for (const batch of batches.slice(1)) {
+      fireEvent.click(await screen.findByRole("button", { name: "More pages" }));
+      await screen.findByRole("button", { name: batch.title });
+    }
+    expect(api.pages).toHaveBeenCalledTimes(11);
+
+    const first = { ...page, id: "first", title: "First creation", contentEpoch: 1, revision: 1 };
+    const second = { ...first, id: "second", title: "Second creation" };
+    const refresh = deferred<Awaited<ReturnType<PluginApi["pages"]>>>();
+    await createDraft(first.title);
+    api.create.mockResolvedValueOnce({ ...first, operationId: "first" });
+    api.document.mockResolvedValueOnce(first);
+    api.pages.mockReturnValueOnce(refresh.promise);
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await screen.findByRole("heading", { name: first.title });
+    expect(screen.getByRole("navigation", { name: "Recently created" })).toBeVisible();
+    expect(api.pages).toHaveBeenCalledTimes(12);
+    expect(api.pages).toHaveBeenLastCalledWith(page.spaceId, undefined, "10");
+    const tail = {
+      pages: [batches[0]!, batches[10]!, { ...first, kind: "document" as const }],
+      nextCursor: "following",
+    };
+    await act(async () => refresh.resolve(tail));
+    expect(screen.queryByRole("navigation", { name: "Recently created" })).not.toBeInTheDocument();
+
+    await createDraft(second.title);
+    api.create.mockResolvedValueOnce({ ...second, operationId: "second" });
+    api.document.mockResolvedValueOnce(second);
+    api.pages.mockResolvedValueOnce(tail);
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await screen.findByRole("heading", { name: second.title });
+    expect(api.pages).toHaveBeenCalledTimes(13);
+    expect(api.pages).toHaveBeenLastCalledWith(page.spaceId, undefined, "10");
+    for (const batch of batches) await screen.findByRole("button", { name: batch.title });
+
+    expect(screen.getByRole("navigation", { name: "Recently created" })).toBeVisible();
+    api.pages.mockResolvedValueOnce({ pages: [{ ...second, kind: "document" }], nextCursor: null });
+    fireEvent.click(screen.getByRole("button", { name: "More pages" }));
+    await waitFor(() => expect(screen.queryByRole("navigation", { name: "Recently created" })).not.toBeInTheDocument());
+    expect(api.pages).toHaveBeenLastCalledWith(page.spaceId, undefined, "following");
+    expect(screen.getByRole("button", { name: second.title })).toBeVisible();
+  });
 });
 
 it("renders unsafe Markdown as inert text and never loads external images or executes HTML", () => {

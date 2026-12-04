@@ -20,6 +20,7 @@ export type PluginTarget = { id: string; kind: "document" | "resolve" } | Plugin
 type MutationReceipt = Awaited<ReturnType<PluginApi["save"]>>;
 type DocumentVersion = Pick<PluginDocument, "revision" | "contentEpoch">;
 type UpdateRecovery = DocumentVersion & { acknowledged: boolean };
+type DiscardedSaveResult = { kind: "rejected" } | { kind: "unconfirmed"; baseline: DocumentVersion };
 type ReadStatus = { refreshRequired: boolean; uncertain: boolean } | null;
 type PendingMutation = {
   session: number;
@@ -78,8 +79,9 @@ export function PluginApp({
   const [notice, setNotice] = useState("");
   const [readStatus, setReadStatus] = useState<ReadStatus>(null);
   const [leavingDocument, setLeavingDocument] = useState(false);
-  const [discardedCreations, setDiscardedCreations] = useState<ReadonlySet<string>>(new Set());
-  const [discardedSaveNotice, setDiscardedSaveNotice] = useState(false);
+  const [creationWarnings, setCreationWarnings] = useState<ReadonlySet<string>>(new Set());
+  const [createdNotices, setCreatedNotices] = useState<Destination[]>([]);
+  const [discardedSaveNotice, setDiscardedSaveNotice] = useState<DiscardedSaveResult["kind"] | null>(null);
   const [contextNotice, setContextNotice] = useState("");
   const [conflict, setConflict] = useState(false);
   const [latest, setLatest] = useState<PluginDocument | null>(null);
@@ -90,7 +92,8 @@ export function PluginApp({
   const inFlight = useRef<{ mode: SaveMode } | null>(null);
   const updateWrites = useRef(new Map<string, Promise<MutationReceipt>>());
   const unconfirmedUpdates = useRef(new Map<string, Map<string, UpdateRecovery>>());
-  const discardedRejections = useRef(new Set<string>());
+  const discardedCreates = useRef(new Set<string>());
+  const discardedSaveResults = useRef(new Map<string, DiscardedSaveResult>());
   const connection = useRef(Symbol());
   const draftSession = useRef(0);
   const contextRequest = useRef<symbol | null>(null);
@@ -211,7 +214,14 @@ export function PluginApp({
     setSource(null);
     setPage(document);
     setReadStatus(reconcileUpdates(document));
-    setDiscardedSaveNotice(discardedRejections.current.delete(document.id));
+    const result = discardedSaveResults.current.get(document.id);
+    if (result && (result.kind === "rejected" || compareVersion(document, result.baseline) > 0)) {
+      setDiscardedSaveNotice(result.kind);
+      discardedSaveResults.current.delete(document.id);
+    } else {
+      setDiscardedSaveNotice(null);
+    }
+    dismissCreatedNotice(document.id);
     changeDraft(document.markdown);
     void share(document, "", token);
   }
@@ -225,7 +235,8 @@ export function PluginApp({
       const saveNotice = view.saveNotice ?? (discardedCreate?.acknowledgement ? "Document created." : "");
       if (discardedCreate && !discardedCreate.acknowledgement) {
         const operation = discardedCreate.input.operation_id;
-        setDiscardedCreations((previous) => new Set(previous).add(operation));
+        discardedCreates.current.add(operation);
+        setCreationWarnings((previous) => new Set(previous).add(operation));
       }
       abandonDraft();
       changeDraft(creatingNew ? "" : (view.page?.markdown ?? ""));
@@ -285,7 +296,7 @@ export function PluginApp({
         setPage(null);
         setSource(null);
         setReadStatus(null);
-        setDiscardedSaveNotice(false);
+        setDiscardedSaveNotice(null);
         void share(null, "", token);
         return;
       }
@@ -332,7 +343,7 @@ export function PluginApp({
       setSource(next);
       setPage(null);
       setReadStatus(null);
-      setDiscardedSaveNotice(false);
+      setDiscardedSaveNotice(null);
       changeDraft("");
       void share(next, "", token);
       return;
@@ -361,7 +372,7 @@ export function PluginApp({
     setPage(null);
     setSource(null);
     setReadStatus(null);
-    setDiscardedSaveNotice(false);
+    setDiscardedSaveNotice(null);
     changeDraft("");
     void share(null, "", token);
   }
@@ -386,8 +397,9 @@ export function PluginApp({
     setNotice("");
     setReadStatus(null);
     setLeavingDocument(false);
-    setDiscardedCreations(new Set());
-    setDiscardedSaveNotice(false);
+    setCreationWarnings(new Set());
+    setCreatedNotices([]);
+    setDiscardedSaveNotice(null);
     contextRequest.current = null;
     setContextNotice("");
     setSpaces(null);
@@ -419,7 +431,8 @@ export function PluginApp({
       inFlight.current = null;
       updateWrites.current = new Map();
       unconfirmedUpdates.current = new Map();
-      discardedRejections.current = new Set();
+      discardedCreates.current = new Set();
+      discardedSaveResults.current = new Map();
       connection.current = Symbol();
       invalidateListing();
     };
@@ -514,10 +527,11 @@ export function PluginApp({
     // A standalone write can outlive its draft. Reopening its page must wait for the write before reading.
     const activeWrites = updateWrites.current;
     const unresolved = unconfirmedUpdates.current;
-    const rejections = discardedRejections.current;
+    const discardedResults = discardedSaveResults.current;
     const id = input.page_id;
     const operation = input.operation_id;
     const baseline = { revision: input.expected_revision, contentEpoch: input.expected_content_epoch };
+    const retryingUnconfirmed = unresolved.get(id)?.get(operation)?.acknowledged === false;
     function record(update: UpdateRecovery) {
       const operations = unresolved.get(id) ?? new Map();
       operations.set(operation, update);
@@ -533,12 +547,22 @@ export function PluginApp({
         (cause: unknown) => {
           const rejection = rejectedMutation(cause, "update");
           if (rejection) {
-            if (!currentSession(session)) rejections.add(id);
+            const ambiguousRetry = rejection.code === "page_changed" && retryingUnconfirmed;
+            if (!currentSession(session)) {
+              discardedResults.set(id, ambiguousRetry ? { kind: "unconfirmed", baseline } : { kind: "rejected" });
+            }
             // A conflict on retry can race the earlier request. Let a fresh read resolve that operation.
             if (rejection.code !== "page_changed") {
               const operations = unresolved.get(id);
               operations?.delete(operation);
               if (operations?.size === 0) unresolved.delete(id);
+            }
+            if (ambiguousRetry) {
+              throw new PluginToolError(
+                "The document changed. The previous save could not be confirmed.",
+                rejection.code,
+                rejection.retryable,
+              );
             }
           } else {
             record({ ...baseline, acknowledged: false });
@@ -551,20 +575,30 @@ export function PluginApp({
     return write;
   }
 
+  function dismissCreatedNotice(id: string) {
+    setCreatedNotices((previous) =>
+      previous.some((creation) => creation.id === id) ? previous.filter((creation) => creation.id !== id) : previous,
+    );
+  }
+
   async function submitCreate(input: CreateInput) {
     const submittedOn = connection.current;
     function settleWarning() {
-      setDiscardedCreations((previous) => {
+      if (!discardedCreates.current.delete(input.operation_id)) return false;
+      setCreationWarnings((previous) => {
         if (!previous.has(input.operation_id)) return previous;
         const next = new Set(previous);
         next.delete(input.operation_id);
         return next;
       });
+      return true;
     }
     try {
       const receipt = await api.create(input);
       if (connection.current === submittedOn) {
-        settleWarning();
+        if (settleWarning()) {
+          setCreatedNotices((previous) => [...previous, { id: receipt.id, title: receipt.title }]);
+        }
         showCreated({
           id: receipt.id,
           title: receipt.title,
@@ -616,7 +650,7 @@ export function PluginApp({
     setSaveMode(mode);
     setError("");
     setNotice("");
-    setDiscardedSaveNotice(false);
+    setDiscardedSaveNotice(null);
     try {
       if (!mutation.acknowledgement) {
         mutation.acknowledgement =
@@ -710,15 +744,51 @@ export function PluginApp({
       ) : null}
       {notice ? <output className="message">{notice}</output> : null}
       {listingNotice ? <output className="message">{listingNotice}</output> : null}
-      <output className={discardedCreations.size ? "message" : undefined}>
-        {discardedCreations.size
-          ? "The submitted creation may still complete. Check the wiki before creating it again."
-          : null}
+      <div className={creationWarnings.size ? "message creation-notice" : undefined}>
+        <output>
+          {creationWarnings.size
+            ? "The submitted creation may still complete. Check the wiki before creating it again."
+            : null}
+        </output>
+        {creationWarnings.size ? (
+          <button type="button" aria-label="Dismiss creation warning" onClick={() => setCreationWarnings(new Set())}>
+            Dismiss
+          </button>
+        ) : null}
+      </div>
+      <output className="visually-hidden" aria-atomic="false">
+        {createdNotices.map((creation) => (
+          <span key={creation.id}>Document {creation.title} created. Open and dismiss actions are available.</span>
+        ))}
       </output>
+      {createdNotices.map((creation) => (
+        <div className="message creation-notice" key={creation.id}>
+          <span>
+            Created <strong>{creation.title}</strong>.
+          </span>
+          <button
+            type="button"
+            disabled={busy}
+            aria-label={`Open document ${creation.title}`}
+            onClick={() => openPage(creation.id)}
+          >
+            Open document
+          </button>
+          <button
+            type="button"
+            aria-label={`Dismiss creation confirmation for ${creation.title}`}
+            onClick={() => dismissCreatedNotice(creation.id)}
+          >
+            Dismiss
+          </button>
+        </div>
+      ))}
       <output className={!leavingDocument && discardedSaveNotice ? "message" : undefined}>
-        {!leavingDocument && discardedSaveNotice
+        {!leavingDocument && discardedSaveNotice === "rejected"
           ? "A discarded save attempt was rejected. Showing the current document."
-          : null}
+          : !leavingDocument && discardedSaveNotice === "unconfirmed"
+            ? "The previous save could not be confirmed. Showing the current document."
+            : null}
       </output>
       {!leavingDocument && readStatus?.refreshRequired ? (
         <output className="message">Refresh the document before editing. This preview may be out of date.</output>
@@ -777,7 +847,7 @@ export function PluginApp({
               Back to pages
             </button>
           ) : (
-            <nav aria-label="Page location">
+            <nav className="page-location" aria-label="Page location">
               <button type="button" disabled={busy} onClick={() => navigate((token) => browse(spaceId, [], token))}>
                 Space roots
               </button>

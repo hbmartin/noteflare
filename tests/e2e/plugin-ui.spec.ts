@@ -447,6 +447,12 @@ test("native Escape keeps an in-flight create attached to its draft and the next
   await expect(ui.getByText("Previous save confirmed. Your newer changes are still unsaved.")).toBeVisible();
   await expect(ui.getByLabel("Markdown draft")).toHaveValue("Newer text after Escape");
   await expect(ui.getByRole("heading", { name: "Created notes" })).toBeVisible();
+  await expect(
+    ui.getByRole("navigation", { name: "Recently created" }).getByRole("button", { name: "Created notes" }),
+  ).toHaveCSS("font-size", "14px");
+  await expect(
+    ui.getByRole("navigation", { name: "Page location" }).getByRole("button", { name: "Space roots" }),
+  ).toHaveCSS("font-size", "12px");
   await ui.getByRole("button", { name: "Save", exact: true }).click();
   await expect(ui.getByText("Document saved.")).toBeVisible();
   const record = JSON.parse(await page.locator("#save-bridge-record").innerText()) as {
