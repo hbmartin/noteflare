@@ -7,8 +7,14 @@ import { SourcePreview } from "./SourcePreview";
 import type { ContextStatus } from "./model-context";
 
 type Destination = { id: string; title: string };
-type SavedView = { page: PluginDocument | null; source: PluginSource | null };
-type Navigation = { token: number; run: (view: SavedView, discardSelection?: boolean) => Promise<void> };
+type SaveResult = { page: PluginDocument | null; saveNotice?: string };
+type SavedView = SaveResult & { source: PluginSource | null };
+type SaveMode = "standalone" | "navigation";
+type Navigation = {
+  token: number;
+  cancelsEdit: boolean;
+  run: (view: SavedView, discardSelection?: boolean) => Promise<void>;
+};
 export type PluginTarget = { id: string; kind: "document" | "resolve" } | PluginSource;
 type PendingMutation = {
   session: number;
@@ -18,6 +24,10 @@ type PendingMutation = {
   parentId?: string;
   acknowledgement?: Awaited<ReturnType<PluginApi["create"]>>;
 } & ({ kind: "create"; input: CreateInput } | { kind: "update"; input: SaveInput });
+
+function discardBlocked(mode: SaveMode | null | undefined, staysOnPage: boolean) {
+  return mode === "navigation" || (mode === "standalone" && staysOnPage);
+}
 
 export function PluginApp({
   api,
@@ -43,7 +53,7 @@ export function PluginApp({
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState(false);
   const [busy, setBusy] = useState(true);
-  const [saving, setSaving] = useState(false);
+  const [saveMode, setSaveMode] = useState<SaveMode | null>(null);
   const [recovery, setRecovery] = useState<"uncertain" | "acknowledged" | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -54,7 +64,7 @@ export function PluginApp({
   const preview = useRef<HTMLElement>(null);
   const dialog = useRef<HTMLDialogElement>(null);
   const pending = useRef<PendingMutation | null>(null);
-  const inFlight = useRef<PendingMutation | null>(null);
+  const inFlight = useRef<{ mode: SaveMode } | null>(null);
   const draftSession = useRef(0);
   const contextRequest = useRef<symbol | null>(null);
   const draftValue = useRef("");
@@ -64,6 +74,7 @@ export function PluginApp({
   const mounted = useRef(false);
   const navigationToken = useRef(0);
   const dirty = creating ? !!draft || !!title : editing && draft !== page?.markdown;
+  const saving = saveMode !== null;
 
   const writable = spaces?.spaces.find((space) => space.id === spaceId)?.canEdit === true;
   const parentId = parents.at(-1)?.id;
@@ -90,7 +101,7 @@ export function PluginApp({
     nextSession();
     pending.current = null;
     inFlight.current = null;
-    setSaving(false);
+    setSaveMode(null);
     setRecovery(null);
   }, [nextSession]);
   const share = useCallback(
@@ -125,11 +136,12 @@ export function PluginApp({
     action: (token: number) => Promise<void>,
     token = navigationToken.current,
     onError: (cause: unknown) => void = report,
+    saveNotice = "",
   ) {
     if (!current(token)) return;
     setBusy(true);
     setError("");
-    setNotice("");
+    setNotice(saveNotice);
     try {
       await action(token);
     } catch (cause) {
@@ -139,6 +151,7 @@ export function PluginApp({
     }
   }
   function navigate(load?: "new-document" | ((token: number) => Promise<void>)) {
+    if (!load && discardBlocked(inFlight.current?.mode, page !== null)) return;
     const token = nextToken();
     const leave = async (view: SavedView, discardSelection = false) => {
       const creatingNew = load === "new-document";
@@ -151,28 +164,34 @@ export function PluginApp({
       setLatest(null);
       contextRequest.current = null;
       setContextNotice("");
+      const shareRetained = () => void share(view.page ?? view.source, "", token);
+      if (typeof load === "function") {
+        // An attachment change can retry the old selection while the destination loads.
+        if (discardSelection) shareRetained();
+        await task(
+          load,
+          token,
+          (cause) => {
+            report(cause, false);
+            if (!discardSelection) shareRetained();
+          },
+          view.saveNotice,
+        );
+        return;
+      }
+      setError("");
+      setNotice(view.saveNotice ?? "");
       if (creatingNew) {
         setPage(null);
         setSource(null);
-        setError("");
         void share(null, "", token);
         return;
       }
-      const shareRetained = () => void share(view.page ?? view.source, "", token);
-      if (!load) {
-        shareRetained();
-        return;
-      }
-      // An attachment change can retry the old selection while the destination loads.
-      if (discardSelection) shareRetained();
-      await task(load, token, (cause) => {
-        report(cause, false);
-        if (!discardSelection) shareRetained();
-      });
+      shareRetained();
     };
     if (dirty || pending.current) {
       setBusy(false);
-      setNavigation({ token, run: leave });
+      setNavigation({ token, cancelsEdit: !load, run: leave });
     } else {
       setNavigation(null);
       void leave({ page, source });
@@ -376,7 +395,7 @@ export function PluginApp({
     : saveInput("00000000-0000-0000-0000-000000000000");
   const fits = !previewInput || requestFits(creating ? "create_page" : "update_page", previewInput);
 
-  async function save(token = navigationToken.current): Promise<{ page: PluginDocument | null } | null> {
+  async function save(token = navigationToken.current, mode: SaveMode = "standalone"): Promise<SaveResult | null> {
     if (!current(token) || inFlight.current || conflict || (!pending.current && !fits)) return null;
     if (!pending.current && !dirty) return { page };
     const session = pending.current?.session ?? draftSession.current;
@@ -407,8 +426,9 @@ export function PluginApp({
       pending.current = mutation;
       setRecovery("uncertain");
     }
-    inFlight.current = mutation;
-    setSaving(true);
+    const activeSave = { mode };
+    inFlight.current = activeSave;
+    setSaveMode(mode);
     setError("");
     setNotice("");
     try {
@@ -438,22 +458,25 @@ export function PluginApp({
       setEditing(newerDraft);
       setConflict(false);
       setLatest(null);
-      setNotice(newerDraft ? "Previous save confirmed. Your newer changes are still unsaved." : "Document saved.");
+      let saveNotice = newerDraft
+        ? "Previous save confirmed. Your newer changes are still unsaved."
+        : "Document saved.";
+      setNotice(saveNotice);
       void share(refreshed, "", navigationToken.current, session);
       if (mutation.spaceId) {
         try {
           const next = await api.pages(mutation.spaceId, mutation.parentId);
           if (currentSession(session)) setListing(next);
         } catch {
-          if (currentSession(session))
-            setNotice(
-              newerDraft
-                ? "Previous save confirmed. Your newer changes are still unsaved. Refresh navigation to see the updated list."
-                : "Document saved. Refresh navigation to see the updated list.",
-            );
+          if (currentSession(session)) {
+            saveNotice += " Refresh navigation to see the updated list.";
+            setNotice(saveNotice);
+          }
         }
       }
-      return currentSession(session) && draftValue.current === refreshed.markdown ? { page: refreshed } : null;
+      return currentSession(session) && draftValue.current === refreshed.markdown
+        ? { page: refreshed, saveNotice }
+        : null;
     } catch (cause) {
       if (currentSession(session)) {
         // Access and page_create_unknown errors can follow a committed write, even when not retryable.
@@ -472,19 +495,20 @@ export function PluginApp({
       }
       return null;
     } finally {
-      if (inFlight.current === mutation) {
+      if (inFlight.current === activeSave) {
         inFlight.current = null;
-        setSaving(false);
+        setSaveMode(null);
       }
     }
   }
   async function runNavigation(discard: boolean) {
     const next = navigation;
     if (!next || !current(next.token)) return;
-    const saved = discard ? { page } : await save(next.token);
+    if (discard && discardBlocked(inFlight.current?.mode, next.cancelsEdit && page !== null)) return;
+    const saved = discard ? { page } : await save(next.token, "navigation");
     if (!saved || !current(next.token)) return;
     setNavigation(null);
-    await next.run({ page: saved.page, source }, discard && editing && !!page);
+    await next.run({ ...saved, source }, discard && editing && !!page);
   }
   async function find(more = false) {
     await task(async (token) => {
@@ -707,7 +731,11 @@ export function PluginApp({
                           ? "Retry previous save"
                           : "Save"}
                     </button>
-                    <button type="button" disabled={busy} onClick={() => navigate()}>
+                    <button
+                      type="button"
+                      disabled={busy || discardBlocked(saveMode, page !== null)}
+                      onClick={() => navigate()}
+                    >
                       Cancel
                     </button>
                   </div>
@@ -817,7 +845,11 @@ export function PluginApp({
               >
                 Save and continue
               </button>
-              <button type="button" disabled={busy} onClick={() => void runNavigation(true)}>
+              <button
+                type="button"
+                disabled={busy || discardBlocked(saveMode, navigation.cancelsEdit && page !== null)}
+                onClick={() => void runNavigation(true)}
+              >
                 Discard and continue
               </button>
               <button type="button" disabled={busy} onClick={keepEditing}>
