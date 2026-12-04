@@ -5,9 +5,8 @@ export function sanitizeFilename(name: string) {
 }
 
 /**
- * The one filename normalization, applied by the Worker before storing a name and by
- * the import CLI before hashing upload metadata. Both sides must produce identical
- * bytes or every canonical requestHash comparison fails, so there is exactly one copy.
+ * The filename normalization shared by the Worker and import CLI when computing
+ * attachment upload request hashes. Both sides must hash the same filename bytes.
  *
  * Idempotent by construction: the trailing trim runs after the length cap, so
  * re-normalizing an already-normalized name is a no-op even when the cap lands on

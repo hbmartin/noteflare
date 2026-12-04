@@ -12,21 +12,39 @@ type SavedView = SaveResult & { source: PluginSource | null };
 type SaveMode = "standalone" | "navigation";
 type Navigation = {
   token: number;
-  cancelsEdit: boolean;
+  pageId?: string;
   run: (view: SavedView, discardSelection?: boolean) => Promise<void>;
 };
 export type PluginTarget = { id: string; kind: "document" | "resolve" } | PluginSource;
+type MutationReceipt = Awaited<ReturnType<PluginApi["save"]>>;
+type DocumentVersion = Pick<PluginDocument, "revision" | "contentEpoch">;
+type UpdateRecovery = DocumentVersion & { acknowledged: boolean };
+type ReadStatus = { refreshRequired: boolean; uncertain: boolean } | null;
 type PendingMutation = {
   session: number;
   markdown: string;
   expectedEpoch: number;
   spaceId: string;
   parentId?: string;
-  acknowledgement?: Awaited<ReturnType<PluginApi["create"]>>;
+  acknowledgement?: MutationReceipt;
 } & ({ kind: "create"; input: CreateInput } | { kind: "update"; input: SaveInput });
 
 function discardBlocked(mode: SaveMode | null | undefined, staysOnPage: boolean) {
   return mode === "navigation" || (mode === "standalone" && staysOnPage);
+}
+
+function compareVersion(page: DocumentVersion, version: DocumentVersion) {
+  return page.contentEpoch - version.contentEpoch || page.revision - version.revision;
+}
+
+function rejectedMutation(cause: unknown, kind: PendingMutation["kind"]) {
+  return (
+    cause instanceof PluginToolError &&
+    (["page_changed", "invalid_markdown", "request_too_large", "too_many_blocks", "document_limit"].includes(
+      cause.code,
+    ) ||
+      (kind === "create" && cause.code === "page_creation_expired"))
+  );
 }
 
 export function PluginApp({
@@ -57,6 +75,8 @@ export function PluginApp({
   const [recovery, setRecovery] = useState<"uncertain" | "acknowledged" | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [listingNotice, setListingNotice] = useState("");
+  const [readStatus, setReadStatus] = useState<ReadStatus>(null);
   const [contextNotice, setContextNotice] = useState("");
   const [conflict, setConflict] = useState(false);
   const [latest, setLatest] = useState<PluginDocument | null>(null);
@@ -65,6 +85,9 @@ export function PluginApp({
   const dialog = useRef<HTMLDialogElement>(null);
   const pending = useRef<PendingMutation | null>(null);
   const inFlight = useRef<{ mode: SaveMode } | null>(null);
+  const updateWrites = useRef(new Map<string, Promise<MutationReceipt>>());
+  const unconfirmedUpdates = useRef(new Map<string, UpdateRecovery>());
+  const listingRequest = useRef(Symbol());
   const draftSession = useRef(0);
   const contextRequest = useRef<symbol | null>(null);
   const draftValue = useRef("");
@@ -135,7 +158,7 @@ export function PluginApp({
   async function task(
     action: (token: number) => Promise<void>,
     token = navigationToken.current,
-    onError: (cause: unknown) => void = report,
+    onError: (cause: unknown) => void | Promise<void> = report,
     saveNotice = "",
   ) {
     if (!current(token)) return;
@@ -145,16 +168,66 @@ export function PluginApp({
     try {
       await action(token);
     } catch (cause) {
-      if (current(token)) onError(cause);
+      if (current(token)) await onError(cause);
     } finally {
       if (current(token)) setBusy(false);
     }
   }
-  function navigate(load?: "new-document" | ((token: number) => Promise<void>)) {
+  function loadPages(...args: Parameters<PluginApi["pages"]>) {
+    listingRequest.current = Symbol();
+    return api.pages(...args);
+  }
+  function replaceListing(next: PluginPages | null) {
+    listingRequest.current = Symbol();
+    setListing(next);
+    setListingNotice("");
+  }
+  async function refreshListing(space: string, parent?: string) {
+    const request = Symbol();
+    listingRequest.current = request;
+    const currentListing = () => mounted.current && request === listingRequest.current;
+    try {
+      const next = await api.pages(space, parent);
+      if (currentListing()) replaceListing(next);
+    } catch {
+      if (currentListing()) setListingNotice("Refresh navigation to see the updated list.");
+    }
+  }
+  async function readDocument(id: string, token: number) {
+    const write = updateWrites.current.get(id);
+    if (write) await write.catch(() => {});
+    if (!current(token)) return null;
+    const document = await api.document(id);
+    if (!current(token)) return null;
+    const update = unconfirmedUpdates.current.get(id);
+    if (!update) return { document, status: null };
+    const order = compareVersion(document, update);
+    if (order < 0) throw new Error("The latest document version is not available yet. Try Refresh again.");
+    if (update.acknowledged || order > 0) return { document, status: null };
+    return { document, status: { refreshRequired: false, uncertain: true } };
+  }
+  function showDocument(document: PluginDocument, status: ReadStatus, token: number) {
+    if (status === null) unconfirmedUpdates.current.delete(document.id);
+    setSource(null);
+    setPage(document);
+    setReadStatus(status);
+    changeDraft(document.markdown);
+    void share(document, "", token);
+  }
+  function navigate(load?: "new-document" | ((token: number) => Promise<void>), targetPageId?: string) {
     if (!load && discardBlocked(inFlight.current?.mode, page !== null)) return;
+    const pageId = load ? targetPageId : page?.id;
     const token = nextToken();
     const leave = async (view: SavedView, discardSelection = false) => {
       const creatingNew = load === "new-document";
+      const discardedCreate = !inFlight.current && pending.current?.kind === "create" ? pending.current : null;
+      const saveNotice =
+        view.saveNotice ??
+        (discardedCreate
+          ? discardedCreate.acknowledgement
+            ? "Document created."
+            : "The submitted creation may still complete. Check the wiki before creating it again."
+          : "");
       abandonDraft();
       changeDraft(creatingNew ? "" : (view.page?.markdown ?? ""));
       setCreating(creatingNew);
@@ -165,33 +238,59 @@ export function PluginApp({
       contextRequest.current = null;
       setContextNotice("");
       const shareRetained = () => void share(view.page ?? view.source, "", token);
+      const retainedId = view.page?.id;
+      const needsRefresh =
+        retainedId && (updateWrites.current.has(retainedId) || unconfirmedUpdates.current.has(retainedId));
+      const requireRefresh = () => {
+        if (needsRefresh && current(token)) {
+          const update = unconfirmedUpdates.current.get(retainedId);
+          setReadStatus({ refreshRequired: true, uncertain: update?.acknowledged === false });
+        }
+      };
+      requireRefresh();
+      const refreshRetained = async () => {
+        if (!needsRefresh) return;
+        try {
+          const result = await readDocument(retainedId, token);
+          if (result) showDocument(result.document, result.status, token);
+        } catch (cause) {
+          requireRefresh();
+          throw cause;
+        }
+      };
       if (typeof load === "function") {
         // An attachment change can retry the old selection while the destination loads.
         if (discardSelection) shareRetained();
         await task(
           load,
           token,
-          (cause) => {
+          async (cause) => {
             report(cause, false);
             if (!discardSelection) shareRetained();
+            if (retainedId !== targetPageId) {
+              // Keep the destination error and leave the retained preview read-only if its refresh also fails.
+              await refreshRetained().catch(() => {});
+            } else requireRefresh();
           },
-          view.saveNotice,
+          saveNotice,
         );
         return;
       }
       setError("");
-      setNotice(view.saveNotice ?? "");
+      setNotice(saveNotice);
       if (creatingNew) {
         setPage(null);
         setSource(null);
+        setReadStatus(null);
         void share(null, "", token);
         return;
       }
       shareRetained();
+      if (needsRefresh) await task(refreshRetained, token, (cause) => report(cause, false), saveNotice);
     };
     if (dirty || pending.current) {
       setBusy(false);
-      setNavigation({ token, cancelsEdit: !load, run: leave });
+      setNavigation({ token, pageId, run: leave });
     } else {
       setNavigation(null);
       void leave({ page, source });
@@ -220,42 +319,43 @@ export function PluginApp({
         next = resolved.linkedPage;
       }
       if (!listing || spaceId !== next.spaceId) {
-        const sourcePages = next.spaceId ? await api.pages(next.spaceId) : null;
+        const sourcePages = next.spaceId ? await loadPages(next.spaceId) : null;
         if (!current(token)) return;
         setSpaceId(next.spaceId ?? "");
         setParents([]);
-        setListing(sourcePages);
+        replaceListing(sourcePages);
       }
       setSource(next);
       setPage(null);
+      setReadStatus(null);
       changeDraft("");
       void share(next, "", token);
       return;
     }
-    const document = await api.document(next.id);
-    if (!current(token)) return;
+    const result = await readDocument(next.id, token);
+    if (!result || !current(token)) return;
+    const { document, status } = result;
     if (!listing || spaceId !== document.spaceId) {
-      const nextPages = await api.pages(document.spaceId);
+      const nextPages = await loadPages(document.spaceId);
       if (!current(token)) return;
       setSpaceId(document.spaceId);
       setParents([]);
-      setListing(nextPages);
+      replaceListing(nextPages);
     }
-    setSource(null);
-    setPage(document);
-    changeDraft(document.markdown);
-    void share(document, "", token);
+    showDocument(document, status, token);
   }
-  const openPage = (id: string, token: number) => openTarget({ id, kind: "document" }, token);
+  const navigateTo = (destination: PluginTarget) => navigate((token) => openTarget(destination, token), destination.id);
+  const openPage = (id: string) => navigateTo({ id, kind: "document" });
   async function browse(nextSpace: string, nextParents: Destination[], token: number) {
-    const next = nextSpace ? await api.pages(nextSpace, nextParents.at(-1)?.id) : null;
+    const next = nextSpace ? await loadPages(nextSpace, nextParents.at(-1)?.id) : null;
     if (!current(token)) return;
     setSpaceId(nextSpace);
     setParents(nextParents);
-    setListing(next);
+    replaceListing(next);
     setSearch(null);
     setPage(null);
     setSource(null);
+    setReadStatus(null);
     changeDraft("");
     void share(null, "", token);
   }
@@ -278,6 +378,8 @@ export function PluginApp({
     setNavigation(null);
     setError("");
     setNotice("");
+    setListingNotice("");
+    setReadStatus(null);
     contextRequest.current = null;
     setContextNotice("");
     setSpaces(null);
@@ -307,6 +409,9 @@ export function PluginApp({
       nextSession();
       pending.current = null;
       inFlight.current = null;
+      updateWrites.current = new Map();
+      unconfirmedUpdates.current = new Map();
+      listingRequest.current = Symbol();
     };
     // Load spaces once; the navigation effect uses the latest host page after bootstrap.
   }, [api, current, nextToken, nextSession, abandonDraft]);
@@ -321,20 +426,20 @@ export function PluginApp({
           typeof intent === "string" ? intent : intent.id,
         ])
       : undefined;
-    const open = (token: number) => {
-      if (typeof intent === "string") return openPage(intent, token);
-      if (intent) return openTarget(intent, token);
-      return browse(spaces.spaces[0]?.id ?? "", [], token);
+    const open = () => {
+      if (typeof intent === "string") openPage(intent);
+      else if (intent) navigateTo(intent);
+      else navigate((token) => browse(spaces.spaces[0]?.id ?? "", [], token));
     };
     if (initializing.current) {
       initializing.current = false;
       initialHandled.current = intentKey;
-      navigate(open);
+      open();
       return;
     }
     if (!intentKey || initialHandled.current === intentKey) return;
     initialHandled.current = intentKey;
-    navigate(open);
+    open();
     // Host intent and the draft guard trigger navigation; helpers use this render's state.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [api, initialPageId, target, navigationRequest, spaces, dirty]);
@@ -395,8 +500,41 @@ export function PluginApp({
     : saveInput("00000000-0000-0000-0000-000000000000");
   const fits = !previewInput || requestFits(creating ? "create_page" : "update_page", previewInput);
 
+  function submitUpdate(input: SaveInput) {
+    // A standalone write can outlive its draft. Reopening its page must wait for the write before reading.
+    const activeWrites = updateWrites.current;
+    const unresolved = unconfirmedUpdates.current;
+    const id = input.page_id;
+    const write = api
+      .save(input)
+      .then(
+        (receipt) => {
+          unresolved.set(id, {
+            acknowledged: true,
+            revision: receipt.revision,
+            contentEpoch: input.expected_content_epoch,
+          });
+          return receipt;
+        },
+        (cause: unknown) => {
+          if (!rejectedMutation(cause, "update")) {
+            unresolved.set(id, {
+              acknowledged: false,
+              revision: input.expected_revision,
+              contentEpoch: input.expected_content_epoch,
+            });
+          }
+          throw cause;
+        },
+      )
+      .finally(() => activeWrites.delete(id));
+    activeWrites.set(id, write);
+    return write;
+  }
+
   async function save(token = navigationToken.current, mode: SaveMode = "standalone"): Promise<SaveResult | null> {
-    if (!current(token) || inFlight.current || conflict || (!pending.current && !fits)) return null;
+    if (!current(token) || inFlight.current || conflict || readStatus?.refreshRequired || (!pending.current && !fits))
+      return null;
     if (!pending.current && !dirty) return { page };
     const session = pending.current?.session ?? draftSession.current;
     let mutation = pending.current;
@@ -427,6 +565,7 @@ export function PluginApp({
       setRecovery("uncertain");
     }
     const activeSave = { mode };
+    const listingAtSave = listingRequest.current;
     inFlight.current = activeSave;
     setSaveMode(mode);
     setError("");
@@ -434,20 +573,25 @@ export function PluginApp({
     try {
       if (!mutation.acknowledgement) {
         mutation.acknowledgement =
-          mutation.kind === "create" ? await api.create(mutation.input) : await api.save(mutation.input);
+          mutation.kind === "create" ? await api.create(mutation.input) : await submitUpdate(mutation.input);
         if (!currentSession(session)) return null;
         setRecovery("acknowledged");
       }
       const refreshed = await api.document(mutation.acknowledgement.id);
       if (!currentSession(session)) return null;
-      const confirmed =
-        refreshed.revision === mutation.acknowledgement.revision && refreshed.contentEpoch === mutation.expectedEpoch;
+      const order = compareVersion(refreshed, {
+        revision: mutation.acknowledgement.revision,
+        contentEpoch: mutation.expectedEpoch,
+      });
+      if (order < 0) throw new Error("The saved version is not available yet. Try refreshing the saved document.");
       const newerDraft = draftValue.current !== mutation.markdown;
+      unconfirmedUpdates.current.delete(refreshed.id);
       setPage(refreshed);
+      setReadStatus(null);
       setCreating(false);
       pending.current = null;
       setRecovery(null);
-      if (!confirmed) {
+      if (order > 0) {
         setEditing(true);
         setConflict(true);
         setLatest(refreshed);
@@ -458,36 +602,19 @@ export function PluginApp({
       setEditing(newerDraft);
       setConflict(false);
       setLatest(null);
-      let saveNotice = newerDraft
+      const saveNotice = newerDraft
         ? "Previous save confirmed. Your newer changes are still unsaved."
         : "Document saved.";
       setNotice(saveNotice);
       void share(refreshed, "", navigationToken.current, session);
-      if (mutation.spaceId) {
-        try {
-          const next = await api.pages(mutation.spaceId, mutation.parentId);
-          if (currentSession(session)) setListing(next);
-        } catch {
-          if (currentSession(session)) {
-            saveNotice += " Refresh navigation to see the updated list.";
-            setNotice(saveNotice);
-          }
-        }
+      if (mutation.spaceId && listingAtSave === listingRequest.current) {
+        void refreshListing(mutation.spaceId, mutation.parentId);
       }
-      return currentSession(session) && draftValue.current === refreshed.markdown
-        ? { page: refreshed, saveNotice }
-        : null;
+      return draftValue.current === refreshed.markdown ? { page: refreshed, saveNotice } : null;
     } catch (cause) {
       if (currentSession(session)) {
         // Access and page_create_unknown errors can follow a committed write, even when not retryable.
-        if (
-          !mutation.acknowledgement &&
-          cause instanceof PluginToolError &&
-          (["page_changed", "invalid_markdown", "request_too_large", "too_many_blocks", "document_limit"].includes(
-            cause.code,
-          ) ||
-            (mutation.kind === "create" && cause.code === "page_creation_expired"))
-        ) {
+        if (!mutation.acknowledgement && rejectedMutation(cause, mutation.kind)) {
           pending.current = null;
           setRecovery(null);
         }
@@ -504,7 +631,7 @@ export function PluginApp({
   async function runNavigation(discard: boolean) {
     const next = navigation;
     if (!next || !current(next.token)) return;
-    if (discard && discardBlocked(inFlight.current?.mode, next.cancelsEdit && page !== null)) return;
+    if (discard && discardBlocked(inFlight.current?.mode, !!page && next.pageId === page.id)) return;
     const saved = discard ? { page } : await save(next.token, "navigation");
     if (!saved || !current(next.token)) return;
     setNavigation(null);
@@ -538,6 +665,13 @@ export function PluginApp({
         </div>
       ) : null}
       {notice ? <output className="message">{notice}</output> : null}
+      {listingNotice ? <output className="message">{listingNotice}</output> : null}
+      {readStatus?.refreshRequired ? (
+        <output className="message">Refresh the document before editing. This preview may be out of date.</output>
+      ) : null}
+      {readStatus?.uncertain ? (
+        <output className="message">The submitted save may still complete. Refresh to check for changes.</output>
+      ) : null}
       {contextNotice ? <output className="message">{contextNotice}</output> : null}
       {busy || saving ? <output className="loading">Loading NoteFlare…</output> : null}
       <div className="workspace">
@@ -613,11 +747,8 @@ export function PluginApp({
                   disabled={busy}
                   aria-current={(page?.id ?? source?.id) === item.id ? "page" : undefined}
                   onClick={() => {
-                    if (item.kind === "document") navigate((token) => openPage(item.id, token));
-                    else {
-                      const next = { ...item, kind: item.kind };
-                      navigate((token) => openTarget(next, token));
-                    }
+                    if (item.kind === "document") openPage(item.id);
+                    else navigateTo({ ...item, kind: item.kind });
                   }}
                 >
                   {item.title || "Untitled"}
@@ -650,7 +781,7 @@ export function PluginApp({
               disabled={busy}
               onClick={() =>
                 void task(async (token) => {
-                  const more = await api.pages(spaceId, parentId, listing.nextCursor ?? undefined);
+                  const more = await loadPages(spaceId, parentId, listing.nextCursor ?? undefined);
                   if (current(token)) setListing({ ...more, pages: [...listing.pages, ...more.pages] });
                 })
               }
@@ -763,7 +894,7 @@ export function PluginApp({
                         type="button"
                         disabled={busy}
                         onClick={() => {
-                          if (page) navigate((token) => openPage(page.id, token));
+                          if (page) openPage(page.id);
                         }}
                       >
                         Reload document
@@ -778,6 +909,11 @@ export function PluginApp({
                             type="button"
                             disabled={busy || !latest.canEdit || latest.truncated}
                             onClick={() => {
+                              const update = unconfirmedUpdates.current.get(latest.id);
+                              if (update && compareVersion(latest, update) > 0) {
+                                unconfirmedUpdates.current.delete(latest.id);
+                                setReadStatus(null);
+                              }
                               setPage(latest);
                               setLatest(null);
                               setConflict(false);
@@ -798,7 +934,9 @@ export function PluginApp({
                 <div className="actions">
                   <button
                     type="button"
-                    disabled={busy || saving || !page?.canEdit || page.truncated || !fits}
+                    disabled={
+                      busy || saving || readStatus?.refreshRequired || !page?.canEdit || page.truncated || !fits
+                    }
                     onClick={() => {
                       changeDraft(page?.markdown ?? "");
                       setEditing(true);
@@ -810,7 +948,7 @@ export function PluginApp({
                     type="button"
                     disabled={busy}
                     onClick={() => {
-                      if (page) navigate((token) => openPage(page.id, token));
+                      if (page) openPage(page.id);
                     }}
                   >
                     Refresh
@@ -847,7 +985,7 @@ export function PluginApp({
               </button>
               <button
                 type="button"
-                disabled={busy || discardBlocked(saveMode, navigation.cancelsEdit && page !== null)}
+                disabled={busy || discardBlocked(saveMode, !!page && navigation.pageId === page.id)}
                 onClick={() => void runNavigation(true)}
               >
                 Discard and continue
