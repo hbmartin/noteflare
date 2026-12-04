@@ -5,6 +5,7 @@ import { PLUGIN_CONTEXT_MAX_CHARS, type PluginDocument } from "../shared/plugin-
 export type SourceAttachment = { id: string; title: string; text: string };
 export type AttachmentResult = { retained: number; updated: number };
 export type ContextStatus = "synced" | "over-budget" | "failed";
+export type ContextStatusListener = (status: ContextStatus) => void;
 type ContextPage = Pick<PluginDocument, "id" | "title" | "url">;
 const attachmentKey = "noteflare/sourceItem";
 const attachmentMeta = z.object({
@@ -32,16 +33,12 @@ export function pluginModelContext(app: App) {
   let selection = "";
   let queue = Promise.resolve();
   let publishing = false;
-  let status: ContextStatus = "synced";
-  const listeners = new Set<(status: ContextStatus) => void>();
+  let reportStatus: ContextStatusListener | undefined;
+  let contextPending = false;
+  let retryQueued = false;
   const pendingHostContexts: Array<z.infer<typeof hostContextSchema>> = [];
   const ownUpdates = new Set<string>();
   const size = (items: SourceAttachment[]) => items.reduce((sum, item) => sum + item.text.length, 0);
-
-  function setStatus(next: ContextStatus) {
-    status = next;
-    for (const listen of listeners) listen(status);
-  }
 
   function hostAttachments(context: z.infer<typeof hostContextSchema>) {
     const confirmed = new Map<string, SourceAttachment>();
@@ -87,6 +84,7 @@ export function pluginModelContext(app: App) {
         }
       } finally {
         publishing = false;
+        const count = attachments.length;
         for (const context of pendingHostContexts.splice(0)) {
           const updateId = context?.updateId;
           if (updateId && ownUpdates.has(updateId)) {
@@ -98,6 +96,7 @@ export function pluginModelContext(app: App) {
           attachments = attachments.filter((item) => !observed.has(item.id) || confirmed.has(item.id));
           for (const id of confirmed.keys()) observed.add(id);
         }
+        if (attachments.length < count) queueRecovery();
       }
       if (attachments.length === items.length) return;
       // Reconcile the host after an acknowledged update raced with a removal.
@@ -115,25 +114,41 @@ export function pluginModelContext(app: App) {
     return task;
   }
 
+  function contextPublished() {
+    contextPending = false;
+    reportStatus?.("synced");
+  }
+
   async function publishContext() {
-    await publish(attachments);
-    setStatus("synced");
+    try {
+      await publish(attachments);
+    } catch (cause) {
+      reportStatus?.("failed");
+      throw cause;
+    }
+    contextPublished();
+  }
+
+  function queueRecovery() {
+    if (retryQueued || !contextPending || size(attachments) > PLUGIN_CONTEXT_MAX_CHARS) return;
+    retryQueued = true;
+    void enqueue(async () => {
+      retryQueued = false;
+      if (contextPending && size(attachments) <= PLUGIN_CONTEXT_MAX_CHARS) await publishContext();
+    }).catch(() => {
+      // The request's listener has already received the failure.
+    });
   }
 
   return {
-    subscribe: (listen: (status: ContextStatus) => void) => {
-      listeners.add(listen);
-      listen(status);
-      return () => {
-        listeners.delete(listen);
-      };
-    },
-    update: (nextPage: ContextPage | null, text = "") =>
+    update: (nextPage: ContextPage | null, text = "", onStatus?: ContextStatusListener) =>
       enqueue(async () => {
         page = nextPage;
         selection = text;
+        reportStatus = onStatus;
+        contextPending = true;
         if (size(attachments) > PLUGIN_CONTEXT_MAX_CHARS) {
-          setStatus("over-budget");
+          reportStatus?.("over-budget");
           return;
         }
         await publishContext();
@@ -154,7 +169,7 @@ export function pluginModelContext(app: App) {
         if (size(values) > PLUGIN_CONTEXT_MAX_CHARS)
           throw new Error("Choose fewer items. Chat context can include up to 8,000 characters.");
         await publish(values);
-        setStatus("synced");
+        contextPublished();
         const retained = attachments.filter((item) => requested.has(item.id));
         return { retained: retained.length, updated: retained.filter((item) => updated.has(item.id)).length };
       }),
@@ -168,17 +183,9 @@ export function pluginModelContext(app: App) {
       if (publishing) pendingHostContexts.push(parsed.data);
       else if (!parsed.data?.updateId || !ownUpdates.has(parsed.data.updateId)) {
         const confirmed = hostAttachments(parsed.data);
+        const count = attachments.length;
         attachments = attachments.filter((item) => confirmed.has(item.id));
-        if (status === "over-budget" && size(attachments) <= PLUGIN_CONTEXT_MAX_CHARS) {
-          void enqueue(async () => {
-            if (status !== "over-budget") return;
-            try {
-              await publishContext();
-            } catch {
-              setStatus("failed");
-            }
-          });
-        }
+        if (attachments.length < count) queueRecovery();
       }
     },
   };

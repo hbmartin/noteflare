@@ -5,6 +5,7 @@ import type { PluginDocument, PluginSpaces } from "../shared/plugin-contracts";
 import { PluginToolError, type CreateInput, type PluginApi, type SaveInput } from "./api";
 import { PluginApp } from "./PluginApp";
 import { MarkdownPreview } from "./MarkdownPreview";
+import { SourcePreview } from "./SourcePreview";
 
 const document: PluginDocument = {
   id: "doc",
@@ -58,7 +59,6 @@ function fixture(overrides: Partial<PluginDocument> = {}, permissions = true) {
       };
     }),
     context: vi.fn().mockResolvedValue(undefined),
-    subscribeContext: vi.fn().mockReturnValue(() => {}),
     canAttach: vi.fn().mockReturnValue(false),
     attach: vi.fn().mockResolvedValue({ retained: 1, updated: 0 }),
     link: vi.fn().mockResolvedValue(undefined),
@@ -201,6 +201,40 @@ describe("NoteFlare embedded editor", () => {
     expect(await screen.findByText("Updated 1 existing attachment.")).toBeVisible();
   });
 
+  it.each(["empty catalog error", "interrupted request"])(
+    "keeps the idle chooser recoverable after an %s",
+    async (failure) => {
+      const { api } = fixture();
+      const table = { id: "table", kind: "table" as const, title: "Wide table", url: "https://notes.example/table" };
+      api.table.mockRejectedValueOnce(new PluginToolError("Choose fewer column_ids", "table_schema_too_large", false));
+      const catalog = deferred<Awaited<ReturnType<PluginApi["tableColumns"]>>>();
+      api.tableColumns.mockReturnValueOnce(catalog.promise);
+      const view = render(<SourcePreview source={table} api={api} openLink={vi.fn()} />);
+      await waitFor(() => expect(api.tableColumns).toHaveBeenCalledTimes(1));
+      expect(screen.queryByRole("button", { name: "Reload columns" })).toBeNull();
+      const expectedError =
+        failure === "empty catalog error" ? "The table columns could not be read." : "Table read offline";
+      if (failure === "empty catalog error") {
+        await act(async () => catalog.reject(new Error("")));
+      } else {
+        const replacement = { ...api, table: vi.fn().mockRejectedValue(new Error(expectedError)) };
+        view.rerender(<SourcePreview source={table} api={replacement} openLink={vi.fn()} />);
+        await act(async () => catalog.reject(new Error("Superseded column request")));
+      }
+      expect(await screen.findByText(expectedError)).toBeVisible();
+      expect(screen.getByRole("button", { name: "Refresh source" })).toBeEnabled();
+      api.tableColumns.mockResolvedValueOnce({
+        id: table.id,
+        revision: 1,
+        contentEpoch: 1,
+        nextCursor: null,
+        columns: [{ id: "status", name: "Status" }],
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Reload columns" }));
+      expect(await screen.findByRole("checkbox", { name: "Status" })).toBeEnabled();
+    },
+  );
+
   it("opens source previews in their own spaces and resolves an older source result", async () => {
     const { api } = fixture();
     const workspace = { id: "wiki", name: "Test wiki" };
@@ -269,7 +303,7 @@ describe("NoteFlare embedded editor", () => {
     render(<PluginApp api={api} />);
     fireEvent.click(await screen.findByRole("button", { name: "Project notes" }));
     expect(await screen.findByRole("heading", { name: "Project notes" })).toBeVisible();
-    expect(api.context).toHaveBeenCalledWith(page, "");
+    expect(api.context).toHaveBeenCalledWith(page, "", expect.any(Function));
     fireEvent.change(screen.getByLabelText("Search wiki"), { target: { value: "Original" } });
     fireEvent.click(screen.getByRole("button", { name: "Search" }));
     await waitFor(() => expect(api.search).toHaveBeenCalledWith("Original", undefined));
@@ -392,7 +426,7 @@ describe("NoteFlare embedded editor", () => {
     const draft = screen.getByLabelText<HTMLTextAreaElement>("Markdown draft");
     draft.setSelectionRange(3, 10);
     fireEvent.select(draft);
-    await waitFor(() => expect(api.context).toHaveBeenLastCalledWith(page, "unsaved"));
+    await waitFor(() => expect(api.context).toHaveBeenLastCalledWith(page, "unsaved", expect.any(Function)));
   });
 
   it("starts a fresh edit from the saved content after Cancel then Save and continue", async () => {
@@ -424,7 +458,7 @@ describe("NoteFlare embedded editor", () => {
     await act(async () => earlier.resolve({ ...page, id: "earlier", title: "Earlier document" }));
     expect(screen.getByLabelText("Markdown draft")).toHaveValue("Unsaved on Later");
     expect(screen.getByRole("heading", { name: "Later document" })).toBeVisible();
-    expect(api.context).toHaveBeenLastCalledWith(later, "");
+    expect(api.context).toHaveBeenLastCalledWith(later, "", expect.any(Function));
   });
 
   it.each(["success", "failure"])("keeps the latest host request busy after an older %s", async (outcome) => {
@@ -476,7 +510,11 @@ describe("NoteFlare embedded editor", () => {
     await act(async () => spaces.resolve(available));
     await screen.findByRole("heading", { name: "Latest document" });
     expect(api.document).toHaveBeenCalledExactlyOnceWith("latest");
-    expect(api.context).toHaveBeenCalledExactlyOnceWith({ ...page, id: "latest", title: "Latest document" }, "");
+    expect(api.context).toHaveBeenCalledExactlyOnceWith(
+      { ...page, id: "latest", title: "Latest document" },
+      "",
+      expect.any(Function),
+    );
   });
 
   it("supersedes a pending initial document with the latest host page", async () => {
@@ -673,7 +711,7 @@ describe("NoteFlare embedded editor", () => {
       expect(calls[1]![0]).toEqual(calls[0]![0]);
       expect(kind === "create" ? api.save : api.create).not.toHaveBeenCalled();
       expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
-      expect(api.context).toHaveBeenLastCalledWith(expect.objectContaining({ id: page.id }), "");
+      expect(api.context).toHaveBeenLastCalledWith(expect.objectContaining({ id: page.id }), "", expect.any(Function));
     },
   );
 
@@ -1195,6 +1233,29 @@ describe("NoteFlare embedded editor", () => {
     await screen.findByRole("heading", { name: "Latest document" });
     await act(async () => context.reject(new Error("Old context failed")));
     expect(screen.queryByText(/Chat context could not be updated/)).not.toBeInTheDocument();
+  });
+
+  it("clears the previous context notice only when guarded navigation proceeds", async () => {
+    const { api } = fixture();
+    const view = render(<PluginApp api={api} initialPageId="doc" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Edit Markdown" }));
+    fireEvent.change(screen.getByLabelText("Markdown draft"), { target: { value: "Keep this draft" } });
+    const reportStatus = api.context.mock.lastCall![2];
+    await act(async () => reportStatus("failed"));
+    const contextWarning = /Chat context could not be updated/;
+    expect(screen.getByText(contextWarning)).toBeVisible();
+    view.rerender(<PluginApp api={api} initialPageId="other" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Keep editing" }));
+    expect(screen.getByText(contextWarning)).toBeVisible();
+    expect(screen.getByLabelText("Markdown draft")).toHaveValue("Keep this draft");
+
+    api.document.mockRejectedValueOnce(new Error("The destination could not be loaded."));
+    view.rerender(<PluginApp api={api} initialPageId="other" navigationRequest={1} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Discard and continue" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("The destination could not be loaded.");
+    expect(screen.queryByText(contextWarning)).not.toBeInTheDocument();
+    await act(async () => reportStatus("failed"));
+    expect(screen.queryByText(contextWarning)).not.toBeInTheDocument();
   });
 });
 

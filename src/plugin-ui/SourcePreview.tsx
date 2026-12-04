@@ -135,7 +135,9 @@ export function SourcePreview({
         if (token !== generation.current) return;
         setCatalog(null);
         if (cause instanceof PluginToolError && cause.code === "source_changed") setColumnSelection(new Set());
-        setCatalogError(cause instanceof Error ? cause.message : "The table columns could not be read.");
+        setCatalogError(
+          cause instanceof Error && cause.message.trim() ? cause.message : "The table columns could not be read.",
+        );
       } finally {
         if (token === generation.current) setBusy(false);
       }
@@ -280,6 +282,7 @@ export function SourcePreview({
     });
   }
 
+  const canReloadColumns = !busy && !catalog;
   return (
     <section className="source-preview" aria-label={kind === "table" ? "Table preview" : "Diagram preview"}>
       <div className="document-heading">
@@ -360,9 +363,9 @@ export function SourcePreview({
               </div>
             </form>
           ) : null}
-          {(snapshot || (!catalog && catalogError)) && (
+          {(snapshot || canReloadColumns) && (
             <div className="source-actions">
-              {!catalog && catalogError && (
+              {canReloadColumns && (
                 <>
                   <button type="button" onClick={() => void loadColumns()}>
                     Reload columns
