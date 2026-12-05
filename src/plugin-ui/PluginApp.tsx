@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState } from "react";
-import type { PluginDocument, PluginPages, PluginSearch, PluginSource, PluginSpaces } from "../shared/plugin-contracts";
+import type { PluginDocument, PluginSearch, PluginSource, PluginSpaces } from "../shared/plugin-contracts";
 import { PAGE_TITLE_MAX } from "../shared/validation";
 import { PluginToolError, requestFits, type CreateInput, type PluginApi, type SaveInput } from "./api";
 import { MarkdownPreview } from "./MarkdownPreview";
 import { SourcePreview } from "./SourcePreview";
 import type { ContextStatus } from "./model-context";
-import { usePageListing } from "./use-page-listing";
+import { usePageListing, type ListingVersion } from "./use-page-listing";
 
 type Destination = { id: string; title: string };
 type Message = { text: string; clearOnPaging?: boolean };
@@ -27,6 +27,7 @@ type NoticeFocus = { token: number; trigger: HTMLElement } & (
   | { target: "next"; index: number; outcomeId?: string }
 );
 type SidebarFocus = { trigger: HTMLElement; waitForReturn: boolean };
+type SidebarPointer = { id: number; selection: Range | null; released: boolean; scrolledOrCanceled: boolean };
 export type PluginTarget = { id: string; kind: "document" | "resolve" } | PluginSource;
 type MutationReceipt = Awaited<ReturnType<PluginApi["save"]>>;
 type DocumentVersion = Pick<PluginDocument, "revision" | "contentEpoch">;
@@ -79,9 +80,9 @@ export function PluginApp({
 }) {
   const morePagesButton = useRef<HTMLButtonElement>(null);
   const pageList = useRef<HTMLUListElement>(null);
-  const paginationFocus = useRef<(SidebarFocus & { listing: PluginPages; pageId?: string }) | null>(null);
+  const paginationFocus = useRef<(SidebarFocus & ListingVersion & { pageId?: string }) | null>(null);
   const {
-    listing,
+    listingSnapshot,
     listingNotice,
     loadingMore,
     paginationError,
@@ -93,10 +94,10 @@ export function PluginApp({
     loadMore,
     resetListing,
     invalidateListing,
-  } = usePageListing(api, (next, pageId) => {
+  } = usePageListing(api, (version, pageId) => {
     const trigger = morePagesButton.current;
     if (trigger && focusedSidebarTrigger() === trigger) {
-      paginationFocus.current = { trigger, listing: next, pageId, waitForReturn: sidebarFocusIsDeferred() };
+      paginationFocus.current = { trigger, ...version, pageId, waitForReturn: sidebarFocusIsDeferred() };
     }
   });
   const recentHeading = useId();
@@ -136,6 +137,7 @@ export function PluginApp({
   const noticeFocus = useRef<(NoticeFocus & SidebarFocus) | null>(null);
   const lastSidebarFocus = useRef<HTMLElement | null>(null);
   const returningToFrame = useRef(false);
+  const pointerDefersFocus = useRef(false);
   const deferredCreationOutcomes = useRef<CreationOutcome[]>([]);
   const pending = useRef<PendingMutation | null>(null);
   const inFlight = useRef<{ mode: SaveMode } | null>(null);
@@ -156,6 +158,7 @@ export function PluginApp({
   const dirty = creating ? !!draft || !!title : editing && draft !== page?.markdown;
   const saving = saveMode !== null;
 
+  const listing = listingSnapshot?.listing ?? null;
   const writable = spaces?.spaces.find((space) => space.id === spaceId)?.canEdit === true;
   const parentId = parents.at(-1)?.id;
   const recentInFolder = recent.filter((item) => item.spaceId === spaceId && item.parentId === (parentId ?? null));
@@ -580,7 +583,10 @@ export function PluginApp({
   }
 
   function focusedSidebarTrigger() {
-    if (!document.hasFocus() || (returningToFrame.current && document.activeElement === document.body)) {
+    if (
+      !document.hasFocus() ||
+      ((returningToFrame.current || pointerDefersFocus.current) && document.activeElement === document.body)
+    ) {
       return lastSidebarFocus.current;
     }
     return document.activeElement;
@@ -597,7 +603,7 @@ export function PluginApp({
     }
     if (focus.waitForReturn && !onReturn) return false;
     focus.waitForReturn = false;
-    return true;
+    return !pointerDefersFocus.current;
   }
 
   function applyNoticeFocus(onReturn = false) {
@@ -629,11 +635,18 @@ export function PluginApp({
   function applyPaginationFocus(onReturn = false) {
     const focus = paginationFocus.current;
     if (!focus) return;
-    if (focus.listing !== listing || search || navigation) {
+    if (focus.folderId !== listingSnapshot?.folderId || search || navigation) {
       paginationFocus.current = null;
       return;
     }
-    if (!canRestoreSidebarFocus(focus, onReturn)) return;
+    const canRestore = canRestoreSidebarFocus(focus, onReturn);
+    // The iframe can settle before React commits the listing that removed the pager.
+    if (listingSnapshot.revision < focus.revision) return;
+    if (focus.pageId !== undefined && !listingSnapshot.listing.pages.some((entry) => entry.id === focus.pageId)) {
+      paginationFocus.current = null;
+      return;
+    }
+    if (!canRestore) return;
     if (document.activeElement !== document.body) {
       paginationFocus.current = null;
       return;
@@ -643,7 +656,8 @@ export function PluginApp({
     );
     if (firstNewPage?.disabled) return;
     paginationFocus.current = null;
-    (firstNewPage ?? searchField.current)?.focus();
+    if (focus.pageId === undefined) searchField.current?.focus();
+    else firstNewPage?.focus();
   }
 
   useLayoutEffect(() => {
@@ -659,6 +673,7 @@ export function PluginApp({
   useEffect(() => {
     let blurFrame = 0;
     let returnFrame = 0;
+    let pointer: SidebarPointer | null = null;
     function rememberSidebarFocus(element: EventTarget | null) {
       lastSidebarFocus.current =
         element instanceof HTMLElement &&
@@ -668,8 +683,8 @@ export function PluginApp({
     }
     function onFocusIn(event: FocusEvent) {
       const element = event.target;
-      rememberSidebarFocus(element);
       if (element === document.body) return;
+      rememberSidebarFocus(element);
       if (noticeFocus.current && element !== noticeFocus.current.trigger) noticeFocus.current = null;
       if (paginationFocus.current && element !== paginationFocus.current.trigger) paginationFocus.current = null;
     }
@@ -682,6 +697,7 @@ export function PluginApp({
         if (
           document.hasFocus() &&
           !returningToFrame.current &&
+          !pointerDefersFocus.current &&
           lastSidebarFocus.current === trigger &&
           document.activeElement !== trigger
         ) {
@@ -690,34 +706,109 @@ export function PluginApp({
       });
     }
     function restoreOnReturn() {
+      // Native scrolling can leave the host focused and swallow the pointer release.
+      if (pointer?.scrolledOrCanceled) {
+        pointer = null;
+        pointerDefersFocus.current = false;
+      }
       returningToFrame.current = true;
       window.cancelAnimationFrame(returnFrame);
       // The iframe window receives focus before the control the user may have chosen.
       returnFrame = window.requestAnimationFrame(() => {
         returningToFrame.current = false;
-        rememberSidebarFocus(document.activeElement);
+        if (!pointerDefersFocus.current || document.activeElement !== document.body) {
+          rememberSidebarFocus(document.activeElement);
+        }
         restoreAfterReturn();
       });
     }
     function leaveFrame() {
       window.cancelAnimationFrame(returnFrame);
       returningToFrame.current = false;
+      pointer = null;
+      pointerDefersFocus.current = false;
     }
-    function cancelOnPointerDown(event: PointerEvent) {
+    function cancelForContent(eventTarget: EventTarget | null) {
       noticeFocus.current = null;
       paginationFocus.current = null;
       const trigger = lastSidebarFocus.current;
-      if (trigger && event.target instanceof Node && !trigger.contains(event.target)) lastSidebarFocus.current = null;
+      if (trigger && eventTarget instanceof Node && !trigger.contains(eventTarget)) lastSidebarFocus.current = null;
+    }
+    function previewSelection() {
+      const selection = window.getSelection();
+      const container = preview.current;
+      if (
+        !container ||
+        !selection ||
+        selection.isCollapsed ||
+        !selection.rangeCount ||
+        !container.contains(selection.anchorNode) ||
+        !container.contains(selection.focusNode)
+      )
+        return null;
+      return selection.getRangeAt(0);
+    }
+    function startPointer(event: PointerEvent) {
+      if (!event.isPrimary) return;
+      pointerDefersFocus.current = true;
+      pointer = {
+        id: event.pointerId,
+        selection: event.button === 0 ? (previewSelection()?.cloneRange() ?? null) : null,
+        released: false,
+        scrolledOrCanceled: false,
+      };
+    }
+    function finishPointer(event: PointerEvent) {
+      if (pointer?.id !== event.pointerId) return;
+      pointer.released = true;
+      if (event.type === "pointercancel") pointer.scrolledOrCanceled = true;
+      if (event.button !== 0 || pointer.scrolledOrCanceled) return;
+      const selection = previewSelection();
+      const previous = pointer.selection;
+      if (
+        selection &&
+        (!previous ||
+          selection.compareBoundaryPoints(Range.START_TO_START, previous) !== 0 ||
+          selection.compareBoundaryPoints(Range.END_TO_END, previous) !== 0)
+      )
+        cancelForContent(event.target);
+    }
+    function onPointerScroll() {
+      if (pointer) pointer.scrolledOrCanceled = true;
+    }
+    function onContentClick(event: MouseEvent) {
+      if (event.detail === 0 || event.button !== 0 || pointer?.scrolledOrCanceled) return;
+      if (event.target === document.documentElement || event.target === document.body) return;
+      cancelForContent(event.target);
+      pointerDefersFocus.current = false;
+      pointer = null;
+    }
+    function resumeOnKeyboard(event: KeyboardEvent) {
+      if (!pointerDefersFocus.current || (pointer && !pointer.released && !pointer.scrolledOrCanceled)) return;
+      if (["Shift", "Control", "Alt", "Meta"].includes(event.key)) return;
+      pointerDefersFocus.current = false;
+      pointer = null;
+      restoreOnReturn();
     }
     document.addEventListener("focusin", onFocusIn);
     document.addEventListener("focusout", forgetOnBlur);
-    document.addEventListener("pointerdown", cancelOnPointerDown, true);
+    document.addEventListener("pointerdown", startPointer, true);
+    document.addEventListener("pointerup", finishPointer, true);
+    document.addEventListener("pointercancel", finishPointer, true);
+    document.addEventListener("scroll", onPointerScroll, true);
+    document.addEventListener("click", onContentClick, true);
+    document.addEventListener("keydown", resumeOnKeyboard, true);
     window.addEventListener("focus", restoreOnReturn);
     window.addEventListener("blur", leaveFrame);
     return () => {
       document.removeEventListener("focusin", onFocusIn);
       document.removeEventListener("focusout", forgetOnBlur);
-      document.removeEventListener("pointerdown", cancelOnPointerDown, true);
+      document.removeEventListener("pointerdown", startPointer, true);
+      document.removeEventListener("pointerup", finishPointer, true);
+      document.removeEventListener("pointercancel", finishPointer, true);
+      document.removeEventListener("scroll", onPointerScroll, true);
+      document.removeEventListener("click", onContentClick, true);
+      document.removeEventListener("keydown", resumeOnKeyboard, true);
       window.removeEventListener("focus", restoreOnReturn);
       window.removeEventListener("blur", leaveFrame);
       window.cancelAnimationFrame(blurFrame);

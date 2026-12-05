@@ -358,13 +358,18 @@ async function mountCreateBridge(
         kind: "document",
       });
       const firstPage = { ...listedPage("first", "First page"), markdown: "First page preview" };
+      const otherDocument = { ...listedPage("other", "Other folder document"), spaceId: "other-space" };
       let hasListed = false;
       let pendingListing: number | undefined;
       let pendingRead: (() => void) | undefined;
       completeListing.addEventListener("click", () => {
         if (pendingListing === undefined) return;
-        const newPages = [listedPage("last", "Last page"), listedPage("following", "Following page")];
+        const { value } = completeListing;
+        const newPages = [listedPage("following", "Following page")];
+        if (value !== "remove") newPages.unshift(listedPage("last", "Last page"));
         if (finalBatch === "refresh") newPages.unshift(firstPage);
+        const created = saved.get("created");
+        if (value && created) newPages.push({ ...created, kind: "document" });
         reply(pendingListing, {
           pages: finalBatch === "empty" ? [] : newPages,
           nextCursor: null,
@@ -420,11 +425,19 @@ async function mountCreateBridge(
             reply(msg.id, {
               workspace: { id: "wiki", name: "Acceptance wiki" },
               scopes: ["pages:read", "pages:write"],
-              spaces: [{ id: "space", name: "Plugin test", canEdit: true }],
+              spaces: [
+                { id: "space", name: "Plugin test", canEdit: true },
+                { id: "other-space", name: "Other space", canEdit: true },
+              ],
             });
           else if (input.name === "list_pages") {
             if (!finalBatch) reply(msg.id, { pages: [], nextCursor: null });
-            else if (!input.arguments.cursor && !(hasListed && finalBatch === "refresh")) {
+            else if (input.arguments.space_id === otherDocument.spaceId) {
+              reply(msg.id, {
+                pages: [{ ...listedPage("last", "Last page"), spaceId: otherDocument.spaceId }],
+                nextCursor: null,
+              });
+            } else if (!input.arguments.cursor && !(hasListed && finalBatch === "refresh")) {
               hasListed = true;
               reply(msg.id, { pages: [firstPage], nextCursor: "last-batch" });
             } else {
@@ -437,7 +450,9 @@ async function mountCreateBridge(
           } else if (input.name === "fetch_page") {
             const document =
               saved.get(String(input.arguments.page_id)) ??
-              (finalBatch && input.arguments.page_id === firstPage.id ? firstPage : undefined);
+              (finalBatch
+                ? [firstPage, otherDocument].find((entry) => entry.id === input.arguments.page_id)
+                : undefined);
             if (failRead.checked || !document) {
               failRead.checked = false;
               iframe.contentWindow!.postMessage(
@@ -766,11 +781,123 @@ for (const returnTo of [
   });
 }
 
-for (const returnTo of ["iframe viewport", "preview text", "chosen control"] as const) {
+async function focusPluginViewport(page: Page) {
+  await page
+    .locator('iframe[title="NoteFlare"]')
+    .evaluate((iframe: HTMLIFrameElement) => iframe.contentWindow!.focus());
+}
+
+test("the iframe can settle before React commits the last batch", async ({ page, request }) => {
+  await page.addInitScript(() => {
+    const queues: Array<() => void> = [];
+    const NativeMessageChannel = window.MessageChannel;
+    let hold = false;
+    // Hold React's scheduled work while native window focus and animation frames continue.
+    window.MessageChannel = class extends NativeMessageChannel {
+      constructor() {
+        super();
+        const post = this.port2.postMessage.bind(this.port2);
+        this.port2.postMessage = (message, options) => {
+          const send = () => post(message, Array.isArray(options) ? { transfer: options } : options);
+          if (hold) {
+            queues.push(send);
+            document.documentElement.dataset.heldReactTask = "true";
+          } else send();
+        };
+      }
+    };
+    window.addEventListener("hold-test-react-tasks", () => {
+      hold = true;
+    });
+    window.addEventListener("release-test-react-tasks", () => {
+      hold = false;
+      for (const run of queues.splice(0)) run();
+    });
+  });
+  const ui = await mountCreateBridge(page, request, "filled");
+  const more = ui.getByRole("button", { name: "More pages" });
+  const last = ui.getByRole("button", { name: "Last page", exact: true });
+  const complete = page.getByRole("button", { name: "Complete listing" });
+  await more.press("Enter");
+  await expect(ui.getByText("Loading more pages…")).toBeVisible();
+  await page.locator("#fail-next-load").focus();
+  await more.evaluate(() => window.dispatchEvent(new Event("hold-test-react-tasks")));
+  await complete.evaluate((control: HTMLButtonElement) => control.click());
+  await expect(ui.locator("html")).toHaveAttribute("data-held-react-task", "true");
+  await focusPluginViewport(page);
+  await more.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+  await expect(more).toBeVisible();
+  await expect(last).toHaveCount(0);
+  await more.evaluate(() => window.dispatchEvent(new Event("release-test-react-tasks")));
+  await expect(last).toBeFocused();
+});
+
+for (const refreshOutcome of ["target retained", "target removed", "different folder"] as const) {
+  test(`blurred paging recovery after a listing refresh with ${refreshOutcome}`, async ({ page, request }) => {
+    const ui = await mountCreateBridge(page, request, "filled");
+    const more = ui.getByRole("button", { name: "More pages" });
+    const last = ui.getByRole("button", { name: "Last page", exact: true });
+    const complete = page.getByRole("button", { name: "Complete listing" });
+    const host = page.locator("#fail-next-load");
+    if (refreshOutcome !== "different folder") {
+      await ui.getByRole("button", { name: "New document" }).click();
+      await ui.getByLabel("Title").fill("Created notes");
+      await ui.getByRole("button", { name: "Save", exact: true }).click();
+      await ui.getByRole("button", { name: "Cancel", exact: true }).click();
+      await ui.getByRole("button", { name: "Discard and continue" }).click();
+    }
+    await more.press("Enter");
+    await expect(complete).toBeEnabled();
+    await host.focus();
+    await complete.evaluate((control: HTMLButtonElement) => control.click());
+    await expect(last).toBeVisible();
+
+    if (refreshOutcome === "different folder") {
+      await openFromHost(page, "other");
+      await expect(ui.getByRole("heading", { name: "Other folder document" })).toBeVisible();
+      await expect(last).toBeVisible();
+    } else {
+      await page
+        .getByRole("button", { name: "Complete submitted create" })
+        .evaluate((control: HTMLButtonElement) => control.click());
+      await expect(complete).toBeEnabled();
+      const removed = refreshOutcome === "target removed";
+      await complete.evaluate((control: HTMLButtonElement, remove) => {
+        control.value = remove ? "remove" : "keep";
+        control.click();
+      }, removed);
+      if (removed) {
+        // A missing row triggers a rebuild that starts from the newly fetched first batch.
+        await expect(complete).toBeEnabled();
+        await complete.evaluate((control: HTMLButtonElement) => control.click());
+        await expect(last).toHaveCount(0);
+      }
+      await expect(ui.getByRole("navigation", { name: "Recently created" })).toHaveCount(0);
+    }
+    await expect(host).toBeFocused();
+    await focusPluginViewport(page);
+    const heading = ui.getByRole("complementary", { name: "Wiki navigation" });
+    await heading.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+    if (refreshOutcome === "target retained") await expect(last).toBeFocused();
+    else
+      expect(await heading.evaluate(() => document.hasFocus() && document.activeElement === document.body)).toBe(true);
+  });
+}
+
+for (const returnTo of [
+  "iframe viewport",
+  "preview text",
+  "chosen control",
+  "right click",
+  "touch pan",
+  "text selection",
+] as const) {
   test(`a last batch that arrives while blurred preserves the user's focus on ${returnTo}`, async ({
+    browserName,
     page,
     request,
   }) => {
+    test.skip(returnTo === "touch pan" && browserName !== "chromium", "Native touch injection uses Chromium CDP");
     const ui = await mountCreateBridge(page, request, "filled");
     await ui.getByRole("button", { name: "First page", exact: true }).click();
     const preview = ui.getByText("First page preview", { exact: true });
@@ -791,18 +918,122 @@ for (const returnTo of ["iframe viewport", "preview text", "chosen control"] as 
 
     if (returnTo === "chosen control") await search.focus();
     else if (returnTo === "preview text") await preview.click();
-    else
-      await page
-        .locator('iframe[title="NoteFlare"]')
-        .evaluate((iframe: HTMLIFrameElement) => iframe.contentWindow!.focus());
+    else if (returnTo === "right click") await preview.click({ button: "right" });
+    else if (returnTo === "touch pan") {
+      await preview.evaluate((element) => {
+        element.style.paddingBottom = "1200px";
+        element.addEventListener(
+          "pointercancel",
+          () => {
+            element.dataset.touchCanceled = "true";
+          },
+          { once: true },
+        );
+      });
+      const bounds = (await preview.boundingBox())!;
+      const client = await page.context().newCDPSession(page);
+      await client.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 1 });
+      const point = (y: number) => ({ x: Math.round(bounds.x + 20), y: Math.round(y) });
+      const startY = bounds.y + 200;
+      await client.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point(startY)] });
+      for (const distance of [40, 80, 120, 160]) {
+        await client.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [point(startY - distance)] });
+      }
+      await client.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      await expect(preview).toHaveAttribute("data-touch-canceled", "true");
+    } else if (returnTo === "text selection") {
+      const point = await preview.evaluate((element) => {
+        const range = document.createRange();
+        range.selectNodeContents(element);
+        const text = range.getBoundingClientRect();
+        const frame = window.frameElement!.getBoundingClientRect();
+        return { x: frame.x + text.x, y: frame.y + text.y + text.height / 2, width: text.width };
+      });
+      await page.mouse.move(point.x + 1, point.y);
+      await page.mouse.down();
+      await page.mouse.move(point.x + point.width - 1, point.y, { steps: 8 });
+      await page.mouse.up();
+      expect(await preview.evaluate(() => window.getSelection()?.toString().trim())).toBeTruthy();
+    } else await focusPluginViewport(page);
     await last.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
-    if (returnTo === "preview text") {
+    if (returnTo === "right click") {
+      expect(await preview.evaluate(() => document.activeElement === document.body)).toBe(true);
+      await page.keyboard.press("ArrowDown");
+      await expect(last).toBeFocused();
+    } else if (returnTo === "touch pan") {
+      expect(await preview.evaluate(() => document.activeElement === document.body)).toBe(true);
+      await host.focus();
+      await focusPluginViewport(page);
+      await expect(last).toBeFocused();
+    } else if (returnTo === "preview text" || returnTo === "text selection") {
       expect(await preview.evaluate(() => document.hasFocus() && document.activeElement === document.body)).toBe(true);
+      await host.focus();
+      await focusPluginViewport(page);
+      await last.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+      expect(await preview.evaluate(() => document.activeElement === document.body)).toBe(true);
     } else {
       await expect(returnTo === "chosen control" ? search : last).toBeFocused();
     }
   });
 }
+
+test("a scrollbar drag that leaves the host focused preserves the handoff", async ({
+  playwright,
+  browserName,
+  isMobile,
+  baseURL,
+  request,
+}) => {
+  test.skip(browserName !== "chromium" || isMobile, "Uses a desktop Chromium scrollbar");
+  if (!baseURL) throw new Error("The plugin test requires a base URL.");
+  const browser = await playwright.chromium.launch({
+    ignoreDefaultArgs: ["--hide-scrollbars"],
+    args: ["--disable-features=OverlayScrollbar"],
+  });
+  try {
+    const page = await browser.newPage({ baseURL, viewport: { width: 1200, height: 1000 } });
+    const ui = await mountCreateBridge(page, request, "filled");
+    const more = ui.getByRole("button", { name: "More pages" });
+    const last = ui.getByRole("button", { name: "Last page", exact: true });
+    const complete = page.getByRole("button", { name: "Complete listing" });
+    const host = page.locator("#fail-next-load");
+    await ui.getByRole("main").evaluate((main) => {
+      const scroll = document.createElement("div");
+      scroll.id = "scrollbar-fixture";
+      scroll.style.cssText =
+        "position:fixed;top:10px;right:15px;z-index:100;height:340px;width:210px;overflow-y:scroll";
+      const contents = document.createElement("div");
+      contents.style.height = "1800px";
+      scroll.append(contents);
+      main.append(scroll);
+      const style = document.createElement("style");
+      style.textContent =
+        "#scrollbar-fixture::-webkit-scrollbar{width:18px} #scrollbar-fixture::-webkit-scrollbar-thumb{background:#888}";
+      document.head.append(style);
+    });
+    const scroll = ui.locator("#scrollbar-fixture");
+    await more.press("Enter");
+    await expect(complete).toBeEnabled();
+    await host.focus();
+    await complete.evaluate((control: HTMLButtonElement) => control.click());
+    await expect(last).toBeVisible();
+
+    const bounds = (await scroll.boundingBox())!;
+    const gutter = await scroll.evaluate((element) => element.getBoundingClientRect().width - element.clientWidth);
+    expect(gutter).toBeGreaterThan(0);
+    const x = bounds.x + bounds.width - gutter / 2;
+    await page.mouse.move(x, bounds.y + 25);
+    await page.mouse.down();
+    await page.mouse.move(x, bounds.y + 120, { steps: 7 });
+    await page.mouse.up();
+    await expect.poll(() => scroll.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+    await expect(host).toBeFocused();
+    await focusPluginViewport(page);
+    await expect(last).toBeFocused();
+  } finally {
+    await browser.close();
+  }
+});
 
 for (const chooseSearch of [false, true]) {
   test(`last-batch focus during host navigation with ${chooseSearch ? "a new focus target" : "no new focus target"}`, async ({
