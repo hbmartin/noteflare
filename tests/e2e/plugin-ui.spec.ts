@@ -297,7 +297,11 @@ test("Desktop diagram viewer reads the host file and ignores an older response",
   expect(externalRequests).toEqual([]);
 });
 
-async function mountCreateBridge(page: Page, request: APIRequestContext, paginationFixture?: "filled" | "empty") {
+async function mountCreateBridge(
+  page: Page,
+  request: APIRequestContext,
+  paginationFixture?: "filled" | "empty" | "refresh",
+) {
   const resource = await request.get("/plugin-ui/noteflare.html");
   expect(resource.ok()).toBe(true);
   await page.goto("/api/health");
@@ -319,7 +323,13 @@ async function mountCreateBridge(page: Page, request: APIRequestContext, paginat
       const completeListing = document.createElement("button");
       completeListing.textContent = "Complete listing";
       completeListing.disabled = true;
-      if (finalBatch) document.body.append(completeListing);
+      const holdRead = document.createElement("input");
+      holdRead.type = "checkbox";
+      holdRead.id = "hold-next-load";
+      const completeRead = document.createElement("button");
+      completeRead.textContent = "Complete page load";
+      completeRead.disabled = true;
+      if (finalBatch) document.body.append(completeListing, holdRead, completeRead);
       const submitted: Array<{ id: number; input: Record<string, unknown> }> = [];
       const template = {
         spaceId: "space",
@@ -347,16 +357,25 @@ async function mountCreateBridge(page: Page, request: APIRequestContext, paginat
         url: "https://notes.example/?page=" + id,
         kind: "document",
       });
+      const firstPage = { ...listedPage("first", "First page"), markdown: "First page preview" };
+      let hasListed = false;
       let pendingListing: number | undefined;
+      let pendingRead: (() => void) | undefined;
       completeListing.addEventListener("click", () => {
         if (pendingListing === undefined) return;
+        const newPages = [listedPage("last", "Last page"), listedPage("following", "Following page")];
+        if (finalBatch === "refresh") newPages.unshift(firstPage);
         reply(pendingListing, {
-          pages:
-            finalBatch === "filled" ? [listedPage("last", "Last page"), listedPage("following", "Following page")] : [],
+          pages: finalBatch === "empty" ? [] : newPages,
           nextCursor: null,
         });
         pendingListing = undefined;
         completeListing.disabled = true;
+      });
+      completeRead.addEventListener("click", () => {
+        pendingRead?.();
+        pendingRead = undefined;
+        completeRead.disabled = true;
       });
       complete.addEventListener("click", () => {
         for (const { id: requestId, input } of submitted.splice(0)) {
@@ -405,8 +424,9 @@ async function mountCreateBridge(page: Page, request: APIRequestContext, paginat
             });
           else if (input.name === "list_pages") {
             if (!finalBatch) reply(msg.id, { pages: [], nextCursor: null });
-            else if (!input.arguments.cursor) {
-              reply(msg.id, { pages: [listedPage("first", "First page")], nextCursor: "last-batch" });
+            else if (!input.arguments.cursor && !(hasListed && finalBatch === "refresh")) {
+              hasListed = true;
+              reply(msg.id, { pages: [firstPage], nextCursor: "last-batch" });
             } else {
               pendingListing = msg.id;
               completeListing.disabled = false;
@@ -415,7 +435,9 @@ async function mountCreateBridge(page: Page, request: APIRequestContext, paginat
             submitted.push({ id: msg.id, input: input.arguments });
             complete.disabled = false;
           } else if (input.name === "fetch_page") {
-            const document = saved.get(String(input.arguments.page_id));
+            const document =
+              saved.get(String(input.arguments.page_id)) ??
+              (finalBatch && input.arguments.page_id === firstPage.id ? firstPage : undefined);
             if (failRead.checked || !document) {
               failRead.checked = false;
               iframe.contentWindow!.postMessage(
@@ -430,6 +452,11 @@ async function mountCreateBridge(page: Page, request: APIRequestContext, paginat
                 },
                 "*",
               );
+            } else if (holdRead.checked) {
+              holdRead.checked = false;
+              const requestId = msg.id;
+              pendingRead = () => reply(requestId, document);
+              completeRead.disabled = false;
             } else reply(msg.id, document);
           } else if (input.name === "update_page") {
             const command = input.arguments.command as { replace_content: { new_str: string } };
@@ -658,6 +685,8 @@ for (const returnTo of [
   "another control",
   "preview text",
   "viewport after a prior return",
+  "viewport after a quick bounce",
+  "viewport after choosing a control during a quick bounce",
 ] as const) {
   test(`focus after the host removes a blurred notice and the user returns to ${returnTo}`, async ({
     page,
@@ -696,8 +725,26 @@ for (const returnTo of [
     await expect(outcome).toHaveCount(0);
     await expect(host).toBeFocused();
 
+    if (
+      returnTo === "viewport after a quick bounce" ||
+      returnTo === "viewport after choosing a control during a quick bounce"
+    ) {
+      await host.evaluate((control, chooseDuringBounce) => {
+        const iframe = document.querySelector("iframe")!;
+        iframe.contentWindow!.focus();
+        if (chooseDuringBounce)
+          iframe.contentDocument!.querySelector<HTMLInputElement>('input[type="search"]')!.focus();
+        control.focus();
+      }, returnTo === "viewport after choosing a control during a quick bounce");
+      await expect(host).toBeFocused();
+    }
+
+    const returnsToBody =
+      returnTo === "preview text" ||
+      returnTo === "viewport after a prior return" ||
+      returnTo === "viewport after choosing a control during a quick bounce";
     const target =
-      returnTo === "iframe viewport" ? ui.getByRole("searchbox", { name: "Search wiki" }) : button("Edit Markdown");
+      returnTo === "another control" ? button("Edit Markdown") : ui.getByRole("searchbox", { name: "Search wiki" });
     const previewText = ui.getByText("Preview text", { exact: true });
     if (returnTo === "preview text") {
       await previewText.click();
@@ -709,13 +756,104 @@ for (const returnTo of [
       await target.focus();
     }
     await target.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
-    if (returnTo === "preview text" || returnTo === "viewport after a prior return") {
+    if (returnsToBody) {
       expect(await previewText.evaluate(() => document.hasFocus() && document.activeElement === document.body)).toBe(
         true,
       );
     } else {
       await expect(target).toBeFocused();
     }
+  });
+}
+
+for (const returnTo of ["iframe viewport", "preview text", "chosen control"] as const) {
+  test(`a last batch that arrives while blurred preserves the user's focus on ${returnTo}`, async ({
+    page,
+    request,
+  }) => {
+    const ui = await mountCreateBridge(page, request, "filled");
+    await ui.getByRole("button", { name: "First page", exact: true }).click();
+    const preview = ui.getByText("First page preview", { exact: true });
+    await expect(preview).toBeVisible();
+    const last = ui.getByRole("button", { name: "Last page", exact: true });
+    const search = ui.getByRole("searchbox", { name: "Search wiki" });
+    const more = ui.getByRole("button", { name: "More pages" });
+    const complete = page.getByRole("button", { name: "Complete listing" });
+    const host = page.locator("#fail-next-load");
+    await more.press("Enter");
+    await expect(more).toBeFocused();
+    await expect(complete).toBeEnabled();
+    await host.focus();
+    await complete.evaluate((control: HTMLButtonElement) => control.click());
+    await expect(last).toBeVisible();
+    await expect(more).toHaveCount(0);
+    await expect(host).toBeFocused();
+
+    if (returnTo === "chosen control") await search.focus();
+    else if (returnTo === "preview text") await preview.click();
+    else
+      await page
+        .locator('iframe[title="NoteFlare"]')
+        .evaluate((iframe: HTMLIFrameElement) => iframe.contentWindow!.focus());
+    await last.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+    if (returnTo === "preview text") {
+      expect(await preview.evaluate(() => document.hasFocus() && document.activeElement === document.body)).toBe(true);
+    } else {
+      await expect(returnTo === "chosen control" ? search : last).toBeFocused();
+    }
+  });
+}
+
+for (const chooseSearch of [false, true]) {
+  test(`last-batch focus during host navigation with ${chooseSearch ? "a new focus target" : "no new focus target"}`, async ({
+    page,
+    request,
+  }) => {
+    const ui = await mountCreateBridge(page, request, "filled");
+    const more = ui.getByRole("button", { name: "More pages" });
+    const last = ui.getByRole("button", { name: "Last page", exact: true });
+    const search = ui.getByRole("searchbox", { name: "Search wiki" });
+    const complete = page.getByRole("button", { name: "Complete listing" });
+    const completeRead = page.getByRole("button", { name: "Complete page load" });
+    await page.locator("#hold-next-load").check();
+    await more.press("Enter");
+    await expect(complete).toBeEnabled();
+    await openFromHost(page, "first");
+    await expect(completeRead).toBeEnabled();
+    await expect(more).toBeFocused();
+    await complete.evaluate((control: HTMLButtonElement) => control.click());
+    await expect(last).toBeDisabled();
+    expect(await last.evaluate(() => document.activeElement === document.body)).toBe(true);
+    if (chooseSearch) await search.focus();
+    await completeRead.evaluate((control: HTMLButtonElement) => control.click());
+    await expect(last).toBeEnabled();
+    await expect(chooseSearch ? search : last).toBeFocused();
+  });
+}
+
+for (const keepPagerFocus of [false, true]) {
+  test(`an automatic refresh that exhausts the cursor preserves ${keepPagerFocus ? "pager focus" : "focus elsewhere"}`, async ({
+    page,
+    request,
+  }) => {
+    const ui = await mountCreateBridge(page, request, "refresh");
+    const more = ui.getByRole("button", { name: "More pages" });
+    const last = ui.getByRole("button", { name: "Last page", exact: true });
+    const search = ui.getByRole("searchbox", { name: "Search wiki" });
+    const complete = page.getByRole("button", { name: "Complete listing" });
+    await ui.getByRole("button", { name: "New document" }).click();
+    await ui.getByLabel("Title").fill("Created notes");
+    await ui.getByRole("button", { name: "Save", exact: true }).click();
+    await ui.getByRole("button", { name: "Cancel", exact: true }).click();
+    await ui.getByRole("button", { name: "Discard and continue" }).click();
+    await (keepPagerFocus ? more : search).focus();
+    await page
+      .getByRole("button", { name: "Complete submitted create" })
+      .evaluate((control: HTMLButtonElement) => control.click());
+    await expect(complete).toBeEnabled();
+    await complete.evaluate((control: HTMLButtonElement) => control.click());
+    await expect(more).toHaveCount(0);
+    await expect(keepPagerFocus ? last : search).toBeFocused();
   });
 }
 
