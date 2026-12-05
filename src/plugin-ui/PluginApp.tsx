@@ -50,6 +50,10 @@ function creationMessage(creation: CreationOutcome) {
   return creation.kind === "created" ? `Created ${creation.title}.` : `Couldn’t create “${creation.title}”.`;
 }
 
+function creationOutcomeRows(container: HTMLElement | null) {
+  return Array.from(container?.querySelectorAll<HTMLElement>("[data-creation-outcome]") ?? []);
+}
+
 function rejectedMutation(cause: unknown, kind: PendingMutation["kind"]) {
   return cause instanceof PluginToolError &&
     (["page_changed", "invalid_markdown", "request_too_large", "too_many_blocks", "document_limit"].includes(
@@ -74,6 +78,8 @@ export function PluginApp({
   const {
     listing,
     listingNotice,
+    loadingMore,
+    paginationError,
     refreshStatus,
     recent,
     replaceListing,
@@ -117,6 +123,7 @@ export function PluginApp({
   const creationNotices = useRef<HTMLDivElement>(null);
   const warningDismiss = useRef<HTMLButtonElement>(null);
   const noticeFocus = useRef<NoticeFocus | null>(null);
+  const lastNoticeFocus = useRef<HTMLElement | null>(null);
   const deferredCreationOutcomes = useRef<CreationOutcome[]>([]);
   const pending = useRef<PendingMutation | null>(null);
   const inFlight = useRef<{ mode: SaveMode } | null>(null);
@@ -133,15 +140,18 @@ export function PluginApp({
   const loadedApi = useRef<PluginApi | null>(null);
   const mounted = useRef(false);
   const navigationToken = useRef(0);
+  const searchGeneration = useRef(0);
   const dirty = creating ? !!draft || !!title : editing && draft !== page?.markdown;
   const saving = saveMode !== null;
 
   const writable = spaces?.spaces.find((space) => space.id === spaceId)?.canEdit === true;
   const parentId = parents.at(-1)?.id;
   const recentInFolder = recent.filter((item) => item.spaceId === spaceId && item.parentId === (parentId ?? null));
-  const listingStatus = !search && listing ? (refreshStatus ? "Refreshing navigation…" : listingNotice) : "";
-  const refreshDisabled = busy || refreshStatus === "rebuild";
-  const morePagesDisabled = busy || refreshStatus !== null;
+  const refreshingListing = refreshStatus === "rebuild" || (loadingMore && refreshStatus === "tail");
+  const listingProgress = refreshingListing ? "Refreshing navigation…" : loadingMore ? "Loading more pages…" : "";
+  const listingStatus = !search && listing ? listingProgress || listingNotice || paginationError : "";
+  const refreshDisabled = busy || loadingMore || refreshStatus === "rebuild";
+  const morePagesDisabled = busy || loadingMore || refreshStatus !== null;
 
   function report(cause: unknown, hasDraft = editing) {
     setError(cause instanceof Error ? cause.message : "NoteFlare is temporarily unavailable.");
@@ -497,6 +507,7 @@ export function PluginApp({
       discardedCreates.current = new Set();
       discardedSaveResults.current = new Map();
       noticeFocus.current = null;
+      lastNoticeFocus.current = null;
       deferredCreationOutcomes.current = [];
       connection.current = Symbol();
       invalidateListing();
@@ -545,16 +556,18 @@ export function PluginApp({
     setCreationOutcomes((previous) => [...previous, ...outcomes]);
   }, [navigation]);
 
-  useLayoutEffect(() => {
+  const applyNoticeFocus = useCallback(() => {
     const focus = noticeFocus.current;
-    if (!focus || navigation || (busy && focus.target !== "next")) return;
-    noticeFocus.current = null;
-    if (!current(focus.token)) return;
-    if (focus.target === "next" && focus.trigger.isConnected) return;
-    if (!document.hasFocus() || (document.activeElement !== focus.trigger && document.activeElement !== document.body))
+    if (!focus) return;
+    if (!current(focus.token) || (focus.target === "next" && focus.trigger.isConnected)) {
+      noticeFocus.current = null;
       return;
+    }
+    if (navigation || (busy && focus.target !== "next") || !document.hasFocus()) return;
+    noticeFocus.current = null;
+    if (document.activeElement !== focus.trigger && document.activeElement !== document.body) return;
     if (focus.target === "next") {
-      const rows = creationOutcomeRows();
+      const rows = creationOutcomeRows(creationNotices.current);
       const replacement = rows.find((row) => row.dataset.creationOutcome === focus.outcomeId);
       const destination = replacement ?? rows[focus.index] ?? searchField.current;
       destination?.focus();
@@ -563,7 +576,52 @@ export function PluginApp({
     const destination = focus.target === "heading" ? documentHeading.current : focus.trigger;
     if (destination?.isConnected) destination.focus();
     else searchField.current?.focus();
+  }, [busy, current, navigation]);
+
+  useLayoutEffect(() => {
+    applyNoticeFocus();
   });
+
+  useEffect(() => {
+    let frame = 0;
+    function restoreOnReturn() {
+      window.cancelAnimationFrame(frame);
+      // The iframe window receives focus before the control the user may have chosen.
+      frame = window.requestAnimationFrame(applyNoticeFocus);
+    }
+    window.addEventListener("focus", restoreOnReturn);
+    return () => {
+      window.removeEventListener("focus", restoreOnReturn);
+      window.cancelAnimationFrame(frame);
+    };
+  }, [applyNoticeFocus]);
+
+  useEffect(() => {
+    let frame = 0;
+    function rememberNotice(event: FocusEvent) {
+      const element = event.target;
+      lastNoticeFocus.current =
+        element instanceof HTMLElement && creationNotices.current?.contains(element) ? element : null;
+    }
+    function forgetOnBlur(event: FocusEvent) {
+      const trigger = lastNoticeFocus.current;
+      if (!trigger || trigger !== event.target) return;
+      window.cancelAnimationFrame(frame);
+      // The old control blurs before the browser reports that the iframe itself lost focus.
+      frame = window.requestAnimationFrame(() => {
+        if (document.hasFocus() && lastNoticeFocus.current === trigger && document.activeElement !== trigger) {
+          lastNoticeFocus.current = null;
+        }
+      });
+    }
+    document.addEventListener("focusin", rememberNotice);
+    document.addEventListener("focusout", forgetOnBlur);
+    return () => {
+      document.removeEventListener("focusin", rememberNotice);
+      document.removeEventListener("focusout", forgetOnBlur);
+      window.cancelAnimationFrame(frame);
+    };
+  }, []);
 
   useLayoutEffect(() => {
     if (navigation) return;
@@ -685,13 +743,13 @@ export function PluginApp({
     return write;
   }
 
-  function creationOutcomeRows() {
-    return Array.from(creationNotices.current?.querySelectorAll<HTMLElement>("[data-creation-outcome]") ?? []);
+  function focusedNoticeTrigger() {
+    return document.hasFocus() ? document.activeElement : lastNoticeFocus.current;
   }
 
   function restoreFocusAfterDismiss(trigger: HTMLElement | null, outcomeId?: string) {
-    if (!trigger || document.activeElement !== trigger) return;
-    const index = creationOutcomeRows().findIndex((row) => row.contains(trigger));
+    if (!trigger || focusedNoticeTrigger() !== trigger) return;
+    const index = creationOutcomeRows(creationNotices.current).findIndex((row) => row.contains(trigger));
     noticeFocus.current = {
       token: navigationToken.current,
       trigger,
@@ -702,7 +760,7 @@ export function PluginApp({
   }
 
   function dismissCreatedNotice(id: string) {
-    const active = document.activeElement;
+    const active = focusedNoticeTrigger();
     if (
       active instanceof HTMLElement &&
       active.closest<HTMLElement>("[data-created-page]")?.dataset.createdPage === id
@@ -866,10 +924,17 @@ export function PluginApp({
     await next.run({ ...saved, source }, discard && editing && !!page);
   }
   async function find(more = false) {
+    if (!more) searchGeneration.current++;
     await task(async (token) => {
       const result = await api.search(query.trim(), more ? (search?.nextCursor ?? undefined) : undefined);
       if (current(token)) setSearch(more && search ? { ...result, pages: [...search.pages, ...result.pages] } : result);
     });
+  }
+  function morePages() {
+    if (morePagesDisabled) return;
+    const token = navigationToken.current;
+    const generation = searchGeneration.current;
+    void loadMore(() => current(token) && searchGeneration.current === generation);
   }
   const shareSelection = (selection: string) => {
     if (page) void share(page, selection);
@@ -930,7 +995,9 @@ export function PluginApp({
             data-creation-outcome={creation.operationId}
             data-created-page={creation.kind === "created" ? creation.pageId : undefined}
           >
-            <span id={`${creationNoticeId}-${creation.operationId}`}>{creationMessage(creation)}</span>
+            <span id={`${creationNoticeId}-${creation.operationId}`} aria-hidden="true">
+              {creationMessage(creation)}
+            </span>
             {creation.kind === "created" ? (
               <button
                 type="button"
@@ -1105,13 +1172,7 @@ export function PluginApp({
             </button>
           ) : null}
           {!search && listing?.nextCursor ? (
-            <button
-              type="button"
-              aria-disabled={morePagesDisabled}
-              onClick={() => {
-                if (!morePagesDisabled) void task((token) => loadMore(() => current(token)));
-              }}
-            >
+            <button type="button" aria-disabled={morePagesDisabled} onClick={morePages}>
               More pages
             </button>
           ) : null}

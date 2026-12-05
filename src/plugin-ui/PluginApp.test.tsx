@@ -2080,7 +2080,7 @@ describe("NoteFlare embedded editor", () => {
     expect(api.pages.mock.calls.slice(3).map(([, , cursor]) => cursor)).toEqual([undefined, "fresh-second"]);
   });
 
-  it.each(["changed cursor", "exhausted cursor", "moved page", "failed check", "changed folder"] as const)(
+  it.each(["changed cursor", "exhausted cursor", "moved page", "failed check", "changed folder", "search"] as const)(
     "checks the previous last batch when creation settles during pagination: %s",
     async (outcome) => {
       const { api, page } = fixture();
@@ -2126,6 +2126,11 @@ describe("NoteFlare embedded editor", () => {
         rerender(<PluginApp api={api} initialPageId={other.id} />);
         await screen.findByRole("heading", { name: other.title });
         await act(async () => check.resolve(tail));
+      } else if (outcome === "search") {
+        fireEvent.change(screen.getByRole("searchbox", { name: "Search wiki" }), { target: { value: "Original" } });
+        fireEvent.click(screen.getByRole("button", { name: /^Search$/ }));
+        fireEvent.click(await screen.findByRole("button", { name: "Back to pages" }));
+        await act(async () => check.resolve(tail));
       } else if (outcome === "failed check") {
         await act(async () => check.reject(new Error("Refresh failed")));
         failedCheck = {
@@ -2158,6 +2163,7 @@ describe("NoteFlare embedded editor", () => {
         "moved page": [undefined, "fresh-tail", "fresh-more"],
         "failed check": ["old-tail", "fresh-more"],
         "changed folder": [undefined],
+        search: [],
       };
       const expectedSpace = outcome === "changed folder" ? other.spaceId : page.spaceId;
       expect(api.pages.mock.calls.slice(4).map(([space, , cursor]) => [space, cursor])).toEqual(
@@ -2165,7 +2171,7 @@ describe("NoteFlare embedded editor", () => {
       );
       const navigation = screen.getByRole("complementary", { name: "Wiki navigation" });
       const order = Array.from(
-        navigation.querySelectorAll(".page-list li > button:first-child"),
+        navigation.querySelectorAll(":scope > .page-list li > button:first-child"),
         (row) => row.textContent,
       );
       const defaultOrder = [page.title, moved.title, created.title];
@@ -2175,14 +2181,109 @@ describe("NoteFlare embedded editor", () => {
         "moved page": [moved.title, page.title, created.title],
         "failed check": defaultOrder,
         "changed folder": [other.title],
+        search: [page.title, moved.title],
       };
       expect(order).toEqual(orders[outcome]);
-      expect(screen.queryByRole("button", { name: "More pages" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "More pages" })?.getAttribute("aria-disabled")).toBe(
+        outcome === "search" ? "false" : undefined,
+      );
       expect(screen.queryByText("Refreshing navigation…")).not.toBeInTheDocument();
       expect(screen.queryByText("Refresh navigation to see the updated list.")).not.toBeInTheDocument();
-      expect(screen.queryByRole("navigation", { name: "Recently created" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("navigation", { name: "Recently created" }) !== null).toBe(outcome === "search");
     },
   );
+
+  it("keeps editing available while pagination waits for a ten-batch rebuild", async () => {
+    const { api, page } = fixture();
+    const original = { ...page, kind: "document" as const };
+    const created = { ...original, id: "created", title: "Created notes", contentEpoch: 1, revision: 1 };
+    const batches = [
+      original,
+      ...Array.from({ length: 9 }, (_, index) => ({
+        ...original,
+        id: `batch-${index + 1}`,
+        title: `Batch ${index + 1}`,
+      })),
+    ];
+    const write = deferred<Awaited<ReturnType<PluginApi["create"]>>>();
+    const pagination = deferred<Awaited<ReturnType<PluginApi["pages"]>>>();
+    const rebuild = deferred<Awaited<ReturnType<PluginApi["pages"]>>>();
+    api.create.mockReturnValueOnce(write.promise);
+    api.pages.mockImplementation(async (_space, _parent, cursor) => {
+      const index = Number(cursor ?? 0);
+      return { pages: [batches[index]!], nextCursor: String(index + 1) };
+    });
+    render(<PluginApp api={api} initialPageId={page.id} />);
+    for (const batch of batches.slice(1)) {
+      fireEvent.click(await screen.findByRole("button", { name: "More pages" }));
+      await screen.findByRole("button", { name: batch.title });
+    }
+    await createDraft(created.title);
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    fireEvent.click(screen.getByRole("button", { name: page.title }));
+    fireEvent.click(await screen.findByRole("button", { name: "Discard and continue" }));
+    await screen.findByRole("heading", { name: page.title });
+
+    api.pages
+      .mockReturnValueOnce(pagination.promise)
+      .mockResolvedValueOnce({ pages: [created], nextCursor: null })
+      .mockReturnValueOnce(rebuild.promise);
+    const more = screen.getByRole("button", { name: "More pages" });
+    fireEvent.click(more);
+    expect(screen.getByText("Loading more pages…")).toBeVisible();
+    await act(async () => write.resolve({ ...created, operationId: api.create.mock.calls[0]![0].operation_id }));
+    await act(async () => pagination.resolve({ pages: [], nextCursor: null }));
+    expect(api.pages.mock.calls.slice(10).map(([, , cursor]) => cursor)).toEqual(["10", "9", undefined]);
+    expect(screen.getByText("Refreshing navigation…")).toBeVisible();
+    expect(screen.queryByText("Loading NoteFlare…")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "New document" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Space roots" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: page.title })).toBeEnabled();
+    fireEvent.change(screen.getByRole("searchbox", { name: "Search wiki" }), { target: { value: "Original" } });
+    expect(screen.getByRole("button", { name: /^Search$/ })).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "Edit Markdown" }));
+    fireEvent.change(screen.getByLabelText("Markdown draft"), { target: { value: "Draft during rebuild" } });
+    expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
+    expect(more).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(more);
+    expect(api.pages).toHaveBeenCalledTimes(13);
+
+    const reordered = [batches[9]!, ...batches.slice(0, 9)];
+    api.pages.mockImplementation(async (_space, _parent, cursor) => {
+      const index = Number(String(cursor).replace("fresh-", ""));
+      return index === 10
+        ? { pages: [created], nextCursor: null }
+        : { pages: [reordered[index]!], nextCursor: `fresh-${index + 1}` };
+    });
+    await act(async () => rebuild.resolve({ pages: [reordered[0]!], nextCursor: "fresh-1" }));
+    expect(api.pages.mock.calls.slice(13).map(([, , cursor]) => cursor)).toEqual(
+      Array.from({ length: 10 }, (_, index) => `fresh-${index + 1}`),
+    );
+    expect(screen.getByLabelText("Markdown draft")).toHaveValue("Draft during rebuild");
+    expect(screen.getByRole("button", { name: created.title })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "More pages" })).not.toBeInTheDocument();
+  });
+
+  it("reports continuation failures in the folder and retries the same cursor", async () => {
+    const { api, page } = fixture();
+    const original = { ...page, kind: "document" as const };
+    const next = { ...original, id: "next", title: "Next batch" };
+    api.pages
+      .mockResolvedValueOnce({ pages: [original], nextCursor: "next" })
+      .mockRejectedValueOnce(new Error("Could not load the next batch."))
+      .mockResolvedValueOnce({ pages: [next], nextCursor: null });
+    render(<PluginApp api={api} initialPageId={page.id} />);
+    const more = await screen.findByRole("button", { name: "More pages" });
+    fireEvent.click(more);
+    const error = await screen.findByText("Could not load the next batch.");
+    expect(screen.getByRole("complementary", { name: "Wiki navigation" })).toContainElement(error);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Edit Markdown" })).toBeEnabled();
+    fireEvent.click(more);
+    expect(await screen.findByRole("button", { name: next.title })).toBeVisible();
+    expect(screen.queryByText("Could not load the next batch.")).not.toBeInTheDocument();
+    expect(api.pages.mock.calls.slice(1).map(([, , cursor]) => cursor)).toEqual(["next", "next"]);
+  });
 
   it("coalesces rebuild clicks and scopes refresh feedback to the folder view", async () => {
     const { api, page } = fixture();
@@ -2256,7 +2357,7 @@ describe("NoteFlare embedded editor", () => {
     const more = screen.getByRole("button", { name: "More pages" });
     more.focus();
     expect(more).toHaveAttribute("aria-disabled", "true");
-    expect(screen.getByText("Refreshing navigation…")).toBeVisible();
+    expect(screen.queryByText("Refreshing navigation…")).not.toBeInTheDocument();
     fireEvent.click(more);
     expect(more).toHaveFocus();
     expect(api.pages).toHaveBeenCalledTimes(12);

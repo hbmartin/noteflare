@@ -515,6 +515,9 @@ test("late creation notices announce separately and keep keyboard focus when dis
   const announcements = ui.locator("output.visually-hidden");
   await expect(announcements).toHaveText("Created First notes. Created Second notes.");
   await expect(announcements.getByRole("button")).toHaveCount(0);
+  expect(await announcements.ariaSnapshot()).toContain("- status");
+  const firstNotice = ui.getByRole("group", { name: "Created First notes." });
+  expect(await firstNotice.ariaSnapshot()).not.toContain("text: Created First notes.");
 
   const open = button("Open document First notes");
   await page.locator("#fail-next-load").check();
@@ -573,6 +576,26 @@ test("creation settlement and dismissal focus the outcome before its actions", a
   await expect(ui.getByLabel("Title")).toHaveValue("Draft stays open");
 });
 
+async function openFromHost(page: Page, id: string) {
+  await page.evaluate((initialPageId) => {
+    document.querySelector("iframe")!.contentWindow!.postMessage(
+      {
+        jsonrpc: "2.0",
+        method: "ui/notifications/tool-result",
+        params: {
+          content: [],
+          structuredContent: {
+            workspace: { id: "wiki", name: "Acceptance wiki" },
+            initialPageId,
+            linkedPage: null,
+          },
+        },
+      },
+      "*",
+    );
+  }, id);
+}
+
 test("opening a created page from the host restores focus only for the removed notice", async ({ page, request }) => {
   const ui = await mountCreateBridge(page, request);
   const button = (name: string) => ui.getByRole("button", { name, exact: true });
@@ -590,32 +613,54 @@ test("opening a created page from the host restores focus only for the removed n
   const second = ui.getByRole("group", { name: "Created Second notes." });
   await expect(second).toBeFocused();
 
-  async function openFromHost(id: string) {
-    await page.evaluate((initialPageId) => {
-      document.querySelector("iframe")!.contentWindow!.postMessage(
-        {
-          jsonrpc: "2.0",
-          method: "ui/notifications/tool-result",
-          params: {
-            content: [],
-            structuredContent: {
-              workspace: { id: "wiki", name: "Acceptance wiki" },
-              initialPageId,
-              linkedPage: null,
-            },
-          },
-        },
-        "*",
-      );
-    }, id);
-  }
-  await openFromHost("created");
+  await openFromHost(page, "created");
   await expect(ui.getByRole("heading", { name: "First notes" })).toBeVisible();
   await expect(ui.getByRole("group", { name: "Created First notes." })).toHaveCount(0);
   await expect(second).toBeFocused();
 
-  await openFromHost("created-2");
+  await openFromHost(page, "created-2");
   await expect(ui.getByRole("heading", { name: "Second notes" })).toBeVisible();
   await expect(second).toHaveCount(0);
   await expect(ui.getByRole("searchbox", { name: "Search wiki" })).toBeFocused();
 });
+
+for (const returnTo of ["iframe viewport", "another control"] as const) {
+  test(`focus after the host removes a blurred notice and the user returns to ${returnTo}`, async ({
+    page,
+    request,
+  }) => {
+    const ui = await mountCreateBridge(page, request);
+    const button = (name: string) => ui.getByRole("button", { name, exact: true });
+    await button("New document").click();
+    await ui.getByLabel("Title").fill("Created notes");
+    await button("Save").click();
+    await button("Cancel").click();
+    await ui.getByRole("dialog").getByRole("button", { name: "Discard and continue" }).press("Enter");
+    await button("Dismiss creation warning").focus();
+    await page
+      .getByRole("button", { name: "Complete submitted create" })
+      .evaluate((control: HTMLButtonElement) => control.click());
+    const outcome = ui.getByRole("group", { name: "Created Created notes." });
+    await expect(outcome).toBeFocused();
+    const host = page.locator("#fail-next-load");
+    await host.focus();
+    await expect(host).toBeFocused();
+
+    await openFromHost(page, "created");
+    await expect(ui.getByRole("heading", { name: "Created notes" })).toBeVisible();
+    await expect(outcome).toHaveCount(0);
+    await expect(host).toBeFocused();
+
+    const target =
+      returnTo === "iframe viewport" ? ui.getByRole("searchbox", { name: "Search wiki" }) : button("Edit Markdown");
+    if (returnTo === "iframe viewport") {
+      await page
+        .locator('iframe[title="NoteFlare"]')
+        .evaluate((iframe: HTMLIFrameElement) => iframe.contentWindow!.focus());
+    } else {
+      await target.focus();
+    }
+    await target.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+    await expect(target).toBeFocused();
+  });
+}
