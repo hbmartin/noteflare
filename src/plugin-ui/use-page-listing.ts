@@ -11,7 +11,11 @@ type ListingWindow = {
 };
 type RefreshRequest = { rebuild: boolean };
 type RefreshStatus = "tail" | "rebuild" | null;
+export type ListingVersion = { folderId: symbol; revision: number };
+type ListingSnapshot = ListingVersion & { listing: PluginPages };
 type Folder = {
+  id: symbol;
+  revision: number;
   spaceId: string;
   parentId?: string;
   window: ListingWindow;
@@ -39,8 +43,11 @@ function extendWindow(window: ListingWindow, lastBatch: PluginPages, lastBatchCu
   };
 }
 
-export function usePageListing(api: PluginApi, onLastBatch: (listing: PluginPages, firstNewPageId?: string) => void) {
-  const [listing, setListing] = useState<PluginPages | null>(null);
+export function usePageListing(
+  api: PluginApi,
+  onLastBatch: (version: ListingVersion, firstNewPageId?: string) => void,
+) {
+  const [listingSnapshot, setListingSnapshot] = useState<ListingSnapshot | null>(null);
   const [listingNotice, setListingNotice] = useState("");
   const [loadingMore, setLoadingMore] = useState(false);
   const [paginationError, setPaginationError] = useState("");
@@ -53,7 +60,7 @@ export function usePageListing(api: PluginApi, onLastBatch: (listing: PluginPage
   }, []);
   const resetListing = useCallback(() => {
     invalidateListing();
-    setListing(null);
+    setListingSnapshot(null);
     setListingNotice("");
     setLoadingMore(false);
     setPaginationError("");
@@ -61,16 +68,19 @@ export function usePageListing(api: PluginApi, onLastBatch: (listing: PluginPage
     setRecent([]);
   }, [invalidateListing]);
 
-  function showListing(next: PluginPages) {
-    setListing(next);
-    const ids = new Set(next.pages.map((page) => page.id));
+  function showListing(next: ListingSnapshot) {
+    setListingSnapshot(next);
+    const ids = new Set(next.listing.pages.map((page) => page.id));
     setRecent((previous) => previous.filter((page) => !ids.has(page.id)));
   }
 
   function replaceListing(spaceId: string, parentId: string | undefined, next: PluginPages | null) {
-    folder.current = next ? { spaceId, parentId, window: firstBatch(next), loadingMore: false } : null;
-    if (next) showListing(next);
-    else setListing(null);
+    const location = next
+      ? { id: Symbol(), revision: 1, spaceId, parentId, window: firstBatch(next), loadingMore: false }
+      : null;
+    folder.current = location;
+    if (location && next) showListing({ folderId: location.id, revision: location.revision, listing: next });
+    else setListingSnapshot(null);
     setListingNotice("");
     setLoadingMore(false);
     setPaginationError("");
@@ -80,12 +90,13 @@ export function usePageListing(api: PluginApi, onLastBatch: (listing: PluginPage
   function commitWindow(location: Folder, next: ListingWindow) {
     const previous = location.window;
     const nextListing = appendPages(next.earlierPages, next.lastBatch);
+    const version = { folderId: location.id, revision: ++location.revision };
     if (previous.lastBatch.nextCursor && !nextListing.nextCursor) {
       const previousIds = new Set([...previous.earlierPages, ...previous.lastBatch.pages].map((page) => page.id));
-      onLastBatch(nextListing, nextListing.pages.find((page) => !previousIds.has(page.id))?.id);
+      onLastBatch(version, nextListing.pages.find((page) => !previousIds.has(page.id))?.id);
     }
     location.window = next;
-    showListing(nextListing);
+    showListing({ ...version, listing: nextListing });
   }
 
   async function refreshListing(location: Folder, request: RefreshRequest) {
@@ -195,7 +206,7 @@ export function usePageListing(api: PluginApi, onLastBatch: (listing: PluginPage
   }
 
   return {
-    listing,
+    listingSnapshot,
     listingNotice,
     loadingMore,
     paginationError,
