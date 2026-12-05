@@ -50,17 +50,19 @@ button {
   border-radius: 7px;
   padding: 7px 10px;
 }
-button:hover:not(:disabled) {
+button:hover:not(:disabled, [aria-disabled="true"]) {
   background: var(--surface);
 }
-button:disabled {
+button:disabled,
+button[aria-disabled="true"] {
   opacity: 0.5;
   cursor: default;
 }
 button:focus-visible,
 input:focus-visible,
 textarea:focus-visible,
-select:focus-visible {
+select:focus-visible,
+.creation-notice[tabindex]:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
@@ -127,6 +129,11 @@ nav {
 }
 .page-location button {
   font-size: 12px;
+}
+.listing-status {
+  display: block;
+  font-size: 12px;
+  margin: 0 0 12px;
 }
 .recent-pages {
   display: block;
@@ -285,6 +292,12 @@ textarea {
   align-items: center;
   flex-wrap: wrap;
   gap: 6px 12px;
+}
+fieldset.creation-notice {
+  min-inline-size: 0;
+  margin: 0;
+  border-inline: 0;
+  border-block-start: 0;
 }
 .creation-notice > span,
 .creation-notice > output {

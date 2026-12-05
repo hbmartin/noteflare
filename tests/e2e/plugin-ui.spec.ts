@@ -501,7 +501,7 @@ test("late creation notices announce separately and keep keyboard focus when dis
   const ui = await mountCreateBridge(page, request);
   const button = (name: string) => ui.getByRole("button", { name, exact: true });
   const dialog = ui.getByRole("dialog");
-  const search = ui.getByRole("searchbox", { name: "Search wiki" });
+  const space = ui.getByRole("combobox", { name: "Space" });
   for (const title of ["First notes", "Second notes"]) {
     await button("New document").click();
     await ui.getByLabel("Title").fill(title);
@@ -510,7 +510,7 @@ test("late creation notices announce separately and keep keyboard focus when dis
     await dialog.getByRole("button", { name: "Discard and continue" }).press("Enter");
   }
   await button("Dismiss creation warning").press("Enter");
-  await expect(search).toBeFocused();
+  await expect(space).toBeFocused();
   await page.getByRole("button", { name: "Complete submitted create" }).click();
   const announcements = ui.locator("output.visually-hidden");
   await expect(announcements).toHaveText("Created First notes. Created Second notes.");
@@ -534,6 +534,40 @@ test("late creation notices announce separately and keep keyboard focus when dis
   await expect(ui.getByRole("heading", { name: "First notes" })).toBeFocused();
   await expect(open).toHaveCount(0);
   await button("Dismiss creation confirmation for Second notes").press("Enter");
-  await expect(search).toBeFocused();
+  await expect(space).toBeFocused();
   await expect(announcements).toBeEmpty();
+});
+
+test("creation settlement and dismissal focus the outcome before its actions", async ({ page, request }) => {
+  const ui = await mountCreateBridge(page, request);
+  const button = (name: string) => ui.getByRole("button", { name, exact: true });
+  const dialog = ui.getByRole("dialog");
+  for (const title of ["First notes", "Second notes"]) {
+    await button("New document").click();
+    await ui.getByLabel("Title").fill(title);
+    await button("Save").click();
+    await button("Cancel").click();
+    await dialog.getByRole("button", { name: "Discard and continue" }).press("Enter");
+  }
+
+  await button("Dismiss creation warning").focus();
+  // Settle without moving keyboard focus to the simulated host.
+  await page
+    .getByRole("button", { name: "Complete submitted create" })
+    .evaluate((control: HTMLButtonElement) => control.click());
+  const second = ui.getByRole("group", { name: "Created Second notes." });
+  await expect(second).toBeFocused();
+  await button("Dismiss creation confirmation for First notes").press("Enter");
+  await expect(second).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(second).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(button("Open document Second notes")).toBeFocused();
+
+  await button("New document").click();
+  await ui.getByLabel("Title").fill("Draft stays open");
+  await expect(ui.getByRole("combobox", { name: "Space" })).toBeDisabled();
+  await button("Dismiss creation confirmation for Second notes").press("Enter");
+  await expect(ui.getByRole("searchbox", { name: "Search wiki" })).toBeFocused();
+  await expect(ui.getByLabel("Title")).toHaveValue("Draft stays open");
 });
