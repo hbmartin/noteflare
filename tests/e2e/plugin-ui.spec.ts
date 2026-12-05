@@ -1075,20 +1075,132 @@ for (const returnTo of [
   });
 }
 
-test("a navigation key before the final batch resumes its focus handoff", async ({ page, request }) => {
+async function startPagingFromPreview(page: Page, request: APIRequestContext) {
   const ui = await mountCreateBridge(page, request, "filled");
   await ui.getByRole("button", { name: "First page", exact: true }).click();
   const preview = ui.getByText("First page preview", { exact: true });
+  const last = ui.getByRole("button", { name: "Last page", exact: true });
   await ui.getByRole("button", { name: "More pages" }).press("Enter");
   await expect(ui.getByText("Loading more pages…")).toBeVisible();
   await page.locator("#fail-next-load").focus();
+  return { ui, preview, last };
+}
+
+test("a navigation key before the final batch resumes its focus handoff", async ({ page, request }) => {
+  const { preview, last } = await startPagingFromPreview(page, request);
   await preview.click({ button: "right" });
   await settlePluginFocus(preview);
   await page.keyboard.press("ArrowDown");
   await settlePluginFocus(preview);
   expect(await preview.evaluate(() => document.activeElement === document.body)).toBe(true);
   await completeHostAction(page, "Complete listing");
-  await expect(ui.getByRole("button", { name: "Last page", exact: true })).toBeFocused();
+  await expect(last).toBeFocused();
+});
+
+for (const timing of ["before", "after"] as const) {
+  for (const key of ["Tab", "Shift+Tab"] as const) {
+    test(`${key} follows native tab order ${timing} the final batch`, async ({ page, request }) => {
+      const { ui, preview, last } = await startPagingFromPreview(page, request);
+      if (timing === "after") {
+        await completeHostAction(page, "Complete listing");
+        await expect(last).toBeVisible();
+      }
+      await preview.click({ button: "right" });
+      await settlePluginFocus(preview);
+      expect(await preview.evaluate(() => document.activeElement === document.body)).toBe(true);
+      await page.keyboard.press(key);
+      const expected = ui.getByRole("button", { name: key === "Tab" ? "New document" : "Refresh", exact: true });
+      await expect(expected).toBeFocused();
+      if (timing === "before") {
+        await completeHostAction(page, "Complete listing");
+        await expect(last).toBeVisible();
+      }
+      await settlePluginFocus(last);
+      await expect(expected).toBeFocused();
+    });
+  }
+}
+
+for (const key of ["PageDown", "End"] as const) {
+  test(`${key} scrolls normally unless it resumes a paging handoff`, async ({ page, request }) => {
+    const { ui, preview, last } = await startPagingFromPreview(page, request);
+    await completeHostAction(page, "Complete listing");
+    await expect(last).toBeVisible();
+    await preview.evaluate((element) => {
+      document.body.style.minHeight = "4000px";
+      document.addEventListener("keydown", (event) => {
+        element.dataset.keyPrevented = String(event.defaultPrevented);
+      });
+    });
+    await preview.click({ button: "right" });
+    await settlePluginFocus(preview);
+    await preview.evaluate(() => window.scrollTo(0, 1100));
+    await expect(last).not.toBeInViewport();
+
+    await page.keyboard.press(key);
+    await expect(preview).toHaveAttribute("data-key-prevented", "true");
+    await expect(last).toBeFocused();
+    await expect(last).toBeInViewport();
+    await last.evaluate((button: HTMLButtonElement) => {
+      button.blur();
+      window.scrollTo(0, 0);
+    });
+    await settlePluginFocus(preview);
+    await page.keyboard.press(key);
+    await expect(preview).toHaveAttribute("data-key-prevented", "false");
+    await expect.poll(() => ui.locator("html").evaluate(() => window.scrollY)).toBeGreaterThan(0);
+    await expect(last).not.toBeFocused();
+  });
+}
+
+test("a document opened from a notice does not take focus during a held preview selection", async ({
+  page,
+  request,
+}) => {
+  const ui = await mountCreateBridge(page, request, "filled");
+  const button = (name: string) => ui.getByRole("button", { name, exact: true });
+  await button("New document").click();
+  await ui.getByLabel("Title").fill("Created notes");
+  await button("Save").click();
+  await button("Cancel").click();
+  await button("Discard and continue").press("Enter");
+  await completeHostAction(page, "Complete submitted create");
+  await button("First page").click();
+  const preview = ui.getByText("First page preview", { exact: true });
+  await expect(preview).toBeVisible();
+
+  await page.locator("#hold-next-load").evaluate((control: HTMLInputElement) => {
+    control.checked = true;
+  });
+  await button("Open document Created notes").click();
+  await expect(page.getByRole("button", { name: "Complete page load" })).toBeEnabled();
+  await ui.getByText("NoteFlare", { exact: true }).click();
+  expect(await preview.evaluate(() => document.activeElement === document.body)).toBe(true);
+  await preview.evaluate(() => {
+    document.addEventListener("focusin", (event) => {
+      if (event.target instanceof HTMLHeadingElement) document.documentElement.dataset.focusedHeading = "true";
+    });
+  });
+  const bounds = (await preview.boundingBox())!;
+  const y = bounds.y + bounds.height / 2;
+  await page.mouse.move(bounds.x + 2, y);
+  await page.mouse.down();
+  try {
+    await page.mouse.move(bounds.x + bounds.width - 2, y, { steps: 6 });
+    expect(await preview.evaluate(() => window.getSelection()?.toString().trim())).toBeTruthy();
+    await completeHostAction(page, "Complete page load");
+    const heading = ui.getByRole("heading", { name: "Created notes", exact: true });
+    await expect(heading).toBeVisible();
+    await settlePluginFocus(heading);
+    expect(await heading.evaluate(() => document.activeElement === document.body)).toBe(true);
+  } finally {
+    await page.mouse.up();
+  }
+  const root = ui.locator("html");
+  await settlePluginFocus(root);
+  await page.keyboard.press("ArrowDown");
+  await settlePluginFocus(root);
+  await expect(root).not.toHaveAttribute("data-focused-heading", "true");
 });
 
 for (const gesture of [
@@ -1160,63 +1272,104 @@ for (const gesture of [
   });
 }
 
-test("a scrollbar drag that leaves the host focused preserves the handoff", async ({
-  playwright,
-  browserName,
-  isMobile,
-  baseURL,
-  request,
-}) => {
-  test.skip(browserName !== "chromium" || isMobile, "Uses a desktop Chromium scrollbar");
-  if (!baseURL) throw new Error("The plugin test requires a base URL.");
-  const browser = await playwright.chromium.launch({
-    ignoreDefaultArgs: ["--hide-scrollbars"],
-    args: ["--disable-features=OverlayScrollbar"],
-  });
-  try {
-    const page = await browser.newPage({ baseURL, viewport: { width: 1200, height: 1000 } });
-    const ui = await mountCreateBridge(page, request, "filled");
-    const more = ui.getByRole("button", { name: "More pages" });
-    const last = ui.getByRole("button", { name: "Last page", exact: true });
-    const complete = page.getByRole("button", { name: "Complete listing" });
-    const host = page.locator("#fail-next-load");
-    await ui.getByRole("main").evaluate((main) => {
-      const scroll = document.createElement("div");
-      scroll.id = "scrollbar-fixture";
-      scroll.style.cssText =
-        "position:fixed;top:10px;right:15px;z-index:100;height:340px;width:210px;overflow-y:scroll";
-      const contents = document.createElement("div");
-      contents.style.height = "1800px";
-      scroll.append(contents);
-      main.append(scroll);
-      const style = document.createElement("style");
-      style.textContent =
-        "#scrollbar-fixture::-webkit-scrollbar{width:18px} #scrollbar-fixture::-webkit-scrollbar-thumb{background:#888}";
-      document.head.append(style);
+for (const scenario of ["host focused", "pager removed mid-drag", "left viewport scrollbar", "zero gutter"] as const) {
+  test(`a native scrollbar drag preserves paging focus with ${scenario}`, async ({
+    playwright,
+    browserName,
+    isMobile,
+    baseURL,
+    request,
+  }) => {
+    test.skip(browserName !== "chromium" || isMobile, "Uses a desktop Chromium scrollbar");
+    if (!baseURL) throw new Error("The plugin test requires a base URL.");
+    const browser = await playwright.chromium.launch({
+      ignoreDefaultArgs: ["--hide-scrollbars"],
+      args: ["--disable-features=OverlayScrollbar"],
     });
-    const scroll = ui.locator("#scrollbar-fixture");
-    await more.press("Enter");
-    await expect(complete).toBeEnabled();
-    await host.focus();
-    await complete.evaluate((control: HTMLButtonElement) => control.click());
-    await expect(last).toBeVisible();
+    try {
+      const page = await browser.newPage({ baseURL, viewport: { width: 1200, height: 1000 } });
+      const ui = await mountCreateBridge(page, request, "filled");
+      const more = ui.getByRole("button", { name: "More pages" });
+      const last = ui.getByRole("button", { name: "Last page", exact: true });
+      const host = page.locator("#fail-next-load");
+      const inViewport = scenario === "left viewport scrollbar";
+      await ui.getByRole("main").evaluate((main, atViewport) => {
+        if (atViewport) {
+          document.documentElement.dir = "rtl";
+          document.body.style.minHeight = "2800px";
+          return;
+        }
+        const scroll = document.createElement("div");
+        scroll.id = "scrollbar-fixture";
+        scroll.style.cssText =
+          "position:fixed;top:10px;right:15px;z-index:100;height:340px;width:210px;overflow-y:scroll";
+        const contents = document.createElement("div");
+        contents.style.height = "1800px";
+        scroll.append(contents);
+        main.append(scroll);
+        const style = document.createElement("style");
+        style.textContent =
+          "#scrollbar-fixture::-webkit-scrollbar{width:18px} #scrollbar-fixture::-webkit-scrollbar-thumb{background:#888}";
+        document.head.append(style);
+      }, inViewport);
+      const scroller = ui.locator(inViewport ? "html" : "#scrollbar-fixture");
+      const bounds = (await (inViewport ? page.locator('iframe[title="NoteFlare"]') : scroller).boundingBox())!;
+      const gutter = await scroller.evaluate(
+        (element, atViewport) =>
+          (atViewport ? window.innerWidth : element.getBoundingClientRect().width) - element.clientWidth,
+        inViewport,
+      );
+      expect(gutter).toBeGreaterThan(0);
+      if (inViewport || scenario === "zero gutter") {
+        await scroller.evaluate((element, hideGutter) => {
+          // Use a native drag and model a platform that exposes no gutter or delivers no release.
+          if (hideGutter)
+            Object.defineProperty(element, "clientWidth", { value: element.getBoundingClientRect().width });
+          window.addEventListener("pointerup", (event) => event.stopImmediatePropagation(), {
+            once: true,
+            capture: true,
+          });
+        }, scenario === "zero gutter");
+      }
 
-    const bounds = (await scroll.boundingBox())!;
-    const gutter = await scroll.evaluate((element) => element.getBoundingClientRect().width - element.clientWidth);
-    expect(gutter).toBeGreaterThan(0);
-    const x = bounds.x + bounds.width - gutter / 2;
-    await page.mouse.move(x, bounds.y + 25);
-    await page.mouse.down();
-    await page.mouse.move(x, bounds.y + 120, { steps: 7 });
-    await page.mouse.up();
-    await expect.poll(() => scroll.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
-    await expect(host).toBeFocused();
-    await focusPluginViewport(page);
-    await expect(last).toBeFocused();
-  } finally {
-    await browser.close();
-  }
-});
+      await more.press("Enter");
+      await expect(ui.getByText("Loading more pages…")).toBeVisible();
+      const endDuringDrag = scenario === "pager removed mid-drag";
+      if (!endDuringDrag) {
+        await host.focus();
+        await completeHostAction(page, "Complete listing");
+        await expect(last).toBeVisible();
+      }
+
+      const x = inViewport ? bounds.x + 2 + gutter / 2 : bounds.x + bounds.width - gutter / 2;
+      await page.mouse.move(x, bounds.y + 25);
+      await page.mouse.down();
+      try {
+        await page.mouse.move(x, bounds.y + 120, { steps: 7 });
+        await expect.poll(() => scroller.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+        if (endDuringDrag) {
+          await expect(more).toBeFocused();
+          await completeHostAction(page, "Complete listing");
+          await expect(last).toBeVisible();
+          await settlePluginFocus(last);
+          expect(await last.evaluate(() => document.activeElement === document.body)).toBe(true);
+        }
+      } finally {
+        await page.mouse.up();
+      }
+      if (endDuringDrag) {
+        // If Chromium consumes the release, the next mouse move reports that no button is held.
+        await page.mouse.move(bounds.x + bounds.width / 2, bounds.y + 120);
+      } else {
+        await expect(host).toBeFocused();
+        await focusPluginViewport(page);
+      }
+      await expect(last).toBeFocused();
+    } finally {
+      await browser.close();
+    }
+  });
+}
 
 for (const chooseSearch of [false, true]) {
   test(`last-batch focus during host navigation with ${chooseSearch ? "a new focus target" : "no new focus target"}`, async ({
