@@ -42,6 +42,8 @@ function extendWindow(window: ListingWindow, lastBatch: PluginPages, lastBatchCu
 export function usePageListing(api: PluginApi) {
   const [listing, setListing] = useState<PluginPages | null>(null);
   const [listingNotice, setListingNotice] = useState("");
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [paginationError, setPaginationError] = useState("");
   const [refreshStatus, setRefreshStatus] = useState<RefreshStatus>(null);
   const [recent, setRecent] = useState<RecentPage[]>([]);
   const folder = useRef<Folder | null>(null);
@@ -53,6 +55,8 @@ export function usePageListing(api: PluginApi) {
     invalidateListing();
     setListing(null);
     setListingNotice("");
+    setLoadingMore(false);
+    setPaginationError("");
     setRefreshStatus(null);
     setRecent([]);
   }, [invalidateListing]);
@@ -68,6 +72,8 @@ export function usePageListing(api: PluginApi) {
     if (next) showListing(next);
     else setListing(null);
     setListingNotice("");
+    setLoadingMore(false);
+    setPaginationError("");
     setRefreshStatus(null);
   }
 
@@ -125,7 +131,10 @@ export function usePageListing(api: PluginApi) {
 
   function refreshNavigation() {
     const location = folder.current;
-    if (location && !location.refresh?.rebuild) requestRefresh(location, true);
+    if (location && !location.loadingMore && !location.refresh?.rebuild) {
+      setPaginationError("");
+      requestRefresh(location, true);
+    }
   }
 
   function showCreated(page: RecentPage) {
@@ -146,6 +155,8 @@ export function usePageListing(api: PluginApi) {
     const location = folder.current;
     if (!location?.window.lastBatch.nextCursor || location.loadingMore || location.refresh) return;
     location.loadingMore = true;
+    setLoadingMore(true);
+    setPaginationError("");
     if (location.retryRefresh) requestRefresh(location);
     try {
       while (folder.current === location && current()) {
@@ -164,15 +175,24 @@ export function usePageListing(api: PluginApi) {
         commitWindow(location, extendWindow(location.window, next, cursor));
         return;
       }
+    } catch (cause) {
+      if (folder.current === location && current()) {
+        setPaginationError(cause instanceof Error ? cause.message : "Could not load more pages.");
+      }
     } finally {
       location.loadingMore = false;
-      if (folder.current === location && location.refresh) void refreshListing(location, location.refresh);
+      if (folder.current === location) {
+        setLoadingMore(false);
+        if (location.refresh) void refreshListing(location, location.refresh);
+      }
     }
   }
 
   return {
     listing,
     listingNotice,
+    loadingMore,
+    paginationError,
     refreshStatus,
     recent,
     replaceListing,
