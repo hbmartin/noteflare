@@ -1,4 +1,4 @@
-import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
+import { expect, test, type APIRequestContext, type Locator, type Page } from "@playwright/test";
 
 test("bundled MCP App connects through the host bridge and preserves a conflicted draft", async ({ page, request }) => {
   const resource = await request.get("/plugin-ui/noteflare.html");
@@ -695,11 +695,46 @@ test("opening a created page from the host restores focus only for the removed n
   await expect(ui.getByRole("searchbox", { name: "Search wiki" })).toBeFocused();
 });
 
+for (const gesture of ["right click", "middle click", "disabled button press"] as const) {
+  test(`removing a focused creation notice after a ${gesture} restores focus`, async ({ page, request }) => {
+    const ui = await mountCreateBridge(page, request, "filled");
+    const button = (name: string) => ui.getByRole("button", { name, exact: true });
+    await button("New document").click();
+    await ui.getByLabel("Title").fill("Created notes");
+    await button("Save").click();
+    await button("Cancel").click();
+    await button("Discard and continue").press("Enter");
+    await button("Dismiss creation warning").focus();
+    await completeHostAction(page, "Complete submitted create");
+    const row = ui.getByRole("group", { name: "Created Created notes." });
+    await expect(row).toBeFocused();
+
+    if (gesture === "disabled button press") {
+      await page.locator("#hold-next-load").evaluate((control: HTMLInputElement) => {
+        control.checked = true;
+      });
+      await openFromHost(page, "created");
+      const open = button("Open document Created notes");
+      await expect(open).toBeDisabled();
+      const bounds = (await open.boundingBox())!;
+      await page.mouse.click(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+      await settlePluginFocus(row);
+      await completeHostAction(page, "Complete page load");
+    } else {
+      await row.click({ button: gesture === "right click" ? "right" : "middle", position: { x: 6, y: 15 } });
+      await openFromHost(page, "created");
+    }
+    await expect(row).toHaveCount(0);
+    await expect(ui.getByRole("searchbox", { name: "Search wiki" })).toBeFocused();
+  });
+}
+
 for (const returnTo of [
   "iframe viewport",
   "another control",
   "preview text",
   "viewport after a prior return",
+  "viewport after an unrelated right click",
   "viewport after a quick bounce",
   "viewport after choosing a control during a quick bounce",
 ] as const) {
@@ -725,9 +760,10 @@ for (const returnTo of [
     await host.focus();
     await expect(host).toBeFocused();
     await outcome.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
-    if (returnTo === "viewport after a prior return") {
+    if (returnTo === "viewport after a prior return" || returnTo === "viewport after an unrelated right click") {
       const neutralText = ui.getByText("NoteFlare", { exact: true });
-      await neutralText.click();
+      await neutralText.click({ button: returnTo === "viewport after an unrelated right click" ? "right" : "left" });
+      await settlePluginFocus(neutralText);
       expect(await neutralText.evaluate(() => document.hasFocus() && document.activeElement === document.body)).toBe(
         true,
       );
@@ -757,6 +793,7 @@ for (const returnTo of [
     const returnsToBody =
       returnTo === "preview text" ||
       returnTo === "viewport after a prior return" ||
+      returnTo === "viewport after an unrelated right click" ||
       returnTo === "viewport after choosing a control during a quick bounce";
     const target =
       returnTo === "another control" ? button("Edit Markdown") : ui.getByRole("searchbox", { name: "Search wiki" });
@@ -785,6 +822,18 @@ async function focusPluginViewport(page: Page) {
   await page
     .locator('iframe[title="NoteFlare"]')
     .evaluate((iframe: HTMLIFrameElement) => iframe.contentWindow!.focus());
+}
+
+async function settlePluginFocus(insideFrame: Locator) {
+  await insideFrame.evaluate(
+    () => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))),
+  );
+}
+
+async function completeHostAction(page: Page, name: string) {
+  const button = page.getByRole("button", { name, exact: true });
+  await expect(button).toBeEnabled();
+  await button.evaluate((control: HTMLButtonElement) => control.click());
 }
 
 test("the iframe can settle before React commits the last batch", async ({ page, request }) => {
@@ -879,6 +928,8 @@ for (const refreshOutcome of ["target retained", "target removed", "different fo
     const heading = ui.getByRole("complementary", { name: "Wiki navigation" });
     await heading.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
     if (refreshOutcome === "target retained") await expect(last).toBeFocused();
+    else if (refreshOutcome === "target removed")
+      await expect(ui.getByRole("searchbox", { name: "Search wiki" })).toBeFocused();
     else
       expect(await heading.evaluate(() => document.hasFocus() && document.activeElement === document.body)).toBe(true);
   });
@@ -889,6 +940,8 @@ for (const returnTo of [
   "preview text",
   "chosen control",
   "right click",
+  "context menu without pointer release",
+  "preview click during scroll",
   "touch pan",
   "text selection",
 ] as const) {
@@ -918,8 +971,37 @@ for (const returnTo of [
 
     if (returnTo === "chosen control") await search.focus();
     else if (returnTo === "preview text") await preview.click();
-    else if (returnTo === "right click") await preview.click({ button: "right" });
-    else if (returnTo === "touch pan") {
+    else if (returnTo === "right click" || returnTo === "context menu without pointer release") {
+      if (returnTo === "context menu without pointer release") {
+        // Model a native context menu that consumes the release before it reaches NoteFlare.
+        await preview.evaluate((element) => {
+          window.addEventListener(
+            "pointerup",
+            (event) => {
+              event.stopImmediatePropagation();
+              element.dataset.releaseWithheld = "true";
+            },
+            { once: true, capture: true },
+          );
+        });
+      }
+      await preview.click({ button: "right" });
+      if (returnTo === "context menu without pointer release")
+        await expect(preview).toHaveAttribute("data-release-withheld", "true");
+    } else if (returnTo === "preview click during scroll") {
+      await preview.evaluate((element) => {
+        document.body.style.minHeight = "1600px";
+        window.addEventListener("scroll", () => (element.dataset.scrolled = "true"), { once: true });
+        element.addEventListener("click", () => (element.dataset.clicked = "true"), { once: true });
+      });
+      const bounds = (await preview.boundingBox())!;
+      await page.mouse.move(bounds.x + 4, bounds.y + bounds.height / 2);
+      await page.mouse.down();
+      await preview.evaluate(() => window.scrollBy(0, 4));
+      await expect(preview).toHaveAttribute("data-scrolled", "true");
+      await page.mouse.up();
+      await expect(preview).toHaveAttribute("data-clicked", "true");
+    } else if (returnTo === "touch pan") {
       await preview.evaluate((element) => {
         element.style.paddingBottom = "1200px";
         element.addEventListener(
@@ -956,8 +1038,15 @@ for (const returnTo of [
       expect(await preview.evaluate(() => window.getSelection()?.toString().trim())).toBeTruthy();
     } else await focusPluginViewport(page);
     await last.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
-    if (returnTo === "right click") {
+    if (returnTo === "right click" || returnTo === "context menu without pointer release") {
       expect(await preview.evaluate(() => document.activeElement === document.body)).toBe(true);
+      if (returnTo === "right click") {
+        for (const key of ["Meta+c", "Control+a", "Alt+ArrowDown", "Shift+ArrowDown", "CapsLock", "Space"]) {
+          await page.keyboard.press(key);
+          await settlePluginFocus(preview);
+          expect(await preview.evaluate(() => document.activeElement === document.body)).toBe(true);
+        }
+      }
       await page.keyboard.press("ArrowDown");
       await expect(last).toBeFocused();
     } else if (returnTo === "touch pan") {
@@ -965,8 +1054,17 @@ for (const returnTo of [
       await host.focus();
       await focusPluginViewport(page);
       await expect(last).toBeFocused();
-    } else if (returnTo === "preview text" || returnTo === "text selection") {
+    } else if (
+      returnTo === "preview text" ||
+      returnTo === "text selection" ||
+      returnTo === "preview click during scroll"
+    ) {
       expect(await preview.evaluate(() => document.hasFocus() && document.activeElement === document.body)).toBe(true);
+      if (returnTo === "preview click during scroll") {
+        await page.keyboard.press("ArrowDown");
+        await settlePluginFocus(preview);
+        expect(await preview.evaluate(() => document.activeElement === document.body)).toBe(true);
+      }
       await host.focus();
       await focusPluginViewport(page);
       await last.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
@@ -974,6 +1072,91 @@ for (const returnTo of [
     } else {
       await expect(returnTo === "chosen control" ? search : last).toBeFocused();
     }
+  });
+}
+
+test("a navigation key before the final batch resumes its focus handoff", async ({ page, request }) => {
+  const ui = await mountCreateBridge(page, request, "filled");
+  await ui.getByRole("button", { name: "First page", exact: true }).click();
+  const preview = ui.getByText("First page preview", { exact: true });
+  await ui.getByRole("button", { name: "More pages" }).press("Enter");
+  await expect(ui.getByText("Loading more pages…")).toBeVisible();
+  await page.locator("#fail-next-load").focus();
+  await preview.click({ button: "right" });
+  await settlePluginFocus(preview);
+  await page.keyboard.press("ArrowDown");
+  await settlePluginFocus(preview);
+  expect(await preview.evaluate(() => document.activeElement === document.body)).toBe(true);
+  await completeHostAction(page, "Complete listing");
+  await expect(ui.getByRole("button", { name: "Last page", exact: true })).toBeFocused();
+});
+
+for (const gesture of [
+  "selection before cancellation",
+  "selection after cancellation",
+  "native preview drag",
+] as const) {
+  test(`a ${gesture} cancels paging focus`, async ({ page, request }) => {
+    const ui = await mountCreateBridge(page, request, "filled");
+    await ui.getByRole("button", { name: "First page", exact: true }).click();
+    const preview = ui.getByText("First page preview", { exact: true });
+    await ui.getByRole("button", { name: "More pages" }).press("Enter");
+    const host = page.locator("#fail-next-load");
+    await host.focus();
+    await completeHostAction(page, "Complete listing");
+    await expect(ui.getByRole("button", { name: "Last page", exact: true })).toBeVisible();
+    await expect(host).toBeFocused();
+
+    if (gesture === "native preview drag") {
+      await preview.evaluate((element: HTMLElement) => {
+        element.draggable = true;
+        element.addEventListener("dragstart", () => (element.dataset.dragStarted = "true"), { once: true });
+      });
+      const bounds = (await preview.boundingBox())!;
+      const x = bounds.x + 6;
+      const y = bounds.y + bounds.height / 2;
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.mouse.move(x + 60, y + 18, { steps: 6 });
+      await page.mouse.up();
+      await expect(preview).toHaveAttribute("data-drag-started", "true");
+    } else {
+      // Model both delivery orders for selection from native touch handles.
+      await preview.evaluate(async (element, selectBeforeCancel) => {
+        const event = (type: string, button: number, buttons: number) =>
+          new PointerEvent(type, {
+            bubbles: true,
+            isPrimary: true,
+            pointerType: "touch",
+            pointerId: 21,
+            button,
+            buttons,
+          });
+        const select = () => {
+          const range = document.createRange();
+          range.selectNodeContents(element);
+          const selection = window.getSelection()!;
+          selection.removeAllRanges();
+          selection.addRange(range);
+        };
+        element.dispatchEvent(event("pointerdown", 0, 1));
+        if (selectBeforeCancel) select();
+        else window.focus();
+        element.dispatchEvent(event("pointercancel", -1, 0));
+        if (!selectBeforeCancel) {
+          window.parent.document.querySelector<HTMLInputElement>("#fail-next-load")!.focus();
+          await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+          select();
+        }
+      }, gesture === "selection before cancellation");
+      expect(await preview.evaluate(() => window.getSelection()?.toString())).toBe("First page preview");
+    }
+    await host.focus();
+    await focusPluginViewport(page);
+    await settlePluginFocus(preview);
+    await page.keyboard.press("ArrowDown");
+    await settlePluginFocus(preview);
+    expect(await preview.evaluate(() => document.hasFocus() && document.activeElement === document.body)).toBe(true);
   });
 }
 
