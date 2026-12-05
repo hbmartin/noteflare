@@ -2084,11 +2084,7 @@ describe("NoteFlare embedded editor", () => {
       expect(screen.getByRole("button", { name: created.title })).toBeVisible();
       expect(screen.getByRole("button", { name: page.title })).toBeVisible();
       expect(screen.queryByRole("button", { name: next.title }) !== null).toBe(trigger === "pagination");
-      expect(api.pages).toHaveBeenLastCalledWith(
-        page.spaceId,
-        trigger === "pagination" ? undefined : page.id,
-        ...(trigger === "pagination" ? ["second"] : []),
-      );
+      expect(api.pages).toHaveBeenLastCalledWith(page.spaceId, trigger === "pagination" ? undefined : page.id);
 
       api.pages.mockResolvedValueOnce({ pages: [{ ...created, kind: "document" }], nextCursor: null });
       fireEvent.click(screen.getByRole("button", { name: "More pages" }));
@@ -2103,6 +2099,99 @@ describe("NoteFlare embedded editor", () => {
       );
     },
   );
+
+  it.each(["commits", "fails"] as const)("replays a pending last-batch check when pagination %s", async (outcome) => {
+    const { api, page } = fixture();
+    const original = { ...page, kind: "document" as const };
+    const moved = { ...original, id: "moved", title: "Moved page" };
+    const following = { ...original, id: "following", title: "Following page" };
+    const created = { ...original, id: "created", title: "Created page", contentEpoch: 1, revision: 1 };
+    const oldTail = { pages: [moved], nextCursor: "old-more" };
+    const staleCheck = deferred<Awaited<ReturnType<PluginApi["pages"]>>>();
+    const pagination = deferred<Awaited<ReturnType<PluginApi["pages"]>>>();
+    const replay = deferred<Awaited<ReturnType<PluginApi["pages"]>>>();
+    api.pages
+      .mockResolvedValueOnce({ pages: [original], nextCursor: "old-tail" })
+      .mockResolvedValueOnce(oldTail)
+      .mockReturnValueOnce(staleCheck.promise)
+      .mockReturnValueOnce(pagination.promise)
+      .mockReturnValueOnce(replay.promise);
+    render(<PluginApp api={api} />);
+    fireEvent.click(await screen.findByRole("button", { name: "More pages" }));
+    await screen.findByRole("button", { name: moved.title });
+    await createDraft(created.title);
+    api.create.mockResolvedValueOnce({ ...created, operationId: "created" });
+    api.document.mockResolvedValueOnce(created);
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await screen.findByText("Document saved.");
+    expect(api.pages).toHaveBeenLastCalledWith(page.spaceId, undefined, "old-tail");
+    fireEvent.click(screen.getByRole("button", { name: "More pages" }));
+    await act(async () => {
+      if (outcome === "commits") pagination.resolve({ pages: [following], nextCursor: "old-end" });
+      else pagination.reject(new Error("Could not load more pages"));
+    });
+    const committed = outcome === "commits";
+    expect(api.pages.mock.calls.slice(2).map(([, , cursor]) => cursor)).toEqual([
+      "old-tail",
+      "old-more",
+      committed ? undefined : "old-tail",
+    ]);
+    await act(async () => staleCheck.resolve({ pages: [], nextCursor: null }));
+    expect(screen.queryByText("Refreshing navigation…") !== null).toBe(committed);
+    expect(screen.getByRole("button", { name: moved.title })).toBeVisible();
+    expect(screen.getByRole("navigation", { name: "Recently created" })).toBeVisible();
+
+    if (committed) {
+      api.pages
+        .mockResolvedValueOnce({ pages: [original], nextCursor: "fresh-more" })
+        .mockResolvedValueOnce({ pages: [following, created], nextCursor: null });
+      await act(async () => replay.resolve({ pages: [moved], nextCursor: "fresh-tail" }));
+    } else {
+      await act(async () => replay.resolve({ ...oldTail, pages: [moved, created] }));
+    }
+    expect(api.pages.mock.calls.slice(5).map(([, , cursor]) => cursor)).toEqual(
+      committed ? ["fresh-tail", "fresh-more"] : [],
+    );
+    const navigation = screen.getByRole("complementary", { name: "Wiki navigation" });
+    const order = Array.from(
+      navigation.querySelectorAll(".page-list li > button:first-child"),
+      (row) => row.textContent,
+    );
+    expect(order).toEqual(
+      committed ? [moved.title, page.title, following.title, created.title] : [page.title, moved.title, created.title],
+    );
+    expect(screen.queryByText("Refreshing navigation…")).not.toBeInTheDocument();
+    expect(screen.queryByRole("navigation", { name: "Recently created" })).not.toBeInTheDocument();
+  });
+
+  it("coalesces rebuild clicks and scopes refresh feedback to the folder view", async () => {
+    const { api } = fixture();
+    const refresh = deferred<Awaited<ReturnType<PluginApi["pages"]>>>();
+    render(<PluginApp api={api} />);
+    const action = await screen.findByRole("button", { name: "Refresh navigation" });
+    api.pages.mockReturnValueOnce(refresh.promise);
+    action.focus();
+    fireEvent.click(action);
+    expect(action).toHaveAttribute("aria-disabled", "true");
+    expect(action).toHaveFocus();
+    expect(screen.getByText("Refreshing navigation…")).toBeVisible();
+    fireEvent.click(action);
+    expect(api.pages).toHaveBeenCalledTimes(2);
+
+    fireEvent.change(screen.getByRole("searchbox", { name: "Search wiki" }), { target: { value: "Original" } });
+    fireEvent.click(screen.getByRole("button", { name: /^Search$/ }));
+    await screen.findByRole("button", { name: "Back to pages" });
+    expect(screen.queryByText("Refreshing navigation…")).not.toBeInTheDocument();
+    expect(action).not.toBeInTheDocument();
+    await act(async () => refresh.reject(new Error("Rebuild failed")));
+    const failure = "Refresh navigation to see the updated list.";
+    expect(screen.queryByText(failure)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Back to pages" }));
+    expect(screen.getByText(failure)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Refresh navigation" })).toHaveAttribute("aria-disabled", "false");
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Refresh navigation" })));
+    expect(screen.queryByText(failure)).not.toBeInTheDocument();
+  });
 
   it("refreshes one batch per create while keeping eleven loaded batches and their continuation", async () => {
     const { api, page } = fixture();
@@ -2195,6 +2284,7 @@ describe("NoteFlare embedded editor", () => {
       const first = { pages: [renamed], nextCursor: "fresh-tail" };
       const second = { pages: [created], nextCursor: "fresh-more" };
       let failedRepair: { notice: boolean; original: boolean; renamed: boolean } | null = null;
+      let queuedProgress = false;
       if (mode === "automatic") {
         api.pages.mockResolvedValueOnce(second);
         await act(async () => repair.resolve(first));
@@ -2212,12 +2302,15 @@ describe("NoteFlare embedded editor", () => {
         fireEvent.click(screen.getByRole("button", { name: "Refresh navigation" }));
         await screen.findByRole("button", { name: renamed.title });
       } else {
+        const more = deferred<Awaited<ReturnType<PluginApi["pages"]>>>();
         api.pages
-          .mockResolvedValueOnce({ pages: [following], nextCursor: null })
+          .mockReturnValueOnce(more.promise)
           .mockResolvedValueOnce(first)
           .mockResolvedValueOnce(second)
           .mockResolvedValueOnce({ pages: [following], nextCursor: "fresh-fourth" });
         fireEvent.click(screen.getByRole("button", { name: "More pages" }));
+        queuedProgress = screen.queryByText("Refreshing navigation…") !== null;
+        await act(async () => more.resolve({ pages: [following], nextCursor: null }));
         await screen.findByRole("button", { name: renamed.title });
         await act(async () => repair.resolve({ pages: [old], nextCursor: null }));
       }
@@ -2227,6 +2320,7 @@ describe("NoteFlare embedded editor", () => {
         "pagination during repair": ["old-more", undefined, "fresh-tail", "fresh-more"],
       };
       expect(api.pages.mock.calls.slice(4).map(([, , cursor]) => cursor)).toEqual(cursors[mode]);
+      expect(queuedProgress).toBe(mode === "pagination during repair");
       expect(screen.queryByRole("button", { name: following.title }) !== null).toBe(
         mode === "pagination during repair",
       );
