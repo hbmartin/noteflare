@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
-import type { PluginDocument, PluginSearch, PluginSource, PluginSpaces } from "../shared/plugin-contracts";
+import { useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState } from "react";
+import type { PluginDocument, PluginPages, PluginSearch, PluginSource, PluginSpaces } from "../shared/plugin-contracts";
 import { PAGE_TITLE_MAX } from "../shared/validation";
 import { PluginToolError, requestFits, type CreateInput, type PluginApi, type SaveInput } from "./api";
 import { MarkdownPreview } from "./MarkdownPreview";
@@ -8,7 +8,8 @@ import type { ContextStatus } from "./model-context";
 import { usePageListing } from "./use-page-listing";
 
 type Destination = { id: string; title: string };
-type SaveResult = { page: PluginDocument | null; saveNotice?: string };
+type Message = { text: string; clearOnPaging?: boolean };
+type SaveResult = { page: PluginDocument | null; saveNotice?: Message };
 type SavedView = SaveResult & { source: PluginSource | null };
 type SaveMode = "standalone" | "navigation";
 type Navigation = {
@@ -75,6 +76,9 @@ export function PluginApp({
   target?: PluginTarget;
   navigationRequest?: number;
 }) {
+  const morePagesButton = useRef<HTMLButtonElement>(null);
+  const pageList = useRef<HTMLUListElement>(null);
+  const paginationFocus = useRef<{ listing: PluginPages; pageId?: string } | null>(null);
   const {
     listing,
     listingNotice,
@@ -88,9 +92,14 @@ export function PluginApp({
     loadMore,
     resetListing,
     invalidateListing,
-  } = usePageListing(api);
+  } = usePageListing(api, (next, pageId) => {
+    if (morePagesButton.current && document.hasFocus() && document.activeElement === morePagesButton.current) {
+      paginationFocus.current = { listing: next, pageId };
+    }
+  });
   const recentHeading = useId();
   const creationNoticeId = useId();
+  const pagingPauseId = useId();
   const [spaces, setSpaces] = useState<PluginSpaces | null>(null);
   const [spaceId, setSpaceId] = useState("");
   const [parents, setParents] = useState<Destination[]>([]);
@@ -105,8 +114,8 @@ export function PluginApp({
   const [busy, setBusy] = useState(true);
   const [saveMode, setSaveMode] = useState<SaveMode | null>(null);
   const [recovery, setRecovery] = useState<"uncertain" | "acknowledged" | null>(null);
-  const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
+  const [error, setError] = useState<Message | null>(null);
+  const [notice, setNotice] = useState<Message | null>(null);
   const [readStatus, setReadStatus] = useState<ReadStatus>(null);
   const [leavingDocument, setLeavingDocument] = useState(false);
   const [creationWarnings, setCreationWarnings] = useState<ReadonlySet<string>>(new Set());
@@ -122,8 +131,9 @@ export function PluginApp({
   const searchField = useRef<HTMLInputElement>(null);
   const creationNotices = useRef<HTMLDivElement>(null);
   const warningDismiss = useRef<HTMLButtonElement>(null);
-  const noticeFocus = useRef<NoticeFocus | null>(null);
+  const noticeFocus = useRef<(NoticeFocus & { waitForReturn: boolean }) | null>(null);
   const lastNoticeFocus = useRef<HTMLElement | null>(null);
+  const returningToFrame = useRef(false);
   const deferredCreationOutcomes = useRef<CreationOutcome[]>([]);
   const pending = useRef<PendingMutation | null>(null);
   const inFlight = useRef<{ mode: SaveMode } | null>(null);
@@ -152,9 +162,13 @@ export function PluginApp({
   const listingStatus = !search && listing ? listingProgress || listingNotice || paginationError : "";
   const refreshDisabled = busy || loadingMore || refreshStatus === "rebuild";
   const morePagesDisabled = busy || loadingMore || refreshStatus !== null;
+  const pagingPausedForCheck = refreshStatus === "tail" && !loadingMore;
 
-  function report(cause: unknown, hasDraft = editing) {
-    setError(cause instanceof Error ? cause.message : "NoteFlare is temporarily unavailable.");
+  function report(
+    cause: unknown,
+    { hasDraft = editing, clearOnPaging = false }: { hasDraft?: boolean; clearOnPaging?: boolean } = {},
+  ) {
+    setError({ text: cause instanceof Error ? cause.message : "NoteFlare is temporarily unavailable.", clearOnPaging });
     if (
       cause instanceof PluginToolError &&
       hasDraft &&
@@ -210,11 +224,11 @@ export function PluginApp({
     action: (token: number) => Promise<void>,
     token = navigationToken.current,
     onError: (cause: unknown) => void = report,
-    saveNotice = "",
+    saveNotice: Message | null = null,
   ) {
     if (!current(token)) return;
     setBusy(true);
-    setError("");
+    setError(null);
     setNotice(saveNotice);
     try {
       await action(token);
@@ -287,7 +301,9 @@ export function PluginApp({
     const leave = async (view: SavedView, discardSelection = false) => {
       const creatingNew = load === "new-document";
       const discardedCreate = pending.current?.kind === "create" ? pending.current : null;
-      const saveNotice = view.saveNotice ?? (discardedCreate?.acknowledgement ? "Document created." : "");
+      const saveNotice =
+        view.saveNotice ??
+        (discardedCreate?.acknowledgement ? { text: "Document created.", clearOnPaging: true } : null);
       if (discardedCreate && !discardedCreate.acknowledgement) {
         const operation = discardedCreate.input.operation_id;
         discardedCreates.current.add(operation);
@@ -333,7 +349,7 @@ export function PluginApp({
           load,
           token,
           (cause) => {
-            report(cause, false);
+            report(cause, { hasDraft: false, clearOnPaging: true });
             if (!discardSelection) shareRetained();
             if (retainedId !== targetPageId) {
               // Retained-document recovery must not hold the sidebar's navigation lock.
@@ -345,7 +361,7 @@ export function PluginApp({
         if (current(token)) setLeavingDocument(false);
         return;
       }
-      setError("");
+      setError(null);
       setNotice(saveNotice);
       if (creatingNew) {
         setPage(null);
@@ -356,7 +372,7 @@ export function PluginApp({
         return;
       }
       shareRetained();
-      if (needsRefresh) await task(refreshRetained, token, (cause) => report(cause, false), saveNotice);
+      if (needsRefresh) await task(refreshRetained, token, (cause) => report(cause, { hasDraft: false }), saveNotice);
     };
     if (dirty || pending.current) {
       setBusy(false);
@@ -368,8 +384,7 @@ export function PluginApp({
   }
   function keepEditing() {
     const token = nextToken();
-    if (navigation?.noticeTrigger)
-      noticeFocus.current = { token, trigger: navigation.noticeTrigger, target: "trigger" };
+    if (navigation?.noticeTrigger) queueNoticeFocus({ token, trigger: navigation.noticeTrigger, target: "trigger" });
     setBusy(false);
     setNavigation(null);
   }
@@ -424,9 +439,9 @@ export function PluginApp({
       async (token) => {
         try {
           await openTarget({ id, kind: "document" }, token);
-          if (current(token)) noticeFocus.current = { token, trigger, target: "heading" };
+          if (current(token)) queueNoticeFocus({ token, trigger, target: "heading" });
         } catch (cause) {
-          if (current(token)) noticeFocus.current = { token, trigger, target: "trigger" };
+          if (current(token)) queueNoticeFocus({ token, trigger, target: "trigger" });
           throw cause;
         }
       },
@@ -466,8 +481,8 @@ export function PluginApp({
     setConflict(false);
     setLatest(null);
     setNavigation(null);
-    setError("");
-    setNotice("");
+    setError(null);
+    setNotice(null);
     setReadStatus(null);
     setLeavingDocument(false);
     setCreationWarnings(new Set());
@@ -490,7 +505,7 @@ export function PluginApp({
         setSpaces(nextSpaces);
       } catch (cause) {
         if (current(token)) {
-          setError(cause instanceof Error ? cause.message : "NoteFlare could not be loaded.");
+          setError({ text: cause instanceof Error ? cause.message : "NoteFlare could not be loaded." });
           setBusy(false);
         }
       }
@@ -508,6 +523,7 @@ export function PluginApp({
       discardedSaveResults.current = new Map();
       noticeFocus.current = null;
       lastNoticeFocus.current = null;
+      paginationFocus.current = null;
       deferredCreationOutcomes.current = [];
       connection.current = Symbol();
       invalidateListing();
@@ -556,14 +572,26 @@ export function PluginApp({
     setCreationOutcomes((previous) => [...previous, ...outcomes]);
   }, [navigation]);
 
-  const applyNoticeFocus = useCallback(() => {
+  function queueNoticeFocus(focus: NoticeFocus) {
+    noticeFocus.current = { ...focus, waitForReturn: !document.hasFocus() || returningToFrame.current };
+  }
+
+  function applyNoticeFocus(onReturn = false) {
     const focus = noticeFocus.current;
     if (!focus) return;
     if (!current(focus.token) || (focus.target === "next" && focus.trigger.isConnected)) {
       noticeFocus.current = null;
       return;
     }
-    if (navigation || (busy && focus.target !== "next") || !document.hasFocus()) return;
+    if (!document.hasFocus()) {
+      focus.waitForReturn = true;
+      return;
+    }
+    if (focus.waitForReturn && !onReturn) return;
+    if (navigation || (busy && focus.target !== "next")) {
+      if (onReturn) noticeFocus.current = null;
+      return;
+    }
     noticeFocus.current = null;
     if (document.activeElement !== focus.trigger && document.activeElement !== document.body) return;
     if (focus.target === "next") {
@@ -576,50 +604,80 @@ export function PluginApp({
     const destination = focus.target === "heading" ? documentHeading.current : focus.trigger;
     if (destination?.isConnected) destination.focus();
     else searchField.current?.focus();
-  }, [busy, current, navigation]);
+  }
 
   useLayoutEffect(() => {
     applyNoticeFocus();
   });
 
-  useEffect(() => {
-    let frame = 0;
-    function restoreOnReturn() {
-      window.cancelAnimationFrame(frame);
-      // The iframe window receives focus before the control the user may have chosen.
-      frame = window.requestAnimationFrame(applyNoticeFocus);
-    }
-    window.addEventListener("focus", restoreOnReturn);
-    return () => {
-      window.removeEventListener("focus", restoreOnReturn);
-      window.cancelAnimationFrame(frame);
-    };
-  }, [applyNoticeFocus]);
+  useLayoutEffect(() => {
+    const focus = paginationFocus.current;
+    if (!focus) return;
+    paginationFocus.current = null;
+    if (focus.listing !== listing || search || navigation || !document.hasFocus()) return;
+    if (document.activeElement !== document.body) return;
+    const firstNewPage = Array.from(pageList.current?.querySelectorAll<HTMLButtonElement>("[data-page-id]") ?? []).find(
+      (button) => button.dataset.pageId === focus.pageId && !button.disabled,
+    );
+    (firstNewPage ?? searchField.current)?.focus();
+  }, [listing, navigation, search]);
+
+  const restoreAfterReturn = useEffectEvent(() => applyNoticeFocus(true));
 
   useEffect(() => {
-    let frame = 0;
-    function rememberNotice(event: FocusEvent) {
-      const element = event.target;
+    let blurFrame = 0;
+    let returnFrame = 0;
+    function rememberNotice(element: EventTarget | null) {
       lastNoticeFocus.current =
         element instanceof HTMLElement && creationNotices.current?.contains(element) ? element : null;
+    }
+    function onFocusIn(event: FocusEvent) {
+      rememberNotice(event.target);
     }
     function forgetOnBlur(event: FocusEvent) {
       const trigger = lastNoticeFocus.current;
       if (!trigger || trigger !== event.target) return;
-      window.cancelAnimationFrame(frame);
+      window.cancelAnimationFrame(blurFrame);
       // The old control blurs before the browser reports that the iframe itself lost focus.
-      frame = window.requestAnimationFrame(() => {
+      blurFrame = window.requestAnimationFrame(() => {
         if (document.hasFocus() && lastNoticeFocus.current === trigger && document.activeElement !== trigger) {
           lastNoticeFocus.current = null;
         }
       });
     }
-    document.addEventListener("focusin", rememberNotice);
+    function restoreOnReturn() {
+      lastNoticeFocus.current = null;
+      returningToFrame.current = true;
+      window.cancelAnimationFrame(returnFrame);
+      // The iframe window receives focus before the control the user may have chosen.
+      returnFrame = window.requestAnimationFrame(() => {
+        returningToFrame.current = false;
+        rememberNotice(document.activeElement);
+        restoreAfterReturn();
+      });
+    }
+    function leaveFrame() {
+      window.cancelAnimationFrame(returnFrame);
+      if (returningToFrame.current && noticeFocus.current?.waitForReturn) noticeFocus.current = null;
+      returningToFrame.current = false;
+    }
+    function cancelOnPointerEntry() {
+      if (noticeFocus.current?.waitForReturn) noticeFocus.current = null;
+      if (!document.hasFocus() || returningToFrame.current) lastNoticeFocus.current = null;
+    }
+    document.addEventListener("focusin", onFocusIn);
     document.addEventListener("focusout", forgetOnBlur);
+    document.addEventListener("pointerdown", cancelOnPointerEntry, true);
+    window.addEventListener("focus", restoreOnReturn);
+    window.addEventListener("blur", leaveFrame);
     return () => {
-      document.removeEventListener("focusin", rememberNotice);
+      document.removeEventListener("focusin", onFocusIn);
       document.removeEventListener("focusout", forgetOnBlur);
-      window.cancelAnimationFrame(frame);
+      document.removeEventListener("pointerdown", cancelOnPointerEntry, true);
+      window.removeEventListener("focus", restoreOnReturn);
+      window.removeEventListener("blur", leaveFrame);
+      window.cancelAnimationFrame(blurFrame);
+      leaveFrame();
     };
   }, []);
 
@@ -750,13 +808,13 @@ export function PluginApp({
   function restoreFocusAfterDismiss(trigger: HTMLElement | null, outcomeId?: string) {
     if (!trigger || focusedNoticeTrigger() !== trigger) return;
     const index = creationOutcomeRows(creationNotices.current).findIndex((row) => row.contains(trigger));
-    noticeFocus.current = {
+    queueNoticeFocus({
       token: navigationToken.current,
       trigger,
       target: "next",
       index: Math.max(index, 0),
       outcomeId,
-    };
+    });
   }
 
   function dismissCreatedNotice(id: string) {
@@ -855,8 +913,8 @@ export function PluginApp({
     const activeSave = { mode };
     inFlight.current = activeSave;
     setSaveMode(mode);
-    setError("");
-    setNotice("");
+    setError(null);
+    setNotice(null);
     setDiscardedSaveNotice(null);
     try {
       if (!mutation.acknowledgement) {
@@ -883,7 +941,9 @@ export function PluginApp({
         setEditing(true);
         setConflict(true);
         setLatest(refreshed);
-        setNotice("The save completed, but the document changed again. Reconcile your preserved draft before saving.");
+        setNotice({
+          text: "The save completed, but the document changed again. Reconcile your preserved draft before saving.",
+        });
         return null;
       }
       if (!newerDraft) changeDraft(refreshed.markdown);
@@ -891,8 +951,8 @@ export function PluginApp({
       setConflict(false);
       setLatest(null);
       const saveNotice = newerDraft
-        ? "Previous save confirmed. Your newer changes are still unsaved."
-        : "Document saved.";
+        ? { text: "Previous save confirmed. Your newer changes are still unsaved." }
+        : { text: "Document saved.", clearOnPaging: true };
       setNotice(saveNotice);
       void share(refreshed, "", navigationToken.current, session);
       return draftValue.current === refreshed.markdown ? { page: refreshed, saveNotice } : null;
@@ -925,16 +985,22 @@ export function PluginApp({
   }
   async function find(more = false) {
     if (!more) searchGeneration.current++;
-    await task(async (token) => {
-      const result = await api.search(query.trim(), more ? (search?.nextCursor ?? undefined) : undefined);
-      if (current(token)) setSearch(more && search ? { ...result, pages: [...search.pages, ...result.pages] } : result);
-    });
+    await task(
+      async (token) => {
+        const result = await api.search(query.trim(), more ? (search?.nextCursor ?? undefined) : undefined);
+        if (current(token))
+          setSearch(more && search ? { ...result, pages: [...search.pages, ...result.pages] } : result);
+      },
+      navigationToken.current,
+      (cause) => report(cause, { clearOnPaging: true }),
+    );
   }
   function morePages() {
     if (morePagesDisabled) return;
-    const token = navigationToken.current;
     const generation = searchGeneration.current;
-    void loadMore(() => current(token) && searchGeneration.current === generation);
+    setError((message) => (message?.clearOnPaging ? null : message));
+    setNotice((message) => (message?.clearOnPaging ? null : message));
+    void loadMore(() => searchGeneration.current === generation);
   }
   const shareSelection = (selection: string) => {
     if (page) void share(page, selection);
@@ -952,12 +1018,12 @@ export function PluginApp({
           New document
         </button>
       </header>
-      {error ? (
+      {error?.text ? (
         <div role="alert" className="message error">
-          {error}
+          {error.text}
         </div>
       ) : null}
-      {notice ? <output className="message">{notice}</output> : null}
+      {notice?.text ? <output className="message">{notice.text}</output> : null}
       <div ref={creationNotices}>
         <div className={creationWarnings.size ? "message creation-notice" : undefined}>
           <output>
@@ -1135,11 +1201,12 @@ export function PluginApp({
               </ul>
             </nav>
           ) : null}
-          <ul className="page-list">
+          <ul ref={pageList} className="page-list">
             {(search?.pages ?? listing?.pages ?? []).map((item) => (
               <li key={item.id}>
                 <button
                   type="button"
+                  data-page-id={item.id}
                   disabled={busy}
                   aria-current={(page?.id ?? source?.id) === item.id ? "page" : undefined}
                   onClick={() => {
@@ -1172,9 +1239,22 @@ export function PluginApp({
             </button>
           ) : null}
           {!search && listing?.nextCursor ? (
-            <button type="button" aria-disabled={morePagesDisabled} onClick={morePages}>
-              More pages
-            </button>
+            <>
+              <button
+                ref={morePagesButton}
+                type="button"
+                aria-disabled={morePagesDisabled}
+                aria-describedby={pagingPausedForCheck ? pagingPauseId : undefined}
+                onClick={morePages}
+              >
+                More pages
+              </button>
+              {pagingPausedForCheck ? (
+                <p id={pagingPauseId} className="listing-status">
+                  Checking for new pages…
+                </p>
+              ) : null}
+            </>
           ) : null}
           {spaces && spaces.spaces.length === 0 ? <p>You have no accessible spaces.</p> : null}
         </aside>
@@ -1303,7 +1383,7 @@ export function PluginApp({
                               setPage(latest);
                               setLatest(null);
                               setConflict(false);
-                              setError("");
+                              setError(null);
                               pending.current = null;
                               setRecovery(null);
                             }}
