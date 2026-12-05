@@ -39,7 +39,7 @@ function extendWindow(window: ListingWindow, lastBatch: PluginPages, lastBatchCu
   };
 }
 
-export function usePageListing(api: PluginApi) {
+export function usePageListing(api: PluginApi, onLastBatch: (listing: PluginPages, firstNewPageId?: string) => void) {
   const [listing, setListing] = useState<PluginPages | null>(null);
   const [listingNotice, setListingNotice] = useState("");
   const [loadingMore, setLoadingMore] = useState(false);
@@ -78,8 +78,14 @@ export function usePageListing(api: PluginApi) {
   }
 
   function commitWindow(location: Folder, next: ListingWindow) {
+    const previous = location.window;
+    const nextListing = appendPages(next.earlierPages, next.lastBatch);
+    if (previous.lastBatch.nextCursor && !nextListing.nextCursor) {
+      const previousIds = new Set([...previous.earlierPages, ...previous.lastBatch.pages].map((page) => page.id));
+      onLastBatch(nextListing, nextListing.pages.find((page) => !previousIds.has(page.id))?.id);
+    }
     location.window = next;
-    showListing(appendPages(next.earlierPages, next.lastBatch));
+    showListing(nextListing);
   }
 
   async function refreshListing(location: Folder, request: RefreshRequest) {
@@ -105,6 +111,7 @@ export function usePageListing(api: PluginApi) {
       }
       if (!current()) return;
       commitWindow(location, next);
+      if (window.lastBatch.nextCursor !== next.lastBatch.nextCursor) setPaginationError("");
       location.retryRefresh = undefined;
       setListingNotice("");
     } catch {
@@ -132,7 +139,6 @@ export function usePageListing(api: PluginApi) {
   function refreshNavigation() {
     const location = folder.current;
     if (location && !location.loadingMore && !location.refresh?.rebuild) {
-      setPaginationError("");
       requestRefresh(location, true);
     }
   }
@@ -151,7 +157,7 @@ export function usePageListing(api: PluginApi) {
     }
   }
 
-  async function loadMore(current: () => boolean) {
+  async function loadMore(sameFolderView: () => boolean) {
     const location = folder.current;
     if (!location?.window.lastBatch.nextCursor || location.loadingMore || location.refresh) return;
     location.loadingMore = true;
@@ -159,7 +165,7 @@ export function usePageListing(api: PluginApi) {
     setPaginationError("");
     if (location.retryRefresh) requestRefresh(location);
     try {
-      while (folder.current === location && current()) {
+      while (folder.current === location && sameFolderView()) {
         if (location.refresh) {
           await refreshListing(location, location.refresh);
           if (location.retryRefresh && !location.refresh) return;
@@ -168,7 +174,7 @@ export function usePageListing(api: PluginApi) {
         const cursor = location.window.lastBatch.nextCursor;
         if (!cursor) return;
         const next = await api.pages(location.spaceId, location.parentId, cursor);
-        if (folder.current !== location || !current()) return;
+        if (folder.current !== location || !sameFolderView()) return;
         // A create may have queued a refresh since the read began. Check the old tail before
         // caching it in the prefix, then load the continuation from the refreshed cursor.
         if (location.refresh) continue;
@@ -176,7 +182,7 @@ export function usePageListing(api: PluginApi) {
         return;
       }
     } catch (cause) {
-      if (folder.current === location && current()) {
+      if (folder.current === location && sameFolderView()) {
         setPaginationError(cause instanceof Error ? cause.message : "Could not load more pages.");
       }
     } finally {

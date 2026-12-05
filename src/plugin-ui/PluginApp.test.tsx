@@ -2075,6 +2075,7 @@ describe("NoteFlare embedded editor", () => {
       .mockResolvedValueOnce({ pages: [original], nextCursor: "fresh-second" })
       .mockResolvedValueOnce({ pages: [created], nextCursor: null });
     await act(async () => fireEvent.click(screen.getByRole("button", { name: "More pages" })));
+    expect(screen.queryByText("Destination list failed")).not.toBeInTheDocument();
     expect(screen.queryByRole("navigation", { name: "Recently created" })).not.toBeInTheDocument();
     expect(screen.queryByText("Refresh navigation to see the updated list.")).not.toBeInTheDocument();
     expect(api.pages.mock.calls.slice(3).map(([, , cursor]) => cursor)).toEqual([undefined, "fresh-second"]);
@@ -2193,7 +2194,38 @@ describe("NoteFlare embedded editor", () => {
     },
   );
 
-  it("keeps editing available while pagination waits for a ten-batch rebuild", async () => {
+  it.each(["open a page", "keep editing"] as const)(
+    "keeps pagination in the same folder when users %s",
+    async (action) => {
+      const { api, page } = fixture();
+      const destination = { ...page, id: "other", title: "Another page", kind: "document" as const };
+      const next = { ...destination, id: "next", title: "Next batch" };
+      const pagination = deferred<Awaited<ReturnType<PluginApi["pages"]>>>();
+      api.pages
+        .mockResolvedValueOnce({ pages: [destination], nextCursor: "next" })
+        .mockReturnValueOnce(pagination.promise);
+      render(<PluginApp api={api} initialPageId={page.id} />);
+      await screen.findByRole("heading", { name: page.title });
+      if (action === "keep editing") {
+        fireEvent.click(screen.getByRole("button", { name: "Edit Markdown" }));
+        fireEvent.change(screen.getByLabelText("Markdown draft"), { target: { value: "Preserved draft" } });
+      }
+      api.document.mockResolvedValueOnce(destination);
+      fireEvent.click(screen.getByRole("button", { name: "More pages" }));
+      fireEvent.click(screen.getByRole("button", { name: destination.title }));
+      if (action === "keep editing") fireEvent.click(await screen.findByRole("button", { name: "Keep editing" }));
+      else await screen.findByRole("heading", { name: destination.title });
+
+      expect(screen.getByText("Loading more pages…")).toBeVisible();
+      await act(async () => pagination.resolve({ pages: [next], nextCursor: null }));
+      expect(screen.getByRole("button", { name: next.title })).toBeVisible();
+      const draft = screen.queryByLabelText<HTMLTextAreaElement>("Markdown draft");
+      expect(draft?.value).toBe(action === "keep editing" ? "Preserved draft" : undefined);
+      expect(api.pages.mock.calls.map(([, , cursor]) => cursor)).toEqual([undefined, "next"]);
+    },
+  );
+
+  it.each(["editing", "a new draft"] as const)("pages through a ten-batch rebuild with %s", async (mode) => {
     const { api, page } = fixture();
     const original = { ...page, kind: "document" as const };
     const created = { ...original, id: "created", title: "Created notes", contentEpoch: 1, revision: 1 };
@@ -2241,7 +2273,8 @@ describe("NoteFlare embedded editor", () => {
     expect(screen.getByRole("button", { name: page.title })).toBeEnabled();
     fireEvent.change(screen.getByRole("searchbox", { name: "Search wiki" }), { target: { value: "Original" } });
     expect(screen.getByRole("button", { name: /^Search$/ })).toBeEnabled();
-    fireEvent.click(screen.getByRole("button", { name: "Edit Markdown" }));
+    if (mode === "a new draft") await createDraft("New draft during rebuild");
+    else fireEvent.click(screen.getByRole("button", { name: "Edit Markdown" }));
     fireEvent.change(screen.getByLabelText("Markdown draft"), { target: { value: "Draft during rebuild" } });
     expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
     expect(more).toHaveAttribute("aria-disabled", "true");
@@ -2271,6 +2304,7 @@ describe("NoteFlare embedded editor", () => {
     api.pages
       .mockResolvedValueOnce({ pages: [original], nextCursor: "next" })
       .mockRejectedValueOnce(new Error("Could not load the next batch."))
+      .mockResolvedValueOnce({ pages: [original], nextCursor: "next" })
       .mockResolvedValueOnce({ pages: [next], nextCursor: null });
     render(<PluginApp api={api} initialPageId={page.id} />);
     const more = await screen.findByRole("button", { name: "More pages" });
@@ -2279,11 +2313,69 @@ describe("NoteFlare embedded editor", () => {
     expect(screen.getByRole("complementary", { name: "Wiki navigation" })).toContainElement(error);
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Edit Markdown" })).toBeEnabled();
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Refresh navigation" })));
+    expect(screen.getByText("Could not load the next batch.")).toBeVisible();
     fireEvent.click(more);
     expect(await screen.findByRole("button", { name: next.title })).toBeVisible();
     expect(screen.queryByText("Could not load the next batch.")).not.toBeInTheDocument();
-    expect(api.pages.mock.calls.slice(1).map(([, , cursor]) => cursor)).toEqual(["next", "next"]);
+    expect(api.pages.mock.calls.slice(1).map(([, , cursor]) => cursor)).toEqual(["next", undefined, "next"]);
   });
+
+  it.each(["old", "fresh", null])(
+    "keeps a paging error only while its cursor survives a background refresh (%s)",
+    async (cursor) => {
+      const { api, page } = fixture();
+      const original = { ...page, kind: "document" as const };
+      const created = { ...original, id: "created", title: "Created notes", contentEpoch: 1, revision: 1 };
+      const failure = "Could not load the next batch.";
+      api.pages
+        .mockResolvedValueOnce({ pages: [original], nextCursor: "old" })
+        .mockRejectedValueOnce(new Error(failure))
+        .mockResolvedValueOnce({ pages: [original, created], nextCursor: cursor });
+      render(<PluginApp api={api} />);
+      fireEvent.click(await screen.findByRole("button", { name: "More pages" }));
+      await screen.findByText(failure);
+      await createDraft(created.title);
+      api.create.mockResolvedValueOnce({ ...created, operationId: "created" });
+      api.document.mockResolvedValueOnce(created);
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await screen.findByRole("heading", { name: created.title });
+
+      expect(screen.queryByText(failure) !== null).toBe(cursor === "old");
+      expect(screen.queryByRole("button", { name: "More pages" }) !== null).toBe(cursor !== null);
+    },
+  );
+
+  it.each(["failed save", "newer draft"] as const)(
+    "preserves the document message for a %s when paging starts",
+    async (outcome) => {
+      const { api, page } = fixture();
+      const write = deferred<Awaited<ReturnType<PluginApi["save"]>>>();
+      const pagination = deferred<Awaited<ReturnType<PluginApi["pages"]>>>();
+      api.pages
+        .mockResolvedValueOnce({ pages: [{ ...page, kind: "document" }], nextCursor: "next" })
+        .mockReturnValueOnce(pagination.promise);
+      api.save.mockReturnValueOnce(write.promise);
+      await edit(api);
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      const message =
+        outcome === "failed save"
+          ? "The save outcome is unknown."
+          : "Previous save confirmed. Your newer changes are still unsaved.";
+      if (outcome === "failed save") {
+        await act(async () => write.reject(new Error(message)));
+      } else {
+        fireEvent.change(screen.getByLabelText("Markdown draft"), { target: { value: "Newer text" } });
+        api.document.mockResolvedValueOnce({ ...page, markdown: "My unsaved draft", revision: 5 });
+        await act(async () => write.resolve({ ...page, revision: 5, operationId: "saved" }));
+      }
+      await screen.findByText(message);
+      fireEvent.click(screen.getByRole("button", { name: "More pages" }));
+      expect(screen.getByText(message)).toBeVisible();
+      await act(async () => pagination.resolve({ pages: [], nextCursor: null }));
+      expect(screen.getByText(message)).toBeVisible();
+    },
+  );
 
   it("coalesces rebuild clicks and scopes refresh feedback to the folder view", async () => {
     const { api, page } = fixture();
@@ -2357,6 +2449,10 @@ describe("NoteFlare embedded editor", () => {
     const more = screen.getByRole("button", { name: "More pages" });
     more.focus();
     expect(more).toHaveAttribute("aria-disabled", "true");
+    expect(more).toHaveAccessibleDescription("Checking for new pages…");
+    const explanation = screen.getByText("Checking for new pages…");
+    expect(explanation).toBeVisible();
+    expect(explanation.closest("output, [role=status], [aria-live]")).toBeNull();
     expect(screen.queryByText("Refreshing navigation…")).not.toBeInTheDocument();
     fireEvent.click(more);
     expect(more).toHaveFocus();
@@ -2368,6 +2464,7 @@ describe("NoteFlare embedded editor", () => {
     await act(async () => refresh.resolve(tail));
     expect(screen.queryByRole("navigation", { name: "Recently created" })).not.toBeInTheDocument();
     expect(more).toHaveAttribute("aria-disabled", "false");
+    expect(more).not.toHaveAttribute("aria-describedby");
     expect(more).toHaveFocus();
 
     await createDraft(second.title);
@@ -2383,6 +2480,7 @@ describe("NoteFlare embedded editor", () => {
     expect(screen.getByRole("navigation", { name: "Recently created" })).toBeVisible();
     api.pages.mockResolvedValueOnce({ pages: [{ ...second, kind: "document" }], nextCursor: null });
     fireEvent.click(screen.getByRole("button", { name: "More pages" }));
+    expect(screen.queryByText("Document saved.")).not.toBeInTheDocument();
     await waitFor(() => expect(screen.queryByRole("navigation", { name: "Recently created" })).not.toBeInTheDocument());
     expect(api.pages).toHaveBeenLastCalledWith(page.spaceId, undefined, "following");
     expect(screen.getByRole("button", { name: second.title })).toBeVisible();
