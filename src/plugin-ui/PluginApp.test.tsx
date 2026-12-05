@@ -2297,28 +2297,46 @@ describe("NoteFlare embedded editor", () => {
     expect(screen.queryByRole("button", { name: "More pages" })).not.toBeInTheDocument();
   });
 
-  it("reports continuation failures in the folder and retries the same cursor", async () => {
+  it("keeps the paging error announcement stable through a refresh and updates it on a failed retry", async () => {
     const { api, page } = fixture();
     const original = { ...page, kind: "document" as const };
     const next = { ...original, id: "next", title: "Next batch" };
+    const refresh = deferred<Awaited<ReturnType<PluginApi["pages"]>>>();
+    const retry = deferred<Awaited<ReturnType<PluginApi["pages"]>>>();
+    const failure = "Could not load the next batch.";
     api.pages
       .mockResolvedValueOnce({ pages: [original], nextCursor: "next" })
-      .mockRejectedValueOnce(new Error("Could not load the next batch."))
-      .mockResolvedValueOnce({ pages: [original], nextCursor: "next" })
+      .mockRejectedValueOnce(new Error(failure))
+      .mockReturnValueOnce(refresh.promise)
+      .mockReturnValueOnce(retry.promise)
       .mockResolvedValueOnce({ pages: [next], nextCursor: null });
     render(<PluginApp api={api} initialPageId={page.id} />);
     const more = await screen.findByRole("button", { name: "More pages" });
     fireEvent.click(more);
-    const error = await screen.findByText("Could not load the next batch.");
+    const error = await screen.findByText(failure);
     expect(screen.getByRole("complementary", { name: "Wiki navigation" })).toContainElement(error);
+    expect(screen.getAllByRole("status")).toContain(error);
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Edit Markdown" })).toBeEnabled();
-    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Refresh navigation" })));
-    expect(screen.getByText("Could not load the next batch.")).toBeVisible();
+    const onErrorMutation = vi.fn();
+    const observer = new MutationObserver(onErrorMutation);
+    observer.observe(error, { characterData: true, childList: true, subtree: true });
+    fireEvent.click(screen.getByRole("button", { name: "Refresh navigation" }));
+    expect(screen.getByText("Refreshing navigation…")).toBeVisible();
+    expect(error).toHaveTextContent(failure);
+    await act(async () => refresh.resolve({ pages: [original], nextCursor: "next" }));
+    expect(screen.getByText(failure)).toBe(error);
+    expect(onErrorMutation).not.toHaveBeenCalled();
+    observer.disconnect();
+
+    fireEvent.click(more);
+    expect(error).toBeEmptyDOMElement();
+    await act(async () => retry.reject(new Error(failure)));
+    expect(screen.getByText(failure)).toBe(error);
     fireEvent.click(more);
     expect(await screen.findByRole("button", { name: next.title })).toBeVisible();
-    expect(screen.queryByText("Could not load the next batch.")).not.toBeInTheDocument();
-    expect(api.pages.mock.calls.slice(1).map(([, , cursor]) => cursor)).toEqual(["next", undefined, "next"]);
+    expect(error).toBeEmptyDOMElement();
+    expect(api.pages.mock.calls.slice(1).map(([, , cursor]) => cursor)).toEqual(["next", undefined, "next", "next"]);
   });
 
   it.each(["old", "fresh", null])(
