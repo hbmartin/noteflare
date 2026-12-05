@@ -10,13 +10,14 @@ type ListingWindow = {
   batchCount: number;
 };
 type RefreshRequest = { rebuild: boolean };
+type RefreshStatus = "tail" | "rebuild" | null;
 type Folder = {
   spaceId: string;
   parentId?: string;
   window: ListingWindow;
   loadingMore: boolean;
   refresh?: RefreshRequest;
-  needsRebuild?: boolean;
+  retryRefresh?: RefreshRequest;
 };
 
 function appendPages(earlierPages: PluginPages["pages"], next: PluginPages): PluginPages {
@@ -41,7 +42,7 @@ function extendWindow(window: ListingWindow, lastBatch: PluginPages, lastBatchCu
 export function usePageListing(api: PluginApi) {
   const [listing, setListing] = useState<PluginPages | null>(null);
   const [listingNotice, setListingNotice] = useState("");
-  const [rebuilding, setRebuilding] = useState(false);
+  const [refreshStatus, setRefreshStatus] = useState<RefreshStatus>(null);
   const [recent, setRecent] = useState<RecentPage[]>([]);
   const folder = useRef<Folder | null>(null);
 
@@ -52,7 +53,7 @@ export function usePageListing(api: PluginApi) {
     invalidateListing();
     setListing(null);
     setListingNotice("");
-    setRebuilding(false);
+    setRefreshStatus(null);
     setRecent([]);
   }, [invalidateListing]);
 
@@ -67,7 +68,7 @@ export function usePageListing(api: PluginApi) {
     if (next) showListing(next);
     else setListing(null);
     setListingNotice("");
-    setRebuilding(false);
+    setRefreshStatus(null);
   }
 
   function commitWindow(location: Folder, next: ListingWindow) {
@@ -88,7 +89,7 @@ export function usePageListing(api: PluginApi) {
         next = { ...window, lastBatch };
       }
       if (request.rebuild) {
-        setRebuilding(true);
+        setRefreshStatus("rebuild");
         // A row may have moved into any earlier batch. After a tail check, repair can take one read per loaded batch.
         next = firstBatch(await api.pages(spaceId, parentId));
         while (current() && next.batchCount < window.batchCount && next.lastBatch.nextCursor) {
@@ -98,25 +99,27 @@ export function usePageListing(api: PluginApi) {
       }
       if (!current()) return;
       commitWindow(location, next);
-      location.needsRebuild = false;
+      location.retryRefresh = undefined;
       setListingNotice("");
     } catch {
       if (current()) {
-        location.needsRebuild = request.rebuild;
+        location.retryRefresh = request;
         setListingNotice("Refresh navigation to see the updated list.");
       }
     } finally {
       if (current()) {
         location.refresh = undefined;
-        setRebuilding(false);
+        setRefreshStatus(null);
       }
     }
   }
 
   function requestRefresh(location: Folder, rebuild = false) {
-    const request = { rebuild: rebuild || location.refresh?.rebuild === true || location.needsRebuild === true };
+    const request = {
+      rebuild: rebuild || location.refresh?.rebuild === true || location.retryRefresh?.rebuild === true,
+    };
     location.refresh = request;
-    setRebuilding(request.rebuild);
+    setRefreshStatus(request.rebuild ? "rebuild" : "tail");
     if (!location.loadingMore) void refreshListing(location, request);
   }
 
@@ -141,17 +144,25 @@ export function usePageListing(api: PluginApi) {
 
   async function loadMore(current: () => boolean) {
     const location = folder.current;
-    const cursor = location?.window.lastBatch.nextCursor;
-    if (!location || !cursor || location.loadingMore) return;
+    if (!location?.window.lastBatch.nextCursor || location.loadingMore || location.refresh) return;
     location.loadingMore = true;
-    // Invalidate the old read while paging so it cannot commit a stale continuation.
-    if (location.refresh) location.refresh = { ...location.refresh };
+    if (location.retryRefresh) requestRefresh(location);
     try {
-      const next = await api.pages(location.spaceId, location.parentId, cursor);
-      if (folder.current === location && current()) {
-        // The prior last batch becomes part of the cached prefix. A tail check would skip it.
-        if (location.refresh) location.refresh.rebuild = true;
+      while (folder.current === location && current()) {
+        if (location.refresh) {
+          await refreshListing(location, location.refresh);
+          if (location.retryRefresh && !location.refresh) return;
+          continue;
+        }
+        const cursor = location.window.lastBatch.nextCursor;
+        if (!cursor) return;
+        const next = await api.pages(location.spaceId, location.parentId, cursor);
+        if (folder.current !== location || !current()) return;
+        // A create may have queued a refresh since the read began. Check the old tail before
+        // caching it in the prefix, then load the continuation from the refreshed cursor.
+        if (location.refresh) continue;
         commitWindow(location, extendWindow(location.window, next, cursor));
+        return;
       }
     } finally {
       location.loadingMore = false;
@@ -162,7 +173,7 @@ export function usePageListing(api: PluginApi) {
   return {
     listing,
     listingNotice,
-    rebuilding,
+    refreshStatus,
     recent,
     replaceListing,
     refreshNavigation,

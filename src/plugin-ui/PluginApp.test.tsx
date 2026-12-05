@@ -2048,125 +2048,146 @@ describe("NoteFlare embedded editor", () => {
     },
   );
 
-  it.each(["pagination", "failed navigation"] as const)(
-    "keeps the current folder's creation refresh through %s",
-    async (trigger) => {
-      const { api, page } = fixture();
-      const next = { ...page, id: "next", title: "Next batch" };
-      const created = { ...page, id: "created", title: "Created notes", contentEpoch: 1, revision: 1 };
-      const first = { pages: [{ ...page, kind: "document" as const }], nextCursor: "second" };
-      const second = { pages: [{ ...next, kind: "document" as const }], nextCursor: "third" };
-      const refresh = deferred<Awaited<ReturnType<PluginApi["pages"]>>>();
-      const replay = deferred<Awaited<ReturnType<PluginApi["pages"]>>>();
-      api.pages.mockResolvedValueOnce(first);
-      render(<PluginApp api={api} />);
-      await createDraft(created.title);
-      api.create.mockResolvedValueOnce({ ...created, operationId: "created" });
-      api.document.mockResolvedValueOnce(created);
-      api.pages.mockReturnValueOnce(refresh.promise);
-      fireEvent.click(screen.getByRole("button", { name: "Save" }));
-      await screen.findByText("Document saved.");
-      expect(screen.getByRole("navigation", { name: "Recently created" })).toBeVisible();
-
-      if (trigger === "pagination") {
-        api.pages.mockResolvedValueOnce(second).mockReturnValueOnce(replay.promise);
-        fireEvent.click(screen.getByRole("button", { name: "More pages" }));
-        await screen.findByRole("button", { name: next.title });
-        await act(async () => refresh.resolve({ pages: [], nextCursor: null }));
-        await act(async () => replay.reject(new Error("Refresh failed")));
-      } else {
-        api.pages.mockRejectedValueOnce(new Error("Destination list failed"));
-        fireEvent.click(screen.getByRole("button", { name: "Browse children of Project notes" }));
-        await screen.findByText("Destination list failed");
-        await act(async () => refresh.reject(new Error("Refresh failed")));
-      }
-      expect(screen.getByText("Refresh navigation to see the updated list.")).toBeVisible();
-      expect(screen.getByRole("button", { name: created.title })).toBeVisible();
-      expect(screen.getByRole("button", { name: page.title })).toBeVisible();
-      expect(screen.queryByRole("button", { name: next.title }) !== null).toBe(trigger === "pagination");
-      expect(api.pages).toHaveBeenLastCalledWith(page.spaceId, trigger === "pagination" ? undefined : page.id);
-
-      api.pages.mockResolvedValueOnce({ pages: [{ ...created, kind: "document" }], nextCursor: null });
-      fireEvent.click(screen.getByRole("button", { name: "More pages" }));
-      await waitFor(() =>
-        expect(screen.queryByRole("navigation", { name: "Recently created" })).not.toBeInTheDocument(),
-      );
-      expect(screen.getByRole("button", { name: created.title })).toBeVisible();
-      expect(api.pages).toHaveBeenLastCalledWith(
-        page.spaceId,
-        undefined,
-        trigger === "pagination" ? "third" : "second",
-      );
-    },
-  );
-
-  it.each(["commits", "fails"] as const)("replays a pending last-batch check when pagination %s", async (outcome) => {
+  it("keeps the current folder's creation refresh through failed navigation", async () => {
     const { api, page } = fixture();
     const original = { ...page, kind: "document" as const };
-    const moved = { ...original, id: "moved", title: "Moved page" };
-    const following = { ...original, id: "following", title: "Following page" };
-    const created = { ...original, id: "created", title: "Created page", contentEpoch: 1, revision: 1 };
-    const oldTail = { pages: [moved], nextCursor: "old-more" };
-    const staleCheck = deferred<Awaited<ReturnType<PluginApi["pages"]>>>();
-    const pagination = deferred<Awaited<ReturnType<PluginApi["pages"]>>>();
-    const replay = deferred<Awaited<ReturnType<PluginApi["pages"]>>>();
-    api.pages
-      .mockResolvedValueOnce({ pages: [original], nextCursor: "old-tail" })
-      .mockResolvedValueOnce(oldTail)
-      .mockReturnValueOnce(staleCheck.promise)
-      .mockReturnValueOnce(pagination.promise)
-      .mockReturnValueOnce(replay.promise);
+    const created = { ...original, id: "created", title: "Created notes", contentEpoch: 1, revision: 1 };
+    const refresh = deferred<Awaited<ReturnType<PluginApi["pages"]>>>();
+    api.pages.mockResolvedValueOnce({ pages: [original], nextCursor: "second" });
     render(<PluginApp api={api} />);
-    fireEvent.click(await screen.findByRole("button", { name: "More pages" }));
-    await screen.findByRole("button", { name: moved.title });
     await createDraft(created.title);
     api.create.mockResolvedValueOnce({ ...created, operationId: "created" });
     api.document.mockResolvedValueOnce(created);
+    api.pages.mockReturnValueOnce(refresh.promise);
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await screen.findByText("Document saved.");
-    expect(api.pages).toHaveBeenLastCalledWith(page.spaceId, undefined, "old-tail");
-    fireEvent.click(screen.getByRole("button", { name: "More pages" }));
-    await act(async () => {
-      if (outcome === "commits") pagination.resolve({ pages: [following], nextCursor: "old-end" });
-      else pagination.reject(new Error("Could not load more pages"));
-    });
-    const committed = outcome === "commits";
-    expect(api.pages.mock.calls.slice(2).map(([, , cursor]) => cursor)).toEqual([
-      "old-tail",
-      "old-more",
-      committed ? undefined : "old-tail",
-    ]);
-    await act(async () => staleCheck.resolve({ pages: [], nextCursor: null }));
-    expect(screen.queryByText("Refreshing navigation…") !== null).toBe(committed);
-    expect(screen.getByRole("button", { name: moved.title })).toBeVisible();
     expect(screen.getByRole("navigation", { name: "Recently created" })).toBeVisible();
 
-    if (committed) {
-      api.pages
-        .mockResolvedValueOnce({ pages: [original], nextCursor: "fresh-more" })
-        .mockResolvedValueOnce({ pages: [following, created], nextCursor: null });
-      await act(async () => replay.resolve({ pages: [moved], nextCursor: "fresh-tail" }));
-    } else {
-      await act(async () => replay.resolve({ ...oldTail, pages: [moved, created] }));
-    }
-    expect(api.pages.mock.calls.slice(5).map(([, , cursor]) => cursor)).toEqual(
-      committed ? ["fresh-tail", "fresh-more"] : [],
-    );
-    const navigation = screen.getByRole("complementary", { name: "Wiki navigation" });
-    const order = Array.from(
-      navigation.querySelectorAll(".page-list li > button:first-child"),
-      (row) => row.textContent,
-    );
-    expect(order).toEqual(
-      committed ? [moved.title, page.title, following.title, created.title] : [page.title, moved.title, created.title],
-    );
-    expect(screen.queryByText("Refreshing navigation…")).not.toBeInTheDocument();
+    api.pages.mockRejectedValueOnce(new Error("Destination list failed"));
+    fireEvent.click(screen.getByRole("button", { name: "Browse children of Project notes" }));
+    await screen.findByText("Destination list failed");
+    await act(async () => refresh.reject(new Error("Refresh failed")));
+    expect(screen.getByText("Refresh navigation to see the updated list.")).toBeVisible();
+    expect(screen.getByRole("button", { name: created.title })).toBeVisible();
+    expect(screen.getByRole("button", { name: page.title })).toBeVisible();
+
+    api.pages
+      .mockResolvedValueOnce({ pages: [original], nextCursor: "fresh-second" })
+      .mockResolvedValueOnce({ pages: [created], nextCursor: null });
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "More pages" })));
     expect(screen.queryByRole("navigation", { name: "Recently created" })).not.toBeInTheDocument();
+    expect(screen.queryByText("Refresh navigation to see the updated list.")).not.toBeInTheDocument();
+    expect(api.pages.mock.calls.slice(3).map(([, , cursor]) => cursor)).toEqual([undefined, "fresh-second"]);
   });
 
+  it.each(["changed cursor", "exhausted cursor", "moved page", "failed check", "changed folder"] as const)(
+    "checks the previous last batch when creation settles during pagination: %s",
+    async (outcome) => {
+      const { api, page } = fixture();
+      const original = { ...page, kind: "document" as const };
+      const moved = { ...original, id: "moved", title: "Moved page" };
+      const stale = { ...original, id: "stale", title: "Stale continuation" };
+      const created = { ...original, id: "created", title: "Created page", contentEpoch: 1, revision: 1 };
+      const oldTail = { pages: [moved], nextCursor: "old-more" };
+      const write = deferred<Awaited<ReturnType<PluginApi["create"]>>>();
+      const pagination = deferred<Awaited<ReturnType<PluginApi["pages"]>>>();
+      const check = deferred<Awaited<ReturnType<PluginApi["pages"]>>>();
+      api.create.mockReturnValueOnce(write.promise);
+      api.pages
+        .mockResolvedValueOnce({ pages: [original], nextCursor: "old-tail" })
+        .mockResolvedValueOnce(oldTail)
+        .mockReturnValueOnce(pagination.promise)
+        .mockReturnValueOnce(check.promise);
+      const { rerender } = render(<PluginApp api={api} />);
+      fireEvent.click(await screen.findByRole("button", { name: "More pages" }));
+      await screen.findByRole("button", { name: moved.title });
+      await createDraft(created.title);
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      fireEvent.click(screen.getByRole("button", { name: "Discard and continue" }));
+      fireEvent.click(screen.getByRole("button", { name: "More pages" }));
+      await act(async () => write.resolve({ ...created, operationId: api.create.mock.calls[0]![0].operation_id }));
+      expect(api.pages).toHaveBeenCalledTimes(3);
+      expect(screen.getByText("Refreshing navigation…")).toBeVisible();
+      expect(screen.getByRole("navigation", { name: "Recently created" })).toBeVisible();
+
+      await act(async () => pagination.resolve({ pages: [stale], nextCursor: null }));
+      expect(api.pages.mock.calls.slice(2).map(([, , cursor]) => cursor)).toEqual(["old-more", "old-tail"]);
+      expect(screen.queryByRole("button", { name: stale.title })).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: moved.title })).toBeVisible();
+
+      const tail = { pages: [moved], nextCursor: "fresh-more" };
+      const last = { pages: [created], nextCursor: null };
+      const other = { ...original, id: "other", title: "Another folder", spaceId: "other" };
+      let failedCheck = null;
+      if (outcome === "changed folder") {
+        api.document.mockResolvedValueOnce(other);
+        api.pages.mockResolvedValueOnce({ pages: [other], nextCursor: null });
+        rerender(<PluginApp api={api} initialPageId={other.id} />);
+        await screen.findByRole("heading", { name: other.title });
+        await act(async () => check.resolve(tail));
+      } else if (outcome === "failed check") {
+        await act(async () => check.reject(new Error("Refresh failed")));
+        failedCheck = {
+          notice: screen.queryByText("Refresh navigation to see the updated list.") !== null,
+          recent: screen.queryByRole("navigation", { name: "Recently created" }) !== null,
+          disabled: screen.getByRole("button", { name: "More pages" }).getAttribute("aria-disabled"),
+          reads: api.pages.mock.calls.length,
+        };
+        api.pages.mockResolvedValueOnce(tail).mockResolvedValueOnce(last);
+        await act(async () => fireEvent.click(screen.getByRole("button", { name: "More pages" })));
+      } else if (outcome === "moved page") {
+        api.pages
+          .mockResolvedValueOnce({ pages: [moved], nextCursor: "fresh-tail" })
+          .mockResolvedValueOnce({ pages: [original], nextCursor: "fresh-more" })
+          .mockResolvedValueOnce(last);
+        await act(async () => check.resolve(last));
+      } else if (outcome === "exhausted cursor") {
+        await act(async () => check.resolve({ pages: [moved, created], nextCursor: null }));
+      } else {
+        api.pages.mockResolvedValueOnce(last);
+        await act(async () => check.resolve(tail));
+      }
+
+      expect(failedCheck).toEqual(
+        outcome === "failed check" ? { notice: true, recent: true, disabled: "false", reads: 4 } : null,
+      );
+      const cursors = {
+        "changed cursor": ["fresh-more"],
+        "exhausted cursor": [],
+        "moved page": [undefined, "fresh-tail", "fresh-more"],
+        "failed check": ["old-tail", "fresh-more"],
+        "changed folder": [undefined],
+      };
+      const expectedSpace = outcome === "changed folder" ? other.spaceId : page.spaceId;
+      expect(api.pages.mock.calls.slice(4).map(([space, , cursor]) => [space, cursor])).toEqual(
+        cursors[outcome].map((cursor) => [expectedSpace, cursor]),
+      );
+      const navigation = screen.getByRole("complementary", { name: "Wiki navigation" });
+      const order = Array.from(
+        navigation.querySelectorAll(".page-list li > button:first-child"),
+        (row) => row.textContent,
+      );
+      const defaultOrder = [page.title, moved.title, created.title];
+      const orders = {
+        "changed cursor": defaultOrder,
+        "exhausted cursor": defaultOrder,
+        "moved page": [moved.title, page.title, created.title],
+        "failed check": defaultOrder,
+        "changed folder": [other.title],
+      };
+      expect(order).toEqual(orders[outcome]);
+      expect(screen.queryByRole("button", { name: "More pages" })).not.toBeInTheDocument();
+      expect(screen.queryByText("Refreshing navigation…")).not.toBeInTheDocument();
+      expect(screen.queryByText("Refresh navigation to see the updated list.")).not.toBeInTheDocument();
+      expect(screen.queryByRole("navigation", { name: "Recently created" })).not.toBeInTheDocument();
+    },
+  );
+
   it("coalesces rebuild clicks and scopes refresh feedback to the folder view", async () => {
-    const { api } = fixture();
+    const { api, page } = fixture();
     const refresh = deferred<Awaited<ReturnType<PluginApi["pages"]>>>();
+    api.pages.mockResolvedValueOnce({ pages: [{ ...page, kind: "document" }], nextCursor: "next" });
     render(<PluginApp api={api} />);
     const action = await screen.findByRole("button", { name: "Refresh navigation" });
     api.pages.mockReturnValueOnce(refresh.promise);
@@ -2177,6 +2198,13 @@ describe("NoteFlare embedded editor", () => {
     expect(screen.getByText("Refreshing navigation…")).toBeVisible();
     fireEvent.click(action);
     expect(api.pages).toHaveBeenCalledTimes(2);
+    const more = screen.getByRole("button", { name: "More pages" });
+    more.focus();
+    expect(more).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(more);
+    fireEvent.click(more);
+    expect(api.pages).toHaveBeenCalledTimes(2);
+    expect(more).toHaveFocus();
 
     fireEvent.change(screen.getByRole("searchbox", { name: "Search wiki" }), { target: { value: "Original" } });
     fireEvent.click(screen.getByRole("button", { name: /^Search$/ }));
@@ -2189,6 +2217,7 @@ describe("NoteFlare embedded editor", () => {
     fireEvent.click(screen.getByRole("button", { name: "Back to pages" }));
     expect(screen.getByText(failure)).toBeVisible();
     expect(screen.getByRole("button", { name: "Refresh navigation" })).toHaveAttribute("aria-disabled", "false");
+    expect(screen.getByRole("button", { name: "More pages" })).toHaveAttribute("aria-disabled", "false");
     await act(async () => fireEvent.click(screen.getByRole("button", { name: "Refresh navigation" })));
     expect(screen.queryByText(failure)).not.toBeInTheDocument();
   });
@@ -2224,12 +2253,21 @@ describe("NoteFlare embedded editor", () => {
     expect(screen.getByRole("navigation", { name: "Recently created" })).toBeVisible();
     expect(api.pages).toHaveBeenCalledTimes(12);
     expect(api.pages).toHaveBeenLastCalledWith(page.spaceId, undefined, "10");
+    const more = screen.getByRole("button", { name: "More pages" });
+    more.focus();
+    expect(more).toHaveAttribute("aria-disabled", "true");
+    expect(screen.getByText("Refreshing navigation…")).toBeVisible();
+    fireEvent.click(more);
+    expect(more).toHaveFocus();
+    expect(api.pages).toHaveBeenCalledTimes(12);
     const tail = {
       pages: [batches[0]!, batches[10]!, { ...first, kind: "document" as const }],
       nextCursor: "following",
     };
     await act(async () => refresh.resolve(tail));
     expect(screen.queryByRole("navigation", { name: "Recently created" })).not.toBeInTheDocument();
+    expect(more).toHaveAttribute("aria-disabled", "false");
+    expect(more).toHaveFocus();
 
     await createDraft(second.title);
     api.create.mockResolvedValueOnce({ ...second, operationId: "second" });
@@ -2249,7 +2287,7 @@ describe("NoteFlare embedded editor", () => {
     expect(screen.getByRole("button", { name: second.title })).toBeVisible();
   });
 
-  it.each(["automatic", "manual after failure", "pagination during repair"] as const)(
+  it.each(["automatic", "manual after failure"] as const)(
     "repairs the loaded folder with fresh cursors: %s",
     async (mode) => {
       const { api, page } = fixture();
@@ -2284,11 +2322,10 @@ describe("NoteFlare embedded editor", () => {
       const first = { pages: [renamed], nextCursor: "fresh-tail" };
       const second = { pages: [created], nextCursor: "fresh-more" };
       let failedRepair: { notice: boolean; original: boolean; renamed: boolean } | null = null;
-      let queuedProgress = false;
       if (mode === "automatic") {
         api.pages.mockResolvedValueOnce(second);
         await act(async () => repair.resolve(first));
-      } else if (mode === "manual after failure") {
+      } else {
         api.pages.mockRejectedValueOnce(new Error("Repair failed"));
         await act(async () => repair.resolve(first));
         failedRepair = {
@@ -2301,29 +2338,12 @@ describe("NoteFlare embedded editor", () => {
         api.pages.mockResolvedValueOnce(first).mockResolvedValueOnce(second);
         fireEvent.click(screen.getByRole("button", { name: "Refresh navigation" }));
         await screen.findByRole("button", { name: renamed.title });
-      } else {
-        const more = deferred<Awaited<ReturnType<PluginApi["pages"]>>>();
-        api.pages
-          .mockReturnValueOnce(more.promise)
-          .mockResolvedValueOnce(first)
-          .mockResolvedValueOnce(second)
-          .mockResolvedValueOnce({ pages: [following], nextCursor: "fresh-fourth" });
-        fireEvent.click(screen.getByRole("button", { name: "More pages" }));
-        queuedProgress = screen.queryByText("Refreshing navigation…") !== null;
-        await act(async () => more.resolve({ pages: [following], nextCursor: null }));
-        await screen.findByRole("button", { name: renamed.title });
-        await act(async () => repair.resolve({ pages: [old], nextCursor: null }));
       }
       const cursors = {
         automatic: ["fresh-tail"],
         "manual after failure": ["fresh-tail", undefined, "fresh-tail"],
-        "pagination during repair": ["old-more", undefined, "fresh-tail", "fresh-more"],
       };
       expect(api.pages.mock.calls.slice(4).map(([, , cursor]) => cursor)).toEqual(cursors[mode]);
-      expect(queuedProgress).toBe(mode === "pagination during repair");
-      expect(screen.queryByRole("button", { name: following.title }) !== null).toBe(
-        mode === "pagination during repair",
-      );
       expect(failedRepair).toEqual(
         mode === "manual after failure" ? { notice: true, original: true, renamed: false } : null,
       );
@@ -2336,13 +2356,10 @@ describe("NoteFlare embedded editor", () => {
       expect(screen.queryByRole("button", { name: old.title })).not.toBeInTheDocument();
       expect(screen.queryByRole("navigation", { name: "Recently created" })).not.toBeInTheDocument();
       expect(screen.queryByText("Refresh navigation to see the updated list.")).not.toBeInTheDocument();
-      api.pages.mockResolvedValueOnce({ pages: [], nextCursor: null });
+      api.pages.mockResolvedValueOnce({ pages: [following], nextCursor: null });
       fireEvent.click(screen.getByRole("button", { name: "More pages" }));
-      expect(api.pages).toHaveBeenLastCalledWith(
-        page.spaceId,
-        undefined,
-        mode === "pagination during repair" ? "fresh-fourth" : "fresh-more",
-      );
+      expect(api.pages).toHaveBeenLastCalledWith(page.spaceId, undefined, "fresh-more");
+      await screen.findByRole("button", { name: following.title });
       await waitFor(() => expect(screen.queryByRole("button", { name: "More pages" })).not.toBeInTheDocument());
     },
   );

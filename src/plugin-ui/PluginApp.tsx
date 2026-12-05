@@ -21,7 +21,7 @@ type CreationOutcome = { operationId: string; title: string } & (
   | { kind: "created"; pageId: string }
   | { kind: "rejected" }
 );
-type NoticeFocus = { token: number; trigger: HTMLButtonElement } & (
+type NoticeFocus = { token: number; trigger: HTMLElement } & (
   | { target: "heading" | "trigger" }
   | { target: "next"; index: number; outcomeId?: string }
 );
@@ -74,7 +74,7 @@ export function PluginApp({
   const {
     listing,
     listingNotice,
-    rebuilding,
+    refreshStatus,
     recent,
     replaceListing,
     refreshNavigation,
@@ -104,7 +104,7 @@ export function PluginApp({
   const [readStatus, setReadStatus] = useState<ReadStatus>(null);
   const [leavingDocument, setLeavingDocument] = useState(false);
   const [creationWarnings, setCreationWarnings] = useState<ReadonlySet<string>>(new Set());
-  const [creationOutcomes, setCreationOutcomes] = useState<CreationOutcome[]>([]);
+  const [creationOutcomes, setCreationOutcomes] = useState<(CreationOutcome & { announce?: boolean })[]>([]);
   const [discardedSaveNotice, setDiscardedSaveNotice] = useState<DiscardedSaveResult["kind"] | null>(null);
   const [contextNotice, setContextNotice] = useState("");
   const [conflict, setConflict] = useState(false);
@@ -113,7 +113,6 @@ export function PluginApp({
   const preview = useRef<HTMLElement>(null);
   const dialog = useRef<HTMLDialogElement>(null);
   const documentHeading = useRef<HTMLHeadingElement>(null);
-  const spaceSelector = useRef<HTMLSelectElement>(null);
   const searchField = useRef<HTMLInputElement>(null);
   const creationNotices = useRef<HTMLDivElement>(null);
   const warningDismiss = useRef<HTMLButtonElement>(null);
@@ -140,8 +139,9 @@ export function PluginApp({
   const writable = spaces?.spaces.find((space) => space.id === spaceId)?.canEdit === true;
   const parentId = parents.at(-1)?.id;
   const recentInFolder = recent.filter((item) => item.spaceId === spaceId && item.parentId === (parentId ?? null));
-  const listingStatus = !search && listing ? (rebuilding ? "Refreshing navigation…" : listingNotice) : "";
-  const refreshDisabled = busy || rebuilding;
+  const listingStatus = !search && listing ? (refreshStatus ? "Refreshing navigation…" : listingNotice) : "";
+  const refreshDisabled = busy || refreshStatus === "rebuild";
+  const morePagesDisabled = busy || refreshStatus !== null;
 
   function report(cause: unknown, hasDraft = editing) {
     setError(cause instanceof Error ? cause.message : "NoteFlare is temporarily unavailable.");
@@ -551,12 +551,12 @@ export function PluginApp({
     noticeFocus.current = null;
     if (!current(focus.token)) return;
     if (focus.target === "next" && focus.trigger.isConnected) return;
-    if (document.activeElement !== focus.trigger && document.activeElement !== document.body) return;
+    if (!document.hasFocus() || (document.activeElement !== focus.trigger && document.activeElement !== document.body))
+      return;
     if (focus.target === "next") {
       const rows = creationOutcomeRows();
       const replacement = rows.find((row) => row.dataset.creationOutcome === focus.outcomeId);
-      const space = spaceSelector.current;
-      const destination = replacement ?? rows[focus.index] ?? (space && !space.disabled ? space : searchField.current);
+      const destination = replacement ?? rows[focus.index] ?? searchField.current;
       destination?.focus();
       return;
     }
@@ -564,6 +564,23 @@ export function PluginApp({
     if (destination?.isConnected) destination.focus();
     else searchField.current?.focus();
   });
+
+  useLayoutEffect(() => {
+    if (navigation) return;
+    const pendingAnnouncements = new Set(
+      creationOutcomes.filter((outcome) => outcome.announce === undefined).map((outcome) => outcome.operationId),
+    );
+    if (pendingAnnouncements.size === 0) return;
+    // Focus restoration runs first. Let the focused row's name announce its result.
+    const focused = document.hasFocus() ? document.activeElement?.getAttribute("data-creation-outcome") : null;
+    setCreationOutcomes((previous) =>
+      previous.map((outcome) =>
+        pendingAnnouncements.has(outcome.operationId) && outcome.announce === undefined
+          ? { ...outcome, announce: outcome.operationId !== focused }
+          : outcome,
+      ),
+    );
+  }, [creationOutcomes, navigation]);
 
   useEffect(() => {
     function selected(event: MouseEvent | KeyboardEvent) {
@@ -672,7 +689,7 @@ export function PluginApp({
     return Array.from(creationNotices.current?.querySelectorAll<HTMLElement>("[data-creation-outcome]") ?? []);
   }
 
-  function restoreFocusAfterDismiss(trigger: HTMLButtonElement | null, outcomeId?: string) {
+  function restoreFocusAfterDismiss(trigger: HTMLElement | null, outcomeId?: string) {
     if (!trigger || document.activeElement !== trigger) return;
     const index = creationOutcomeRows().findIndex((row) => row.contains(trigger));
     noticeFocus.current = {
@@ -687,7 +704,7 @@ export function PluginApp({
   function dismissCreatedNotice(id: string) {
     const active = document.activeElement;
     if (
-      active instanceof HTMLButtonElement &&
+      active instanceof HTMLElement &&
       active.closest<HTMLElement>("[data-created-page]")?.dataset.createdPage === id
     ) {
       restoreFocusAfterDismiss(active);
@@ -898,11 +915,11 @@ export function PluginApp({
           ) : null}
         </div>
         <output className="visually-hidden" aria-atomic="false">
-          {creationOutcomes.map((creation) => (
-            <span key={creation.operationId} id={`${creationNoticeId}-${creation.operationId}`}>
-              {creationMessage(creation)}{" "}
-            </span>
-          ))}
+          {creationOutcomes
+            .filter((creation) => creation.announce)
+            .map((creation) => (
+              <span key={creation.operationId}>{creationMessage(creation)} </span>
+            ))}
         </output>
         {creationOutcomes.map((creation) => (
           <fieldset
@@ -913,7 +930,7 @@ export function PluginApp({
             data-creation-outcome={creation.operationId}
             data-created-page={creation.kind === "created" ? creation.pageId : undefined}
           >
-            <span aria-hidden="true">{creationMessage(creation)}</span>
+            <span id={`${creationNoticeId}-${creation.operationId}`}>{creationMessage(creation)}</span>
             {creation.kind === "created" ? (
               <button
                 type="button"
@@ -958,7 +975,6 @@ export function PluginApp({
         <aside aria-label="Wiki navigation">
           <label htmlFor="space">Space</label>
           <select
-            ref={spaceSelector}
             id="space"
             value={spaceId}
             disabled={busy || creating}
@@ -1089,7 +1105,13 @@ export function PluginApp({
             </button>
           ) : null}
           {!search && listing?.nextCursor ? (
-            <button type="button" disabled={busy} onClick={() => void task((token) => loadMore(() => current(token)))}>
+            <button
+              type="button"
+              aria-disabled={morePagesDisabled}
+              onClick={() => {
+                if (!morePagesDisabled) void task((token) => loadMore(() => current(token)));
+              }}
+            >
               More pages
             </button>
           ) : null}
