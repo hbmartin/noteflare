@@ -29,13 +29,14 @@ type NoticeFocus = { token: number; trigger: HTMLElement } & (
 type SidebarFocus = { trigger: HTMLElement; waitForReturn: boolean; ownedFocusWhenQueued: boolean };
 type FocusAttempt = "layout" | "return" | "keyboard";
 type PagerOrigin = { trigger: HTMLButtonElement; folderId: symbol; searchGeneration: number };
+type ScrollPosition = { left: number; top: number; horizontalRange: number; verticalRange: number };
 type SidebarPointer = {
   id: number;
   pointerType: string;
   trigger: HTMLElement | null;
   startedOnTrigger: boolean;
   selection?: Range | null;
-  scrollTarget: Element | null;
+  scroll: { element: Element; position: ScrollPosition } | null;
   scrolled: boolean;
   choseContent: boolean;
   released: boolean;
@@ -83,6 +84,15 @@ function moveFocus(destination: HTMLElement | null | undefined) {
   if (!destination?.isConnected || document.activeElement === destination) return false;
   destination.focus();
   return document.activeElement === destination;
+}
+
+function readScrollPosition(element: Element): ScrollPosition {
+  return {
+    left: element.scrollLeft,
+    top: element.scrollTop,
+    horizontalRange: element.scrollWidth - element.clientWidth,
+    verticalRange: element.scrollHeight - element.clientHeight,
+  };
 }
 
 function rejectedMutation(cause: unknown, kind: PendingMutation["kind"]) {
@@ -841,13 +851,14 @@ export function PluginApp({
       const trigger =
         document.hasFocus() && document.activeElement === lastSidebarFocus.current ? lastSidebarFocus.current : null;
       const pressed = event.button === 0 && event.target instanceof Element ? event.target : null;
+      const scroller = pressed === document.documentElement ? document.scrollingElement : pressed;
       pointer = {
         id: event.pointerId,
         pointerType: event.pointerType,
         trigger,
         startedOnTrigger: !!trigger && event.target instanceof Node && trigger.contains(event.target),
         selection: pressed ? (previewSelection()?.cloneRange() ?? null) : undefined,
-        scrollTarget: pressed === document.documentElement ? document.scrollingElement : pressed,
+        scroll: scroller ? { element: scroller, position: readScrollPosition(scroller) } : null,
         scrolled: false,
         choseContent: false,
         released: false,
@@ -856,9 +867,19 @@ export function PluginApp({
     }
 
     function onPointerScroll(event: Event) {
-      // Only a scroll on the pressed element can help identify a swallowed release.
       const scroller = event.target === document ? document.scrollingElement : event.target;
-      if (pointer?.scrollTarget && !pointer.released && pointer.scrollTarget === scroller) pointer.scrolled = true;
+      const scroll = pointer?.scroll;
+      if (!pointer || pointer.released || !scroll || scroll.element !== scroller) return;
+      const previous = scroll.position;
+      const position = readScrollPosition(scroll.element);
+      scroll.position = position;
+      // Ignore offset changes on an axis whose scroll range changed, since layout can clamp the offset.
+      if (
+        (position.left !== previous.left && position.horizontalRange === previous.horizontalRange) ||
+        (position.top !== previous.top && position.verticalRange === previous.verticalRange)
+      ) {
+        pointer.scrolled = true;
+      }
     }
 
     function releasePointer() {
@@ -899,7 +920,7 @@ export function PluginApp({
     }
 
     function onContextMenu(event: MouseEvent) {
-      if (!pointer) return;
+      if (!pointer || (pointer.pointerType !== "mouse" && pointer.pointerType !== "pen")) return;
       const matches = event instanceof PointerEvent ? event.pointerId === pointer.id : event.button === 2;
       if (matches) releasePointer();
     }
@@ -920,27 +941,20 @@ export function PluginApp({
     }
 
     function resumeOnKeyboard(event: KeyboardEvent) {
-      if (
-        !pointerFocus.current ||
-        event.defaultPrevented ||
-        event.isComposing ||
-        event.ctrlKey ||
-        event.metaKey ||
-        event.altKey
-      )
-        return;
+      if (event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return;
       if (event.key === "Tab") {
         // A fresh keyboard action can follow a pointer release that never reached the iframe.
-        clearPointer();
+        if (pointerFocus.current) clearPointer();
         return;
       }
       if (event.shiftKey || document.activeElement !== document.body || !hasHandoff()) return;
       if (!sidebarNavigationKeys.has(event.key) || (pointer && !pointer.released && !pointer.scrolled)) return;
       if (cancelForSelection()) return;
-      // A key that scrolls must leave the deferred handoff waiting for another key.
-      if (!restoreSidebarFocus("keyboard")) return;
+      const moved = restoreSidebarFocus("keyboard");
       clearPointer();
-      event.preventDefault();
+      if (moved) event.preventDefault();
+      // A late release must not restore focus when this key could not move it.
+      else if (hasHandoff()) pointerFocus.current = "keyboard";
     }
     document.addEventListener("focusin", onFocusIn);
     document.addEventListener("focusout", forgetOnBlur);
