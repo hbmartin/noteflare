@@ -1304,8 +1304,8 @@ for (const gesture of ["wheel scroll", "selection into the preview"] as const) {
   });
 }
 
-for (const contextMenu of [false, true]) {
-  test(`a stationary touch ${contextMenu ? "with a context menu " : ""}held across the final batch leaves focus on the background`, async ({
+for (const contact of ["ordinary", "context menu", "context menu without pointer release"] as const) {
+  test(`a stationary touch held across the final batch leaves focus on the background (${contact})`, async ({
     browserName,
     page,
     request,
@@ -1315,14 +1315,26 @@ for (const contextMenu of [false, true]) {
     const more = ui.getByRole("button", { name: "More pages" });
     const last = ui.getByRole("button", { name: "Last page", exact: true });
     const root = ui.locator("html");
-    await root.evaluate((element) => {
+    await root.evaluate((element, withholdRelease) => {
       document.body.style.cssText = "width:60%;min-height:4000px";
       document.addEventListener("pointerdown", (event) => {
         if (event.pointerType === "touch" && event.target === element) {
           element.setAttribute("data-background-touch", String(event.pointerId));
         }
       });
-    });
+      if (withholdRelease) {
+        for (const type of ["pointerup", "pointercancel"] as const) {
+          window.addEventListener(
+            type,
+            (event) => {
+              if (event.pointerType === "touch") event.stopImmediatePropagation();
+            },
+            true,
+          );
+        }
+        document.addEventListener("touchend", () => element.setAttribute("data-touch-ended", "true"), { once: true });
+      }
+    }, contact === "context menu without pointer release");
     await more.press("Enter");
     await expect(ui.getByText("Loading more pages…")).toBeVisible();
 
@@ -1335,7 +1347,7 @@ for (const contextMenu of [false, true]) {
     });
     try {
       await expect(root).toHaveAttribute("data-background-touch", /^\d+$/);
-      if (contextMenu) {
+      if (contact !== "ordinary") {
         await root.evaluate((element) => {
           // Model a browser dispatching a long-press menu before the finger is lifted.
           element.dispatchEvent(
@@ -1357,6 +1369,8 @@ for (const contextMenu of [false, true]) {
       await client.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
     }
     await settlePluginFocus(root);
+    if (contact === "context menu without pointer release")
+      await expect(root).toHaveAttribute("data-touch-ended", "true");
     expect(
       await root.evaluate(() => ({ focusedOnBody: document.activeElement === document.body, y: window.scrollY })),
     ).toEqual({ focusedOnBody: true, y: 0 });
@@ -1364,6 +1378,41 @@ for (const contextMenu of [false, true]) {
     await expect(last).toBeFocused();
   });
 }
+
+test("a pen-tip context menu leaves paging focus deferred until contact ends", async ({ page, request }) => {
+  const ui = await mountCreateBridge(page, request, "filled");
+  const more = ui.getByRole("button", { name: "More pages" });
+  const last = ui.getByRole("button", { name: "Last page", exact: true });
+  const root = ui.locator("html");
+  await more.press("Enter");
+  await expect(ui.getByText("Loading more pages…")).toBeVisible();
+  await root.evaluate((element) => {
+    const contact = { bubbles: true, isPrimary: true, pointerId: 21, pointerType: "pen", button: 0, buttons: 1 };
+    element.dispatchEvent(new PointerEvent("pointerdown", contact));
+    element.dispatchEvent(new PointerEvent("contextmenu", contact));
+  });
+  await settlePluginFocus(root);
+  await completeHostAction(page, "Complete listing");
+  await expect(last).toBeVisible();
+  expect(await root.evaluate(() => document.activeElement === document.body)).toBe(true);
+
+  await root.evaluate((element) => {
+    element.dispatchEvent(
+      new PointerEvent("pointerup", {
+        bubbles: true,
+        isPrimary: true,
+        pointerId: 21,
+        pointerType: "pen",
+        button: 0,
+        buttons: 0,
+      }),
+    );
+  });
+  await settlePluginFocus(root);
+  expect(await root.evaluate(() => document.activeElement === document.body)).toBe(true);
+  await page.keyboard.press("ArrowDown");
+  await expect(last).toBeFocused();
+});
 
 test("a document opened from a notice does not take focus during a held preview selection", async ({
   page,
@@ -1536,6 +1585,7 @@ for (const scenario of [
   "creation warning removed mid-drag",
   "left viewport scrollbar",
   "nested scrollbar with a withheld release",
+  "a nested scrollbar that grows before the first scroll",
 ] as const) {
   test(`a native scrollbar drag preserves focus with ${scenario}`, async ({
     playwright,
@@ -1564,8 +1614,9 @@ for (const scenario of [
         await ui.getByRole("button", { name: "Discard and continue" }).press("Enter");
       }
       const inViewport = scenario === "left viewport scrollbar";
+      const growsDuringDrag = scenario === "a nested scrollbar that grows before the first scroll";
       const { scroller, bounds, x } = await mountClassicScrollbar(ui, page, inViewport);
-      if (inViewport || scenario === "nested scrollbar with a withheld release")
+      if (inViewport || growsDuringDrag || scenario === "nested scrollbar with a withheld release")
         await withholdScrollbarRelease(scroller);
 
       if (creationWarning) await original.focus();
@@ -1573,7 +1624,7 @@ for (const scenario of [
         await more.press("Enter");
         await expect(ui.getByText("Loading more pages…")).toBeVisible();
       }
-      const endDuringDrag = scenario === "pager removed mid-drag" || creationWarning;
+      const endDuringDrag = scenario === "pager removed mid-drag" || creationWarning || growsDuringDrag;
       if (!endDuringDrag) {
         await host.focus();
         await completeHostAction(page, "Complete listing");
@@ -1583,7 +1634,16 @@ for (const scenario of [
       await page.mouse.move(x, bounds.y + 25);
       await page.mouse.down();
       try {
-        await page.mouse.move(x, bounds.y + 120, { steps: 7 });
+        if (growsDuringDrag) {
+          const offsets = await scroller.evaluate((element) => {
+            const before = element.scrollHeight;
+            (element.firstElementChild as HTMLElement).style.height = "2400px";
+            return { before, after: element.scrollHeight, top: element.scrollTop };
+          });
+          expect(offsets.after).toBeGreaterThan(offsets.before);
+          expect(offsets.top).toBe(0);
+        }
+        await page.mouse.move(x, bounds.y + 120, { steps: growsDuringDrag ? 1 : 7 });
         await expect.poll(() => scroller.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
         if (endDuringDrag) {
           await expect(original).toBeFocused();
@@ -1757,6 +1817,71 @@ for (const interaction of ["right click", "keyboard only", "a new focus target"]
     await expect(chooseSearch ? search : last).toBeFocused();
   });
 }
+
+test("a preview selection cancels paging after an early navigation key", async ({ page, request }) => {
+  const ui = await mountCreateBridge(page, request, "filled");
+  const root = ui.locator("html");
+  const more = ui.getByRole("button", { name: "More pages" });
+  const last = ui.getByRole("button", { name: "Last page", exact: true });
+  const preview = ui.getByText("First page preview", { exact: true });
+  await ui.getByRole("button", { name: "First page", exact: true }).click();
+  await expect(preview).toBeVisible();
+  await page.locator("#hold-next-load").check();
+  await more.press("Enter");
+  await openFromHost(page, "first");
+  await expect(page.getByRole("button", { name: "Complete page load" })).toBeEnabled();
+  await completeHostAction(page, "Complete listing");
+  await expect(last).toBeDisabled();
+  await observeNavigationKeys(root);
+
+  await root.evaluate(() => {
+    const scroll = document.createElement("div");
+    scroll.id = "held-scroll";
+    scroll.style.cssText = "height:50px;overflow:auto";
+    scroll.append(Object.assign(document.createElement("div"), { style: "height:200px" }));
+    document.body.append(scroll);
+    scroll.dispatchEvent(
+      new PointerEvent("pointerdown", {
+        bubbles: true,
+        isPrimary: true,
+        pointerType: "mouse",
+        pointerId: 17,
+        button: 0,
+        buttons: 1,
+      }),
+    );
+    scroll.scrollTop = 100;
+  });
+  await settlePluginFocus(root);
+  await page.keyboard.press("ArrowDown");
+  await expect(root).toHaveAttribute("data-key-prevented", "false");
+  await preview.evaluate((element) => {
+    const range = document.createRange();
+    range.selectNodeContents(element);
+    const selection = window.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+  });
+  await settlePluginFocus(root);
+  expect(await preview.evaluate(() => window.getSelection()?.toString())).toBe("First page preview");
+  await ui.locator("#held-scroll").evaluate((element) => {
+    element.dispatchEvent(
+      new PointerEvent("pointerup", {
+        bubbles: true,
+        isPrimary: true,
+        pointerType: "mouse",
+        pointerId: 17,
+        button: 0,
+        buttons: 0,
+      }),
+    );
+  });
+  await completeHostAction(page, "Complete page load");
+  await expect(last).toBeEnabled();
+  await page.keyboard.press("ArrowDown");
+  await expect(root).toHaveAttribute("data-key-prevented", "false");
+  expect(await root.evaluate(() => document.activeElement === document.body)).toBe(true);
+});
 
 for (const keepPagerFocus of [false, true]) {
   test(`an automatic refresh that exhausts the cursor preserves ${keepPagerFocus ? "pager focus" : "focus elsewhere"}`, async ({

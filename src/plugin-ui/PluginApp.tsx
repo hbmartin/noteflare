@@ -35,7 +35,6 @@ type SidebarPointer = {
   pointerType: string;
   trigger: HTMLElement | null;
   startedOnTrigger: boolean;
-  selection?: Range | null;
   scroll: { element: Element; position: ScrollPosition } | null;
   scrolled: boolean;
   choseContent: boolean;
@@ -93,6 +92,15 @@ function readScrollPosition(element: Element): ScrollPosition {
     horizontalRange: element.scrollWidth - element.clientWidth,
     verticalRange: element.scrollHeight - element.clientHeight,
   };
+}
+
+function scrollOffsetMoved(previousOffset: number, offset: number, previousRange: number, range: number) {
+  // The range is rounded to whole CSS pixels, while the offset can be fractional or negative.
+  const clamped =
+    range < previousRange &&
+    Math.abs(previousOffset) > range &&
+    Math.abs(offset - Math.sign(previousOffset) * range) <= 1;
+  return offset !== previousOffset && !clamped;
 }
 
 function rejectedMutation(cause: unknown, kind: PendingMutation["kind"]) {
@@ -734,6 +742,7 @@ export function PluginApp({
     let returnFrame = 0;
     let pointerFrame = 0;
     let pointer: SidebarPointer | null = null;
+    let selectionAtPress: Range | null | undefined;
 
     function hasHandoff() {
       return !!(noticeFocus.current || paginationFocus.current || pagerOrigin.current);
@@ -794,7 +803,7 @@ export function PluginApp({
       window.cancelAnimationFrame(returnFrame);
       returningToFrame.current = false;
       if (pointer?.choseContent) discardHandoffs();
-      if (pointer?.released && pointer.selection !== undefined && hasHandoff()) {
+      if (pointer?.released && selectionAtPress !== undefined && hasHandoff()) {
         window.cancelAnimationFrame(pointerFrame);
         pointerFocus.current = null;
       } else {
@@ -802,9 +811,10 @@ export function PluginApp({
       }
     }
 
-    function clearPointer() {
+    function clearPointer(keepSelection = false) {
       window.cancelAnimationFrame(pointerFrame);
       pointer = null;
+      if (!keepSelection) selectionAtPress = undefined;
       pointerFocus.current = null;
     }
 
@@ -833,8 +843,8 @@ export function PluginApp({
 
     function cancelForSelection() {
       if (pointer?.choseContent) return true;
-      const previous = pointer?.selection;
-      if (previous === undefined) return false;
+      const previous = selectionAtPress;
+      if (previous === undefined || (!pointer && !hasHandoff())) return false;
       const selection = previewSelection();
       const changed =
         selection !== null &&
@@ -852,12 +862,12 @@ export function PluginApp({
         document.hasFocus() && document.activeElement === lastSidebarFocus.current ? lastSidebarFocus.current : null;
       const pressed = event.button === 0 && event.target instanceof Element ? event.target : null;
       const scroller = pressed === document.documentElement ? document.scrollingElement : pressed;
+      if (pressed) selectionAtPress = previewSelection()?.cloneRange() ?? null;
       pointer = {
         id: event.pointerId,
         pointerType: event.pointerType,
         trigger,
         startedOnTrigger: !!trigger && event.target instanceof Node && trigger.contains(event.target),
-        selection: pressed ? (previewSelection()?.cloneRange() ?? null) : undefined,
         scroll: scroller ? { element: scroller, position: readScrollPosition(scroller) } : null,
         scrolled: false,
         choseContent: false,
@@ -873,10 +883,9 @@ export function PluginApp({
       const previous = scroll.position;
       const position = readScrollPosition(scroll.element);
       scroll.position = position;
-      // Ignore offset changes on an axis whose scroll range changed, since layout can clamp the offset.
       if (
-        (position.left !== previous.left && position.horizontalRange === previous.horizontalRange) ||
-        (position.top !== previous.top && position.verticalRange === previous.verticalRange)
+        scrollOffsetMoved(previous.left, position.left, previous.horizontalRange, position.horizontalRange) ||
+        scrollOffsetMoved(previous.top, position.top, previous.verticalRange, position.verticalRange)
       ) {
         pointer.scrolled = true;
       }
@@ -906,7 +915,10 @@ export function PluginApp({
           focused && onBody && !released.startedOnTrigger && !(scrolledWithMouseOrPen && keptFocus) && hasHandoff();
         pointerFocus.current = waitForKey ? "keyboard" : null;
         // Keep comparing the selection if touch selection handles are still settling.
-        if (released.choseContent || released.selection === undefined || (!waitForKey && focused)) pointer = null;
+        if (released.choseContent || selectionAtPress === undefined || (!waitForKey && focused)) {
+          pointer = null;
+          selectionAtPress = undefined;
+        }
         restoreSidebarFocus("return");
       });
     }
@@ -919,8 +931,12 @@ export function PluginApp({
       if (event.buttons === 0) finishPointer(event);
     }
 
+    function finishTouch(event: TouchEvent) {
+      if (pointer?.pointerType === "touch" && event.touches.length === 0) releasePointer();
+    }
+
     function onContextMenu(event: MouseEvent) {
-      if (!pointer || (pointer.pointerType !== "mouse" && pointer.pointerType !== "pen")) return;
+      if (pointer?.pointerType !== "mouse") return;
       const matches = event instanceof PointerEvent ? event.pointerId === pointer.id : event.button === 2;
       if (matches) releasePointer();
     }
@@ -951,10 +967,11 @@ export function PluginApp({
       if (!sidebarNavigationKeys.has(event.key) || (pointer && !pointer.released && !pointer.scrolled)) return;
       if (cancelForSelection()) return;
       const moved = restoreSidebarFocus("keyboard");
-      clearPointer();
+      const waitForKey = !moved && hasHandoff();
+      // A late release cannot move focus, but a new preview selection can still cancel the handoff.
+      clearPointer(waitForKey);
       if (moved) event.preventDefault();
-      // A late release must not restore focus when this key could not move it.
-      else if (hasHandoff()) pointerFocus.current = "keyboard";
+      else if (waitForKey) pointerFocus.current = "keyboard";
     }
     document.addEventListener("focusin", onFocusIn);
     document.addEventListener("focusout", forgetOnBlur);
@@ -962,6 +979,8 @@ export function PluginApp({
     document.addEventListener("pointerup", finishPointer, true);
     document.addEventListener("pointercancel", finishPointer, true);
     document.addEventListener("pointermove", recoverPointerRelease, true);
+    document.addEventListener("touchend", finishTouch, { capture: true, passive: true });
+    document.addEventListener("touchcancel", finishTouch, { capture: true, passive: true });
     document.addEventListener("scroll", onPointerScroll, true);
     document.addEventListener("contextmenu", onContextMenu, true);
     document.addEventListener("selectionchange", cancelForSelection);
@@ -977,6 +996,8 @@ export function PluginApp({
       document.removeEventListener("pointerup", finishPointer, true);
       document.removeEventListener("pointercancel", finishPointer, true);
       document.removeEventListener("pointermove", recoverPointerRelease, true);
+      document.removeEventListener("touchend", finishTouch, true);
+      document.removeEventListener("touchcancel", finishTouch, true);
       document.removeEventListener("scroll", onPointerScroll, true);
       document.removeEventListener("contextmenu", onContextMenu, true);
       document.removeEventListener("selectionchange", cancelForSelection);
