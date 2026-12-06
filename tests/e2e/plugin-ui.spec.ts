@@ -1106,17 +1106,6 @@ async function observeNavigationKeys(root: Locator) {
   });
 }
 
-test("a navigation key before the final batch resumes its focus handoff", async ({ page, request }) => {
-  const { preview, last } = await startPagingFromPreview(page, request);
-  await preview.click({ button: "right" });
-  await settlePluginFocus(preview);
-  await page.keyboard.press("ArrowDown");
-  await settlePluginFocus(preview);
-  expect(await preview.evaluate(() => document.activeElement === document.body)).toBe(true);
-  await completeHostAction(page, "Complete listing");
-  await expect(last).toBeFocused();
-});
-
 for (const timing of ["before", "after"] as const) {
   for (const key of ["Tab", "Shift+Tab"] as const) {
     test(`${key} follows native tab order ${timing} the final batch`, async ({ page, request }) => {
@@ -1142,6 +1131,28 @@ for (const timing of ["before", "after"] as const) {
 }
 
 for (const key of ["PageDown", "End"] as const) {
+  test(`${key} scrolls before the final batch and can focus it on a second press`, async ({ page, request }) => {
+    const { ui, preview, last } = await startPagingFromPreview(page, request);
+    const root = ui.locator("html");
+    await observeNavigationKeys(root);
+    await preview.click({ button: "right" });
+    await settlePluginFocus(root);
+
+    await page.keyboard.press(key);
+    await expect(root).toHaveAttribute("data-key-prevented", "false");
+    await expect.poll(() => root.evaluate(() => window.scrollY)).toBeGreaterThan(500);
+    await completeHostAction(page, "Complete listing");
+    await expect(last).toBeVisible();
+    await settlePluginFocus(root);
+    expect(await root.evaluate(() => document.activeElement === document.body)).toBe(true);
+    await expect(last).not.toBeInViewport();
+
+    await page.keyboard.press(key);
+    await expect(root).toHaveAttribute("data-key-prevented", "true");
+    await expect(last).toBeFocused();
+    await expect(last).toBeInViewport();
+  });
+
   test(`${key} scrolls while a final batch is pending and after a failed read`, async ({ page, request }) => {
     const { ui, preview, last } = await startPagingFromPreview(page, request);
     const root = ui.locator("html");
@@ -1272,6 +1283,49 @@ for (const gesture of ["wheel scroll", "selection into the preview"] as const) {
     }
   });
 }
+
+test("a stationary touch held across the final batch leaves focus on the background", async ({
+  browserName,
+  page,
+  request,
+}) => {
+  test.skip(browserName !== "chromium", "Native touch injection uses Chromium CDP");
+  const ui = await mountCreateBridge(page, request, "filled");
+  const more = ui.getByRole("button", { name: "More pages" });
+  const last = ui.getByRole("button", { name: "Last page", exact: true });
+  const root = ui.locator("html");
+  await root.evaluate((element) => {
+    document.body.style.cssText = "width:60%;min-height:4000px";
+    document.addEventListener("pointerdown", (event) => {
+      element.setAttribute("data-background-touch", String(event.pointerType === "touch" && event.target === element));
+    });
+  });
+  await more.press("Enter");
+  await expect(ui.getByText("Loading more pages…")).toBeVisible();
+
+  const frameBounds = (await page.locator('iframe[title="NoteFlare"]').boundingBox())!;
+  const client = await page.context().newCDPSession(page);
+  await client.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 1 });
+  await client.send("Input.dispatchTouchEvent", {
+    type: "touchStart",
+    touchPoints: [{ x: Math.round(frameBounds.x + frameBounds.width * 0.85), y: Math.round(frameBounds.y + 350) }],
+  });
+  try {
+    await expect(root).toHaveAttribute("data-background-touch", "true");
+    await expect(more).toBeFocused();
+    await completeHostAction(page, "Complete listing");
+    await expect(last).toBeVisible();
+    expect(await root.evaluate(() => document.activeElement === document.body)).toBe(true);
+  } finally {
+    await client.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  }
+  await settlePluginFocus(root);
+  expect(
+    await root.evaluate(() => ({ focusedOnBody: document.activeElement === document.body, y: window.scrollY })),
+  ).toEqual({ focusedOnBody: true, y: 0 });
+  await page.keyboard.press("ArrowDown");
+  await expect(last).toBeFocused();
+});
 
 test("a document opened from a notice does not take focus during a held preview selection", async ({
   page,
@@ -1528,9 +1582,9 @@ for (const chooseSearch of [false, true]) {
     await complete.evaluate((control: HTMLButtonElement) => control.click());
     await expect(last).toBeDisabled();
     expect(await last.evaluate(() => document.activeElement === document.body)).toBe(true);
+    const root = ui.locator("html");
     if (chooseSearch) await search.focus();
     else {
-      const root = ui.locator("html");
       await observeNavigationKeys(root);
       await ui.getByText("NoteFlare", { exact: true }).click({ button: "right" });
       await settlePluginFocus(root);
@@ -1541,6 +1595,13 @@ for (const chooseSearch of [false, true]) {
     }
     await completeRead.evaluate((control: HTMLButtonElement) => control.click());
     await expect(last).toBeEnabled();
+    if (!chooseSearch) {
+      await settlePluginFocus(root);
+      expect(await root.evaluate(() => document.activeElement === document.body)).toBe(true);
+      await expect.poll(() => root.evaluate(() => window.scrollY)).toBeGreaterThan(0);
+      await page.keyboard.press("PageDown");
+      await expect(root).toHaveAttribute("data-key-prevented", "true");
+    }
     await expect(chooseSearch ? search : last).toBeFocused();
   });
 }
