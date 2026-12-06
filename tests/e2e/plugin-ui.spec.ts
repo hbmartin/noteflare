@@ -1,4 +1,15 @@
-import { expect, test, type APIRequestContext, type FrameLocator, type Locator, type Page } from "@playwright/test";
+import {
+  expect,
+  test,
+  type APIRequestContext,
+  type FrameLocator,
+  type Locator,
+  type Page,
+  type PlaywrightTestArgs,
+  type PlaywrightTestOptions,
+  type PlaywrightWorkerArgs,
+  type PlaywrightWorkerOptions,
+} from "@playwright/test";
 
 test("bundled MCP App connects through the host bridge and preserves a conflicted draft", async ({ page, request }) => {
   const resource = await request.get("/plugin-ui/noteflare.html");
@@ -1704,6 +1715,26 @@ async function withholdScrollbarEvents(
   );
 }
 
+type ClassicScrollbarArgs = Pick<PlaywrightWorkerArgs, "playwright"> &
+  Pick<PlaywrightWorkerOptions, "browserName"> &
+  Pick<PlaywrightTestOptions, "isMobile" | "baseURL"> &
+  Pick<PlaywrightTestArgs, "request">;
+
+async function withClassicScrollbars(
+  { playwright, browserName, isMobile, baseURL, request }: ClassicScrollbarArgs,
+  run: (session: { page: Page } & Awaited<ReturnType<typeof mountFilledPager>>) => Promise<void>,
+) {
+  test.skip(browserName !== "chromium" || !!isMobile, "Uses a desktop Chromium scrollbar");
+  if (!baseURL) throw new Error("The plugin test requires a base URL.");
+  const browser = await playwright.chromium.launch(classicScrollbarLaunchOptions);
+  try {
+    const page = await browser.newPage({ baseURL, viewport: { width: 1200, height: 1000 } });
+    await run({ page, ...(await mountFilledPager(page, request)) });
+  } finally {
+    await browser.close();
+  }
+}
+
 for (const scenario of [
   "host focused",
   "pager removed mid-drag",
@@ -1715,21 +1746,14 @@ for (const scenario of [
   "range growth with a withheld mouseup",
   "range growth before the frame regains focus",
 ] as const) {
-  test(`a native scrollbar drag preserves focus with ${scenario}`, async ({
+  test(`a native scrollbar drag preserves focus with ${scenario}`, ({
     playwright,
     browserName,
     isMobile,
     baseURL,
     request,
-  }) => {
-    test.skip(browserName !== "chromium" || isMobile, "Uses a desktop Chromium scrollbar");
-    if (!baseURL) throw new Error("The plugin test requires a base URL.");
-    const browser = await playwright.chromium.launch(classicScrollbarLaunchOptions);
-    try {
-      const page = await browser.newPage({ baseURL, viewport: { width: 1200, height: 1000 } });
-      const ui = await mountCreateBridge(page, request, "filled");
-      const more = ui.getByRole("button", { name: "More pages" });
-      const last = ui.getByRole("button", { name: "Last page", exact: true });
+  }) =>
+    withClassicScrollbars({ playwright, browserName, isMobile, baseURL, request }, async ({ page, ui, more, last }) => {
       const creationWarning = scenario === "creation warning removed mid-drag";
       const original = creationWarning ? ui.getByRole("button", { name: "Dismiss creation warning" }) : more;
       const replacement = creationWarning ? ui.getByRole("group", { name: "Created Created notes." }) : last;
@@ -1816,27 +1840,17 @@ for (const scenario of [
         await page.keyboard.press("ArrowDown");
       }
       await expect(replacement).toBeFocused();
-    } finally {
-      await browser.close();
-    }
-  });
+    }));
 }
 
-test("a late scrollbar release does not replay PageDown after the row is enabled", async ({
+test("a late scrollbar release does not replay PageDown after the row is enabled", ({
   playwright,
   browserName,
   isMobile,
   baseURL,
   request,
-}) => {
-  test.skip(browserName !== "chromium" || isMobile, "Uses a desktop Chromium scrollbar");
-  if (!baseURL) throw new Error("The plugin test requires a base URL.");
-  const browser = await playwright.chromium.launch(classicScrollbarLaunchOptions);
-  try {
-    const page = await browser.newPage({ baseURL, viewport: { width: 1200, height: 1000 } });
-    const ui = await mountCreateBridge(page, request, "filled");
-    const more = ui.getByRole("button", { name: "More pages" });
-    const last = ui.getByRole("button", { name: "Last page", exact: true });
+}) =>
+  withClassicScrollbars({ playwright, browserName, isMobile, baseURL, request }, async ({ page, ui, more, last }) => {
     const root = ui.locator("html");
     await observeNavigationKeys(root);
     const { scroller, bounds, x } = await mountClassicScrollbar(ui, page);
@@ -1875,10 +1889,7 @@ test("a late scrollbar release does not replay PageDown after the row is enabled
     await page.keyboard.press("PageDown");
     await expect(root).toHaveAttribute("data-key-prevented", "true");
     await expect(last).toBeFocused();
-  } finally {
-    await browser.close();
-  }
-});
+  }));
 
 async function prepareScrollAnchor(scroller: Locator) {
   await scroller.evaluate((element) => {
@@ -1905,19 +1916,15 @@ for (const layoutChange of [
   "scroll anchoring",
   "anchoring with both releases withheld",
 ] as const) {
-  test(`${layoutChange} under a stationary thumb preserves focus until keyboard navigation`, async ({
+  test(`${layoutChange} under a stationary thumb preserves focus until keyboard navigation`, ({
     playwright,
     browserName,
     isMobile,
     baseURL,
     request,
-  }) => {
-    test.skip(browserName !== "chromium" || isMobile, "Uses a desktop Chromium scrollbar");
-    if (!baseURL) throw new Error("The plugin test requires a base URL.");
-    const browser = await playwright.chromium.launch(classicScrollbarLaunchOptions);
-    try {
-      const page = await browser.newPage({ baseURL, viewport: { width: 1200, height: 1000 } });
-      const { ui, more, last, body, loadMore } = await mountFilledPager(page, request);
+  }) =>
+    withClassicScrollbars({ playwright, browserName, isMobile, baseURL, request }, async ({ page, ...pager }) => {
+      const { ui, more, last, body, loadMore } = pager;
       const { scroller, bounds, x } = await mountClassicScrollbar(ui, page);
       await loadMore();
       const anchoring = layoutChange !== "clamping a scroller";
@@ -1952,10 +1959,7 @@ for (const layoutChange of [
       await expect(body).toBeFocused();
       await page.keyboard.press("ArrowDown");
       await expect(last).toBeFocused();
-    } finally {
-      await browser.close();
-    }
-  });
+    }));
 }
 
 for (const contactType of ["touch", "pen"] as const) {
