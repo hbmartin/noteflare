@@ -1379,6 +1379,51 @@ for (const contact of ["ordinary", "context menu", "context menu without pointer
   });
 }
 
+for (const release of ["pointerup", "touchend"] as const) {
+  test(`a detached pager restores focus from ${release}`, async ({ browserName, page, request }) => {
+    test.skip(browserName !== "chromium", "Native touch injection uses Chromium CDP");
+    const ui = await mountCreateBridge(page, request, "filled");
+    const more = ui.getByRole("button", { name: "More pages" });
+    const last = ui.getByRole("button", { name: "Last page", exact: true });
+    const root = ui.locator("html");
+    await more.press("Enter");
+    await expect(ui.getByText("Loading more pages…")).toBeVisible();
+    await more.evaluate((element, releaseEvent) => {
+      const html = document.documentElement;
+      element.addEventListener("touchstart", () => (html.dataset.pagerTouch = "started"), { once: true });
+      element.addEventListener(releaseEvent, () => (html.dataset.pagerTouch = String(element.isConnected)), true);
+      document.addEventListener(releaseEvent, () => (html.dataset.documentRelease = "true"), true);
+      // A context menu may suppress the compatibility mouse sequence, including focus on mousedown.
+      window.addEventListener("mousedown", (event) => event.preventDefault(), { capture: true, once: true });
+      window.addEventListener("click", (event) => event.stopImmediatePropagation(), { capture: true, once: true });
+      if (releaseEvent === "touchend") {
+        element.addEventListener("pointerup", (event) => event.stopImmediatePropagation(), true);
+        element.addEventListener("pointercancel", (event) => event.stopImmediatePropagation(), true);
+      }
+    }, release);
+
+    const bounds = (await more.boundingBox())!;
+    const client = await page.context().newCDPSession(page);
+    await client.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 1 });
+    await client.send("Input.dispatchTouchEvent", {
+      type: "touchStart",
+      touchPoints: [{ x: Math.round(bounds.x + bounds.width / 2), y: Math.round(bounds.y + bounds.height / 2) }],
+    });
+    try {
+      await expect(root).toHaveAttribute("data-pager-touch", "started");
+      await completeHostAction(page, "Complete listing");
+      await expect(more).toHaveCount(0);
+      await expect(last).toBeVisible();
+      expect(await root.evaluate(() => document.activeElement === document.body)).toBe(true);
+    } finally {
+      await client.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    }
+    await expect(root).toHaveAttribute("data-pager-touch", "false");
+    await expect(root).not.toHaveAttribute("data-document-release", "true");
+    await expect(last).toBeFocused();
+  });
+}
+
 test("a pen-tip context menu leaves paging focus deferred until contact ends", async ({ page, request }) => {
   const ui = await mountCreateBridge(page, request, "filled");
   const more = ui.getByRole("button", { name: "More pages" });
@@ -1405,6 +1450,44 @@ test("a pen-tip context menu leaves paging focus deferred until contact ends", a
         pointerType: "pen",
         button: 0,
         buttons: 0,
+      }),
+    );
+  });
+  await settlePluginFocus(root);
+  expect(await root.evaluate(() => document.activeElement === document.body)).toBe(true);
+  await page.keyboard.press("ArrowDown");
+  await expect(last).toBeFocused();
+});
+
+test("a pen barrel-button menu can resume paging without pointerup", async ({ page, request }) => {
+  const ui = await mountCreateBridge(page, request, "filled");
+  const more = ui.getByRole("button", { name: "More pages" });
+  const last = ui.getByRole("button", { name: "Last page", exact: true });
+  const root = ui.locator("html");
+  await more.press("Enter");
+  await expect(ui.getByText("Loading more pages…")).toBeVisible();
+  await root.evaluate((element) => {
+    element.dispatchEvent(
+      new PointerEvent("pointerdown", {
+        bubbles: true,
+        isPrimary: true,
+        pointerId: 21,
+        pointerType: "pen",
+        button: 2,
+        buttons: 2,
+      }),
+    );
+  });
+  await completeHostAction(page, "Complete listing");
+  await expect(last).toBeVisible();
+  await root.evaluate((element) => {
+    element.dispatchEvent(
+      new PointerEvent("contextmenu", {
+        bubbles: true,
+        isPrimary: true,
+        pointerId: 21,
+        pointerType: "pen",
+        button: 2,
       }),
     );
   });
@@ -1585,7 +1668,7 @@ for (const scenario of [
   "creation warning removed mid-drag",
   "left viewport scrollbar",
   "nested scrollbar with a withheld release",
-  "a nested scrollbar that grows before the first scroll",
+  "range growth matching the drag distance",
 ] as const) {
   test(`a native scrollbar drag preserves focus with ${scenario}`, async ({
     playwright,
@@ -1614,8 +1697,14 @@ for (const scenario of [
         await ui.getByRole("button", { name: "Discard and continue" }).press("Enter");
       }
       const inViewport = scenario === "left viewport scrollbar";
-      const growsDuringDrag = scenario === "a nested scrollbar that grows before the first scroll";
+      const growsDuringDrag = scenario === "range growth matching the drag distance";
       const { scroller, bounds, x } = await mountClassicScrollbar(ui, page, inViewport);
+      if (growsDuringDrag) {
+        await scroller.evaluate((element: HTMLElement) => {
+          element.style.height = "350px";
+          (element.firstElementChild as HTMLElement).style.height = "1714px";
+        });
+      }
       if (inViewport || growsDuringDrag || scenario === "nested scrollbar with a withheld release")
         await withholdScrollbarRelease(scroller);
 
@@ -1633,18 +1722,27 @@ for (const scenario of [
 
       await page.mouse.move(x, bounds.y + 25);
       await page.mouse.down();
+      const endY = bounds.y + (growsDuringDrag ? 125 : 120);
       try {
+        let growth = 0;
         if (growsDuringDrag) {
           const offsets = await scroller.evaluate((element) => {
             const before = element.scrollHeight;
             (element.firstElementChild as HTMLElement).style.height = "2400px";
             return { before, after: element.scrollHeight, top: element.scrollTop };
           });
-          expect(offsets.after).toBeGreaterThan(offsets.before);
+          growth = offsets.after - offsets.before;
+          expect(growth).toBeGreaterThan(0);
           expect(offsets.top).toBe(0);
         }
-        await page.mouse.move(x, bounds.y + 120, { steps: growsDuringDrag ? 1 : 7 });
-        await expect.poll(() => scroller.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+        await page.mouse.move(x, endY, { steps: growsDuringDrag ? 1 : 7 });
+        if (growsDuringDrag) {
+          await expect
+            .poll(() => scroller.evaluate((element, rangeGrowth) => Math.abs(element.scrollTop - rangeGrowth), growth))
+            .toBeLessThanOrEqual(1);
+        } else {
+          await expect.poll(() => scroller.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+        }
         if (endDuringDrag) {
           await expect(original).toBeFocused();
           await completeHostAction(page, creationWarning ? "Complete submitted create" : "Complete listing");
@@ -1657,7 +1755,7 @@ for (const scenario of [
       }
       if (endDuringDrag) {
         // If Chromium consumes the release, the next mouse move reports that no button is held.
-        await page.mouse.move(bounds.x + bounds.width / 2, bounds.y + 120);
+        await page.mouse.move(bounds.x + bounds.width / 2, endY);
       } else {
         await expect(host).toBeFocused();
         await focusPluginViewport(page);
@@ -1727,54 +1825,76 @@ test("a late scrollbar release does not replay PageDown after the row is enabled
   }
 });
 
-test("clamping a scroller under a stationary thumb does not restore focus", async ({
-  playwright,
-  browserName,
-  isMobile,
-  baseURL,
-  request,
-}) => {
-  test.skip(browserName !== "chromium" || isMobile, "Uses a desktop Chromium scrollbar");
-  if (!baseURL) throw new Error("The plugin test requires a base URL.");
-  const browser = await playwright.chromium.launch(classicScrollbarLaunchOptions);
-  try {
-    const page = await browser.newPage({ baseURL, viewport: { width: 1200, height: 1000 } });
-    const ui = await mountCreateBridge(page, request, "filled");
-    const more = ui.getByRole("button", { name: "More pages" });
-    const last = ui.getByRole("button", { name: "Last page", exact: true });
-    const { scroller, bounds, x } = await mountClassicScrollbar(ui, page);
-    await more.press("Enter");
-    await expect(ui.getByText("Loading more pages…")).toBeVisible();
-    await scroller.evaluate((element) => {
-      element.scrollTop = 900;
-    });
-    await settlePluginFocus(scroller);
-
-    const y = bounds.y + 190;
-    await page.mouse.move(x, y);
-    await page.mouse.down();
+for (const layoutChange of ["clamping a scroller", "scroll anchoring"] as const) {
+  test(`${layoutChange} under a stationary thumb does not restore focus`, async ({
+    playwright,
+    browserName,
+    isMobile,
+    baseURL,
+    request,
+  }) => {
+    test.skip(browserName !== "chromium" || isMobile, "Uses a desktop Chromium scrollbar");
+    if (!baseURL) throw new Error("The plugin test requires a base URL.");
+    const browser = await playwright.chromium.launch(classicScrollbarLaunchOptions);
     try {
-      await expect(more).toBeFocused();
-      expect(await scroller.evaluate((element) => element.scrollTop)).toBe(900);
-      await scroller.evaluate((element) => {
-        (element.firstElementChild as HTMLElement).style.height = "1000px";
-      });
-      await expect.poll(() => scroller.evaluate((element) => element.scrollTop)).toBe(660);
+      const page = await browser.newPage({ baseURL, viewport: { width: 1200, height: 1000 } });
+      const ui = await mountCreateBridge(page, request, "filled");
+      const more = ui.getByRole("button", { name: "More pages" });
+      const last = ui.getByRole("button", { name: "Last page", exact: true });
+      const { scroller, bounds, x } = await mountClassicScrollbar(ui, page);
+      await more.press("Enter");
+      await expect(ui.getByText("Loading more pages…")).toBeVisible();
+      const anchoring = layoutChange === "scroll anchoring";
+      const originalOffset = anchoring ? 805 : 900;
+      await scroller.evaluate(
+        (element, { anchoring: hasAnchor, originalOffset: top }) => {
+          if (hasAnchor) {
+            const spacer = Object.assign(document.createElement("div"), { style: "height:800px;overflow-anchor:none" });
+            const anchor = Object.assign(document.createElement("p"), {
+              style: "margin:0;height:500px",
+              textContent: "Visible scroll anchor",
+            });
+            const tail = Object.assign(document.createElement("div"), { style: "height:1100px;overflow-anchor:none" });
+            element.replaceChildren(spacer, anchor, tail);
+          }
+          element.scrollTop = top;
+        },
+        { anchoring, originalOffset },
+      );
       await settlePluginFocus(scroller);
-      await completeHostAction(page, "Complete listing");
-      await expect(last).toBeVisible();
+      const anchor = scroller.getByText("Visible scroll anchor");
+      const anchorTop = anchoring ? await anchor.evaluate((element) => element.getBoundingClientRect().top) : null;
+
+      const y = bounds.y + (anchoring ? 140 : 190);
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      try {
+        await expect(more).toBeFocused();
+        expect(await scroller.evaluate((element) => element.scrollTop)).toBe(originalOffset);
+        await scroller.evaluate(
+          (element, height) => {
+            (element.firstElementChild as HTMLElement).style.height = height;
+          },
+          anchoring ? "650px" : "1000px",
+        );
+        await expect.poll(() => scroller.evaluate((element) => element.scrollTop)).toBe(anchoring ? 655 : 660);
+        if (anchoring) expect(await anchor.evaluate((element) => element.getBoundingClientRect().top)).toBe(anchorTop);
+        await settlePluginFocus(scroller);
+        await completeHostAction(page, "Complete listing");
+        await expect(last).toBeVisible();
+      } finally {
+        await page.mouse.up();
+      }
+      await page.mouse.move(bounds.x + bounds.width / 2, y);
+      await settlePluginFocus(scroller);
+      expect(await last.evaluate(() => document.activeElement === document.body)).toBe(true);
+      await page.keyboard.press("ArrowDown");
+      await expect(last).toBeFocused();
     } finally {
-      await page.mouse.up();
+      await browser.close();
     }
-    await page.mouse.move(bounds.x + bounds.width / 2, y);
-    await settlePluginFocus(scroller);
-    expect(await last.evaluate(() => document.activeElement === document.body)).toBe(true);
-    await page.keyboard.press("ArrowDown");
-    await expect(last).toBeFocused();
-  } finally {
-    await browser.close();
-  }
-});
+  });
+}
 
 for (const interaction of ["right click", "keyboard only", "a new focus target"] as const) {
   test(`last-batch focus during host navigation with ${interaction}`, async ({ page, request }) => {
