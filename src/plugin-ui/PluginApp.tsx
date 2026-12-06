@@ -30,12 +30,21 @@ type SidebarFocus = { trigger: HTMLElement; waitForReturn: boolean; ownedFocusWh
 type FocusAttempt = "layout" | "return" | "keyboard";
 type PagerOrigin = { trigger: HTMLButtonElement; folderId: symbol; searchGeneration: number };
 type ScrollPosition = { left: number; top: number; horizontalRange: number; verticalRange: number };
+type ScrollAxisEvidence = { pressCoordinate: number; moved: boolean; pendingScroll: boolean };
 type SidebarPointer = {
   id: number;
   pointerType: string;
+  button: number;
+  buttonsAtPress: number;
   trigger: HTMLElement | null;
   startedOnTrigger: boolean;
-  scroll: { element: Element; position: ScrollPosition } | null;
+  scroll: {
+    element: Element;
+    position: ScrollPosition;
+    horizontal: ScrollAxisEvidence;
+    vertical: ScrollAxisEvidence;
+  } | null;
+  targetListeners: AbortController | null;
   scrolled: boolean;
   choseContent: boolean;
   released: boolean;
@@ -94,13 +103,23 @@ function readScrollPosition(element: Element): ScrollPosition {
   };
 }
 
-function scrollOffsetMoved(previousOffset: number, offset: number, previousRange: number, range: number) {
+function observeScrollAxis(
+  axis: ScrollAxisEvidence,
+  previousOffset: number,
+  offset: number,
+  previousRange: number,
+  range: number,
+) {
   // The range is rounded to whole CSS pixels, while the offset can be fractional or negative.
   const clamped =
     range < previousRange &&
     Math.abs(previousOffset) > range &&
     Math.abs(offset - Math.sign(previousOffset) * range) <= 1;
-  return offset !== previousOffset && !clamped;
+  if (offset === previousOffset || clamped) return false;
+  if (range === previousRange || axis.moved) return true;
+  // Scroll anchoring can also change the offset. Wait for movement along this axis.
+  axis.pendingScroll = true;
+  return false;
 }
 
 function rejectedMutation(cause: unknown, kind: PendingMutation["kind"]) {
@@ -813,6 +832,7 @@ export function PluginApp({
 
     function clearPointer(keepSelection = false) {
       window.cancelAnimationFrame(pointerFrame);
+      pointer?.targetListeners?.abort();
       pointer = null;
       if (!keepSelection) selectionAtPress = undefined;
       pointerFocus.current = null;
@@ -860,15 +880,26 @@ export function PluginApp({
       clearPointer();
       const trigger =
         document.hasFocus() && document.activeElement === lastSidebarFocus.current ? lastSidebarFocus.current : null;
-      const pressed = event.button === 0 && event.target instanceof Element ? event.target : null;
+      const element = event.target instanceof Element ? event.target : null;
+      const pressed = event.button === 0 ? element : null;
       const scroller = pressed === document.documentElement ? document.scrollingElement : pressed;
       if (pressed) selectionAtPress = previewSelection()?.cloneRange() ?? null;
       pointer = {
         id: event.pointerId,
         pointerType: event.pointerType,
+        button: event.button,
+        buttonsAtPress: event.buttons,
         trigger,
         startedOnTrigger: !!trigger && event.target instanceof Node && trigger.contains(event.target),
-        scroll: scroller ? { element: scroller, position: readScrollPosition(scroller) } : null,
+        scroll: scroller
+          ? {
+              element: scroller,
+              position: readScrollPosition(scroller),
+              horizontal: { pressCoordinate: event.clientX, moved: false, pendingScroll: false },
+              vertical: { pressCoordinate: event.clientY, moved: false, pendingScroll: false },
+            }
+          : null,
+        targetListeners: event.pointerType === "touch" && element ? listenOnTouchTarget(element) : null,
         scrolled: false,
         choseContent: false,
         released: false,
@@ -884,11 +915,26 @@ export function PluginApp({
       const position = readScrollPosition(scroll.element);
       scroll.position = position;
       if (
-        scrollOffsetMoved(previous.left, position.left, previous.horizontalRange, position.horizontalRange) ||
-        scrollOffsetMoved(previous.top, position.top, previous.verticalRange, position.verticalRange)
+        observeScrollAxis(
+          scroll.horizontal,
+          previous.left,
+          position.left,
+          previous.horizontalRange,
+          position.horizontalRange,
+        ) ||
+        observeScrollAxis(scroll.vertical, previous.top, position.top, previous.verticalRange, position.verticalRange)
       ) {
         pointer.scrolled = true;
       }
+    }
+
+    function recordPointerTravel(event: MouseEvent) {
+      const scroll = pointer?.scroll;
+      if (!pointer || pointer.released || pointer.scrolled || !scroll) return;
+      const { horizontal, vertical } = scroll;
+      horizontal.moved ||= event.clientX !== horizontal.pressCoordinate;
+      vertical.moved ||= event.clientY !== vertical.pressCoordinate;
+      pointer.scrolled = (horizontal.moved && horizontal.pendingScroll) || (vertical.moved && vertical.pendingScroll);
     }
 
     function releasePointer() {
@@ -896,6 +942,7 @@ export function PluginApp({
       if (!released || released.released) return;
       cancelForSelection();
       released.released = true;
+      released.targetListeners?.abort();
       // Click and native selection handling can follow the terminal pointer event.
       pointerFrame = window.requestAnimationFrame(() => {
         if (cancelForSelection()) discardHandoffs();
@@ -924,19 +971,41 @@ export function PluginApp({
     }
 
     function finishPointer(event: PointerEvent) {
-      if (pointer?.id === event.pointerId) releasePointer();
+      if (pointer?.id !== event.pointerId) return;
+      if (event.type === "pointerup") recordPointerTravel(event);
+      releasePointer();
     }
 
-    function recoverPointerRelease(event: PointerEvent) {
-      if (event.buttons === 0) finishPointer(event);
+    function onPointerMove(event: PointerEvent) {
+      if (pointer?.id !== event.pointerId) return;
+      if (event.buttons === 0) releasePointer();
+      else if (event.buttons & 1) recordPointerTravel(event);
+    }
+
+    function recordMouseRelease(event: MouseEvent) {
+      // Chrome can send mouseup for a scrollbar drag even when it eats pointerup.
+      if (pointer?.pointerType === "mouse" && event.button === pointer.button) recordPointerTravel(event);
     }
 
     function finishTouch(event: TouchEvent) {
       if (pointer?.pointerType === "touch" && event.touches.length === 0) releasePointer();
     }
 
+    function listenOnTouchTarget(element: Element) {
+      const listeners = new AbortController();
+      const options = { signal: listeners.signal, passive: true };
+      // A detached target can receive the release without it reaching the document.
+      element.addEventListener("pointerup", finishPointer as EventListener, options);
+      element.addEventListener("pointercancel", finishPointer as EventListener, options);
+      element.addEventListener("touchend", finishTouch as EventListener, options);
+      element.addEventListener("touchcancel", finishTouch as EventListener, options);
+      return listeners;
+    }
+
     function onContextMenu(event: MouseEvent) {
-      if (pointer?.pointerType !== "mouse") return;
+      if (!pointer) return;
+      const barrelPress = pointer.pointerType === "pen" && pointer.button === 2 && !(pointer.buttonsAtPress & 1);
+      if (pointer.pointerType !== "mouse" && !barrelPress) return;
       const matches = event instanceof PointerEvent ? event.pointerId === pointer.id : event.button === 2;
       if (matches) releasePointer();
     }
@@ -978,7 +1047,8 @@ export function PluginApp({
     document.addEventListener("pointerdown", startPointer, true);
     document.addEventListener("pointerup", finishPointer, true);
     document.addEventListener("pointercancel", finishPointer, true);
-    document.addEventListener("pointermove", recoverPointerRelease, true);
+    document.addEventListener("pointermove", onPointerMove, true);
+    document.addEventListener("mouseup", recordMouseRelease, true);
     document.addEventListener("touchend", finishTouch, { capture: true, passive: true });
     document.addEventListener("touchcancel", finishTouch, { capture: true, passive: true });
     document.addEventListener("scroll", onPointerScroll, true);
@@ -995,7 +1065,8 @@ export function PluginApp({
       document.removeEventListener("pointerdown", startPointer, true);
       document.removeEventListener("pointerup", finishPointer, true);
       document.removeEventListener("pointercancel", finishPointer, true);
-      document.removeEventListener("pointermove", recoverPointerRelease, true);
+      document.removeEventListener("pointermove", onPointerMove, true);
+      document.removeEventListener("mouseup", recordMouseRelease, true);
       document.removeEventListener("touchend", finishTouch, true);
       document.removeEventListener("touchcancel", finishTouch, true);
       document.removeEventListener("scroll", onPointerScroll, true);
