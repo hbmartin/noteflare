@@ -3,6 +3,7 @@ import type { App } from "@modelcontextprotocol/ext-apps";
 import {
   pluginModelContext,
   type AttachmentResult,
+  type ContextPage,
   type ContextStatusListener,
   type SourceAttachment,
 } from "./model-context";
@@ -52,11 +53,7 @@ export interface PluginApi {
   diagram(id: string, cursor?: string): Promise<PluginDiagram>;
   create(input: CreateInput): Promise<z.infer<typeof pageMutationResultSchema>>;
   save(input: SaveInput): Promise<z.infer<typeof pageMutationResultSchema>>;
-  context(
-    page: Pick<PluginDocument, "id" | "title" | "url"> | null,
-    selectedText?: string,
-    onStatus?: ContextStatusListener,
-  ): Promise<void>;
+  context(page: ContextPage | null, selectedText?: string, onStatus?: ContextStatusListener): Promise<void>;
   canAttach(): boolean;
   attach(items: SourceAttachment[]): Promise<AttachmentResult>;
   link(url: string): Promise<void>;

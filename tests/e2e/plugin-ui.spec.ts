@@ -1379,15 +1379,40 @@ for (const contact of ["ordinary", "context menu", "context menu without pointer
   });
 }
 
+async function mountFilledPager(page: Page, request: APIRequestContext) {
+  const ui = await mountCreateBridge(page, request, "filled");
+  const more = ui.getByRole("button", { name: "More pages" });
+  const last = ui.getByRole("button", { name: "Last page", exact: true });
+  const root = ui.locator("html");
+  const body = ui.locator("body");
+  const loadMore = async () => {
+    await more.press("Enter");
+    await expect(ui.getByText("Loading more pages…")).toBeVisible();
+  };
+  return { ui, more, last, root, body, loadMore };
+}
+
+async function dispatchPointer(
+  target: Locator,
+  type: string,
+  init: Pick<PointerEventInit, "pointerId" | "pointerType" | "button" | "buttons" | "clientX" | "clientY">,
+) {
+  await target.evaluate(
+    (element, { eventType, pointer }) => {
+      element.dispatchEvent(new PointerEvent(eventType, { bubbles: true, isPrimary: true, ...pointer }));
+    },
+    { eventType: type, pointer: init },
+  );
+}
+
+const penTip = { pointerId: 21, pointerType: "pen", button: 0, buttons: 1 };
+const penBarrel = { ...penTip, button: 2, buttons: 2 };
+
 for (const release of ["pointerup", "touchend"] as const) {
   test(`a detached pager restores focus from ${release}`, async ({ browserName, page, request }) => {
     test.skip(browserName !== "chromium", "Native touch injection uses Chromium CDP");
-    const ui = await mountCreateBridge(page, request, "filled");
-    const more = ui.getByRole("button", { name: "More pages" });
-    const last = ui.getByRole("button", { name: "Last page", exact: true });
-    const root = ui.locator("html");
-    await more.press("Enter");
-    await expect(ui.getByText("Loading more pages…")).toBeVisible();
+    const { more, last, root, body, loadMore } = await mountFilledPager(page, request);
+    await loadMore();
     await more.evaluate((element, releaseEvent) => {
       const html = document.documentElement;
       element.addEventListener("touchstart", () => (html.dataset.pagerTouch = "started"), { once: true });
@@ -1413,7 +1438,7 @@ for (const release of ["pointerup", "touchend"] as const) {
       await completeHostAction(page, "Complete listing");
       await expect(more).toHaveCount(0);
       await expect(last).toBeVisible();
-      expect(await root.evaluate(() => document.activeElement === document.body)).toBe(true);
+      await expect(body).toBeFocused();
     } finally {
       await client.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
     }
@@ -1423,178 +1448,78 @@ for (const release of ["pointerup", "touchend"] as const) {
   });
 }
 
-for (const release of ["pointerup", "touchend"] as const) {
-  test(`a detached pager restores focus from a pen ${release}`, async ({ browserName, page, request }) => {
-    test.skip(release === "touchend" && browserName !== "chromium", "Constructs a TouchEvent");
-    const ui = await mountCreateBridge(page, request, "filled");
-    const more = ui.getByRole("button", { name: "More pages" });
-    const last = ui.getByRole("button", { name: "Last page", exact: true });
-    const root = ui.locator("html");
-    await more.press("Enter");
-    await expect(ui.getByText("Loading more pages…")).toBeVisible();
-    await more.evaluate((element) => {
-      // A pen on a touchscreen is captured by the pressed control, like a finger.
-      (window as Window & { pressedPager?: Element }).pressedPager = element;
-      element.dispatchEvent(
-        new PointerEvent("pointerdown", {
-          bubbles: true,
-          isPrimary: true,
-          pointerId: 31,
-          pointerType: "pen",
-          button: 0,
-          buttons: 1,
-        }),
-      );
-    });
+for (const release of ["pointerup", "pointercancel"] as const) {
+  test(`a detached pager waits for the pen's ${release}`, async ({ browserName, page, request }) => {
+    const { more, last, root, body, loadMore } = await mountFilledPager(page, request);
+    await loadMore();
+    // Keep a handle to the pressed node so releases can be delivered after it is removed.
+    const pressedPager = await more.elementHandle();
+    if (browserName === "chromium") {
+      await dispatchPointer(more, "pointerdown", { ...penTip, pointerType: "touch", pointerId: 30 });
+    }
+    await dispatchPointer(more, "pointerdown", penTip);
     await completeHostAction(page, "Complete listing");
     await expect(more).toHaveCount(0);
     await expect(last).toBeVisible();
     await settlePluginFocus(root);
-    expect(await root.evaluate(() => document.activeElement === document.body)).toBe(true);
+    await expect(body).toBeFocused();
 
-    await root.evaluate((_, releaseEvent) => {
-      const element = (window as Window & { pressedPager?: Element }).pressedPager!;
-      if (element.isConnected) throw new Error("The pager should be detached.");
-      element.dispatchEvent(
-        releaseEvent === "pointerup"
-          ? new PointerEvent("pointerup", {
-              bubbles: true,
-              isPrimary: true,
-              pointerId: 31,
-              pointerType: "pen",
-              button: 0,
-              buttons: 0,
-            })
-          : new TouchEvent("touchend", { bubbles: true, touches: [] }),
-      );
-    }, release);
+    if (browserName === "chromium") {
+      await pressedPager.evaluate((element) => {
+        const finger = new Touch({ identifier: 30, target: element });
+        element.dispatchEvent(new TouchEvent("touchend", { bubbles: true, touches: [], changedTouches: [finger] }));
+      });
+      await settlePluginFocus(root);
+      await expect(body).toBeFocused();
+    }
+
+    // The device type must match even if the browser reuses the pen's pointer ID.
+    await pressedPager.evaluate((element, pen) => {
+      for (const type of ["pointerup", "pointermove"]) {
+        element.dispatchEvent(
+          new PointerEvent(type, { ...pen, bubbles: true, isPrimary: true, pointerType: "touch", buttons: 0 }),
+        );
+      }
+    }, penTip);
+    await settlePluginFocus(root);
+    await expect(body).toBeFocused();
+
+    await pressedPager.evaluate(
+      (element, { type, pen }) => {
+        element.dispatchEvent(new PointerEvent(type, { ...pen, bubbles: true, isPrimary: true, buttons: 0 }));
+      },
+      { type: release, pen: penTip },
+    );
     await expect(last).toBeFocused();
   });
 }
 
-test("a pen-tip context menu leaves paging focus deferred until contact ends", async ({ page, request }) => {
-  const ui = await mountCreateBridge(page, request, "filled");
-  const more = ui.getByRole("button", { name: "More pages" });
-  const last = ui.getByRole("button", { name: "Last page", exact: true });
-  const root = ui.locator("html");
-  await more.press("Enter");
-  await expect(ui.getByText("Loading more pages…")).toBeVisible();
-  await root.evaluate((element) => {
-    const contact = { bubbles: true, isPrimary: true, pointerId: 21, pointerType: "pen", button: 0, buttons: 1 };
-    element.dispatchEvent(new PointerEvent("pointerdown", contact));
-    element.dispatchEvent(new PointerEvent("contextmenu", contact));
-  });
-  await settlePluginFocus(root);
-  await completeHostAction(page, "Complete listing");
-  await expect(last).toBeVisible();
-  expect(await root.evaluate(() => document.activeElement === document.body)).toBe(true);
+for (const contact of ["tip", "tip after barrel press", "barrel only"] as const) {
+  test(`a pen context menu preserves paging focus rules for ${contact}`, async ({ page, request }) => {
+    const { last, root, body, loadMore } = await mountFilledPager(page, request);
+    await loadMore();
+    await dispatchPointer(root, "pointerdown", contact === "tip" ? penTip : penBarrel);
+    if (contact === "tip after barrel press") {
+      await dispatchPointer(root, "pointermove", { ...penTip, buttons: 3 });
+    }
+    if (contact === "tip") await dispatchPointer(root, "contextmenu", penTip);
+    await completeHostAction(page, "Complete listing");
+    await expect(last).toBeVisible();
+    if (contact !== "tip") await dispatchPointer(root, "contextmenu", penBarrel);
+    await settlePluginFocus(root);
+    await expect(body).toBeFocused();
 
-  await root.evaluate((element) => {
-    element.dispatchEvent(
-      new PointerEvent("pointerup", {
-        bubbles: true,
-        isPrimary: true,
-        pointerId: 21,
-        pointerType: "pen",
-        button: 0,
-        buttons: 0,
-      }),
-    );
+    if (contact !== "barrel only") {
+      await page.keyboard.press("ArrowDown");
+      await expect(body).toBeFocused();
+      await dispatchPointer(root, "pointerup", { ...penTip, buttons: 0 });
+      await settlePluginFocus(root);
+      await expect(body).toBeFocused();
+    }
+    await page.keyboard.press("ArrowDown");
+    await expect(last).toBeFocused();
   });
-  await settlePluginFocus(root);
-  expect(await root.evaluate(() => document.activeElement === document.body)).toBe(true);
-  await page.keyboard.press("ArrowDown");
-  await expect(last).toBeFocused();
-});
-
-test("a pen barrel-button menu after tip contact leaves paging focus deferred until contact ends", async ({
-  page,
-  request,
-}) => {
-  const ui = await mountCreateBridge(page, request, "filled");
-  const more = ui.getByRole("button", { name: "More pages" });
-  const last = ui.getByRole("button", { name: "Last page", exact: true });
-  const root = ui.locator("html");
-  await more.press("Enter");
-  await expect(ui.getByText("Loading more pages…")).toBeVisible();
-  await root.evaluate((element) => {
-    const pen = { bubbles: true, isPrimary: true, pointerId: 21, pointerType: "pen" };
-    element.dispatchEvent(new PointerEvent("pointerdown", { ...pen, button: 2, buttons: 2 }));
-    // The tip touches down while the barrel button is still held.
-    element.dispatchEvent(new PointerEvent("pointermove", { ...pen, button: 0, buttons: 3 }));
-  });
-  await completeHostAction(page, "Complete listing");
-  await expect(last).toBeVisible();
-  await root.evaluate((element) => {
-    element.dispatchEvent(
-      new PointerEvent("contextmenu", {
-        bubbles: true,
-        isPrimary: true,
-        pointerId: 21,
-        pointerType: "pen",
-        button: 2,
-      }),
-    );
-  });
-  await settlePluginFocus(root);
-  await page.keyboard.press("ArrowDown");
-  await settlePluginFocus(root);
-  expect(await root.evaluate(() => document.activeElement === document.body)).toBe(true);
-
-  await root.evaluate((element) => {
-    element.dispatchEvent(
-      new PointerEvent("pointerup", {
-        bubbles: true,
-        isPrimary: true,
-        pointerId: 21,
-        pointerType: "pen",
-        button: 0,
-        buttons: 0,
-      }),
-    );
-  });
-  await settlePluginFocus(root);
-  await page.keyboard.press("ArrowDown");
-  await expect(last).toBeFocused();
-});
-
-test("a pen barrel-button menu can resume paging without pointerup", async ({ page, request }) => {
-  const ui = await mountCreateBridge(page, request, "filled");
-  const more = ui.getByRole("button", { name: "More pages" });
-  const last = ui.getByRole("button", { name: "Last page", exact: true });
-  const root = ui.locator("html");
-  await more.press("Enter");
-  await expect(ui.getByText("Loading more pages…")).toBeVisible();
-  await root.evaluate((element) => {
-    element.dispatchEvent(
-      new PointerEvent("pointerdown", {
-        bubbles: true,
-        isPrimary: true,
-        pointerId: 21,
-        pointerType: "pen",
-        button: 2,
-        buttons: 2,
-      }),
-    );
-  });
-  await completeHostAction(page, "Complete listing");
-  await expect(last).toBeVisible();
-  await root.evaluate((element) => {
-    element.dispatchEvent(
-      new PointerEvent("contextmenu", {
-        bubbles: true,
-        isPrimary: true,
-        pointerId: 21,
-        pointerType: "pen",
-        button: 2,
-      }),
-    );
-  });
-  await settlePluginFocus(root);
-  expect(await root.evaluate(() => document.activeElement === document.body)).toBe(true);
-  await page.keyboard.press("ArrowDown");
-  await expect(last).toBeFocused();
-});
+}
 
 test("a document opened from a notice does not take focus during a held preview selection", async ({
   page,
@@ -1720,7 +1645,7 @@ const classicScrollbarLaunchOptions = {
   args: ["--disable-features=OverlayScrollbar"],
 };
 
-async function mountClassicScrollbar(ui: FrameLocator, page: Page, inViewport = false) {
+async function mountScrollFixture(ui: FrameLocator, inViewport = false) {
   await ui.getByRole("main").evaluate((main, atViewport) => {
     if (atViewport) {
       document.documentElement.dir = "rtl";
@@ -1739,7 +1664,11 @@ async function mountClassicScrollbar(ui: FrameLocator, page: Page, inViewport = 
       "#scrollbar-fixture::-webkit-scrollbar{width:18px} #scrollbar-fixture::-webkit-scrollbar-thumb{background:#888}";
     document.head.append(style);
   }, inViewport);
-  const scroller = ui.locator(inViewport ? "html" : "#scrollbar-fixture");
+  return ui.locator(inViewport ? "html" : "#scrollbar-fixture");
+}
+
+async function mountClassicScrollbar(ui: FrameLocator, page: Page, inViewport = false) {
+  const scroller = await mountScrollFixture(ui, inViewport);
   const bounds = (await (inViewport ? page.locator('iframe[title="NoteFlare"]') : scroller).boundingBox())!;
   const gutter = await scroller.evaluate(
     (element, atViewport) =>
@@ -1751,13 +1680,28 @@ async function mountClassicScrollbar(ui: FrameLocator, page: Page, inViewport = 
   return { scroller, bounds, x };
 }
 
-async function withholdScrollbarRelease(scroller: Locator, includeMouseup = false) {
-  await scroller.evaluate((_, withholdMouseup) => {
-    // Withhold the release while preserving the browser's native scrollbar drag.
-    for (const type of withholdMouseup ? ["pointerup", "mouseup"] : ["pointerup"]) {
-      window.addEventListener(type, (event) => event.stopImmediatePropagation(), { once: true, capture: true });
-    }
-  }, includeMouseup);
+async function withholdScrollbarEvents(
+  scroller: Locator,
+  { mouseup = false, heldMoves = false }: { mouseup?: boolean; heldMoves?: boolean } = {},
+) {
+  await scroller.evaluate(
+    (_, withheld) => {
+      // Preserve the browser's native scrollbar drag while filtering events seen by the app.
+      for (const type of withheld.mouseup ? ["pointerup", "mouseup"] : ["pointerup"]) {
+        window.addEventListener(type, (event) => event.stopImmediatePropagation(), { once: true, capture: true });
+      }
+      if (withheld.heldMoves) {
+        window.addEventListener(
+          "pointermove",
+          (event) => {
+            if (event.buttons & 1) event.stopImmediatePropagation();
+          },
+          true,
+        );
+      }
+    },
+    { mouseup, heldMoves },
+  );
 }
 
 for (const scenario of [
@@ -1767,6 +1711,7 @@ for (const scenario of [
   "left viewport scrollbar",
   "nested scrollbar with a withheld release",
   "range growth matching the drag distance",
+  "range growth with a one-pixel mouse drag",
   "range growth with a withheld mouseup",
   "range growth before the frame regains focus",
 ] as const) {
@@ -1799,6 +1744,7 @@ for (const scenario of [
       const inViewport = scenario === "left viewport scrollbar";
       const growsDuringDrag = scenario.startsWith("range growth");
       const regainsFocus = scenario === "range growth before the frame regains focus";
+      const shortDrag = scenario === "range growth with a one-pixel mouse drag";
       const withholdMouseup = scenario === "range growth with a withheld mouseup" || regainsFocus;
       const { scroller, bounds, x } = await mountClassicScrollbar(ui, page, inViewport);
       if (growsDuringDrag) {
@@ -1807,8 +1753,9 @@ for (const scenario of [
           (element.firstElementChild as HTMLElement).style.height = "1714px";
         });
       }
-      if (inViewport || growsDuringDrag || scenario === "nested scrollbar with a withheld release")
-        await withholdScrollbarRelease(scroller, withholdMouseup);
+      if (inViewport || growsDuringDrag || scenario === "nested scrollbar with a withheld release") {
+        await withholdScrollbarEvents(scroller, { mouseup: withholdMouseup, heldMoves: withholdMouseup || shortDrag });
+      }
 
       if (creationWarning) await original.focus();
       else {
@@ -1825,7 +1772,7 @@ for (const scenario of [
 
       await page.mouse.move(x, bounds.y + 25);
       await page.mouse.down();
-      const endY = bounds.y + (growsDuringDrag ? 125 : 120);
+      const endY = bounds.y + (shortDrag ? 26 : growsDuringDrag ? 125 : 120);
       try {
         let growth = 0;
         if (growsDuringDrag) {
@@ -1839,7 +1786,7 @@ for (const scenario of [
           expect(offsets.top).toBe(0);
         }
         await page.mouse.move(x, endY, { steps: growsDuringDrag ? 1 : 7 });
-        if (growsDuringDrag) {
+        if (growsDuringDrag && !shortDrag) {
           await expect
             .poll(() => scroller.evaluate((element, rangeGrowth) => Math.abs(element.scrollTop - rangeGrowth), growth))
             .toBeLessThanOrEqual(1);
@@ -1862,6 +1809,11 @@ for (const scenario of [
       } else {
         await expect(host).toBeFocused();
         await focusPluginViewport(page);
+      }
+      if (withholdMouseup) {
+        await settlePluginFocus(scroller);
+        await expect(ui.locator("body")).toBeFocused();
+        await page.keyboard.press("ArrowDown");
       }
       await expect(replacement).toBeFocused();
     } finally {
@@ -1888,7 +1840,7 @@ test("a late scrollbar release does not replay PageDown after the row is enabled
     const root = ui.locator("html");
     await observeNavigationKeys(root);
     const { scroller, bounds, x } = await mountClassicScrollbar(ui, page);
-    await withholdScrollbarRelease(scroller);
+    await withholdScrollbarEvents(scroller);
     await page.locator("#hold-next-load").check();
     await more.press("Enter");
     await expect(ui.getByText("Loading more pages…")).toBeVisible();
@@ -1928,8 +1880,32 @@ test("a late scrollbar release does not replay PageDown after the row is enabled
   }
 });
 
-for (const layoutChange of ["clamping a scroller", "scroll anchoring"] as const) {
-  test(`${layoutChange} under a stationary thumb does not restore focus`, async ({
+async function prepareScrollAnchor(scroller: Locator) {
+  await scroller.evaluate((element) => {
+    const spacer = Object.assign(document.createElement("div"), { style: "height:800px;overflow-anchor:none" });
+    const anchor = Object.assign(document.createElement("p"), {
+      style: "margin:0;height:500px",
+      textContent: "Visible scroll anchor",
+    });
+    const tail = Object.assign(document.createElement("div"), { style: "height:1100px;overflow-anchor:none" });
+    element.replaceChildren(spacer, anchor, tail);
+    element.scrollTop = 805;
+  });
+  await settlePluginFocus(scroller);
+}
+
+async function resizeScrollContent(scroller: Locator, height: string) {
+  await scroller.evaluate((element, size) => {
+    (element.firstElementChild as HTMLElement).style.height = size;
+  }, height);
+}
+
+for (const layoutChange of [
+  "clamping a scroller",
+  "scroll anchoring",
+  "anchoring with both releases withheld",
+] as const) {
+  test(`${layoutChange} under a stationary thumb preserves focus until keyboard navigation`, async ({
     playwright,
     browserName,
     isMobile,
@@ -1941,30 +1917,18 @@ for (const layoutChange of ["clamping a scroller", "scroll anchoring"] as const)
     const browser = await playwright.chromium.launch(classicScrollbarLaunchOptions);
     try {
       const page = await browser.newPage({ baseURL, viewport: { width: 1200, height: 1000 } });
-      const ui = await mountCreateBridge(page, request, "filled");
-      const more = ui.getByRole("button", { name: "More pages" });
-      const last = ui.getByRole("button", { name: "Last page", exact: true });
+      const { ui, more, last, body, loadMore } = await mountFilledPager(page, request);
       const { scroller, bounds, x } = await mountClassicScrollbar(ui, page);
-      await more.press("Enter");
-      await expect(ui.getByText("Loading more pages…")).toBeVisible();
-      const anchoring = layoutChange === "scroll anchoring";
+      await loadMore();
+      const anchoring = layoutChange !== "clamping a scroller";
       const originalOffset = anchoring ? 805 : 900;
-      await scroller.evaluate(
-        (element, { anchoring: hasAnchor, originalOffset: top }) => {
-          if (hasAnchor) {
-            const spacer = Object.assign(document.createElement("div"), { style: "height:800px;overflow-anchor:none" });
-            const anchor = Object.assign(document.createElement("p"), {
-              style: "margin:0;height:500px",
-              textContent: "Visible scroll anchor",
-            });
-            const tail = Object.assign(document.createElement("div"), { style: "height:1100px;overflow-anchor:none" });
-            element.replaceChildren(spacer, anchor, tail);
-          }
-          element.scrollTop = top;
-        },
-        { anchoring, originalOffset },
-      );
-      await settlePluginFocus(scroller);
+      if (anchoring) {
+        await prepareScrollAnchor(scroller);
+        await withholdScrollbarEvents(scroller, { mouseup: layoutChange === "anchoring with both releases withheld" });
+      } else {
+        await scroller.evaluate((element, top) => (element.scrollTop = top), originalOffset);
+        await settlePluginFocus(scroller);
+      }
       const anchor = scroller.getByText("Visible scroll anchor");
       const anchorTop = anchoring ? await anchor.evaluate((element) => element.getBoundingClientRect().top) : null;
 
@@ -1974,12 +1938,7 @@ for (const layoutChange of ["clamping a scroller", "scroll anchoring"] as const)
       try {
         await expect(more).toBeFocused();
         expect(await scroller.evaluate((element) => element.scrollTop)).toBe(originalOffset);
-        await scroller.evaluate(
-          (element, height) => {
-            (element.firstElementChild as HTMLElement).style.height = height;
-          },
-          anchoring ? "650px" : "1000px",
-        );
+        await resizeScrollContent(scroller, anchoring ? "650px" : "1000px");
         await expect.poll(() => scroller.evaluate((element) => element.scrollTop)).toBe(anchoring ? 655 : 660);
         if (anchoring) expect(await anchor.evaluate((element) => element.getBoundingClientRect().top)).toBe(anchorTop);
         await settlePluginFocus(scroller);
@@ -1988,9 +1947,9 @@ for (const layoutChange of ["clamping a scroller", "scroll anchoring"] as const)
       } finally {
         await page.mouse.up();
       }
-      await page.mouse.move(bounds.x + bounds.width / 2, y);
+      await page.mouse.move(bounds.x + bounds.width / 2, y + 20);
       await settlePluginFocus(scroller);
-      expect(await last.evaluate(() => document.activeElement === document.body)).toBe(true);
+      await expect(body).toBeFocused();
       await page.keyboard.press("ArrowDown");
       await expect(last).toBeFocused();
     } finally {
@@ -1999,92 +1958,78 @@ for (const layoutChange of ["clamping a scroller", "scroll anchoring"] as const)
   });
 }
 
-async function dispatchPen(
-  target: Locator,
-  type: "pointerdown" | "pointermove" | "pointerup" | "mouseup",
-  clientY: number,
-  buttons: number,
-) {
-  await target.evaluate(
-    (element, init) => {
-      const event = { bubbles: true, clientX: 100, clientY: init.clientY, button: 0, buttons: init.buttons };
-      element.dispatchEvent(
-        init.type === "mouseup"
-          ? new MouseEvent("mouseup", event)
-          : new PointerEvent(init.type, { ...event, isPrimary: true, pointerId: 41, pointerType: "pen" }),
-      );
-    },
-    { type, clientY, buttons },
-  );
+for (const contactType of ["touch", "pen"] as const) {
+  test(`iframe focus return leaves an anchored ${contactType} gesture held`, async ({ browserName, page, request }) => {
+    test.skip(browserName !== "chromium", "Uses Chromium scroll anchoring");
+    const { ui, last, root, body, loadMore } = await mountFilledPager(page, request);
+    const scroller = await mountScrollFixture(ui);
+    await prepareScrollAnchor(scroller);
+    await loadMore();
+    const host = page.locator("#fail-next-load");
+    await host.focus();
+    await completeHostAction(page, "Complete listing");
+    await expect(last).toBeVisible();
+
+    const contact = { ...penTip, pointerType: contactType };
+    await dispatchPointer(scroller, "pointerdown", contact);
+    await resizeScrollContent(scroller, "650px");
+    await expect.poll(() => scroller.evaluate((element) => element.scrollTop)).toBe(655);
+    await settlePluginFocus(root);
+    await expect(host).toBeFocused();
+    await focusPluginViewport(page);
+    await settlePluginFocus(root);
+    await expect(body).toBeFocused();
+    await page.keyboard.press("ArrowDown");
+    await expect(body).toBeFocused();
+
+    await dispatchPointer(scroller, "pointerup", { ...contact, buttons: 0 });
+    await settlePluginFocus(root);
+    await page.keyboard.press("ArrowDown");
+    await expect(last).toBeFocused();
+  });
 }
 
-for (const evidence of ["release jitter after scroll anchoring", "a mouseup after range growth"] as const) {
-  test(`a pen held on a scroller weighs ${evidence}`, async ({
-    playwright,
-    browserName,
-    isMobile,
-    baseURL,
-    request,
-  }) => {
-    test.skip(browserName !== "chromium" || isMobile, "Uses Chromium scroll anchoring and a desktop scrollbar");
-    if (!baseURL) throw new Error("The plugin test requires a base URL.");
-    const browser = await playwright.chromium.launch(classicScrollbarLaunchOptions);
-    try {
-      const page = await browser.newPage({ baseURL, viewport: { width: 1200, height: 1000 } });
-      const ui = await mountCreateBridge(page, request, "filled");
-      const more = ui.getByRole("button", { name: "More pages" });
-      const last = ui.getByRole("button", { name: "Last page", exact: true });
-      const root = ui.locator("html");
-      const { scroller } = await mountClassicScrollbar(ui, page);
-      const anchoring = evidence === "release jitter after scroll anchoring";
-      await more.press("Enter");
-      await expect(ui.getByText("Loading more pages…")).toBeVisible();
-      if (anchoring) {
-        await scroller.evaluate((element) => {
-          const spacer = Object.assign(document.createElement("div"), { style: "height:800px;overflow-anchor:none" });
-          const anchor = Object.assign(document.createElement("p"), { style: "margin:0;height:500px" });
-          const tail = Object.assign(document.createElement("div"), { style: "height:1100px;overflow-anchor:none" });
-          element.replaceChildren(spacer, anchor, tail);
-          element.scrollTop = 805;
-        });
-        await settlePluginFocus(scroller);
-      }
+for (const evidence of ["release jitter after scroll anchoring", "an unrelated mouseup after range growth"] as const) {
+  test(`a pen held on a scroller ignores ${evidence}`, async ({ browserName, page, request }) => {
+    test.skip(browserName !== "chromium", "Uses Chromium scroll anchoring");
+    const { ui, more, last, root, body, loadMore } = await mountFilledPager(page, request);
+    const scroller = await mountScrollFixture(ui);
+    const anchoring = evidence === "release jitter after scroll anchoring";
+    if (anchoring) await prepareScrollAnchor(scroller);
+    await loadMore();
 
-      await dispatchPen(scroller, "pointerdown", 100, 1);
-      await expect(more).toBeFocused();
-      if (anchoring) {
-        await scroller.evaluate((element) => {
-          (element.firstElementChild as HTMLElement).style.height = "650px";
-        });
-        await expect.poll(() => scroller.evaluate((element) => element.scrollTop)).toBe(655);
-      } else {
-        // The range grows before the scroll arrives, so only pointer travel can confirm the scroll.
-        await scroller.evaluate((element) => {
-          (element.firstElementChild as HTMLElement).style.height = "2400px";
-          element.scrollTop = 200;
-        });
-        await expect.poll(() => scroller.evaluate((element) => element.scrollTop)).toBe(200);
-      }
-      await settlePluginFocus(scroller);
-      await completeHostAction(page, "Complete listing");
-      await expect(last).toBeVisible();
-      await settlePluginFocus(root);
-      expect(await root.evaluate(() => document.activeElement === document.body)).toBe(true);
-
-      if (anchoring) {
-        await dispatchPen(scroller, "pointerup", 101, 0);
-        await settlePluginFocus(root);
-        expect(await root.evaluate(() => document.activeElement === document.body)).toBe(true);
-        await page.keyboard.press("ArrowDown");
-      } else {
-        // Chromium can withhold pointerup and still send mouseup. A later move recovers the release.
-        await dispatchPen(scroller, "mouseup", 200, 0);
-        await dispatchPen(scroller, "pointermove", 100, 0);
-      }
-      await expect(last).toBeFocused();
-    } finally {
-      await browser.close();
+    const contact = { ...penTip, clientX: 100, clientY: 100 };
+    await dispatchPointer(scroller, "pointerdown", contact);
+    await expect(more).toBeFocused();
+    if (anchoring) {
+      // Only the last two pixels happened after the anchoring adjustment.
+      await dispatchPointer(scroller, "pointermove", { ...contact, clientY: 102 });
+      await resizeScrollContent(scroller, "650px");
+    } else {
+      await resizeScrollContent(scroller, "2400px");
+      await scroller.evaluate((element) => (element.scrollTop = 200));
     }
+    await expect.poll(() => scroller.evaluate((element) => element.scrollTop)).toBe(anchoring ? 655 : 200);
+    await settlePluginFocus(scroller);
+    await completeHostAction(page, "Complete listing");
+    await expect(last).toBeVisible();
+    await settlePluginFocus(root);
+    await expect(body).toBeFocused();
+
+    if (anchoring) {
+      await dispatchPointer(scroller, "pointerup", { ...contact, clientY: 104, buttons: 0 });
+      await settlePluginFocus(root);
+      await expect(body).toBeFocused();
+      await page.keyboard.press("ArrowDown");
+    } else {
+      await scroller.evaluate((element) => {
+        element.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, clientX: 100, clientY: 200, button: 0 }));
+      });
+      await page.keyboard.press("ArrowDown");
+      await expect(body).toBeFocused();
+      await dispatchPointer(scroller, "pointerup", { ...contact, clientY: 200, buttons: 0 });
+    }
+    await expect(last).toBeFocused();
   });
 }
 

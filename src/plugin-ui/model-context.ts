@@ -6,7 +6,7 @@ export type SourceAttachment = { id: string; title: string; text: string };
 export type AttachmentResult = { retained: number; updated: number };
 export type ContextStatus = "synced" | "over-budget" | "failed";
 export type ContextStatusListener = (status: ContextStatus) => void;
-type ContextPage = Pick<PluginDocument, "id" | "title" | "url">;
+export type ContextPage = Pick<PluginDocument, "id" | "title" | "url">;
 const attachmentKey = "noteflare/sourceItem";
 const attachmentMeta = z.object({
   [attachmentKey]: z.string(),

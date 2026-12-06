@@ -14,7 +14,8 @@
     "tests/tooling/*.test.mjs",
     "scripts/*.mjs",
     "scripts/**/*.test.mjs",
-    "src/plugin-ui/main.tsx"
+    "src/plugin-ui/main.tsx",
+    "src/plugin-ui/diagram-main.tsx"
   ],
   "ignorePatterns": ["worker-configuration.d.ts", "reviews_triage/**"],
   "typeAware": {
