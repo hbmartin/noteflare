@@ -30,12 +30,18 @@ type SidebarFocus = { trigger: HTMLElement; waitForReturn: boolean; ownedFocusWh
 type FocusAttempt = "layout" | "return" | "keyboard";
 type PagerOrigin = { trigger: HTMLButtonElement; folderId: symbol; searchGeneration: number };
 type ScrollPosition = { left: number; top: number; horizontalRange: number; verticalRange: number };
-type ScrollAxisEvidence = { pressCoordinate: number; moved: boolean; pendingScroll: boolean };
+type ScrollAxisEvidence = {
+  pressCoordinate: number;
+  lastCoordinate: number;
+  moved: boolean;
+  // The last known pointer coordinate when a scroll that might be scroll anchoring arrived.
+  pendingFrom: number | null;
+};
 type SidebarPointer = {
   id: number;
   pointerType: string;
   button: number;
-  buttonsAtPress: number;
+  buttons: number;
   trigger: HTMLElement | null;
   startedOnTrigger: boolean;
   scroll: {
@@ -45,10 +51,13 @@ type SidebarPointer = {
     vertical: ScrollAxisEvidence;
   } | null;
   targetListeners: AbortController | null;
+  travelSettled: boolean;
   scrolled: boolean;
   choseContent: boolean;
   released: boolean;
 };
+// Pen contact can jitter by a pixel or so without the user moving a scrollbar thumb.
+const pointerTravelSlop = 2;
 const sidebarNavigationKeys = new Set([
   "ArrowUp",
   "ArrowDown",
@@ -117,9 +126,23 @@ function observeScrollAxis(
     Math.abs(offset - Math.sign(previousOffset) * range) <= 1;
   if (offset === previousOffset || clamped) return false;
   if (range === previousRange || axis.moved) return true;
-  // Scroll anchoring can also change the offset. Wait for movement along this axis.
-  axis.pendingScroll = true;
+  // Scroll anchoring can also change the offset. Wait for later movement along this axis.
+  axis.pendingFrom ??= axis.lastCoordinate;
   return false;
+}
+
+function recordAxisTravel(axis: ScrollAxisEvidence, coordinate: number) {
+  axis.moved ||= Math.abs(coordinate - axis.pressCoordinate) > pointerTravelSlop;
+  axis.lastCoordinate = coordinate;
+  return axis.pendingFrom !== null && Math.abs(coordinate - axis.pendingFrom) > pointerTravelSlop;
+}
+
+function scrollAxisAt(coordinate: number): ScrollAxisEvidence {
+  return { pressCoordinate: coordinate, lastCoordinate: coordinate, moved: false, pendingFrom: null };
+}
+
+function hasPendingScroll({ scroll }: SidebarPointer) {
+  return !!scroll && (scroll.horizontal.pendingFrom !== null || scroll.vertical.pendingFrom !== null);
 }
 
 function rejectedMutation(cause: unknown, kind: PendingMutation["kind"]) {
@@ -814,7 +837,9 @@ export function PluginApp({
 
     function restoreOnReturn() {
       // A native scrollbar drag can scroll the iframe without focusing it or delivering pointerup.
-      if (pointer?.scrolled && !pointer.released && !cancelForSelection()) clearPointer();
+      // Its release is lost, so a scroll still waiting for pointer travel can no longer be confirmed.
+      const scrolled = !!pointer && (pointer.scrolled || hasPendingScroll(pointer));
+      if (scrolled && !pointer?.released && !cancelForSelection()) clearPointer();
       scheduleRestore();
     }
 
@@ -888,18 +913,20 @@ export function PluginApp({
         id: event.pointerId,
         pointerType: event.pointerType,
         button: event.button,
-        buttonsAtPress: event.buttons,
+        buttons: event.buttons,
         trigger,
         startedOnTrigger: !!trigger && event.target instanceof Node && trigger.contains(event.target),
         scroll: scroller
           ? {
               element: scroller,
               position: readScrollPosition(scroller),
-              horizontal: { pressCoordinate: event.clientX, moved: false, pendingScroll: false },
-              vertical: { pressCoordinate: event.clientY, moved: false, pendingScroll: false },
+              horizontal: scrollAxisAt(event.clientX),
+              vertical: scrollAxisAt(event.clientY),
             }
           : null,
-        targetListeners: event.pointerType === "touch" && element ? listenOnTouchTarget(element) : null,
+        // Touch and pen contacts are captured by the pressed element, which the listing can remove.
+        targetListeners: event.pointerType !== "mouse" && element ? listenOnPressTarget(element) : null,
+        travelSettled: false,
         scrolled: false,
         choseContent: false,
         released: false,
@@ -930,11 +957,10 @@ export function PluginApp({
 
     function recordPointerTravel(event: MouseEvent) {
       const scroll = pointer?.scroll;
-      if (!pointer || pointer.released || pointer.scrolled || !scroll) return;
-      const { horizontal, vertical } = scroll;
-      horizontal.moved ||= event.clientX !== horizontal.pressCoordinate;
-      vertical.moved ||= event.clientY !== vertical.pressCoordinate;
-      pointer.scrolled = (horizontal.moved && horizontal.pendingScroll) || (vertical.moved && vertical.pendingScroll);
+      if (!pointer || pointer.released || pointer.scrolled || pointer.travelSettled || !scroll) return;
+      const horizontal = recordAxisTravel(scroll.horizontal, event.clientX);
+      const vertical = recordAxisTravel(scroll.vertical, event.clientY);
+      pointer.scrolled = horizontal || vertical;
     }
 
     function releasePointer() {
@@ -978,33 +1004,47 @@ export function PluginApp({
 
     function onPointerMove(event: PointerEvent) {
       if (pointer?.id !== event.pointerId) return;
-      if (event.buttons === 0) releasePointer();
-      else if (event.buttons & 1) recordPointerTravel(event);
+      pointer.buttons = event.buttons;
+      if (event.buttons & 1) recordPointerTravel(event);
+      else if (event.buttons === 0) {
+        // The release was lost. Without a mouseup, this is the closest coordinate to where it happened.
+        recordPointerTravel(event);
+        releasePointer();
+      }
     }
 
     function recordMouseRelease(event: MouseEvent) {
       // Chrome can send mouseup for a scrollbar drag even when it eats pointerup.
-      if (pointer?.pointerType === "mouse" && event.button === pointer.button) recordPointerTravel(event);
+      if (!pointer || pointer.pointerType === "touch" || event.button !== pointer.button) return;
+      recordPointerTravel(event);
+      // Later moves happen after the release, so they are not evidence of a drag.
+      pointer.travelSettled = true;
     }
 
     function finishTouch(event: TouchEvent) {
       if (pointer?.pointerType === "touch" && event.touches.length === 0) releasePointer();
     }
 
-    function listenOnTouchTarget(element: Element) {
+    function finishContact(event: TouchEvent) {
+      // A pen can report touch events too. Only the pressed element's own events can be its release.
+      if (pointer && pointer.pointerType !== "mouse" && event.touches.length === 0) releasePointer();
+    }
+
+    function listenOnPressTarget(element: Element) {
       const listeners = new AbortController();
       const options = { signal: listeners.signal, passive: true };
       // A detached target can receive the release without it reaching the document.
       element.addEventListener("pointerup", finishPointer as EventListener, options);
       element.addEventListener("pointercancel", finishPointer as EventListener, options);
-      element.addEventListener("touchend", finishTouch as EventListener, options);
-      element.addEventListener("touchcancel", finishTouch as EventListener, options);
+      element.addEventListener("touchend", finishContact as EventListener, options);
+      element.addEventListener("touchcancel", finishContact as EventListener, options);
       return listeners;
     }
 
     function onContextMenu(event: MouseEvent) {
       if (!pointer) return;
-      const barrelPress = pointer.pointerType === "pen" && pointer.button === 2 && !(pointer.buttonsAtPress & 1);
+      // The tip can touch down after a barrel press, so check the buttons held now.
+      const barrelPress = pointer.pointerType === "pen" && pointer.button === 2 && !(pointer.buttons & 1);
       if (pointer.pointerType !== "mouse" && !barrelPress) return;
       const matches = event instanceof PointerEvent ? event.pointerId === pointer.id : event.button === 2;
       if (matches) releasePointer();
