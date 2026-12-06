@@ -131,14 +131,26 @@ function observeScrollAxis(
   return false;
 }
 
-function recordAxisTravel(axis: ScrollAxisEvidence, coordinate: number, slop: number) {
-  axis.moved ||= Math.abs(coordinate - axis.pressCoordinate) > slop;
+function travelTest(pointerType: string, event: MouseEvent) {
+  if (pointerType === "pen") return (distance: number) => distance > penTravelSlop;
+  if (event instanceof PointerEvent) return (distance: number) => distance > 0;
+  // MouseEvent coordinates are whole pixels, so they can sit up to a pixel from a still press.
+  return (distance: number) => distance >= 1;
+}
+
+function recordAxisTravel(axis: ScrollAxisEvidence, coordinate: number, travelled: (distance: number) => boolean) {
+  axis.moved ||= travelled(Math.abs(coordinate - axis.pressCoordinate));
   axis.lastCoordinate = coordinate;
-  return axis.pendingFrom !== null && Math.abs(coordinate - axis.pendingFrom) > slop;
+  return axis.pendingFrom !== null && travelled(Math.abs(coordinate - axis.pendingFrom));
 }
 
 function scrollAxisAt(coordinate: number): ScrollAxisEvidence {
   return { pressCoordinate: coordinate, lastCoordinate: coordinate, moved: false, pendingFrom: null };
+}
+
+// Only a mouse or pen can drag a native scrollbar, and Chromium can withhold pointerup afterwards.
+function dragsScrollbar({ pointerType }: SidebarPointer) {
+  return pointerType === "mouse" || pointerType === "pen";
 }
 
 function hasPendingScroll({ scroll }: SidebarPointer) {
@@ -836,8 +848,8 @@ export function PluginApp({
     }
 
     function restoreOnReturn() {
-      // A native mouse scrollbar drag can scroll the iframe without focusing it or delivering pointerup.
-      if (pointer?.pointerType === "mouse" && pointer.scrolled && !pointer.released && !cancelForSelection()) {
+      // A native scrollbar drag can scroll the iframe without focusing it or delivering pointerup.
+      if (pointer && dragsScrollbar(pointer) && pointer.scrolled && !pointer.released && !cancelForSelection()) {
         clearPointer();
       }
       scheduleRestore();
@@ -924,10 +936,9 @@ export function PluginApp({
               vertical: scrollAxisAt(event.clientY),
             }
           : null,
+        // A contact other than a mouse is captured by the pressed element, which the listing can remove.
         targetListeners:
-          element && (event.pointerType === "touch" || event.pointerType === "pen")
-            ? listenOnPressTarget(element, event.pointerType)
-            : null,
+          element && event.pointerType !== "mouse" ? listenOnPressTarget(element, event.pointerType) : null,
         travelSettled: false,
         scrolled: false,
         choseContent: false,
@@ -960,13 +971,13 @@ export function PluginApp({
     function recordPointerTravel(event: MouseEvent) {
       const scroll = pointer?.scroll;
       if (!pointer || pointer.released || pointer.scrolled || pointer.travelSettled || !scroll) return;
-      const slop = pointer.pointerType === "pen" ? penTravelSlop : 0;
-      const horizontal = recordAxisTravel(scroll.horizontal, event.clientX, slop);
-      const vertical = recordAxisTravel(scroll.vertical, event.clientY, slop);
+      const travelled = travelTest(pointer.pointerType, event);
+      const horizontal = recordAxisTravel(scroll.horizontal, event.clientX, travelled);
+      const vertical = recordAxisTravel(scroll.vertical, event.clientY, travelled);
       pointer.scrolled = horizontal || vertical;
     }
 
-    function releasePointer(waitForNavigation = false) {
+    function releasePointer(unresolvedScroll = false) {
       const released = pointer;
       if (!released || released.released) return;
       cancelForSelection();
@@ -985,13 +996,13 @@ export function PluginApp({
           (noticeHandoff?.target === "next" &&
             noticeHandoff.trigger === released.trigger &&
             noticeHandoff.ownedFocusWhenQueued);
-        const scrolledWithMouseOrPen =
-          released.scrolled && (released.pointerType === "mouse" || released.pointerType === "pen");
+        const draggedScrollbar = released.scrolled && dragsScrollbar(released);
+        // An unresolved scroll may have been scroll anchoring under a still thumb. Wait for a key even if the
+        // frame is unfocused, as when the release is never seen.
         const waitForKey =
-          focused &&
           onBody &&
-          (waitForNavigation || (!released.startedOnTrigger && !(scrolledWithMouseOrPen && keptFocus))) &&
-          hasHandoff();
+          hasHandoff() &&
+          (unresolvedScroll || (focused && !released.startedOnTrigger && !(draggedScrollbar && keptFocus)));
         pointerFocus.current = waitForKey ? "keyboard" : null;
         // Keep comparing the selection if touch selection handles are still settling.
         if (released.choseContent || selectionAtPress === undefined || (!waitForKey && focused)) {
@@ -1013,7 +1024,8 @@ export function PluginApp({
       pointer.buttons = event.buttons;
       if (event.buttons & 1) recordPointerTravel(event);
       else if (event.buttons === 0) {
-        // Hover establishes that the press ended. Its position may have changed after release.
+        // Hover establishes that the press ended, but its position may have changed after release.
+        // So it cannot show whether a pending scroll was a drag.
         releasePointer(!pointer.scrolled && hasPendingScroll(pointer));
       }
     }
@@ -1030,7 +1042,7 @@ export function PluginApp({
       if (pointer?.pointerType === "touch" && event.touches.length === 0) releasePointer();
     }
 
-    function listenOnPressTarget(element: Element, pointerType: "touch" | "pen") {
+    function listenOnPressTarget(element: Element, pointerType: string) {
       const listeners = new AbortController();
       const options = { signal: listeners.signal, passive: true };
       // A detached target can receive the release without it reaching the document.
@@ -1048,10 +1060,11 @@ export function PluginApp({
       // The tip can touch down after a barrel press, so check the buttons held now.
       const barrelPress = pointer.pointerType === "pen" && pointer.button === 2 && !(pointer.buttons & 1);
       if (pointer.pointerType !== "mouse" && !barrelPress) return;
+      // A plain MouseEvent has no pointer ID or type, so its button is the only evidence.
       const matches =
         event instanceof PointerEvent
           ? event.pointerId === pointer.id && event.pointerType === pointer.pointerType
-          : pointer.pointerType === "mouse" && event.button === 2;
+          : event.button === 2;
       if (matches) releasePointer();
     }
 
@@ -1079,11 +1092,13 @@ export function PluginApp({
       }
       if (event.shiftKey || document.activeElement !== document.body || !hasHandoff()) return;
       if (!sidebarNavigationKeys.has(event.key)) return;
-      // A mouse scrollbar release can be lost. A navigation key can take over once scrolling was observed.
+      // A scrollbar release can be lost, so a navigation key can take over once scrolling was observed.
+      // A pen or finger can rest on the page while scroll anchoring moves it, so only a mouse yields to that.
       if (
         pointer &&
         !pointer.released &&
-        (pointer.pointerType !== "mouse" || (!pointer.scrolled && !hasPendingScroll(pointer)))
+        !(dragsScrollbar(pointer) && pointer.scrolled) &&
+        !(pointer.pointerType === "mouse" && hasPendingScroll(pointer))
       ) {
         return;
       }

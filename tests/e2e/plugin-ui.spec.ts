@@ -1485,13 +1485,12 @@ for (const release of ["pointerup", "pointercancel"] as const) {
     }
 
     // The device type must match even if the browser reuses the pen's pointer ID.
-    await pressedPager.evaluate((element, pen) => {
-      for (const type of ["pointerup", "pointermove"]) {
-        element.dispatchEvent(
-          new PointerEvent(type, { ...pen, bubbles: true, isPrimary: true, pointerType: "touch", buttons: 0 }),
-        );
-      }
-    }, penTip);
+    const touchWithPenId = { ...penTip, pointerType: "touch", buttons: 0 };
+    await pressedPager.evaluate((element, touch) => {
+      element.dispatchEvent(new PointerEvent("pointerup", { ...touch, bubbles: true, isPrimary: true }));
+    }, touchWithPenId);
+    // A hover only reaches the document from a connected element.
+    await dispatchPointer(root, "pointermove", touchWithPenId);
     await settlePluginFocus(root);
     await expect(body).toBeFocused();
 
@@ -1505,9 +1504,10 @@ for (const release of ["pointerup", "pointercancel"] as const) {
   });
 }
 
-for (const contact of ["tip", "tip after barrel press", "barrel only"] as const) {
+for (const contact of ["tip", "tip after barrel press", "barrel only", "barrel only, mouse-event menu"] as const) {
   test(`a pen context menu preserves paging focus rules for ${contact}`, async ({ page, request }) => {
     const { last, root, body, loadMore } = await mountFilledPager(page, request);
+    const barrelOnly = contact.startsWith("barrel only");
     await loadMore();
     await dispatchPointer(root, "pointerdown", contact === "tip" ? penTip : penBarrel);
     if (contact === "tip after barrel press") {
@@ -1516,11 +1516,18 @@ for (const contact of ["tip", "tip after barrel press", "barrel only"] as const)
     if (contact === "tip") await dispatchPointer(root, "contextmenu", penTip);
     await completeHostAction(page, "Complete listing");
     await expect(last).toBeVisible();
-    if (contact !== "tip") await dispatchPointer(root, "contextmenu", penBarrel);
+    if (contact === "barrel only, mouse-event menu") {
+      // Some browsers still send contextmenu as a plain MouseEvent, without a pointer ID or type.
+      await root.evaluate((element) => {
+        element.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, button: 2 }));
+      });
+    } else if (contact !== "tip") {
+      await dispatchPointer(root, "contextmenu", penBarrel);
+    }
     await settlePluginFocus(root);
     await expect(body).toBeFocused();
 
-    if (contact !== "barrel only") {
+    if (!barrelOnly) {
       await page.keyboard.press("ArrowDown");
       await expect(body).toBeFocused();
       await dispatchPointer(root, "pointerup", { ...penTip, buttons: 0 });
@@ -1745,6 +1752,7 @@ for (const scenario of [
   "range growth with a one-pixel mouse drag",
   "range growth with a withheld mouseup",
   "range growth before the frame regains focus",
+  "range growth with a hover before the frame regains focus",
 ] as const) {
   test(`a native scrollbar drag preserves focus with ${scenario}`, ({
     playwright,
@@ -1767,7 +1775,8 @@ for (const scenario of [
       }
       const inViewport = scenario === "left viewport scrollbar";
       const growsDuringDrag = scenario.startsWith("range growth");
-      const regainsFocus = scenario === "range growth before the frame regains focus";
+      const regainsFocus = scenario.endsWith("before the frame regains focus");
+      const hoversFirst = scenario === "range growth with a hover before the frame regains focus";
       const shortDrag = scenario === "range growth with a one-pixel mouse drag";
       const withholdMouseup = scenario === "range growth with a withheld mouseup" || regainsFocus;
       const { scroller, bounds, x } = await mountClassicScrollbar(ui, page, inViewport);
@@ -1831,6 +1840,11 @@ for (const scenario of [
         // If Chromium consumes the release, the next mouse move reports that no button is held.
         await page.mouse.move(bounds.x + bounds.width / 2, endY);
       } else {
+        // A hover shows the press ended, but not whether the pending scroll was a drag.
+        if (hoversFirst) {
+          await page.mouse.move(bounds.x + bounds.width / 2, endY);
+          await settlePluginFocus(scroller);
+        }
         await expect(host).toBeFocused();
         await focusPluginViewport(page);
       }
@@ -2032,6 +2046,76 @@ for (const evidence of ["release jitter after scroll anchoring", "an unrelated m
       await page.keyboard.press("ArrowDown");
       await expect(body).toBeFocused();
       await dispatchPointer(scroller, "pointerup", { ...contact, clientY: 200, buttons: 0 });
+    }
+    await expect(last).toBeFocused();
+  });
+}
+
+test("a whole-pixel mouseup after scroll anchoring preserves focus until keyboard navigation", async ({
+  browserName,
+  page,
+  request,
+}) => {
+  test.skip(browserName !== "chromium", "Uses Chromium scroll anchoring");
+  const { ui, more, last, root, body, loadMore } = await mountFilledPager(page, request);
+  const scroller = await mountScrollFixture(ui);
+  await prepareScrollAnchor(scroller);
+  await loadMore();
+
+  // A fractional iframe offset or zoom puts the press between whole pixels.
+  const mouse = { pointerId: 1, pointerType: "mouse", button: 0, buttons: 1, clientX: 100.5, clientY: 100.5 };
+  expect(await root.evaluate((_, init) => new PointerEvent("pointerdown", init).clientY, mouse)).toBe(100.5);
+  await dispatchPointer(scroller, "pointerdown", mouse);
+  await expect(more).toBeFocused();
+  await resizeScrollContent(scroller, "650px");
+  await expect.poll(() => scroller.evaluate((element) => element.scrollTop)).toBe(655);
+  await settlePluginFocus(scroller);
+  await completeHostAction(page, "Complete listing");
+  await expect(last).toBeVisible();
+  await settlePluginFocus(root);
+  await expect(body).toBeFocused();
+
+  // Chromium can eat pointerup and still send a mouseup, whose coordinates are whole pixels.
+  await scroller.evaluate((element) => {
+    element.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, clientX: 100, clientY: 100, button: 0 }));
+  });
+  await dispatchPointer(scroller, "pointermove", { ...mouse, buttons: 0, clientY: 140 });
+  await settlePluginFocus(root);
+  await expect(body).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await expect(last).toBeFocused();
+});
+
+for (const recovery of ["a navigation key", "focus return"] as const) {
+  test(`a pen that scrolled without a release yields to ${recovery}`, async ({ page, request }) => {
+    const { ui, more, last, root, body, loadMore } = await mountFilledPager(page, request);
+    const scroller = await mountScrollFixture(ui);
+    const host = page.locator("#fail-next-load");
+    await loadMore();
+    if (recovery === "focus return") {
+      await host.focus();
+      await completeHostAction(page, "Complete listing");
+      await expect(last).toBeVisible();
+    }
+
+    // Chromium can withhold pointerup after a pen drags a native scrollbar.
+    const contact = { ...penTip, clientX: 100, clientY: 100 };
+    await dispatchPointer(scroller, "pointerdown", contact);
+    await dispatchPointer(scroller, "pointermove", { ...contact, clientY: 140 });
+    await scroller.evaluate((element) => (element.scrollTop = 200));
+    await expect.poll(() => scroller.evaluate((element) => element.scrollTop)).toBe(200);
+    await settlePluginFocus(scroller);
+
+    if (recovery === "focus return") {
+      await expect(host).toBeFocused();
+      await focusPluginViewport(page);
+    } else {
+      await expect(more).toBeFocused();
+      await completeHostAction(page, "Complete listing");
+      await expect(last).toBeVisible();
+      await settlePluginFocus(root);
+      await expect(body).toBeFocused();
+      await page.keyboard.press("ArrowDown");
     }
     await expect(last).toBeFocused();
   });
