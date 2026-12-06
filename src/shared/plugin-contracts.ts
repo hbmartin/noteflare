@@ -16,7 +16,7 @@ export function isModelTool(name: string) {
 
 const chatgptLinks = z.object({ web: z.url(), desktop: z.url(), ios: z.url() });
 const pageIdentity = { id: z.string(), title: z.string(), url: z.url(), chatgptLinks: chatgptLinks.optional() };
-export const pluginSourceSchema = z.object({
+const pluginSourceSchema = z.object({
   ...pageIdentity,
   kind: z.enum(["diagram", "table"]),
   spaceId: z.string().optional(),

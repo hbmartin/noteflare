@@ -2,7 +2,7 @@ import { useCallback, useRef, useState } from "react";
 import type { PluginPages } from "../shared/plugin-contracts";
 import type { PluginApi } from "./api";
 
-type RecentPage = Pick<PluginPages["pages"][number], "id" | "title" | "spaceId" | "parentId">;
+export type RecentPage = Pick<PluginPages["pages"][number], "id" | "title" | "spaceId" | "parentId">;
 type ListingWindow = {
   earlierPages: PluginPages["pages"];
   lastBatch: PluginPages;
