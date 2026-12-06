@@ -27,9 +27,11 @@ type NoticeFocus = { token: number; trigger: HTMLElement } & (
   | { target: "next"; index: number; outcomeId?: string }
 );
 type SidebarFocus = { trigger: HTMLElement; waitForReturn: boolean; ownedFocusWhenQueued: boolean };
+type FocusAttempt = "layout" | "return" | "keyboard";
 type PagerOrigin = { trigger: HTMLButtonElement; folderId: symbol; searchGeneration: number };
 type SidebarPointer = {
   id: number;
+  pointerType: string;
   trigger: HTMLElement | null;
   startedOnTrigger: boolean;
   selection?: Range | null;
@@ -636,26 +638,26 @@ export function PluginApp({
     };
   }
 
-  function canRestoreSidebarFocus(focus: SidebarFocus, onReturn: boolean) {
+  function canRestoreSidebarFocus(focus: SidebarFocus, attempt: FocusAttempt) {
     if (sidebarFocusIsDeferred()) {
       focus.waitForReturn = true;
       return false;
     }
-    if (focus.waitForReturn && !onReturn) return false;
+    if (focus.waitForReturn && attempt === "layout") return false;
     focus.waitForReturn = false;
-    return pointerFocus.current === null;
+    return attempt === "keyboard" || pointerFocus.current === null;
   }
 
-  function applyNoticeFocus(onReturn = false) {
+  function applyNoticeFocus(attempt: FocusAttempt = "layout") {
     const focus = noticeFocus.current;
     if (!focus) return false;
     if (!current(focus.token) || (focus.target === "next" && focus.trigger.isConnected)) {
       noticeFocus.current = null;
       return false;
     }
-    if (!canRestoreSidebarFocus(focus, onReturn)) return false;
+    if (!canRestoreSidebarFocus(focus, attempt)) return false;
     if (navigation) {
-      if (onReturn) noticeFocus.current = null;
+      if (attempt !== "layout") noticeFocus.current = null;
       return false;
     }
     if (busy && focus.target !== "next") return false;
@@ -677,14 +679,14 @@ export function PluginApp({
     return moveFocus(destination);
   }
 
-  function applyPaginationFocus(onReturn = false) {
+  function applyPaginationFocus(attempt: FocusAttempt = "layout") {
     const focus = paginationFocus.current;
     if (!focus) return false;
     if (focus.folderId !== listingSnapshot?.folderId || search || navigation) {
       paginationFocus.current = null;
       return false;
     }
-    const canRestore = canRestoreSidebarFocus(focus, onReturn);
+    const canRestore = canRestoreSidebarFocus(focus, attempt);
     // The iframe can settle before React commits the listing that removed the pager.
     if (listingSnapshot.revision < focus.revision) return false;
     if (focus.pageId !== undefined && !listingSnapshot.listing.pages.some((entry) => entry.id === focus.pageId)) {
@@ -711,9 +713,9 @@ export function PluginApp({
     applyPaginationFocus();
   });
 
-  const restoreAfterReturn = useEffectEvent(() => {
-    const movedToNotice = applyNoticeFocus(true);
-    const movedToPage = applyPaginationFocus(true);
+  const restoreSidebarFocus = useEffectEvent((attempt: "return" | "keyboard") => {
+    const movedToNotice = applyNoticeFocus(attempt);
+    const movedToPage = applyPaginationFocus(attempt);
     return movedToNotice || movedToPage;
   });
 
@@ -767,7 +769,7 @@ export function PluginApp({
         returningToFrame.current = false;
         if (!document.hasFocus() || cancelForSelection()) return;
         rememberSidebarFocus(document.activeElement);
-        restoreAfterReturn();
+        restoreSidebarFocus("return");
         if (pointer?.released && !hasHandoff()) clearPointer();
       });
     }
@@ -841,6 +843,7 @@ export function PluginApp({
       const pressed = event.button === 0 && event.target instanceof Element ? event.target : null;
       pointer = {
         id: event.pointerId,
+        pointerType: event.pointerType,
         trigger,
         startedOnTrigger: !!trigger && event.target instanceof Node && trigger.contains(event.target),
         selection: pressed ? (previewSelection()?.cloneRange() ?? null) : undefined,
@@ -876,11 +879,14 @@ export function PluginApp({
           (noticeHandoff?.target === "next" &&
             noticeHandoff.trigger === released.trigger &&
             noticeHandoff.ownedFocusWhenQueued);
-        const waitForKey = focused && onBody && !released.startedOnTrigger && !keptFocus && hasHandoff();
+        const scrolledWithMouseOrPen =
+          released.scrolled && (released.pointerType === "mouse" || released.pointerType === "pen");
+        const waitForKey =
+          focused && onBody && !released.startedOnTrigger && !(scrolledWithMouseOrPen && keptFocus) && hasHandoff();
         pointerFocus.current = waitForKey ? "keyboard" : null;
         // Keep comparing the selection if touch selection handles are still settling.
         if (released.choseContent || released.selection === undefined || (!waitForKey && focused)) pointer = null;
-        restoreAfterReturn();
+        restoreSidebarFocus("return");
       });
     }
 
@@ -931,8 +937,10 @@ export function PluginApp({
       if (event.shiftKey || document.activeElement !== document.body || !hasHandoff()) return;
       if (!sidebarNavigationKeys.has(event.key) || (pointer && !pointer.released && !pointer.scrolled)) return;
       if (cancelForSelection()) return;
+      // A key that scrolls must leave the deferred handoff waiting for another key.
+      if (!restoreSidebarFocus("keyboard")) return;
       clearPointer();
-      if (restoreAfterReturn()) event.preventDefault();
+      event.preventDefault();
     }
     document.addEventListener("focusin", onFocusIn);
     document.addEventListener("focusout", forgetOnBlur);
