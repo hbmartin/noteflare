@@ -31,12 +31,14 @@ type PagerOrigin = { trigger: HTMLButtonElement; folderId: symbol; searchGenerat
 type SidebarPointer = {
   id: number;
   trigger: HTMLElement | null;
+  startedOnTrigger: boolean;
   selection?: Range | null;
-  scrollbar?: { element: Element; left: number; top: number };
+  scrollTarget: Element | null;
+  scrolled: boolean;
+  choseContent: boolean;
   released: boolean;
 };
 const sidebarNavigationKeys = new Set([
-  "Tab",
   "ArrowUp",
   "ArrowDown",
   "ArrowLeft",
@@ -73,28 +75,6 @@ function creationMessage(creation: CreationOutcome) {
 
 function creationOutcomeRows(container: HTMLElement | null) {
   return Array.from(container?.querySelectorAll<HTMLElement>("[data-creation-outcome]") ?? []);
-}
-
-function pressedScrollbar(event: PointerEvent): Element | null {
-  if (event.button !== 0 || !(event.target instanceof HTMLElement)) return null;
-  const { clientX: x, clientY: y, target: element } = event;
-  if (element === document.documentElement) {
-    return x >= element.clientWidth || y >= element.clientHeight ? document.scrollingElement : null;
-  }
-  if (element.scrollHeight <= element.clientHeight && element.scrollWidth <= element.clientWidth) return null;
-  const style = getComputedStyle(element);
-  const bounds = element.getBoundingClientRect();
-  const left = bounds.left + element.clientLeft;
-  const top = bounds.top + element.clientTop;
-  const verticalGutter =
-    (style.overflowY === "auto" || style.overflowY === "scroll") &&
-    ((x >= left + element.clientWidth && x < bounds.right - parseFloat(style.borderRightWidth)) ||
-      (x >= bounds.left + parseFloat(style.borderLeftWidth) && x < left));
-  const horizontalGutter =
-    (style.overflowX === "auto" || style.overflowX === "scroll") &&
-    y >= top + element.clientHeight &&
-    y < bounds.bottom - parseFloat(style.borderBottomWidth);
-  return verticalGutter || horizontalGutter ? element : null;
 }
 
 function rejectedMutation(cause: unknown, kind: PendingMutation["kind"]) {
@@ -771,13 +751,14 @@ export function PluginApp({
 
     function restoreOnReturn() {
       // A native scrollbar drag can scroll the iframe without focusing it or delivering pointerup.
-      if (scrollbarMoved()) clearPointer();
+      if (pointer?.scrolled && !cancelForSelection()) clearPointer();
       scheduleRestore();
     }
 
     function leaveFrame() {
       window.cancelAnimationFrame(returnFrame);
       returningToFrame.current = false;
+      if (pointer?.choseContent) discardHandoffs();
       if (pointer?.released && pointer.selection !== undefined && hasHandoff()) {
         window.cancelAnimationFrame(pointerFrame);
         pointerFocus.current = null;
@@ -792,12 +773,20 @@ export function PluginApp({
       pointerFocus.current = null;
     }
 
-    function cancelForContent() {
+    function discardHandoffs() {
       noticeFocus.current = null;
       paginationFocus.current = null;
       pagerOrigin.current = null;
       rememberSidebarFocus(document.hasFocus() ? document.activeElement : null);
-      clearPointer();
+    }
+
+    function choosePreviewContent() {
+      discardHandoffs();
+      if (pointerFocus.current === "gesture" && pointer) {
+        pointer.choseContent = true;
+      } else {
+        clearPointer();
+      }
     }
     function previewSelection() {
       const selection = window.getSelection();
@@ -815,6 +804,7 @@ export function PluginApp({
     }
 
     function cancelForSelection() {
+      if (pointer?.choseContent) return true;
       const previous = pointer?.selection;
       if (previous === undefined) return false;
       const selection = previewSelection();
@@ -823,56 +813,56 @@ export function PluginApp({
         (!previous ||
           selection.compareBoundaryPoints(Range.START_TO_START, previous) !== 0 ||
           selection.compareBoundaryPoints(Range.END_TO_END, previous) !== 0);
-      if (changed) cancelForContent();
+      if (changed) choosePreviewContent();
       return changed;
     }
 
     function startPointer(event: PointerEvent) {
       if (!event.isPrimary) return;
       clearPointer();
-      const trigger = lastSidebarFocus.current;
-      if (!trigger && !hasHandoff()) return;
-      const element = pressedScrollbar(event);
+      const trigger =
+        document.hasFocus() && document.activeElement === lastSidebarFocus.current ? lastSidebarFocus.current : null;
+      const pressed = event.button === 0 && event.target instanceof Element ? event.target : null;
       pointer = {
         id: event.pointerId,
-        trigger:
-          document.hasFocus() &&
-          document.activeElement === trigger &&
-          event.target instanceof Node &&
-          trigger?.contains(event.target)
-            ? trigger
-            : null,
+        trigger,
+        startedOnTrigger: !!trigger && event.target instanceof Node && trigger.contains(event.target),
         selection:
-          event.button === 0 && event.target instanceof Node && preview.current?.contains(event.target)
-            ? (previewSelection()?.cloneRange() ?? null)
-            : undefined,
-        scrollbar: element ? { element, left: element.scrollLeft, top: element.scrollTop } : undefined,
+          pressed && preview.current?.contains(pressed) ? (previewSelection()?.cloneRange() ?? null) : undefined,
+        scrollTarget: pressed === document.documentElement ? document.scrollingElement : pressed,
+        scrolled: false,
+        choseContent: false,
         released: false,
       };
       pointerFocus.current = "gesture";
     }
 
-    function scrollbarMoved() {
-      const scrollbar = pointer?.scrollbar;
-      return (
-        scrollbar && (scrollbar.element.scrollLeft !== scrollbar.left || scrollbar.element.scrollTop !== scrollbar.top)
-      );
+    function onPointerScroll(event: Event) {
+      // Only a scroll on the pressed element can help identify a swallowed release.
+      const scroller = event.target === document ? document.scrollingElement : event.target;
+      if (pointer?.scrollTarget && !pointer.released && pointer.scrollTarget === scroller) pointer.scrolled = true;
     }
 
     function releasePointer() {
       const released = pointer;
-      if (!released || released.released || cancelForSelection()) return;
+      if (!released || released.released) return;
+      cancelForSelection();
       released.released = true;
       // Click and native selection handling can follow the terminal pointer event.
       pointerFrame = window.requestAnimationFrame(() => {
-        if (cancelForSelection()) return;
+        if (cancelForSelection()) discardHandoffs();
         const focused = document.hasFocus();
         const onBody = document.activeElement === document.body;
         if (focused && onBody) lastSidebarFocus.current = null;
-        const waitForKey = focused && onBody && released.trigger === null && hasHandoff();
+        const trigger = released.trigger;
+        const keptPager =
+          released.scrolled &&
+          !!trigger &&
+          (paginationFocus.current?.trigger === trigger || pagerOrigin.current?.trigger === trigger);
+        const waitForKey = focused && onBody && !released.startedOnTrigger && !keptPager && hasHandoff();
         pointerFocus.current = waitForKey ? "keyboard" : null;
         // Keep comparing the selection if touch selection handles are still settling.
-        if (released.selection === undefined || (!waitForKey && focused)) pointer = null;
+        if (released.choseContent || released.selection === undefined || (!waitForKey && focused)) pointer = null;
         restoreAfterReturn();
       });
     }
@@ -892,20 +882,30 @@ export function PluginApp({
     }
 
     function onPreviewDrag(event: DragEvent) {
-      if (event.target instanceof Node && preview.current?.contains(event.target)) cancelForContent();
+      if (event.target instanceof Node && preview.current?.contains(event.target)) choosePreviewContent();
     }
 
     function onContentClick(event: MouseEvent) {
       if (event.detail === 0 || event.button !== 0) return;
       if (event.target === document.documentElement || event.target === document.body) return;
-      cancelForContent();
+      discardHandoffs();
+      clearPointer();
     }
 
     function resumeOnKeyboard(event: KeyboardEvent) {
       if (!pointerFocus.current || document.activeElement !== document.body || !hasHandoff()) return;
-      if (event.ctrlKey || event.metaKey || event.altKey || (event.shiftKey && event.key !== "Tab")) return;
-      if (!sidebarNavigationKeys.has(event.key) || (pointer && !pointer.released && !scrollbarMoved())) return;
+      if (
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.ctrlKey ||
+        event.metaKey ||
+        event.altKey ||
+        event.shiftKey
+      )
+        return;
+      if (!sidebarNavigationKeys.has(event.key) || (pointer && !pointer.released && !pointer.scrolled)) return;
       if (cancelForSelection()) return;
+      event.preventDefault();
       clearPointer();
       scheduleRestore();
     }
@@ -915,6 +915,7 @@ export function PluginApp({
     document.addEventListener("pointerup", finishPointer, true);
     document.addEventListener("pointercancel", finishPointer, true);
     document.addEventListener("pointermove", recoverPointerRelease, true);
+    document.addEventListener("scroll", onPointerScroll, true);
     document.addEventListener("contextmenu", onContextMenu, true);
     document.addEventListener("selectionchange", cancelForSelection);
     document.addEventListener("dragstart", onPreviewDrag, true);
@@ -929,6 +930,7 @@ export function PluginApp({
       document.removeEventListener("pointerup", finishPointer, true);
       document.removeEventListener("pointercancel", finishPointer, true);
       document.removeEventListener("pointermove", recoverPointerRelease, true);
+      document.removeEventListener("scroll", onPointerScroll, true);
       document.removeEventListener("contextmenu", onContextMenu, true);
       document.removeEventListener("selectionchange", cancelForSelection);
       document.removeEventListener("dragstart", onPreviewDrag, true);
