@@ -47,12 +47,14 @@ type SidebarPointer = {
   scroll: {
     element: Element;
     position: ScrollPosition;
+    onScrollbar: boolean;
     horizontal: ScrollAxisEvidence;
     vertical: ScrollAxisEvidence;
   } | null;
   targetListeners: AbortController | null;
   travelSettled: boolean;
   scrolled: boolean;
+  keyScrolled: boolean;
   choseContent: boolean;
   released: boolean;
 };
@@ -110,6 +112,19 @@ function readScrollPosition(element: Element): ScrollPosition {
     horizontalRange: element.scrollWidth - element.clientWidth,
     verticalRange: element.scrollHeight - element.clientHeight,
   };
+}
+
+// A press inside the scroller's box but outside its client area landed on a scrollbar or border.
+function pressedScrollbar(scroller: Element, { clientX, clientY }: PointerEvent) {
+  const viewport = scroller === document.scrollingElement;
+  const box = scroller.getBoundingClientRect();
+  const inBox = viewport
+    ? clientX >= 0 && clientX < window.innerWidth && clientY >= 0 && clientY < window.innerHeight
+    : clientX >= box.left && clientX < box.right && clientY >= box.top && clientY < box.bottom;
+  // The root box moves with the page, but the viewport's scrollbars do not.
+  const x = clientX - box.left - (viewport ? window.scrollX : 0) - scroller.clientLeft;
+  const y = clientY - box.top - (viewport ? window.scrollY : 0) - scroller.clientTop;
+  return inBox && (x < 0 || x >= scroller.clientWidth || y < 0 || y >= scroller.clientHeight);
 }
 
 function observeScrollAxis(
@@ -849,14 +864,22 @@ export function PluginApp({
       });
     }
 
+    // Firefox can target the frame's focus and blur at the document instead of the window.
+    function targetsFrame(event: FocusEvent) {
+      return event.target === window || event.target === document;
+    }
+
     function restoreOnReturn(event: FocusEvent) {
-      // Firefox can target focus at the document when returning to the iframe viewport.
-      if (event.target !== window && event.target !== document) return;
+      if (!targetsFrame(event)) return;
       // A native scrollbar drag can scroll the iframe without focusing it or delivering pointerup.
       if (pointer && dragsScrollbar(pointer) && pointer.scrolled && !pointer.released && !cancelForSelection()) {
         clearPointer();
       }
       scheduleRestore();
+    }
+
+    function leaveOnBlur(event: FocusEvent) {
+      if (targetsFrame(event)) leaveFrame();
     }
 
     function leaveFrame() {
@@ -936,6 +959,7 @@ export function PluginApp({
           ? {
               element: scroller,
               position: readScrollPosition(scroller),
+              onScrollbar: pressedScrollbar(scroller, event),
               horizontal: scrollAxisAt(event.clientX),
               vertical: scrollAxisAt(event.clientY),
             }
@@ -945,6 +969,7 @@ export function PluginApp({
           element && event.pointerType !== "mouse" ? listenOnPressTarget(element, event.pointerType) : null,
         travelSettled: false,
         scrolled: false,
+        keyScrolled: false,
         choseContent: false,
         released: false,
       };
@@ -958,7 +983,10 @@ export function PluginApp({
       const previous = scroll.position;
       const position = readScrollPosition(scroll.element);
       scroll.position = position;
-      const requiresTravel = pointer.pointerType === "pen";
+      // Once a key has scrolled during the press, a later scroll may be the keyboard's.
+      if (pointer.keyScrolled) return;
+      // A pen can rest on content during scroll anchoring, but its press on a scrollbar scrolls like a mouse's.
+      const requiresTravel = pointer.pointerType === "pen" && !scroll.onScrollbar;
       if (
         observeScrollAxis(
           scroll.horizontal,
@@ -1107,6 +1135,7 @@ export function PluginApp({
       if (!sidebarNavigationKeys.has(event.key)) return;
       // A scrollbar release can be lost, so a navigation key can take over once scrolling was observed.
       // A pen or finger can rest on the page while scroll anchoring moves it, so only a mouse yields to that.
+      // A key that scrolls instead is noted by noteKeyScroll, so its scrolling is not taken as drag evidence.
       if (
         pointer &&
         !pointer.released &&
@@ -1123,6 +1152,13 @@ export function PluginApp({
       if (moved) event.preventDefault();
       else if (waitForKey) pointerFocus.current = "keyboard";
     }
+
+    // This runs after resumeOnKeyboard, which clears the pointer when the key takes over.
+    function noteKeyScroll(event: KeyboardEvent) {
+      if (pointer && !pointer.released && (sidebarNavigationKeys.has(event.key) || event.key === " ")) {
+        pointer.keyScrolled = true;
+      }
+    }
     document.addEventListener("focusin", onFocusIn);
     document.addEventListener("focusout", forgetOnBlur);
     document.addEventListener("pointerdown", startPointer, true);
@@ -1138,8 +1174,9 @@ export function PluginApp({
     document.addEventListener("dragstart", onPreviewDrag, true);
     document.addEventListener("click", onContentClick, true);
     document.addEventListener("keydown", resumeOnKeyboard, true);
+    document.addEventListener("keydown", noteKeyScroll, true);
     window.addEventListener("focus", restoreOnReturn, true);
-    window.addEventListener("blur", leaveFrame);
+    window.addEventListener("blur", leaveOnBlur, true);
     return () => {
       document.removeEventListener("focusin", onFocusIn);
       document.removeEventListener("focusout", forgetOnBlur);
@@ -1156,8 +1193,9 @@ export function PluginApp({
       document.removeEventListener("dragstart", onPreviewDrag, true);
       document.removeEventListener("click", onContentClick, true);
       document.removeEventListener("keydown", resumeOnKeyboard, true);
+      document.removeEventListener("keydown", noteKeyScroll, true);
       window.removeEventListener("focus", restoreOnReturn, true);
-      window.removeEventListener("blur", leaveFrame);
+      window.removeEventListener("blur", leaveOnBlur, true);
       window.cancelAnimationFrame(blurFrame);
       leaveFrame();
       clearPointer();

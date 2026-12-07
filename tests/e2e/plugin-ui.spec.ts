@@ -4,6 +4,7 @@ import {
   type APIRequestContext,
   type FrameLocator,
   type Locator,
+  type Mouse,
   type Page,
   type PlaywrightTestArgs,
   type PlaywrightTestOptions,
@@ -1771,7 +1772,45 @@ async function withClassicScrollbars(
   }
 }
 
-for (const scenario of [
+type ScrollbarDevice = "mouse" | "pen";
+
+// Drive a pen like page.mouse. Chromium takes pen input through the DevTools mouse events.
+async function scrollbarPointer(page: Page, device: ScrollbarDevice): Promise<Pick<Mouse, "move" | "down" | "up">> {
+  if (device === "mouse") return page.mouse;
+  const client = await page.context().newCDPSession(page);
+  let position = { x: 0, y: 0 };
+  let buttons = 0;
+  const send = (type: "mouseMoved" | "mousePressed" | "mouseReleased") =>
+    client.send("Input.dispatchMouseEvent", {
+      type,
+      pointerType: "pen",
+      x: Math.round(position.x),
+      y: Math.round(position.y),
+      button: type === "mouseMoved" && !buttons ? "none" : "left",
+      buttons,
+      force: buttons ? 0.5 : 0,
+      ...(type === "mouseMoved" ? {} : { clickCount: 1 }),
+    });
+  return {
+    async move(x, y, { steps = 1 } = {}) {
+      const from = position;
+      for (let step = 1; step <= steps; step++) {
+        position = { x: from.x + ((x - from.x) * step) / steps, y: from.y + ((y - from.y) * step) / steps };
+        await send("mouseMoved");
+      }
+    },
+    async down() {
+      buttons = 1;
+      await send("mousePressed");
+    },
+    async up() {
+      buttons = 0;
+      await send("mouseReleased");
+    },
+  };
+}
+
+const scrollbarDragScenarios = [
   "host focused",
   "pager removed mid-drag",
   "creation warning removed mid-drag",
@@ -1782,8 +1821,20 @@ for (const scenario of [
   "range growth with a withheld mouseup",
   "range growth before the frame regains focus",
   "range growth with a hover before the frame regains focus",
-] as const) {
-  test(`a native scrollbar drag preserves focus with ${scenario}`, ({
+] as const;
+// A native thumb drag sends no held moves, so a pen drag shows no travel until its release.
+const penScrollbarDragScenarios = [
+  "host focused",
+  "pager removed mid-drag",
+  "left viewport scrollbar",
+  "nested scrollbar with a withheld release",
+] as const;
+
+for (const [device, scenario] of [
+  ...scrollbarDragScenarios.map((name) => ["mouse", name] as const),
+  ...penScrollbarDragScenarios.map((name) => ["pen", name] as const),
+]) {
+  test(`a native ${device === "pen" ? "pen " : ""}scrollbar drag preserves focus with ${scenario}`, ({
     playwright,
     browserName,
     isMobile,
@@ -1791,6 +1842,7 @@ for (const scenario of [
     request,
   }) =>
     withClassicScrollbars({ playwright, browserName, isMobile, baseURL, request }, async ({ page, ui, more, last }) => {
+      const pointer = await scrollbarPointer(page, device);
       const creationWarning = scenario === "creation warning removed mid-drag";
       const original = creationWarning ? ui.getByRole("button", { name: "Dismiss creation warning" }) : more;
       const replacement = creationWarning ? ui.getByRole("group", { name: "Created Created notes." }) : last;
@@ -1851,8 +1903,8 @@ for (const scenario of [
           );
         });
       }
-      await page.mouse.move(x, bounds.y + 25);
-      await page.mouse.down();
+      await pointer.move(x, bounds.y + 25);
+      await pointer.down();
       const endY = bounds.y + (shortDrag ? 26 : growsDuringDrag ? 125 : 120);
       try {
         let growth = 0;
@@ -1866,7 +1918,7 @@ for (const scenario of [
           expect(growth).toBeGreaterThan(0);
           expect(offsets.top).toBe(0);
         }
-        await page.mouse.move(x, endY, { steps: growsDuringDrag ? 1 : 7 });
+        await pointer.move(x, endY, { steps: growsDuringDrag ? 1 : 7 });
         if (growsDuringDrag && !shortDrag) {
           await expect
             .poll(() => scroller.evaluate((element, rangeGrowth) => Math.abs(element.scrollTop - rangeGrowth), growth))
@@ -1882,15 +1934,15 @@ for (const scenario of [
           expect(await replacement.evaluate(() => document.activeElement === document.body)).toBe(true);
         }
       } finally {
-        await page.mouse.up();
+        await pointer.up();
       }
       if (endDuringDrag) {
-        // If Chromium consumes the release, the next mouse move reports that no button is held.
-        await page.mouse.move(bounds.x + bounds.width / 2, endY);
+        // If Chromium consumes the release, the next hover reports that no button is held.
+        await pointer.move(bounds.x + bounds.width / 2, endY);
       } else {
         // A hover shows the press ended, but not whether the pending scroll was a drag.
         if (hoversFirst) {
-          await page.mouse.move(bounds.x + bounds.width / 2, endY);
+          await pointer.move(bounds.x + bounds.width / 2, endY);
           await expect(scroller).toHaveAttribute("data-matching-hover", "true");
           await settlePluginFocus(scroller);
         }
@@ -1904,6 +1956,38 @@ for (const scenario of [
       }
       await expect(replacement).toBeFocused();
     }));
+}
+
+for (const device of ["mouse", "pen"] as const) {
+  test(`a still ${device} press on the scrollbar track restores focus on release`, ({
+    playwright,
+    browserName,
+    isMobile,
+    baseURL,
+    request,
+  }) =>
+    withClassicScrollbars(
+      { playwright, browserName, isMobile, baseURL, request },
+      async ({ page, ui, more, last, body, loadMore }) => {
+        const { scroller, bounds, x } = await mountClassicScrollbar(ui, page);
+        await loadMore();
+        const pointer = await scrollbarPointer(page, device);
+        // The track below the thumb pages the scroller without the press moving.
+        await pointer.move(x, bounds.y + bounds.height - 30);
+        await pointer.down();
+        try {
+          await expect.poll(() => scroller.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+          await expect(more).toBeFocused();
+          await completeHostAction(page, "Complete listing");
+          await expect(last).toBeVisible();
+          await settlePluginFocus(scroller);
+          await expect(body).toBeFocused();
+        } finally {
+          await pointer.up();
+        }
+        await expect(last).toBeFocused();
+      },
+    ));
 }
 
 test("a late scrollbar release does not replay PageDown after the row is enabled", ({
@@ -2147,7 +2231,8 @@ for (const recovery of ["a navigation key", "focus return"] as const) {
       await expect(last).toBeVisible();
     }
 
-    // A native scrollbar can swallow pointerup. Scroll and matching travel can arrive in either order.
+    // A native thumb drag sends no held moves, but a pen pressed away from a scrollbar must travel with the scroll.
+    // With pointerup withheld, scroll and matching travel can arrive in either order.
     const contact = { ...penTip, clientX: 100, clientY: 100 };
     const moved = { ...contact, clientY: 140 };
     await dispatchPointer(scroller, "pointerdown", contact);
@@ -2172,69 +2257,88 @@ for (const recovery of ["a navigation key", "focus return"] as const) {
   });
 }
 
-test("two navigation keys scroll normally while a pen stays down on the viewport scrollbar", ({
-  playwright,
-  browserName,
-  isMobile,
-  baseURL,
-  request,
-}) =>
-  withClassicScrollbars(
-    { playwright, browserName, isMobile, baseURL, request },
-    async ({ page, ui, root, body, last, loadMore }) => {
-      const { bounds, x } = await mountClassicScrollbar(ui, page, true);
-      await root.evaluate((element) => {
-        document.addEventListener(
-          "pointerdown",
-          (event) => {
-            if (event.target === element && event.isTrusted && event.pointerType === "pen" && event.buttons === 1) {
-              element.setAttribute("data-pen-contact", "true");
-            }
-          },
-          { once: true },
-        );
-      });
-      await loadMore();
-
-      const client = await page.context().newCDPSession(page);
-      const pen = { pointerType: "pen", button: "left", x: Math.round(x), y: Math.round(bounds.y + 25) } as const;
-      await client.send("Input.dispatchMouseEvent", {
-        ...pen,
-        type: "mousePressed",
-        buttons: 1,
-        clickCount: 1,
-        force: 0.5,
-      });
-      try {
-        await expect(root).toHaveAttribute("data-pen-contact", "true");
-        await completeHostAction(page, "Complete listing");
-        await expect(last).toBeVisible();
-        await settlePluginFocus(root);
-        await expect(body).toBeFocused();
-
-        for (const key of ["ArrowDown", "ArrowDown"]) {
+for (const device of ["pen", "mouse"] as const) {
+  test(`navigation keys scroll normally while a ${device} stays down on the viewport scrollbar`, ({
+    playwright,
+    browserName,
+    isMobile,
+    baseURL,
+    request,
+  }) =>
+    withClassicScrollbars(
+      { playwright, browserName, isMobile, baseURL, request },
+      async ({ page, ui, more, root, body, last, loadMore }) => {
+        const { bounds, x } = await mountClassicScrollbar(ui, page, true);
+        await root.evaluate((element, pointerType) => {
+          document.addEventListener(
+            "pointerdown",
+            (event) => {
+              if (
+                event.target === element &&
+                event.isTrusted &&
+                event.pointerType === pointerType &&
+                event.buttons === 1
+              ) {
+                Object.assign(element.dataset, {
+                  contactId: event.pointerId,
+                  contactX: event.clientX,
+                  contactY: event.clientY,
+                });
+              }
+            },
+            { once: true },
+          );
+        }, device);
+        await loadMore();
+        const scrollsWithKey = async () => {
           const offset = await root.evaluate(() => window.scrollY);
-          await page.keyboard.press(key);
+          await page.keyboard.press("ArrowDown");
+          await expect.poll(() => root.evaluate(() => window.scrollY)).toBeGreaterThan(offset);
+          await settlePluginFocus(root);
+        };
+
+        const pointer = await scrollbarPointer(page, device);
+        const y = bounds.y + 25;
+        await pointer.move(x, y);
+        await pointer.down();
+        try {
+          await expect(root).toHaveAttribute("data-contact-id", /^\d+$/);
+          // A key can scroll under the still press before the listing hands focus back.
+          await expect(more).toBeFocused();
+          await scrollsWithKey();
+          await completeHostAction(page, "Complete listing");
+          await expect(last).toBeVisible();
           await settlePluginFocus(root);
           await expect(body).toBeFocused();
-          await expect.poll(() => root.evaluate(() => window.scrollY)).toBeGreaterThan(offset);
+
+          await scrollsWithKey();
+          await expect(body).toBeFocused();
+          // Drift beyond the pen slop after a key scrolls the page is not a drag.
+          const contact = await root.evaluate((element) => ({
+            pointerId: Number(element.dataset.contactId),
+            clientX: Number(element.dataset.contactX),
+            clientY: Number(element.dataset.contactY),
+          }));
+          await dispatchPointer(root, "pointermove", {
+            ...contact,
+            clientY: contact.clientY + 5,
+            pointerType: device,
+            button: -1,
+            buttons: 1,
+          });
+          await scrollsWithKey();
+          await expect(body).toBeFocused();
+        } finally {
+          await pointer.up();
         }
-      } finally {
-        await client.send("Input.dispatchMouseEvent", { ...pen, type: "mouseReleased", buttons: 0, clickCount: 1 });
-      }
-      await client.send("Input.dispatchMouseEvent", {
-        type: "mouseMoved",
-        pointerType: "pen",
-        buttons: 0,
-        x: Math.round(bounds.x + bounds.width / 2),
-        y: pen.y,
-      });
-      await settlePluginFocus(root);
-      await expect(body).toBeFocused();
-      await page.keyboard.press("ArrowDown");
-      await expect(last).toBeFocused();
-    },
-  ));
+        await pointer.move(bounds.x + bounds.width / 2, y);
+        await settlePluginFocus(root);
+        await expect(body).toBeFocused();
+        await page.keyboard.press("ArrowDown");
+        await expect(last).toBeFocused();
+      },
+    ));
+}
 
 test("iframe focus return after same-range scroll anchoring leaves a pen gesture held", async ({
   browserName,
@@ -2279,6 +2383,30 @@ test("iframe focus return after same-range scroll anchoring leaves a pen gesture
   await settlePluginFocus(root);
   await expect(body).toBeFocused();
   await page.keyboard.press("ArrowDown");
+  await expect(last).toBeFocused();
+});
+
+test("a frame blur aimed at the document ends a held gesture", async ({ page, request }) => {
+  const { ui, last, root, body, loadMore } = await mountFilledPager(page, request);
+  await loadMore();
+  await dispatchPointer(root, "pointerdown", { ...penTip, clientX: 100, clientY: 100 });
+  await completeHostAction(page, "Complete listing");
+  await expect(last).toBeVisible();
+  await settlePluginFocus(root);
+  await expect(body).toBeFocused();
+
+  // Firefox can aim the frame's blur and focus at the document. A blur from an element is not the frame's.
+  await ui.getByRole("searchbox", { name: "Search wiki" }).evaluate((element) => {
+    element.dispatchEvent(new FocusEvent("blur"));
+    document.dispatchEvent(new FocusEvent("focus"));
+  });
+  await settlePluginFocus(root);
+  await expect(body).toBeFocused();
+
+  await root.evaluate(() => {
+    document.dispatchEvent(new FocusEvent("blur"));
+    document.dispatchEvent(new FocusEvent("focus"));
+  });
   await expect(last).toBeFocused();
 });
 
