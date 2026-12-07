@@ -34,7 +34,7 @@ type ScrollAxisEvidence = {
   pressCoordinate: number;
   lastCoordinate: number;
   moved: boolean;
-  // The last known pointer coordinate when a scroll that might be scroll anchoring arrived.
+  // The pointer coordinate when the offset changed without enough evidence of a drag.
   pendingFrom: number | null;
 };
 type SidebarPointer = {
@@ -118,6 +118,7 @@ function observeScrollAxis(
   offset: number,
   previousRange: number,
   range: number,
+  requiresTravel: boolean,
 ) {
   // The range is rounded to whole CSS pixels, while the offset can be fractional or negative.
   const clamped =
@@ -125,8 +126,8 @@ function observeScrollAxis(
     Math.abs(previousOffset) > range &&
     Math.abs(offset - Math.sign(previousOffset) * range) <= 1;
   if (offset === previousOffset || clamped) return false;
-  if (range === previousRange || axis.moved) return true;
-  // Scroll anchoring can also change the offset. Wait for later movement along this axis.
+  if (axis.moved || (!requiresTravel && range === previousRange)) return true;
+  // Scrolling can have another cause even at the same range. Wait for travel along this axis.
   axis.pendingFrom ??= axis.lastCoordinate;
   return false;
 }
@@ -139,9 +140,10 @@ function travelTest(pointerType: string, event: MouseEvent) {
 }
 
 function recordAxisTravel(axis: ScrollAxisEvidence, coordinate: number, travelled: (distance: number) => boolean) {
-  axis.moved ||= travelled(Math.abs(coordinate - axis.pressCoordinate));
   axis.lastCoordinate = coordinate;
-  return axis.pendingFrom !== null && travelled(Math.abs(coordinate - axis.pendingFrom));
+  if (axis.pendingFrom !== null) return travelled(Math.abs(coordinate - axis.pendingFrom));
+  axis.moved ||= travelled(Math.abs(coordinate - axis.pressCoordinate));
+  return false;
 }
 
 function scrollAxisAt(coordinate: number): ScrollAxisEvidence {
@@ -837,7 +839,7 @@ export function PluginApp({
     function scheduleRestore() {
       returningToFrame.current = true;
       window.cancelAnimationFrame(returnFrame);
-      // The iframe window receives focus before the control the user may have chosen.
+      // The frame receives focus before the control the user may have chosen.
       returnFrame = window.requestAnimationFrame(() => {
         returningToFrame.current = false;
         if (!document.hasFocus() || cancelForSelection()) return;
@@ -847,7 +849,9 @@ export function PluginApp({
       });
     }
 
-    function restoreOnReturn() {
+    function restoreOnReturn(event: FocusEvent) {
+      // Firefox can target focus at the document when returning to the iframe viewport.
+      if (event.target !== window && event.target !== document) return;
       // A native scrollbar drag can scroll the iframe without focusing it or delivering pointerup.
       if (pointer && dragsScrollbar(pointer) && pointer.scrolled && !pointer.released && !cancelForSelection()) {
         clearPointer();
@@ -936,7 +940,7 @@ export function PluginApp({
               vertical: scrollAxisAt(event.clientY),
             }
           : null,
-        // A contact other than a mouse is captured by the pressed element, which the listing can remove.
+        // A non-mouse pointer can be captured by the pressed element, which the listing can remove.
         targetListeners:
           element && event.pointerType !== "mouse" ? listenOnPressTarget(element, event.pointerType) : null,
         travelSettled: false,
@@ -954,6 +958,7 @@ export function PluginApp({
       const previous = scroll.position;
       const position = readScrollPosition(scroll.element);
       scroll.position = position;
+      const requiresTravel = pointer.pointerType === "pen";
       if (
         observeScrollAxis(
           scroll.horizontal,
@@ -961,8 +966,16 @@ export function PluginApp({
           position.left,
           previous.horizontalRange,
           position.horizontalRange,
+          requiresTravel,
         ) ||
-        observeScrollAxis(scroll.vertical, previous.top, position.top, previous.verticalRange, position.verticalRange)
+        observeScrollAxis(
+          scroll.vertical,
+          previous.top,
+          position.top,
+          previous.verticalRange,
+          position.verticalRange,
+          requiresTravel,
+        )
       ) {
         pointer.scrolled = true;
       }
@@ -1125,7 +1138,7 @@ export function PluginApp({
     document.addEventListener("dragstart", onPreviewDrag, true);
     document.addEventListener("click", onContentClick, true);
     document.addEventListener("keydown", resumeOnKeyboard, true);
-    window.addEventListener("focus", restoreOnReturn);
+    window.addEventListener("focus", restoreOnReturn, true);
     window.addEventListener("blur", leaveFrame);
     return () => {
       document.removeEventListener("focusin", onFocusIn);
@@ -1143,7 +1156,7 @@ export function PluginApp({
       document.removeEventListener("dragstart", onPreviewDrag, true);
       document.removeEventListener("click", onContentClick, true);
       document.removeEventListener("keydown", resumeOnKeyboard, true);
-      window.removeEventListener("focus", restoreOnReturn);
+      window.removeEventListener("focus", restoreOnReturn, true);
       window.removeEventListener("blur", leaveFrame);
       window.cancelAnimationFrame(blurFrame);
       leaveFrame();
