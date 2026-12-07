@@ -2290,9 +2290,9 @@ for (const device of ["pen", "mouse"] as const) {
           );
         }, device);
         await loadMore();
-        const scrollsWithKey = async () => {
+        const scrollsWithKey = async (key = "ArrowDown") => {
           const offset = await root.evaluate(() => window.scrollY);
-          await page.keyboard.press("ArrowDown");
+          await page.keyboard.press(key);
           await expect.poll(() => root.evaluate(() => window.scrollY)).toBeGreaterThan(offset);
           await settlePluginFocus(root);
         };
@@ -2311,8 +2311,12 @@ for (const device of ["pen", "mouse"] as const) {
           await settlePluginFocus(root);
           await expect(body).toBeFocused();
 
-          await scrollsWithKey();
+          await scrollsWithKey(device === "mouse" ? "Space" : "ArrowDown");
           await expect(body).toBeFocused();
+          if (device === "mouse" && process.platform === "darwin") {
+            await scrollsWithKey("Alt+ArrowDown");
+            await expect(body).toBeFocused();
+          }
           // Drift beyond the pen slop after a key scrolls the page is not a drag.
           const contact = await root.evaluate((element) => ({
             pointerId: Number(element.dataset.contactId),
@@ -2339,6 +2343,143 @@ for (const device of ["pen", "mouse"] as const) {
       },
     ));
 }
+
+async function watchViewportScroll(root: Locator) {
+  await root.evaluate((element) => {
+    document.addEventListener("scroll", () => {
+      element.setAttribute("data-viewport-scroll-at", String(performance.now()));
+    });
+  });
+}
+
+async function waitForViewportScrollToSettle(root: Locator) {
+  await expect
+    .poll(() =>
+      root.evaluate((element) => performance.now() - Number(element.getAttribute("data-viewport-scroll-at") ?? NaN)),
+    )
+    .toBeGreaterThan(150);
+}
+
+for (const scenario of [
+  { title: "a key that does not scroll", key: "ArrowLeft", nested: false, device: "mouse" },
+  { title: "a key that scrolls another scroller", key: "ArrowDown", nested: true, device: "mouse" },
+  { title: "a key whose scroll settles before the drag", key: "ArrowDown", nested: false, device: "pen" },
+] as const) {
+  test(`a native thumb drag restores paging focus after ${scenario.title}`, ({
+    playwright,
+    browserName,
+    isMobile,
+    baseURL,
+    request,
+  }) =>
+    withClassicScrollbars(
+      { playwright, browserName, isMobile, baseURL, request },
+      async ({ page, ui, more, last, root, body, loadMore }) => {
+        const { key, nested, device } = scenario;
+        if (nested) await root.evaluate(() => (document.body.style.minHeight = "2800px"));
+        const { scroller, bounds, x } = await mountClassicScrollbar(ui, page, !nested);
+        await loadMore();
+        await root.evaluate(() => window.scrollTo(0, 0));
+        await settlePluginFocus(root);
+        await watchViewportScroll(root);
+
+        const pointer = await scrollbarPointer(page, device);
+        const endY = bounds.y + 120;
+        await pointer.move(x, bounds.y + 25);
+        await pointer.down();
+        try {
+          await expect(more).toBeFocused();
+          await page.keyboard.press(key);
+          if (key === "ArrowLeft") {
+            await settlePluginFocus(root);
+            expect(await root.evaluate(() => [window.scrollX, window.scrollY])).toEqual([0, 0]);
+          } else {
+            await expect.poll(() => root.evaluate(() => window.scrollY)).toBeGreaterThan(0);
+            if (nested) expect(await scroller.evaluate((element) => element.scrollTop)).toBe(0);
+            else await waitForViewportScrollToSettle(root);
+          }
+
+          const beforeDrag = await scroller.evaluate((element) => element.scrollTop);
+          await pointer.move(x, endY, { steps: 7 });
+          await expect.poll(() => scroller.evaluate((element) => element.scrollTop)).toBeGreaterThan(beforeDrag);
+          await expect(more).toBeFocused();
+          await completeHostAction(page, "Complete listing");
+          await expect(last).toBeVisible();
+          await settlePluginFocus(root);
+          await expect(body).toBeFocused();
+        } finally {
+          await pointer.up();
+        }
+        await pointer.move(bounds.x + bounds.width / 2, endY);
+        await expect(last).toBeFocused();
+      },
+    ));
+}
+
+test("keyboard scrolling started before pen contact does not take paging focus during the press", ({
+  playwright,
+  browserName,
+  isMobile,
+  baseURL,
+  request,
+}) =>
+  withClassicScrollbars(
+    { playwright, browserName, isMobile, baseURL, request },
+    async ({ page, ui, more, root, body, last, loadMore }) => {
+      const { bounds, x } = await mountClassicScrollbar(ui, page, true);
+      await loadMore();
+      await expect(more).toBeFocused();
+      await watchViewportScroll(root);
+      await root.evaluate((element) => {
+        document.addEventListener(
+          "keydown",
+          (event) => {
+            if (event.key === "ArrowDown" && event.isTrusted) element.setAttribute("data-key-started", "true");
+          },
+          { once: true },
+        );
+        document.addEventListener(
+          "pointerdown",
+          (event) => {
+            if (event.pointerType === "pen" && event.isTrusted && element.hasAttribute("data-key-started")) {
+              element.setAttribute("data-scroll-at-pen-contact", String(window.scrollY));
+            }
+          },
+          { once: true },
+        );
+      });
+
+      const pointer = await scrollbarPointer(page, "pen");
+      const y = bounds.y + 25;
+      await pointer.move(x, y);
+      await page.keyboard.down("ArrowDown");
+      await pointer.down();
+      try {
+        await page.keyboard.up("ArrowDown");
+        const atContact = await root.getAttribute("data-scroll-at-pen-contact");
+        expect(atContact).not.toBeNull();
+        await expect.poll(() => root.evaluate(() => window.scrollY)).toBeGreaterThan(Number(atContact));
+        await waitForViewportScrollToSettle(root);
+
+        await completeHostAction(page, "Complete listing");
+        await expect(last).toBeVisible();
+        await settlePluginFocus(root);
+        await expect(body).toBeFocused();
+        const beforeKey = await root.evaluate(() => window.scrollY);
+        await page.keyboard.press("ArrowDown");
+        await settlePluginFocus(root);
+        await expect(body).toBeFocused();
+        await expect.poll(() => root.evaluate(() => window.scrollY)).toBeGreaterThan(beforeKey);
+      } finally {
+        await pointer.up();
+      }
+      await pointer.move(bounds.x + bounds.width / 2, y);
+      await settlePluginFocus(root);
+      await expect(body).toBeFocused();
+      await page.keyboard.press("ArrowDown");
+      await expect(last).toBeFocused();
+    },
+  ));
 
 test("iframe focus return after same-range scroll anchoring leaves a pen gesture held", async ({
   browserName,
