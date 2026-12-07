@@ -1504,6 +1504,35 @@ for (const release of ["pointerup", "pointercancel"] as const) {
   });
 }
 
+for (const { pointerType, release } of [
+  { pointerType: "", release: "pointerup" },
+  { pointerType: "vendor-stylus", release: "pointercancel" },
+]) {
+  test(`a detached pager handles ${release} from ${pointerType || "an undisclosed pointer type"}`, async ({
+    page,
+    request,
+  }) => {
+    const { more, last, root, body, loadMore } = await mountFilledPager(page, request);
+    await loadMore();
+    const pressedPager = await more.elementHandle();
+    const contact = { ...penTip, pointerType };
+    await dispatchPointer(more, "pointerdown", contact);
+    await completeHostAction(page, "Complete listing");
+    await expect(more).toHaveCount(0);
+    await expect(last).toBeVisible();
+    await settlePluginFocus(root);
+    await expect(body).toBeFocused();
+
+    await pressedPager.evaluate(
+      (element, { type, pointer }) => {
+        element.dispatchEvent(new PointerEvent(type, { ...pointer, bubbles: true, isPrimary: true, buttons: 0 }));
+      },
+      { type: release, pointer: contact },
+    );
+    await expect(last).toBeFocused();
+  });
+}
+
 for (const contact of ["tip", "tip after barrel press", "barrel only", "barrel only, mouse-event menu"] as const) {
   test(`a pen context menu preserves paging focus rules for ${contact}`, async ({ page, request }) => {
     const { last, root, body, loadMore } = await mountFilledPager(page, request);
@@ -1803,6 +1832,25 @@ for (const scenario of [
         await expect(last).toBeVisible();
       }
 
+      if (hoversFirst) {
+        await scroller.evaluate((element) => {
+          document.addEventListener(
+            "pointerdown",
+            (press) => {
+              document.addEventListener("pointermove", (move) => {
+                if (
+                  move.pointerId === press.pointerId &&
+                  move.pointerType === press.pointerType &&
+                  move.buttons === 0
+                ) {
+                  element.setAttribute("data-matching-hover", "true");
+                }
+              });
+            },
+            { once: true },
+          );
+        });
+      }
       await page.mouse.move(x, bounds.y + 25);
       await page.mouse.down();
       const endY = bounds.y + (shortDrag ? 26 : growsDuringDrag ? 125 : 120);
@@ -1843,6 +1891,7 @@ for (const scenario of [
         // A hover shows the press ended, but not whether the pending scroll was a drag.
         if (hoversFirst) {
           await page.mouse.move(bounds.x + bounds.width / 2, endY);
+          await expect(scroller).toHaveAttribute("data-matching-hover", "true");
           await settlePluginFocus(scroller);
         }
         await expect(host).toBeFocused();
@@ -2087,7 +2136,7 @@ test("a whole-pixel mouseup after scroll anchoring preserves focus until keyboar
 });
 
 for (const recovery of ["a navigation key", "focus return"] as const) {
-  test(`a pen that scrolled without a release yields to ${recovery}`, async ({ page, request }) => {
+  test(`a pen drag with matching travel and no release yields to ${recovery}`, async ({ page, request }) => {
     const { ui, more, last, root, body, loadMore } = await mountFilledPager(page, request);
     const scroller = await mountScrollFixture(ui);
     const host = page.locator("#fail-next-load");
@@ -2098,15 +2147,17 @@ for (const recovery of ["a navigation key", "focus return"] as const) {
       await expect(last).toBeVisible();
     }
 
-    // Chromium can withhold pointerup after a pen drags a native scrollbar.
+    // A native scrollbar can swallow pointerup. Scroll and matching travel can arrive in either order.
     const contact = { ...penTip, clientX: 100, clientY: 100 };
+    const moved = { ...contact, clientY: 140 };
     await dispatchPointer(scroller, "pointerdown", contact);
-    await dispatchPointer(scroller, "pointermove", { ...contact, clientY: 140 });
+    if (recovery === "a navigation key") await dispatchPointer(scroller, "pointermove", moved);
     await scroller.evaluate((element) => (element.scrollTop = 200));
     await expect.poll(() => scroller.evaluate((element) => element.scrollTop)).toBe(200);
     await settlePluginFocus(scroller);
 
     if (recovery === "focus return") {
+      await dispatchPointer(scroller, "pointermove", moved);
       await expect(host).toBeFocused();
       await focusPluginViewport(page);
     } else {
@@ -2120,6 +2171,116 @@ for (const recovery of ["a navigation key", "focus return"] as const) {
     await expect(last).toBeFocused();
   });
 }
+
+test("two navigation keys scroll normally while a pen stays down on the viewport scrollbar", ({
+  playwright,
+  browserName,
+  isMobile,
+  baseURL,
+  request,
+}) =>
+  withClassicScrollbars(
+    { playwright, browserName, isMobile, baseURL, request },
+    async ({ page, ui, root, body, last, loadMore }) => {
+      const { bounds, x } = await mountClassicScrollbar(ui, page, true);
+      await root.evaluate((element) => {
+        document.addEventListener(
+          "pointerdown",
+          (event) => {
+            if (event.target === element && event.isTrusted && event.pointerType === "pen" && event.buttons === 1) {
+              element.setAttribute("data-pen-contact", "true");
+            }
+          },
+          { once: true },
+        );
+      });
+      await loadMore();
+
+      const client = await page.context().newCDPSession(page);
+      const pen = { pointerType: "pen", button: "left", x: Math.round(x), y: Math.round(bounds.y + 25) } as const;
+      await client.send("Input.dispatchMouseEvent", {
+        ...pen,
+        type: "mousePressed",
+        buttons: 1,
+        clickCount: 1,
+        force: 0.5,
+      });
+      try {
+        await expect(root).toHaveAttribute("data-pen-contact", "true");
+        await completeHostAction(page, "Complete listing");
+        await expect(last).toBeVisible();
+        await settlePluginFocus(root);
+        await expect(body).toBeFocused();
+
+        for (const key of ["ArrowDown", "ArrowDown"]) {
+          const offset = await root.evaluate(() => window.scrollY);
+          await page.keyboard.press(key);
+          await settlePluginFocus(root);
+          await expect(body).toBeFocused();
+          await expect.poll(() => root.evaluate(() => window.scrollY)).toBeGreaterThan(offset);
+        }
+      } finally {
+        await client.send("Input.dispatchMouseEvent", { ...pen, type: "mouseReleased", buttons: 0, clickCount: 1 });
+      }
+      await client.send("Input.dispatchMouseEvent", {
+        type: "mouseMoved",
+        pointerType: "pen",
+        buttons: 0,
+        x: Math.round(bounds.x + bounds.width / 2),
+        y: pen.y,
+      });
+      await settlePluginFocus(root);
+      await expect(body).toBeFocused();
+      await page.keyboard.press("ArrowDown");
+      await expect(last).toBeFocused();
+    },
+  ));
+
+test("iframe focus return after same-range scroll anchoring leaves a pen gesture held", async ({
+  browserName,
+  page,
+  request,
+}) => {
+  test.skip(browserName !== "chromium", "Uses Chromium scroll anchoring");
+  const { ui, last, root, body, loadMore } = await mountFilledPager(page, request);
+  const scroller = await mountScrollFixture(ui);
+  await prepareScrollAnchor(scroller);
+  await loadMore();
+  const host = page.locator("#fail-next-load");
+  await host.focus();
+  await completeHostAction(page, "Complete listing");
+  await expect(last).toBeVisible();
+
+  const contact = { ...penTip, clientX: 100, clientY: 100 };
+  await dispatchPointer(scroller, "pointerdown", contact);
+  const anchor = scroller.getByText("Visible scroll anchor");
+  const anchorTop = await anchor.evaluate((element) => element.getBoundingClientRect().top);
+  const range = await scroller.evaluate((element) => element.scrollHeight - element.clientHeight);
+  await scroller.evaluate((element) => {
+    (element.firstElementChild as HTMLElement).style.height = "650px";
+    (element.lastElementChild as HTMLElement).style.height = "1250px";
+  });
+  await expect.poll(() => scroller.evaluate((element) => element.scrollTop)).toBe(655);
+  expect(await scroller.evaluate((element) => element.scrollHeight - element.clientHeight)).toBe(range);
+  expect(await anchor.evaluate((element) => element.getBoundingClientRect().top)).toBe(anchorTop);
+  await settlePluginFocus(root);
+  await expect(host).toBeFocused();
+
+  await focusPluginViewport(page);
+  await settlePluginFocus(root);
+  await expect(body).toBeFocused();
+
+  // Horizontal travel and vertical jitter cannot confirm the vertical scroll.
+  await dispatchPointer(scroller, "pointermove", { ...contact, clientX: 140, clientY: 102 });
+  await page.keyboard.press("ArrowDown");
+  await expect(body).toBeFocused();
+
+  await dispatchPointer(scroller, "pointermove", { ...contact, buttons: 0, clientY: 140 });
+  await settlePluginFocus(root);
+  await expect(body).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await expect(last).toBeFocused();
+});
 
 for (const interaction of ["right click", "keyboard only", "a new focus target"] as const) {
   test(`last-batch focus during host navigation with ${interaction}`, async ({ page, request }) => {
