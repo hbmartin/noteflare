@@ -2607,6 +2607,7 @@ test("a long native key animation does not count as a scrollbar drag in Firefox"
   request,
 }) => {
   test.skip(browserName !== "firefox", "Uses Firefox's configurable keyboard scroll duration");
+  if (!baseURL) throw new Error("The plugin test requires a base URL.");
   const browser = await playwright.firefox.launch({
     firefoxUserPrefs: {
       "general.smoothScroll": true,
