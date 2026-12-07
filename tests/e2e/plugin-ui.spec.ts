@@ -2,6 +2,7 @@ import {
   expect,
   test,
   type APIRequestContext,
+  type CDPSession,
   type FrameLocator,
   type Locator,
   type Mouse,
@@ -1775,9 +1776,14 @@ async function withClassicScrollbars(
 type ScrollbarDevice = "mouse" | "pen";
 
 // Drive a pen like page.mouse. Chromium takes pen input through the DevTools mouse events.
-async function scrollbarPointer(page: Page, device: ScrollbarDevice): Promise<Pick<Mouse, "move" | "down" | "up">> {
+// Pass a session to order the pen's input with other input sent on it.
+async function scrollbarPointer(
+  page: Page,
+  device: ScrollbarDevice,
+  session?: CDPSession,
+): Promise<Pick<Mouse, "move" | "down" | "up">> {
   if (device === "mouse") return page.mouse;
-  const client = await page.context().newCDPSession(page);
+  const client = session ?? (await page.context().newCDPSession(page));
   let position = { x: 0, y: 0 };
   let buttons = 0;
   const send = (type: "mouseMoved" | "mousePressed" | "mouseReleased") =>
@@ -2290,10 +2296,12 @@ for (const device of ["pen", "mouse"] as const) {
           );
         }, device);
         await loadMore();
-        const scrollsWithKey = async (key = "ArrowDown") => {
+        const scrollsWithKey = async (key = "ArrowDown", direction: 1 | -1 = 1) => {
           const offset = await root.evaluate(() => window.scrollY);
           await page.keyboard.press(key);
-          await expect.poll(() => root.evaluate(() => window.scrollY)).toBeGreaterThan(offset);
+          await expect
+            .poll(async () => direction * ((await root.evaluate(() => window.scrollY)) - offset))
+            .toBeGreaterThan(0);
           await settlePluginFocus(root);
         };
 
@@ -2315,6 +2323,9 @@ for (const device of ["pen", "mouse"] as const) {
           await expect(body).toBeFocused();
           if (device === "mouse" && process.platform === "darwin") {
             await scrollsWithKey("Alt+ArrowDown");
+            await expect(body).toBeFocused();
+            await scrollsWithKey("Meta+ArrowDown");
+            await scrollsWithKey("Meta+ArrowUp", -1);
             await expect(body).toBeFocused();
           }
           // Drift beyond the pen slop after a key scrolls the page is not a drag.
@@ -2360,11 +2371,29 @@ async function waitForViewportScrollToSettle(root: Locator) {
     .toBeGreaterThan(150);
 }
 
-for (const scenario of [
-  { title: "a key that does not scroll", key: "ArrowLeft", nested: false, device: "mouse" },
-  { title: "a key that scrolls another scroller", key: "ArrowDown", nested: true, device: "mouse" },
-  { title: "a key whose scroll settles before the drag", key: "ArrowDown", nested: false, device: "pen" },
-] as const) {
+const keyThenDragScenarios: {
+  title: string;
+  key: string;
+  device: ScrollbarDevice;
+  scrolls: boolean;
+  nested?: boolean;
+  settle?: boolean;
+  dragDuringKey?: boolean;
+}[] = [
+  { title: "a key that does not scroll", key: "ArrowLeft", device: "mouse", scrolls: false },
+  { title: "a modified key that does not scroll", key: "Control+ArrowDown", device: "pen", scrolls: false },
+  { title: "a key that scrolls another scroller", key: "ArrowDown", device: "mouse", scrolls: true, nested: true },
+  { title: "a key whose scroll settles before the drag", key: "ArrowDown", device: "pen", scrolls: true, settle: true },
+  ...(["mouse", "pen"] as const).map((device) => ({
+    title: `a key whose scroll is still running when a ${device} drag starts, without scrollend`,
+    key: "ArrowDown",
+    device,
+    scrolls: true,
+    dragDuringKey: true,
+  })),
+];
+
+for (const scenario of keyThenDragScenarios) {
   test(`a native thumb drag restores paging focus after ${scenario.title}`, ({
     playwright,
     browserName,
@@ -2375,13 +2404,23 @@ for (const scenario of [
     withClassicScrollbars(
       { playwright, browserName, isMobile, baseURL, request },
       async ({ page, ui, more, last, root, body, loadMore }) => {
-        const { key, nested, device } = scenario;
+        const { key, nested = false, device, scrolls, settle = false, dragDuringKey = false } = scenario;
         if (nested) await root.evaluate(() => (document.body.style.minHeight = "2800px"));
         const { scroller, bounds, x } = await mountClassicScrollbar(ui, page, !nested);
         await loadMore();
         await root.evaluate(() => window.scrollTo(0, 0));
         await settlePluginFocus(root);
         await watchViewportScroll(root);
+        if (dragDuringKey) {
+          // Chromium ends a key's scroll with scrollend even mid-drag. Other engines may only have the time limit.
+          await root.evaluate(() =>
+            window.addEventListener("scrollend", (event) => event.stopImmediatePropagation(), true),
+          );
+          // Only scrolling during the drag can show that it was one: withhold the release, and keep the
+          // listing's arrival from anchoring the scroll.
+          await withholdScrollbarEvents(root, { mouseup: true });
+          await root.evaluate((element) => (element.style.overflowAnchor = "none"));
+        }
 
         const pointer = await scrollbarPointer(page, device);
         const endY = bounds.y + 120;
@@ -2390,17 +2429,18 @@ for (const scenario of [
         try {
           await expect(more).toBeFocused();
           await page.keyboard.press(key);
-          if (key === "ArrowLeft") {
+          if (!scrolls) {
             await settlePluginFocus(root);
             expect(await root.evaluate(() => [window.scrollX, window.scrollY])).toEqual([0, 0]);
-          } else {
+          } else if (!dragDuringKey) {
             await expect.poll(() => root.evaluate(() => window.scrollY)).toBeGreaterThan(0);
             if (nested) expect(await scroller.evaluate((element) => element.scrollTop)).toBe(0);
-            else await waitForViewportScrollToSettle(root);
+            else if (settle) await waitForViewportScrollToSettle(root);
           }
 
-          const beforeDrag = await scroller.evaluate((element) => element.scrollTop);
-          await pointer.move(x, endY, { steps: 7 });
+          // A drag during the key starts at once, stays ahead of the key's scroll, and runs well past it.
+          const beforeDrag = dragDuringKey ? 0 : await scroller.evaluate((element) => element.scrollTop);
+          await pointer.move(x, endY, { steps: dragDuringKey ? 48 : 7 });
           await expect.poll(() => scroller.evaluate((element) => element.scrollTop)).toBeGreaterThan(beforeDrag);
           await expect(more).toBeFocused();
           await completeHostAction(page, "Complete listing");
@@ -2415,6 +2455,108 @@ for (const scenario of [
       },
     ));
 }
+
+test("a key with nothing focused scrolls a held nested scroller without taking paging focus", ({
+  playwright,
+  browserName,
+  isMobile,
+  baseURL,
+  request,
+}) =>
+  withClassicScrollbars(
+    { playwright, browserName, isMobile, baseURL, request },
+    async ({ page, ui, more, last, root, body, loadMore }) => {
+      const { scroller, bounds, x } = await mountClassicScrollbar(ui, page);
+      const scrollTop = () => scroller.evaluate((element) => element.scrollTop);
+      await loadMore();
+
+      const y = bounds.y + 25;
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      try {
+        await expect(more).toBeFocused();
+        await completeHostAction(page, "Complete listing");
+        await expect(last).toBeVisible();
+        await settlePluginFocus(root);
+        await expect(body).toBeFocused();
+
+        // With nothing focused, Chromium scrolls from the last press, as in the narrow sidebar's page list.
+        await page.keyboard.press("ArrowDown");
+        await expect.poll(scrollTop).toBeGreaterThan(0);
+        expect(await root.evaluate(() => window.scrollY)).toBe(0);
+        await settlePluginFocus(root);
+        await expect(body).toBeFocused();
+
+        const beforeKey = await scrollTop();
+        await page.keyboard.press("ArrowDown");
+        await settlePluginFocus(root);
+        await expect(body).toBeFocused();
+        await expect.poll(scrollTop).toBeGreaterThan(beforeKey);
+      } finally {
+        await page.mouse.up();
+      }
+      await page.mouse.move(bounds.x + bounds.width / 2, y);
+      await settlePluginFocus(root);
+      await expect(body).toBeFocused();
+      await page.keyboard.press("ArrowDown");
+      await expect(last).toBeFocused();
+    },
+  ));
+
+test("a long task before a key's first scroll frame does not make its scroll a drag", ({
+  playwright,
+  browserName,
+  isMobile,
+  baseURL,
+  request,
+}) =>
+  withClassicScrollbars(
+    { playwright, browserName, isMobile, baseURL, request },
+    async ({ page, ui, more, last, root, body, loadMore }) => {
+      const { bounds, x } = await mountClassicScrollbar(ui, page, true);
+      await loadMore();
+      await expect(more).toBeFocused();
+      await watchViewportScroll(root);
+      await root.evaluate(() => {
+        // This runs after the app notes the key, and holds back the key's scroll.
+        window.addEventListener(
+          "keydown",
+          (event) => {
+            if (!event.isTrusted) return;
+            const end = performance.now() + 250;
+            while (performance.now() < end) continue;
+          },
+          { once: true },
+        );
+      });
+
+      const y = bounds.y + 25;
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      try {
+        await page.keyboard.press("ArrowDown");
+        await expect.poll(() => root.evaluate(() => window.scrollY)).toBeGreaterThan(0);
+        await waitForViewportScrollToSettle(root);
+
+        await completeHostAction(page, "Complete listing");
+        await expect(last).toBeVisible();
+        await settlePluginFocus(root);
+        await expect(body).toBeFocused();
+        const beforeKey = await root.evaluate(() => window.scrollY);
+        await page.keyboard.press("ArrowDown");
+        await settlePluginFocus(root);
+        await expect(body).toBeFocused();
+        await expect.poll(() => root.evaluate(() => window.scrollY)).toBeGreaterThan(beforeKey);
+      } finally {
+        await page.mouse.up();
+      }
+      await page.mouse.move(bounds.x + bounds.width / 2, y);
+      await settlePluginFocus(root);
+      await expect(body).toBeFocused();
+      await page.keyboard.press("ArrowDown");
+      await expect(last).toBeFocused();
+    },
+  ));
 
 test("keyboard scrolling started before pen contact does not take paging focus during the press", ({
   playwright,
@@ -2449,13 +2591,15 @@ test("keyboard scrolling started before pen contact does not take paging focus d
         );
       });
 
-      const pointer = await scrollbarPointer(page, "pen");
+      const client = await page.context().newCDPSession(page);
+      const pointer = await scrollbarPointer(page, "pen", client);
+      const arrowDown = { key: "ArrowDown", code: "ArrowDown", windowsVirtualKeyCode: 40 };
       const y = bounds.y + 25;
       await pointer.move(x, y);
-      await page.keyboard.down("ArrowDown");
-      await pointer.down();
+      // Queue the contact right behind the key so it lands before the key's first scroll frame.
+      await Promise.all([client.send("Input.dispatchKeyEvent", { type: "rawKeyDown", ...arrowDown }), pointer.down()]);
       try {
-        await page.keyboard.up("ArrowDown");
+        await client.send("Input.dispatchKeyEvent", { type: "keyUp", ...arrowDown });
         const atContact = await root.getAttribute("data-scroll-at-pen-contact");
         expect(atContact).not.toBeNull();
         await expect.poll(() => root.evaluate(() => window.scrollY)).toBeGreaterThan(Number(atContact));
