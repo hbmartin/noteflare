@@ -2,6 +2,16 @@ import { useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useRef,
 import type { PluginDocument, PluginSearch, PluginSource, PluginSpaces } from "../shared/plugin-contracts";
 import { PAGE_TITLE_MAX } from "../shared/validation";
 import { PluginToolError, requestFits, type CreateInput, type PluginApi, type SaveInput } from "./api";
+import {
+  keyboardScrollDirection,
+  keyboardScrollEnded,
+  keyboardScrollPolicy,
+  sidebarNavigationKeys,
+  type FrameTime,
+  type KeyboardScroll,
+  type KeyboardScrollPolicy,
+  type ScrollDirection,
+} from "./keyboard-scroll";
 import { MarkdownPreview } from "./MarkdownPreview";
 import { SourcePreview } from "./SourcePreview";
 import type { ContextStatus } from "./model-context";
@@ -30,9 +40,6 @@ type SidebarFocus = { trigger: HTMLElement; waitForReturn: boolean; ownedFocusWh
 type FocusAttempt = "layout" | "return" | "keyboard";
 type PagerOrigin = { trigger: HTMLButtonElement; folderId: symbol; searchGeneration: number };
 type ScrollPosition = { left: number; top: number; horizontalRange: number; verticalRange: number };
-type ScrollDirection = { axis: "left" | "top"; sign: -1 | 1 };
-type FrameTime = { frame: number; time: number };
-type KeyboardScroll = ScrollDirection & { offset: number; pressed: FrameTime; observed: boolean };
 type ScrollAxisEvidence = {
   pressCoordinate: number;
   lastCoordinate: number;
@@ -62,49 +69,6 @@ type SidebarPointer = {
 };
 // Pen contact can jitter by a pixel or so without the user moving a scrollbar thumb.
 const penTravelSlop = 2;
-// A key's scroll is timed in rendered frames as well as time. A long task holds back frames and scroll
-// events, but not the clock.
-// A key's scroll can take a few frames to start. A key that moved nothing by then did not scroll.
-const keyboardScrollStart = { frames: 6, ms: 100 };
-// Chromium animates a key's scroll for 150 ms. Movement in its direction after this can be a drag.
-const keyboardScrollLimit = { frames: 24, ms: 400 };
-const sidebarNavigationKeys = new Map<string, ScrollDirection>([
-  ["ArrowUp", { axis: "top", sign: -1 }],
-  ["ArrowDown", { axis: "top", sign: 1 }],
-  ["ArrowLeft", { axis: "left", sign: -1 }],
-  ["ArrowRight", { axis: "left", sign: 1 }],
-  ["Home", { axis: "top", sign: -1 }],
-  ["End", { axis: "top", sign: 1 }],
-  ["PageUp", { axis: "top", sign: -1 }],
-  ["PageDown", { axis: "top", sign: 1 }],
-]);
-
-// Chromium scrolls with Alt+ArrowUp/Down as PageUp/Down and with Ctrl+Home/End, and macOS binds
-// Cmd+ArrowUp/Down to the ends of the document. Other modified navigation keys do not scroll.
-function keyboardScrollDirection({
-  key,
-  shiftKey,
-  ctrlKey,
-  altKey,
-  metaKey,
-}: KeyboardEvent): ScrollDirection | undefined {
-  if (key === " ") return ctrlKey || altKey || metaKey ? undefined : { axis: "top", sign: shiftKey ? -1 : 1 };
-  const direction = sidebarNavigationKeys.get(key);
-  if (!direction || shiftKey) return undefined;
-  const vertical = key === "ArrowUp" || key === "ArrowDown";
-  if (altKey) return !ctrlKey && !metaKey && vertical ? direction : undefined;
-  if (ctrlKey) return !metaKey && (key === "Home" || key === "End") ? direction : undefined;
-  if (metaKey) return vertical && /Mac|iPhone|iPad/.test(navigator.platform) ? direction : undefined;
-  return direction;
-}
-
-function lapsed(since: FrameTime, budget: { frames: number; ms: number }, now: FrameTime) {
-  return now.frame - since.frame >= budget.frames && now.time - since.time >= budget.ms;
-}
-
-function keyboardScrollEnded({ pressed, observed }: KeyboardScroll, now: FrameTime) {
-  return lapsed(pressed, keyboardScrollLimit, now) || (!observed && lapsed(pressed, keyboardScrollStart, now));
-}
 export type PluginTarget = { id: string; kind: "document" | "resolve" } | PluginSource;
 type MutationReceipt = Awaited<ReturnType<PluginApi["save"]>>;
 type DocumentVersion = Pick<PluginDocument, "revision" | "contentEpoch">;
@@ -878,6 +842,7 @@ export function PluginApp({
     let pointer: SidebarPointer | null = null;
     let selectionAtPress: Range | null | undefined;
     let lastPress: Element | null = null;
+    const keyboardPolicy: KeyboardScrollPolicy = keyboardScrollPolicy(navigator);
     const keyboardScrolls = new Map<Element, KeyboardScroll[]>();
     let keyboardFrame = 0;
     let renderedFrames = 0;
@@ -1061,7 +1026,9 @@ export function PluginApp({
     }
 
     function liveKeyboardScrolls(element: Element, now: FrameTime) {
-      const scrolls = keyboardScrolls.get(element)?.filter((scroll) => !keyboardScrollEnded(scroll, now)) ?? [];
+      const scrolls =
+        keyboardScrolls.get(element)?.filter((scroll) => !keyboardScrollEnded(scroll, now, keyboardPolicy.browser)) ??
+        [];
       trackKeyboardScrolls(element, scrolls);
       return scrolls;
     }
@@ -1078,7 +1045,7 @@ export function PluginApp({
       keyboardFrame = window.requestAnimationFrame(countFrame);
     }
 
-    function observeKeyboardScroll(scrolls: KeyboardScroll[], position: ScrollPosition) {
+    function observeKeyboardScroll(scrolls: KeyboardScroll[], position: ScrollPosition, now: FrameTime) {
       const keyboardMovement = { left: false, top: false };
       for (const scroll of scrolls) {
         const offset = position[scroll.axis];
@@ -1086,19 +1053,20 @@ export function PluginApp({
         scroll.offset = offset;
         if (direction !== scroll.sign) continue;
         keyboardMovement[scroll.axis] = true;
-        scroll.observed = true;
+        scroll.lastMovement = now;
       }
       return keyboardMovement;
     }
 
     function onKeyboardScrollEnd(event: Event) {
+      if (!event.isTrusted) return;
       const element = scrollEventElement(event);
       if (!element) return;
       // An intent from a newer key can be waiting for its first offset change.
       const scrolls = liveKeyboardScrolls(element, frameTime());
       trackKeyboardScrolls(
         element,
-        scrolls.filter((scroll) => !scroll.observed),
+        scrolls.filter((scroll) => !scroll.lastMovement),
       );
     }
 
@@ -1106,10 +1074,12 @@ export function PluginApp({
       const element = scrollEventElement(event);
       if (!element) return;
       const scroll = pointer && !pointer.released && pointer.scroll?.element === element ? pointer.scroll : null;
-      const keyboardScroll = keyboardScrolls.has(element) ? liveKeyboardScrolls(element, frameTime()) : [];
+      if (!scroll && !keyboardScrolls.has(element)) return;
+      const now = frameTime();
+      const keyboardScroll = keyboardScrolls.has(element) ? liveKeyboardScrolls(element, now) : [];
       if (!scroll && !keyboardScroll.length) return;
       const position = readScrollPosition(element);
-      const keyboardMovement = observeKeyboardScroll(keyboardScroll, position);
+      const keyboardMovement = observeKeyboardScroll(keyboardScroll, position, now);
       if (!pointer || !scroll) return;
       const previous = scroll.position;
       scroll.position = position;
@@ -1288,7 +1258,7 @@ export function PluginApp({
       const keyTarget = event.target;
       if (!(keyTarget instanceof Element) || keyTarget.closest("input, textarea, select")) return;
       if (keyTarget instanceof HTMLElement && keyTarget.isContentEditable) return;
-      const direction = keyboardScrollDirection(event);
+      const direction = keyboardScrollDirection(event, keyboardPolicy);
       // Space activates a button or summary instead.
       if (!direction || (event.key === " " && keyTarget.closest("button, summary"))) return;
 
@@ -1305,10 +1275,22 @@ export function PluginApp({
         ...liveKeyboardScrolls(element, pressed).filter(
           (scroll) => scroll.axis !== direction.axis || scroll.sign !== direction.sign,
         ),
-        { ...direction, offset, pressed, observed: false },
+        { ...direction, key: event.code || event.key, offset, pressed },
       ]);
       countKeyboardFrames();
     }
+
+    function releaseKeyboardScroll(event: KeyboardEvent) {
+      if (!event.isTrusted || !keyboardScrolls.size) return;
+      const key = event.code || event.key;
+      const now = frameTime();
+      for (const scrolls of keyboardScrolls.values()) {
+        for (const scroll of scrolls) {
+          if (scroll.key === key) scroll.released ??= now;
+        }
+      }
+    }
+
     document.addEventListener("focusin", onFocusIn);
     document.addEventListener("focusout", forgetOnBlur);
     document.addEventListener("pointerdown", startPointer, true);
@@ -1319,7 +1301,12 @@ export function PluginApp({
     document.addEventListener("touchend", finishTouch, { capture: true, passive: true });
     document.addEventListener("touchcancel", finishTouch, { capture: true, passive: true });
     document.addEventListener("scroll", onScroll, true);
-    document.addEventListener("scrollend", onKeyboardScrollEnd, true);
+    if (keyboardPolicy.browser === "webkit") {
+      // WebKit can report scrollend during the keyboard animation. Use inactivity or the keyup limit.
+      window.addEventListener("keyup", releaseKeyboardScroll, { capture: true, passive: true });
+    } else {
+      document.addEventListener("scrollend", onKeyboardScrollEnd, true);
+    }
     document.addEventListener("contextmenu", onContextMenu, true);
     document.addEventListener("selectionchange", cancelForSelection);
     document.addEventListener("dragstart", onPreviewDrag, true);
@@ -1340,6 +1327,7 @@ export function PluginApp({
       document.removeEventListener("touchcancel", finishTouch, true);
       document.removeEventListener("scroll", onScroll, true);
       document.removeEventListener("scrollend", onKeyboardScrollEnd, true);
+      window.removeEventListener("keyup", releaseKeyboardScroll, true);
       document.removeEventListener("contextmenu", onContextMenu, true);
       document.removeEventListener("selectionchange", cancelForSelection);
       document.removeEventListener("dragstart", onPreviewDrag, true);
