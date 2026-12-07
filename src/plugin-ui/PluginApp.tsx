@@ -30,6 +30,8 @@ type SidebarFocus = { trigger: HTMLElement; waitForReturn: boolean; ownedFocusWh
 type FocusAttempt = "layout" | "return" | "keyboard";
 type PagerOrigin = { trigger: HTMLButtonElement; folderId: symbol; searchGeneration: number };
 type ScrollPosition = { left: number; top: number; horizontalRange: number; verticalRange: number };
+type ScrollDirection = { axis: "left" | "top"; sign: -1 | 1 };
+type KeyboardScroll = ScrollDirection & { offset: number; expiresAt: number; observed: boolean };
 type ScrollAxisEvidence = {
   pressCoordinate: number;
   lastCoordinate: number;
@@ -54,21 +56,22 @@ type SidebarPointer = {
   targetListeners: AbortController | null;
   travelSettled: boolean;
   scrolled: boolean;
-  keyScrolled: boolean;
   choseContent: boolean;
   released: boolean;
 };
 // Pen contact can jitter by a pixel or so without the user moving a scrollbar thumb.
 const penTravelSlop = 2;
-const sidebarNavigationKeys = new Set([
-  "ArrowUp",
-  "ArrowDown",
-  "ArrowLeft",
-  "ArrowRight",
-  "Home",
-  "End",
-  "PageUp",
-  "PageDown",
+// A key that does not move and a browser without scrollend both need an expiry.
+const keyboardScrollIdleMs = 100;
+const sidebarNavigationKeys = new Map<string, ScrollDirection>([
+  ["ArrowUp", { axis: "top", sign: -1 }],
+  ["ArrowDown", { axis: "top", sign: 1 }],
+  ["ArrowLeft", { axis: "left", sign: -1 }],
+  ["ArrowRight", { axis: "left", sign: 1 }],
+  ["Home", { axis: "top", sign: -1 }],
+  ["End", { axis: "top", sign: 1 }],
+  ["PageUp", { axis: "top", sign: -1 }],
+  ["PageDown", { axis: "top", sign: 1 }],
 ]);
 export type PluginTarget = { id: string; kind: "document" | "resolve" } | PluginSource;
 type MutationReceipt = Awaited<ReturnType<PluginApi["save"]>>;
@@ -112,6 +115,34 @@ function readScrollPosition(element: Element): ScrollPosition {
     horizontalRange: element.scrollWidth - element.clientWidth,
     verticalRange: element.scrollHeight - element.clientHeight,
   };
+}
+
+function keyboardScrollTarget(target: Element, { axis, sign }: ScrollDirection) {
+  const viewport = document.scrollingElement;
+  const horizontal = axis === "left";
+  for (let element: Element | null = target; element; element = element.parentElement) {
+    const style = getComputedStyle(element);
+    const overflow = horizontal ? style.overflowX : style.overflowY;
+    const canScroll =
+      element === viewport
+        ? overflow !== "hidden" && overflow !== "clip"
+        : overflow === "auto" || overflow === "scroll" || overflow === "overlay";
+    if (!canScroll) continue;
+
+    const position = readScrollPosition(element);
+    const range = horizontal ? position.horizontalRange : position.verticalRange;
+    if (range <= 0) continue;
+    const rtl = horizontal && style.direction === "rtl";
+    const minimum = rtl ? -range : 0;
+    const maximum = rtl ? 0 : range;
+    const distanceToBoundary = sign < 0 ? position[axis] - minimum : maximum - position[axis];
+    // Scroll ranges are rounded to whole CSS pixels.
+    if (distanceToBoundary > 0.5) return { element, offset: position[axis] };
+
+    const overscroll = horizontal ? style.overscrollBehaviorX : style.overscrollBehaviorY;
+    if (overscroll === "contain" || overscroll === "none") break;
+  }
+  return null;
 }
 
 // A press inside the scroller's box but outside its client area landed on a scrollbar or border.
@@ -814,6 +845,7 @@ export function PluginApp({
     let pointerFrame = 0;
     let pointer: SidebarPointer | null = null;
     let selectionAtPress: Range | null | undefined;
+    let keyboardScrolls = new WeakMap<Element, KeyboardScroll[]>();
 
     function hasHandoff() {
       return !!(noticeFocus.current || paginationFocus.current || pagerOrigin.current);
@@ -885,6 +917,7 @@ export function PluginApp({
     function leaveFrame() {
       window.cancelAnimationFrame(returnFrame);
       returningToFrame.current = false;
+      keyboardScrolls = new WeakMap();
       if (pointer?.choseContent) discardHandoffs();
       if (pointer?.released && selectionAtPress !== undefined && hasHandoff()) {
         window.cancelAnimationFrame(pointerFrame);
@@ -969,41 +1002,81 @@ export function PluginApp({
           element && event.pointerType !== "mouse" ? listenOnPressTarget(element, event.pointerType) : null,
         travelSettled: false,
         scrolled: false,
-        keyScrolled: false,
         choseContent: false,
         released: false,
       };
       pointerFocus.current = "gesture";
     }
 
-    function onPointerScroll(event: Event) {
-      const scroller = event.target === document ? document.scrollingElement : event.target;
-      const scroll = pointer?.scroll;
-      if (!pointer || pointer.released || !scroll || scroll.element !== scroller) return;
+    function scrollEventElement(event: Event) {
+      if (event.target === document) return document.scrollingElement;
+      return event.target instanceof Element ? event.target : null;
+    }
+
+    function observeKeyboardScroll(scrolls: KeyboardScroll[], position: ScrollPosition, now: number) {
+      const keyboardMovement = { left: false, top: false };
+      for (const scroll of scrolls) {
+        if (scroll.expiresAt <= now) continue;
+        const offset = position[scroll.axis];
+        const direction = Math.sign(offset - scroll.offset);
+        scroll.offset = offset;
+        if (direction !== scroll.sign) continue;
+        keyboardMovement[scroll.axis] = true;
+        scroll.observed = true;
+        scroll.expiresAt = now + keyboardScrollIdleMs;
+      }
+      return keyboardMovement;
+    }
+
+    function onKeyboardScrollEnd(event: Event) {
+      const element = scrollEventElement(event);
+      if (!element) return;
+      const scrolls = keyboardScrolls.get(element);
+      if (!scrolls) return;
+      // An intent from a newer key can be waiting for its first offset change.
+      const now = performance.now();
+      const awaitingMovement = scrolls.filter((scroll) => !scroll.observed && scroll.expiresAt > now);
+      if (awaitingMovement.length) keyboardScrolls.set(element, awaitingMovement);
+      else keyboardScrolls.delete(element);
+    }
+
+    function onScroll(event: Event) {
+      const element = scrollEventElement(event);
+      if (!element) return;
+      const scroll = pointer && !pointer.released && pointer.scroll?.element === element ? pointer.scroll : null;
+      let keyboardScroll = keyboardScrolls.get(element);
+      const now = performance.now();
+      if (keyboardScroll?.every((entry) => entry.expiresAt <= now)) {
+        keyboardScrolls.delete(element);
+        keyboardScroll = undefined;
+      }
+      if (!scroll && !keyboardScroll) return;
+      const position = readScrollPosition(element);
+      const keyboardMovement = keyboardScroll ? observeKeyboardScroll(keyboardScroll, position, now) : null;
+      if (!pointer || !scroll) return;
       const previous = scroll.position;
-      const position = readScrollPosition(scroll.element);
       scroll.position = position;
-      // Once a key has scrolled during the press, a later scroll may be the keyboard's.
-      if (pointer.keyScrolled) return;
       // A pen can rest on content during scroll anchoring, but its press on a scrollbar scrolls like a mouse's.
       const requiresTravel = pointer.pointerType === "pen" && !scroll.onScrollbar;
       if (
-        observeScrollAxis(
-          scroll.horizontal,
-          previous.left,
-          position.left,
-          previous.horizontalRange,
-          position.horizontalRange,
-          requiresTravel,
-        ) ||
-        observeScrollAxis(
-          scroll.vertical,
-          previous.top,
-          position.top,
-          previous.verticalRange,
-          position.verticalRange,
-          requiresTravel,
-        )
+        (!keyboardMovement?.left &&
+          observeScrollAxis(
+            scroll.horizontal,
+            previous.left,
+            position.left,
+            previous.horizontalRange,
+            position.horizontalRange,
+            requiresTravel,
+          )) ||
+        (!keyboardMovement?.top &&
+          observeScrollAxis(
+            scroll.vertical,
+            previous.top,
+            position.top,
+            previous.verticalRange,
+            position.verticalRange,
+            requiresTravel,
+          ))
       ) {
         pointer.scrolled = true;
       }
@@ -1135,7 +1208,6 @@ export function PluginApp({
       if (!sidebarNavigationKeys.has(event.key)) return;
       // A scrollbar release can be lost, so a navigation key can take over once scrolling was observed.
       // A pen or finger can rest on the page while scroll anchoring moves it, so only a mouse yields to that.
-      // A key that scrolls instead is noted by noteKeyScroll, so its scrolling is not taken as drag evidence.
       if (
         pointer &&
         !pointer.released &&
@@ -1153,11 +1225,33 @@ export function PluginApp({
       else if (waitForKey) pointerFocus.current = "keyboard";
     }
 
-    // This runs after resumeOnKeyboard, which clears the pointer when the key takes over.
-    function noteKeyScroll(event: KeyboardEvent) {
-      if (pointer && !pointer.released && (sidebarNavigationKeys.has(event.key) || event.key === " ")) {
-        pointer.keyScrolled = true;
-      }
+    // A native key scroll can begin before contact and continue while the thumb is held.
+    function noteKeyboardScroll(event: KeyboardEvent) {
+      if (!event.isTrusted || event.defaultPrevented || event.isComposing) return;
+      const keyTarget = event.target;
+      if (!(keyTarget instanceof Element) || keyTarget.closest("input, textarea, select")) return;
+      if (keyTarget instanceof HTMLElement && keyTarget.isContentEditable) return;
+      const space = event.key === " ";
+      if (space) {
+        if (keyTarget.closest("button, summary") || event.ctrlKey || event.altKey || event.metaKey) return;
+      } else if (event.shiftKey) return;
+      // Modified navigation keys can still scroll, for example Option+ArrowDown on macOS.
+      const direction: ScrollDirection | undefined = space
+        ? { axis: "top", sign: event.shiftKey ? -1 : 1 }
+        : sidebarNavigationKeys.get(event.key);
+      if (!direction) return;
+
+      const destination = keyboardScrollTarget(keyTarget, direction);
+      if (!destination) return;
+      const { element, offset } = destination;
+      const now = performance.now();
+      const scrolls = keyboardScrolls.get(element) ?? [];
+      keyboardScrolls.set(element, [
+        ...scrolls.filter(
+          (scroll) => scroll.expiresAt > now && (scroll.axis !== direction.axis || scroll.sign !== direction.sign),
+        ),
+        { ...direction, offset, expiresAt: now + keyboardScrollIdleMs, observed: false },
+      ]);
     }
     document.addEventListener("focusin", onFocusIn);
     document.addEventListener("focusout", forgetOnBlur);
@@ -1168,13 +1262,14 @@ export function PluginApp({
     document.addEventListener("mouseup", recordMouseRelease, true);
     document.addEventListener("touchend", finishTouch, { capture: true, passive: true });
     document.addEventListener("touchcancel", finishTouch, { capture: true, passive: true });
-    document.addEventListener("scroll", onPointerScroll, true);
+    document.addEventListener("scroll", onScroll, true);
+    document.addEventListener("scrollend", onKeyboardScrollEnd, true);
     document.addEventListener("contextmenu", onContextMenu, true);
     document.addEventListener("selectionchange", cancelForSelection);
     document.addEventListener("dragstart", onPreviewDrag, true);
     document.addEventListener("click", onContentClick, true);
     document.addEventListener("keydown", resumeOnKeyboard, true);
-    document.addEventListener("keydown", noteKeyScroll, true);
+    window.addEventListener("keydown", noteKeyboardScroll, { passive: true });
     window.addEventListener("focus", restoreOnReturn, true);
     window.addEventListener("blur", leaveOnBlur, true);
     return () => {
@@ -1187,13 +1282,14 @@ export function PluginApp({
       document.removeEventListener("mouseup", recordMouseRelease, true);
       document.removeEventListener("touchend", finishTouch, true);
       document.removeEventListener("touchcancel", finishTouch, true);
-      document.removeEventListener("scroll", onPointerScroll, true);
+      document.removeEventListener("scroll", onScroll, true);
+      document.removeEventListener("scrollend", onKeyboardScrollEnd, true);
       document.removeEventListener("contextmenu", onContextMenu, true);
       document.removeEventListener("selectionchange", cancelForSelection);
       document.removeEventListener("dragstart", onPreviewDrag, true);
       document.removeEventListener("click", onContentClick, true);
       document.removeEventListener("keydown", resumeOnKeyboard, true);
-      document.removeEventListener("keydown", noteKeyScroll, true);
+      window.removeEventListener("keydown", noteKeyboardScroll);
       window.removeEventListener("focus", restoreOnReturn, true);
       window.removeEventListener("blur", leaveOnBlur, true);
       window.cancelAnimationFrame(blurFrame);
