@@ -9,6 +9,7 @@ import {
   sidebarNavigationKeys,
   type FrameTime,
   type KeyboardScroll,
+  type KeyboardScrollPolicy,
   type ScrollDirection,
 } from "./keyboard-scroll";
 import { MarkdownPreview } from "./MarkdownPreview";
@@ -841,7 +842,7 @@ export function PluginApp({
     let pointer: SidebarPointer | null = null;
     let selectionAtPress: Range | null | undefined;
     let lastPress: Element | null = null;
-    const keyboardPolicy = keyboardScrollPolicy(navigator);
+    const keyboardPolicy: KeyboardScrollPolicy = keyboardScrollPolicy(navigator);
     const keyboardScrolls = new Map<Element, KeyboardScroll[]>();
     let keyboardFrame = 0;
     let renderedFrames = 0;

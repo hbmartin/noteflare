@@ -8,9 +8,8 @@ export type KeyboardScroll = ScrollDirection & {
   lastMovement?: FrameTime;
 };
 
-type Browser = "chromium" | "firefox" | "webkit" | "other";
-type KeyboardScrollPolicy = {
-  browser: Browser;
+export type KeyboardScrollPolicy = {
+  browser: "chromium" | "firefox" | "webkit" | "other";
   modifiedKeys: Partial<Record<number, readonly string[]>>;
 };
 
@@ -32,7 +31,7 @@ export const sidebarNavigationKeys = new Map<string, ScrollDirection>([
   ["PageDown", { axis: "top", sign: 1 }],
 ]);
 
-function scrollBrowser(userAgent: string): Browser {
+function scrollBrowser(userAgent: string): KeyboardScrollPolicy["browser"] {
   if (/\b(?:Chrome|Chromium)\//.test(userAgent)) return "chromium";
   if (/\bGecko\//.test(userAgent)) return "firefox";
   if (/\bAppleWebKit\//.test(userAgent)) return "webkit";
@@ -85,7 +84,7 @@ function elapsed(since: FrameTime, frames: number, ms: number, now: FrameTime) {
 export function keyboardScrollEnded(
   { pressed, released, lastMovement }: KeyboardScroll,
   now: FrameTime,
-  browser: Browser,
+  browser: KeyboardScrollPolicy["browser"],
 ) {
   if (elapsed(lastMovement ?? pressed, 6, 100, now)) return true;
   // Firefox can keep scrolling for a user-configured duration. WebKit can scroll until keyup.
