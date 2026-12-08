@@ -321,6 +321,22 @@ describe("structured document projection", () => {
     expect(serialized.html).toContain("&lt;still readable&gt;");
   });
 
+  it("marks page mentions displayed as cards in HTML only", () => {
+    const serialized = serializeDocument(
+      document({
+        type: "paragraph",
+        content: [
+          { type: "mention", attrs: { entityType: "page", entityId: "page-2", label: "Plan", display: "card" } },
+          { type: "text", text: " and " },
+          { type: "mention", attrs: { entityType: "page", entityId: "page-3", label: "Notes", display: "inline" } },
+        ],
+      }),
+    );
+    expect(serialized.html).toContain('<span class="mention-card" data-mention-id="page-2">Plan</span>');
+    expect(serialized.html).toContain('<span data-mention-id="page-3">Notes</span>');
+    expect(serialized.markdown).toContain("@Plan and @Notes");
+  });
+
   it("keeps embedded fences and untrusted language text inside code blocks", () => {
     const serialized = serializeDocument(
       document(

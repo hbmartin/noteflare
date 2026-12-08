@@ -2107,6 +2107,7 @@ function MountedCollaborativeEditor({
                 entityType: suggestion.entityType,
                 entityId: suggestion.entityId,
                 label: suggestion.label,
+                display: "inline",
               },
             },
             " ",

@@ -220,7 +220,8 @@ function serializeInline(
   if (node.type === "mention") {
     const label = stringAttr(node, "label") ?? "Mention";
     const id = stringAttr(node, "entityId");
-    if (format === "html") return `<span data-mention-id="${escapeHtml(id ?? "")}">${escapeHtml(label)}</span>`;
+    if (format === "html")
+      return `<span${node.attrs?.display === "card" ? ' class="mention-card"' : ""} data-mention-id="${escapeHtml(id ?? "")}">${escapeHtml(label)}</span>`;
     return `@${escapeMarkdownInline(label)}`;
   }
   if (node.type === "dateMention") {
