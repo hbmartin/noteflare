@@ -2188,6 +2188,53 @@ app.post("/api/templates", async (c) => {
   return c.json({ job: jobJson(job) }, 202);
 });
 
+/** A duplicate is a template clone placed right after its source, optionally with its comment threads. */
+app.post("/api/pages/:id/duplicate", async (c) => {
+  const member = await requireMember(c.req.raw, c.env);
+  requireEditor(member);
+  const source = await pageForMember(c.env, member, c.req.param("id"));
+  requirePageEditor(source);
+  if (source.is_template)
+    throw new HttpError(409, "template_duplicate", "Use the template library to copy a template.");
+  requireCloneableTemplate(source.is_task_list);
+  if (await c.env.DB.prepare("SELECT 1 FROM table_row_pages WHERE page_id=?").bind(source.id).first())
+    throw new HttpError(422, "row_document_duplicate", "Duplicate the containing table to copy row details.");
+  if (!source.space_id) throw new HttpError(409, "space_required", "The source page is not assigned to a space.");
+  const body = await jsonBody(c.req.raw);
+  if (body.includeComments !== undefined && typeof body.includeComments !== "boolean")
+    throw new HttpError(422, "invalid_input", "includeComments must be a boolean.");
+  const suffix = " (copy)";
+  const title = `${(source.title || "Untitled").slice(0, PAGE_TITLE_MAX - suffix.length)}${suffix}`;
+  const job = await createJob(c.env, {
+    member,
+    type: "template_clone",
+    spaceId: source.space_id,
+    options: {
+      sourcePageId: source.id,
+      targetPageId: crypto.randomUUID(),
+      targetSpaceId: source.space_id,
+      parentId: source.parent_id,
+      title,
+      isTemplate: false,
+      placeAfter: source.id,
+      includeComments: body.includeComments === true && source.kind !== "table",
+    },
+  });
+  backgroundUsage(c.executionCtx, c.env, "job.start", { workspaceId: member.workspace.id }, (env) =>
+    startJobExecution(env, job).catch((error) => {
+      logger.error(
+        "workflow.page_duplicate.start_failed",
+        "workflow",
+        "Page duplication workflow failed to start.",
+        { jobId: job.id },
+        error,
+      );
+    }),
+  );
+  sendWorkspaceEvent(c, member.workspace.id, { type: "jobs-invalidated" });
+  return c.json({ job: jobJson(job) }, 202);
+});
+
 app.post("/api/templates/:id/instantiate", async (c) => {
   const member = await requireMember(c.req.raw, c.env);
   requireEditor(member);

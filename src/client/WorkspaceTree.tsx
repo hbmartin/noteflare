@@ -50,6 +50,7 @@ export function WorkspaceTree({
   onSelect,
   onCreate,
   onArchive,
+  onDuplicate,
   onMove,
   preferenceKey,
   revealRequest,
@@ -64,6 +65,7 @@ export function WorkspaceTree({
   onSelect: (id: string) => void;
   onCreate: (parentId: string, kind: PageKind | "tasks") => void;
   onArchive: (page: Page) => void;
+  onDuplicate?: (page: Page) => void;
   onMove: (id: string, parentId: string | null, beforeId: string | null, afterId: string | null) => void;
   preferenceKey: string;
   revealRequest?: { id: string; sequence: number } | undefined;
@@ -324,6 +326,11 @@ export function WorkspaceTree({
                 {editable && (
                   <button disabled={!node.parentId} data-close-menu onClick={() => onMove(node.id, null, null, null)}>
                     Move to space root
+                  </button>
+                )}
+                {editable && onDuplicate && !node.taskList && (
+                  <button data-close-menu onClick={() => onDuplicate(node)}>
+                    Duplicate…
                   </button>
                 )}
                 {editable && (
