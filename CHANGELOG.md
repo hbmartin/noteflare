@@ -4,6 +4,8 @@ User-visible and operator-relevant changes. The dated summaries below are retros
 
 ## Unreleased
 
+- MCP clients can read the member's notification inbox with `list_notifications` and mark notifications read or archived with `update_notifications`. The tools require the new `notifications:read` and `notifications:write` scopes, so existing connections must reconnect to use them. No migration is required.
+
 - With auditing enabled, the audit log records password, authenticator, passkey and recovery attempts (successful and failed), authenticator changes, sign-outs, and connections revoked for refresh-token reuse. Owners can filter the log to security events or failed attempts. No migration is required.
 
 - MCP and plugin clients that lose a refresh-token response, or refresh twice at once, can replay the used token within 60 seconds and receive the same rotated pair instead of being disconnected. Reuse after the new token is used, or after the window, still revokes the connection. Requires migration 0122.
