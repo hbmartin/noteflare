@@ -1130,7 +1130,7 @@ describe("collaborative table UI", () => {
         kind: "reschedule_rows",
         payload: {
           viewId: "timeline",
-          expectedViewRevision: grid.revision,
+          expectedDateColumns: { start: "Due", end: "Ends" },
           undo: [
             {
               rowId: "row",
@@ -1142,7 +1142,9 @@ describe("collaborative table UI", () => {
         },
       }),
     );
-    expect(await screen.findByText("Put back 1 row. 1 changed since and kept its new dates.")).toBeInTheDocument();
+    expect(
+      await screen.findByText("Put back 1 row. Skipped 1 row that changed or could not be restored."),
+    ).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Views" }));
     expect(screen.getByLabelText("Dependencies")).toHaveValue("blocked");
     expect(screen.getByLabelText("When a row moves")).toHaveValue("keepGap");

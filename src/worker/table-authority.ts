@@ -1252,8 +1252,9 @@ export class TableAuthority extends DurableObject<Env> {
           : this.relations.definition(String(command.payload.relationId));
       const ids = command.kind === "set_relation" ? relationRowIds(command.payload.rowIds, definition.multiple) : [];
       if (command.kind === "set_relation") this.row(command.payload.rowId);
-      const input = await this.relatedInput(actor, definition.targetPageId, ids);
-      if (ids.some((targetRowId) => !input.rows.some((candidate) => candidate.id === targetRowId)))
+      const targetIds = definition.targetPageId === actor.pageId ? [] : ids;
+      const input = await this.relatedInput(actor, definition.targetPageId, targetIds);
+      if (targetIds.some((targetRowId) => !input.rows.some((candidate) => candidate.id === targetRowId)))
         return fail("A selected target row is unavailable.", 422, "relation_validation");
       for (const derived of definition.derived ?? []) {
         if (derived.kind === "rollup") {
@@ -1575,26 +1576,34 @@ export class TableAuthority extends DurableObject<Env> {
       writtenRows.add(rowId);
     };
     if (["define_relation", "set_relation", "delete_relation"].includes(command.kind)) {
+      let relationCommand = command;
       if (command.kind === "set_relation") {
         const definition = this.relations.definition(String(p.relationId));
-        if (
-          definition.targetPageId === meta.pageId &&
-          this.rows(
-            "SELECT id FROM views WHERE json_extract(value,'$.timeline.dependencyRelationId')=? LIMIT 1",
-            definition.id,
-          ).length
-        ) {
-          const rowId = id(p.rowId);
-          const blockers = relationRowIds(p.rowIds, definition.multiple);
-          const previous = new Set(
-            this.relations.snapshot([rowId]).cells.find((cell) => cell.relationId === definition.id)?.rowIds,
+        if (definition.targetPageId === meta.pageId) {
+          const rowId = this.row(p.rowId).id;
+          const requested = relationRowIds(p.rowIds, definition.multiple);
+          const timelineDependency = this.timelineDependencyRelationIds().has(definition.id);
+          const previous = new Set(this.relations.cell(definition.id, rowId)?.rowIds);
+          const existing = new Set(
+            this.rows<{ id: string }>(
+              "SELECT id FROM rows WHERE id IN (SELECT value FROM json_each(?))",
+              JSON.stringify(requested),
+            ).map((row) => row.id),
           );
-          const additions = blockers.filter((blocker) => !previous.has(blocker));
-          if (additions.length && closesDependencyLoop(rowId, additions, this.dependencyGraph(definition.id)))
+          if (requested.some((blocker) => !existing.has(blocker) && (!timelineDependency || !previous.has(blocker))))
+            return fail("A selected target row is unavailable.", 422, "relation_validation");
+          const rowIds = requested.filter((blocker) => existing.has(blocker));
+          const additions = rowIds.filter((blocker) => !previous.has(blocker));
+          if (
+            additions.length &&
+            timelineDependency &&
+            closesDependencyLoop(rowId, additions, this.dependencyGraph(definition.id))
+          )
             return fail(new DependencyLoopError().message, 422, "dependency_loop");
+          relationCommand = { ...command, payload: { ...p, rowIds } };
         }
       }
-      result = this.relations.apply(command, revision, meta.pageId, projection);
+      result = this.relations.apply(relationCommand, revision, meta.pageId, projection);
       if (command.kind === "delete_relation")
         for (const stored of this.rows<{ id: string; value: string }>("SELECT id,value FROM views")) {
           const view = JSON.parse(stored.value) as TableView;
@@ -1785,7 +1794,7 @@ export class TableAuthority extends DurableObject<Env> {
       rememberRow(row);
       if (row.detail_page_id && !actor.allowDeleteDetail)
         return fail("Archive the row detail page before deleting its row.", 409, "row_detail_archive_required");
-      this.relations.removeRow(meta.pageId, row.id, revision, projection);
+      this.relations.removeRow(meta.pageId, row.id, revision, projection, this.timelineDependencyRelationIds());
       this.ctx.storage.sql.exec("DELETE FROM computed WHERE row_id=?", row.id);
       this.ctx.storage.sql.exec("DELETE FROM cells WHERE row_id=?", row.id);
       this.ctx.storage.sql.exec("DELETE FROM rows WHERE id=?", row.id);
@@ -2736,6 +2745,14 @@ export class TableAuthority extends DurableObject<Env> {
       nextCursor: offset + rows.length < metadata.rowCount ? base64({ handle, offset: offset + rows.length }) : null,
     };
   }
+  private timelineDependencyRelationIds(): Set<string> {
+    return new Set(
+      this.rows<{ relation_id: string }>(
+        "SELECT DISTINCT json_extract(value,'$.timeline.dependencyRelationId') relation_id FROM views WHERE relation_id IS NOT NULL",
+      ).map((row) => row.relation_id),
+    );
+  }
+
   private dependencyGraph(relationId: string) {
     return new Map(
       this.rows<{ row_id: string; value: string }>(
@@ -2756,8 +2773,14 @@ export class TableAuthority extends DurableObject<Env> {
     const view = this.view(p.viewId, actor);
     if (view.invalid || view.kind !== "timeline" || !view.columnId)
       return fail("Repair this view before rescheduling rows.");
-    if (p.expectedViewRevision !== view.revision)
-      return fail("The timeline changed. Reload before retrying.", 409, "table_revision_conflict");
+    if (p.undo === undefined && p.expectedViewRevision !== view.revision)
+      return fail(
+        p.expectedViewRevision === undefined
+          ? "Reload this tab to continue editing the timeline."
+          : "The timeline changed. Review its current settings before trying again.",
+        409,
+        p.expectedViewRevision === undefined ? "timeline_reload_required" : "table_revision_conflict",
+      );
     const settings: TimelineSettings = { ...DEFAULT_TIMELINE, ...view.timeline };
     const startId = view.columnId;
     const endId = settings.endColumnId;
@@ -2806,17 +2829,23 @@ export class TableAuthority extends DurableObject<Env> {
       start: cells[startId] ?? null,
       end: endId ? (cells[endId] ?? null) : null,
     });
-    const validate = (cells: Record<string, unknown>): void => {
+    const rangeError = (cells: Record<string, unknown>): string | null => {
       const { start, end } = days(cells);
       try {
         validateTimelineRange(start, end, zone, zones);
+        return null;
       } catch (error) {
-        fail(error instanceof Error ? error.message : "Choose valid timeline dates.");
+        return error instanceof Error ? error.message : "Choose valid timeline dates.";
       }
     };
     const matches = (expected: Record<string, unknown>, actual: Record<string, number>) =>
       dateColumns.every((columnId) => expected[columnId] === (actual[columnId] ?? 0));
     if (p.undo !== undefined) {
+      if (p.expectedDateColumns === undefined)
+        return fail("Reload this tab to continue editing the timeline.", 409, "timeline_reload_required");
+      const axes = p.expectedDateColumns as { start?: string; end?: string | null } | null;
+      if (axes?.start !== startId || axes.end !== endId)
+        return fail("The timeline uses different date properties now.", 409, "table_revision_conflict");
       if (!Array.isArray(p.undo) || !p.undo.length || p.undo.length > DEPENDENCY_SHIFT_LIMIT + 1)
         return fail("Invalid undo.");
       let restored = 0,
@@ -2828,11 +2857,14 @@ export class TableAuthority extends DurableObject<Env> {
         const values = dates(entry.values);
         const expected = revisions(entry.expectedCellRevisions);
         const current = read(rowId);
-        if (!this.rows("SELECT id FROM rows WHERE id=?", rowId).length || !matches(expected, current.revisions)) {
+        if (
+          !this.rows("SELECT id FROM rows WHERE id=?", rowId).length ||
+          !matches(expected, current.revisions) ||
+          rangeError({ ...current.cells, ...values })
+        ) {
           skipped++;
           continue;
         }
-        validate({ ...current.cells, ...values });
         setCells(rowId, values, expected);
         restored++;
       }
@@ -2845,7 +2877,8 @@ export class TableAuthority extends DurableObject<Env> {
     const expected = revisions(p.expectedCellRevisions);
     if (!matches(expected, current.revisions))
       return fail("The timeline dates changed. Reload before retrying.", 409, "cell_revision_conflict");
-    validate({ ...current.cells, ...values });
+    const invalidRange = rangeError({ ...current.cells, ...values });
+    if (invalidRange) return fail(invalidRange);
 
     const relationId = settings.dependencyRelationId;
     const shifts = new Map<string, Record<string, unknown>>();
@@ -2859,7 +2892,7 @@ export class TableAuthority extends DurableObject<Env> {
     ) {
       const blockedBy = this.dependencyGraph(relationId);
       try {
-        const waiting = waitingOrder(rowId, blockedBy);
+        const waiting = waitingOrder(rowId, blockedBy, DEPENDENCY_SHIFT_LIMIT);
         const needed = new Set([rowId, ...waiting, ...waiting.flatMap((target) => blockedBy.get(target) ?? [])]);
         const tasks = new Map(
           this.rows<{ id: string; start: string | null; end: string | null }>(

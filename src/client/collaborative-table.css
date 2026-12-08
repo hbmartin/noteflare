@@ -179,9 +179,8 @@
   background: var(--mantine-primary-color-filled, #5b5bd6);
 }
 .table-timeline-track {
-  /* Matches ROW_HEIGHT in TableTimeline.tsx, which places dependency arrows. */
   box-sizing: border-box;
-  height: 36px;
+  height: var(--timeline-row-height, 36px);
   border-bottom: 1px solid rgba(128, 128, 128, 0.18);
 }
 .table-timeline-body {
@@ -229,23 +228,28 @@
 .table-timeline-connector {
   position: absolute;
   top: 50%;
-  right: -24px;
-  width: 24px;
-  height: 24px;
+  min-inline-size: 44px;
+  min-block-size: 44px;
   padding: 0;
   border: 0;
   border-radius: 50%;
   background: transparent;
-  touch-action: none;
   transform: translateY(-50%);
   cursor: crosshair;
 }
 .table-timeline-connector::before {
   content: "";
   position: absolute;
-  inset: 7px;
+  inset: 17px;
   border-radius: 50%;
   background: var(--mantine-primary-color-filled, #5b5bd6);
+}
+.table-timeline-connector.is-in-label {
+  position: relative;
+  top: auto;
+  flex: none;
+  margin-inline-start: auto;
+  transform: none;
 }
 .table-timeline-selected-link {
   display: inline-flex;
@@ -271,7 +275,7 @@
 .table-timeline-bar.has-invalid-end {
   border-style: dashed;
 }
-.table-timeline-bar > button:not(.table-timeline-connector) {
+.table-timeline-bar > button {
   flex: 1;
   min-width: 0;
   overflow: hidden;

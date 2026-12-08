@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   DependencyLoopError,
   dayNumber,
@@ -9,6 +9,7 @@ import {
   shiftTimelineValue,
   snapMinutes,
   timelineBar,
+  timelineInterval,
   timelinePosition,
   timelineStepMinutes,
   timelineTimestamp,
@@ -251,7 +252,7 @@ it("pushes timed dependents by the elapsed duration across spring-forward", () =
   expect(result.get("b")).toEqual({ start: "2026-03-08T09:00:00-07:00" });
 });
 
-it("applies the hard limit to actual waiting-row writes", () => {
+it("rejects over-limit graphs before reading their tasks", () => {
   const waiting = Array.from(
     { length: 501 },
     (_, index) => [String(index), { start: "2026-11-20", end: null }] as const,
@@ -261,11 +262,79 @@ it("applies the hard limit to actual waiting-row writes", () => {
   const args = {
     movedId: "root",
     before: { start: "2026-11-01", end: null },
-    tasks,
     blockedBy: new Map(waiting.map(([id]) => [id, ["root"]])),
     mode: "overlap" as const,
   };
-  expect(planDependencyShift(args).size).toBe(0);
-  tasks.set("root", { start: "2026-11-02", end: "2026-11-20" });
-  expect(() => planDependencyShift(args)).toThrow("At most 500 waiting rows");
+  const readTasks = vi.fn(() => tasks);
+  expect(() =>
+    planDependencyShift({
+      ...args,
+      get tasks() {
+        return readTasks();
+      },
+    }),
+  ).toThrow("At most 500 waiting rows");
+  expect(readTasks).not.toHaveBeenCalled();
+  expect(planDependencyShift({ ...args, tasks, blockedBy: new Map([...args.blockedBy].slice(0, 500)) }).size).toBe(0);
+});
+
+it("passes the greatest signed shift through an undated branch and preserves gaps at the join", () => {
+  const before = { start: "2026-11-02T08:00:00Z", end: "2026-11-02T16:00:00Z" };
+  const result = planDependencyShift({
+    movedId: "root",
+    before,
+    tasks: new Map([
+      ["root", { ...before, end: "2026-11-02T15:00:00Z" }],
+      ["undated", { start: null, end: null }],
+      ["timed", { start: "2026-11-05T00:00:00Z", end: null }],
+      ["whole", { start: "2026-11-03", end: null }],
+      ["joined", { start: "2026-11-06T00:00:00Z", end: null }],
+    ]),
+    blockedBy: new Map([
+      ["undated", ["root"]],
+      ["timed", ["undated"]],
+      ["whole", ["root"]],
+      ["joined", ["whole", "timed"]],
+    ]),
+    mode: "keepGap",
+  });
+  expect([...result]).toEqual([["timed", { start: "2026-11-04T23:00:00Z" }]]);
+});
+
+it("rounds a subsecond overlap up to the first valid minute", () => {
+  const before = { start: "2026-11-01T11:00:00Z", end: "2026-11-01T12:00:00Z" };
+  const changes = planDependencyShift({
+    movedId: "root",
+    before,
+    tasks: new Map([
+      ["root", { ...before, end: "2026-11-01T12:00:00.300Z" }],
+      ["timed", { start: "2026-11-01T12:00:00.000Z", end: null }],
+    ]),
+    blockedBy: new Map([["timed", ["root"]]]),
+    mode: "overlap",
+  });
+  expect(changes.get("timed")?.start).toBe("2026-11-01T12:01:00.000Z");
+});
+
+it("keeps a mixed interval's duration when its date-only edge crosses the fall transition", () => {
+  const timeZone = "America/New_York";
+  const before = { start: "2026-10-31T21:00:00-04:00", end: "2026-10-31T23:00:00-04:00" };
+  const dates = { start: "2026-11-01T00:00:00-04:00", end: "2026-11-01" };
+  const changes = planDependencyShift({
+    movedId: "root",
+    before,
+    tasks: new Map([
+      ["root", { ...before, end: "2026-11-01T00:01:00-04:00" }],
+      ["mixed", dates],
+    ]),
+    blockedBy: new Map([["mixed", ["root"]]]),
+    mode: "overlap",
+    timeZone,
+    zones: { start: timeZone },
+  });
+  const shifted = changes.get("mixed")!;
+  expect(shifted).toEqual({ start: "2026-11-01T23:00:00-05:00", end: "2026-11-02" });
+  const initial = timelineInterval(dates.start, dates.end, timeZone)!;
+  const after = timelineInterval(shifted.start, shifted.end, timeZone)!;
+  expect(after.end - after.start).toBe(initial.end - initial.start);
 });

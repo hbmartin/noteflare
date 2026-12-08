@@ -335,7 +335,11 @@ export class DependencyLoopError extends Error {
  * Every row that waits on `movedId`, directly or through other rows, ordered so each row comes after
  * all of its blockers that are also moving. A loop anywhere in that chain is an error.
  */
-export function waitingOrder(movedId: string | undefined, blockedBy: ReadonlyMap<string, readonly string[]>): string[] {
+export function waitingOrder(
+  movedId: string | undefined,
+  blockedBy: ReadonlyMap<string, readonly string[]>,
+  limit?: number,
+): string[] {
   const waitingOn = new Map<string, string[]>();
   for (const [waiting, blockers] of blockedBy) {
     for (const blocker of new Set(blockers)) {
@@ -350,6 +354,8 @@ export function waitingOrder(movedId: string | undefined, blockedBy: ReadonlyMap
     for (const next of waitingOn.get(queue[index]!) ?? [])
       if (!reached.has(next)) {
         reached.add(next);
+        if (limit !== undefined && reached.size - 1 > limit)
+          throw new Error(`At most ${limit} waiting rows can move at once.`);
         queue.push(next);
       }
   const blockersLeft = new Map([...reached].map((id) => [id, 0]));
@@ -400,65 +406,82 @@ export function planDependencyShift(input: {
 }): Map<string, { start: string; end?: string }> {
   const changes = new Map<string, { start: string; end?: string }>();
   if (input.mode === "none") return changes;
-  const order = input.order ?? waitingOrder(input.movedId, input.blockedBy);
-  const moving = new Set([input.movedId, ...order]);
   const limit = input.limit ?? DEPENDENCY_SHIFT_LIMIT;
+  const order = input.order ?? waitingOrder(input.movedId, input.blockedBy, limit);
   const zones = input.zones ?? {};
   const zone = input.timeZone ?? "UTC";
   const interval = (dates: TaskDates | undefined) =>
     dates ? timelineInterval(dates.start, dates.end, zone, zones) : null;
   const before = new Map([...input.tasks].map(([id, dates]) => [id, interval(dates)]));
   const current = new Map(before);
-  before.set(input.movedId, interval(input.before));
-  if (input.mode === "keepGap" && (!before.get(input.movedId) || !current.get(input.movedId))) return changes;
+  const displacement = new Map<string, number>();
+  if (input.mode === "keepGap") {
+    const rootBefore = interval(input.before);
+    const rootAfter = current.get(input.movedId);
+    if (!rootBefore || !rootAfter) return changes;
+    displacement.set(input.movedId, rootAfter.end - rootBefore.end);
+  }
 
   for (const id of order) {
     const bar = before.get(id);
     const dates = input.tasks.get(id);
-    if (!bar || typeof dates?.start !== "string") continue;
+    let blockerShift = -Infinity;
     let required = -Infinity;
-    let hasMovingBlocker = false;
     for (const blocker of input.blockedBy.get(id) ?? []) {
       const next = current.get(blocker);
-      if (!next) continue;
+      const shift = displacement.get(blocker);
       if (input.mode === "overlap") {
-        required = Math.max(required, next.end);
-      } else if (moving.has(blocker) && before.get(blocker)) {
-        hasMovingBlocker = true;
-        required = Math.max(required, bar.start + next.end - before.get(blocker)!.end);
-      } else {
+        if (next) required = Math.max(required, next.end);
+      } else if (shift !== undefined) {
+        blockerShift = Math.max(blockerShift, shift);
+      } else if (bar && next) {
         required = Math.max(required, Math.min(bar.start, next.end));
       }
     }
-    if (input.mode === "keepGap" ? !hasMovingBlocker || required === bar.start : required <= bar.start) continue;
-    if (bar.invalidEnd) throw new Error("Repair the waiting row's dates before rescheduling.");
-    const end = typeof dates.end === "string" && dates.end ? dates.end : undefined;
-    const minuteShift = Math.ceil((required - bar.start) / 60_000);
-    const wholeDays = bar.dateOnly || isDateOnly(end);
-    let delta = minuteShift;
-    if (wholeDays) {
-      delta =
-        (dayNumber(dayString(instantPosition(required, zone))) -
-          dayNumber(dayString(instantPosition(bar.start, zone)))) *
-        1440;
-      while (delta) {
-        const shifted = shiftTimelineValue(dates.start, delta, zones.start, false, zone);
-        if (interval({ start: shifted, end: null })!.start >= required) break;
-        delta += 1440;
-      }
-      if (!delta && required > bar.start) delta = 1440;
+    if (input.mode === "keepGap") {
+      if (!Number.isFinite(blockerShift)) continue;
+      if (!bar && dates) displacement.set(id, blockerShift);
+      if (bar) required = Math.max(required, bar.start + blockerShift);
     }
-    if (!delta) continue;
+    if (!bar || typeof dates?.start !== "string") continue;
+    if (input.mode === "overlap" && required <= bar.start) continue;
+    if (input.mode === "keepGap" && required === bar.start) {
+      displacement.set(id, 0);
+      continue;
+    }
+    if (bar.invalidEnd) throw new Error("Repair the waiting row's dates before rescheduling.");
+
+    const end = typeof dates.end === "string" && dates.end ? dates.end : undefined;
+    const startDay = parseTimelineDay(dates.start);
+    const endDay = parseTimelineDay(end);
+    const calendarEdge = startDay ?? (endDay ? addDays(endDay, 1) : null);
+    let days = 0;
+    let elapsedMinutes = Math.ceil((required - bar.start) / 60_000);
+    if (calendarEdge) {
+      // Anchor mixed intervals on their calendar edge and move the timestamp by the same elapsed time.
+      const original = dayStart(calendarEdge, zone);
+      const target = original + required - bar.start;
+      let day = new Date(wallMs(target, zone)).toISOString().slice(0, 10);
+      if (dayStart(day, zone) < target) day = addDays(day, 1);
+      days = dayNumber(day) - dayNumber(calendarEdge);
+      elapsedMinutes = (dayStart(day, zone) - original) / 60_000;
+    }
+    const start = startDay
+      ? addDays(startDay, days)
+      : shiftTimelineValue(dates.start, elapsedMinutes, zones.start, true);
     const next = {
-      start: shiftTimelineValue(dates.start, delta, zones.start, !wholeDays, zone),
-      ...(end ? { end: shiftTimelineValue(end, delta, zones.end, !wholeDays, zone) } : {}),
+      start,
+      ...(end
+        ? { end: endDay ? addDays(endDay, days) : shiftTimelineValue(end, elapsedMinutes, zones.end, true) }
+        : {}),
     };
-    const shifted = interval({ start: next.start, end: next.end ?? dates.end });
+    const shifted = interval({ start, end: next.end ?? dates.end });
     if (!shifted || shifted.invalidEnd || shifted.start < required)
       throw new Error("These dates can't preserve the dependency gap.");
+    if (input.mode === "keepGap") displacement.set(id, shifted.end - bar.end);
+    if (!elapsedMinutes && !days) continue;
     current.set(id, shifted);
     changes.set(id, next);
-    if (changes.size > limit) throw new Error(`At most ${limit} waiting rows can move at once.`);
   }
   return changes;
 }

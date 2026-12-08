@@ -50,6 +50,16 @@ export class CanonicalRelations {
       })),
     };
   }
+  cell(relationId: string, rowId: string): RelationCell | undefined {
+    const stored = this.sql
+      .exec<{ value: string; revision: number }>(
+        "SELECT value,revision FROM relation_cells WHERE relation_id=? AND row_id=?",
+        relationId,
+        rowId,
+      )
+      .toArray()[0];
+    return stored && { relationId, rowId, rowIds: JSON.parse(stored.value) as string[], revision: stored.revision };
+  }
   apply(
     command: TableCommand,
     revision: number,
@@ -83,39 +93,17 @@ export class CanonicalRelations {
     if (command.kind === "set_relation") {
       const definition = this.definition(String(p.relationId)),
         rowId = String(p.rowId);
-      const previous =
-        this.sql
-          .exec<{ revision: number; count: number }>(
-            "SELECT revision,json_array_length(value) count FROM relation_cells WHERE relation_id=? AND row_id=?",
-            definition.id,
-            rowId,
-          )
-          .toArray()[0]?.revision ?? 0;
-      if (p.revision !== previous) return fail("The related rows changed. Review them before saving.");
-      const rowIds = relationRowIds(p.rowIds, definition.multiple),
-        cell: RelationCell = { relationId: definition.id, rowId, rowIds, revision };
-      const oldCount =
-        this.sql
-          .exec<{ n: number }>(
-            "SELECT json_array_length(value) n FROM relation_cells WHERE relation_id=? AND row_id=?",
-            definition.id,
-            rowId,
-          )
-          .toArray()[0]?.n ?? 0;
+      const previous = this.cell(definition.id, rowId);
+      if (p.revision !== (previous?.revision ?? 0)) return fail("The related rows changed. Review them before saving.");
+      const rowIds = relationRowIds(p.rowIds, definition.multiple);
+      const cell: RelationCell = { relationId: definition.id, rowId, rowIds, revision };
+      const countChange = rowIds.length - (previous?.rowIds.length ?? 0);
       const total = this.sql
         .exec<{ reference_count: number }>("SELECT reference_count FROM relation_stats WHERE id=1")
         .one().reference_count;
-      if (total + rowIds.length - oldCount > 100_000)
-        return fail("This table has reached its 100,000-reference limit.");
-      this.sql.exec("UPDATE relation_stats SET reference_count=reference_count+? WHERE id=1", rowIds.length - oldCount);
-      this.sql.exec(
-        "INSERT OR REPLACE INTO relation_cells VALUES(?,?,?,?)",
-        definition.id,
-        rowId,
-        JSON.stringify(rowIds),
-        revision,
-      );
-      projection.push(this.cellProjection(pageId, cell));
+      if (total + countChange > 100_000) return fail("This table has reached its 100,000-reference limit.");
+      this.sql.exec("UPDATE relation_stats SET reference_count=reference_count+? WHERE id=1", countChange);
+      this.saveCell(pageId, cell, projection);
       return { cell };
     }
     if (command.kind === "delete_relation") {
@@ -135,11 +123,40 @@ export class CanonicalRelations {
     }
     throw new TableRequestError("Unsupported relation command.", 422, "relation_validation");
   }
-  removeRow(pageId: string, rowId: string, revision: number, projection: ProjectionStatement[]) {
+  removeRow(
+    pageId: string,
+    rowId: string,
+    revision: number,
+    projection: ProjectionStatement[],
+    dependencyRelations: ReadonlySet<string>,
+  ) {
+    const incoming = dependencyRelations.size
+      ? this.sql
+          .exec<{ relation_id: string; row_id: string; value: string }>(
+            `SELECT rc.relation_id,rc.row_id,rc.value FROM relation_cells rc
+       JOIN relation_definitions d ON d.id=rc.relation_id AND d.deleted=0
+       WHERE json_extract(d.value,'$.targetPageId')=? AND rc.row_id<>?
+         AND rc.relation_id IN (SELECT value FROM json_each(?))
+         AND EXISTS (SELECT 1 FROM json_each(rc.value) WHERE value=?)`,
+            pageId,
+            rowId,
+            JSON.stringify([...dependencyRelations]),
+            rowId,
+          )
+          .toArray()
+      : [];
+    let removed = 0;
+    for (const cell of incoming) {
+      const previous = JSON.parse(cell.value) as string[];
+      const rowIds = previous.filter((target) => target !== rowId);
+      removed += previous.length - rowIds.length;
+      this.saveCell(pageId, { relationId: cell.relation_id, rowId: cell.row_id, rowIds, revision }, projection);
+    }
     for (const cell of this.snapshot([rowId]).cells)
       projection.push(this.cellProjection(pageId, { ...cell, rowIds: [], revision }));
     this.sql.exec(
-      "UPDATE relation_stats SET reference_count=reference_count-(SELECT COALESCE(sum(json_array_length(value)),0) FROM relation_cells WHERE row_id=?) WHERE id=1",
+      "UPDATE relation_stats SET reference_count=reference_count-?-(SELECT COALESCE(sum(json_array_length(value)),0) FROM relation_cells WHERE row_id=?) WHERE id=1",
+      removed,
       rowId,
     );
     this.sql.exec("DELETE FROM relation_cells WHERE row_id=?", rowId);
@@ -159,6 +176,16 @@ export class CanonicalRelations {
       sql: SOURCE_PROJECTION,
       binds: [pageId, definition.id, definition.targetPageId, JSON.stringify(definition), definition.revision],
     };
+  }
+  private saveCell(pageId: string, cell: RelationCell, projection: ProjectionStatement[]) {
+    this.sql.exec(
+      "INSERT OR REPLACE INTO relation_cells VALUES(?,?,?,?)",
+      cell.relationId,
+      cell.rowId,
+      JSON.stringify(cell.rowIds),
+      cell.revision,
+    );
+    projection.push(this.cellProjection(pageId, cell));
   }
   private cellProjection(pageId: string, cell: RelationCell): ProjectionStatement {
     return {

@@ -45,8 +45,9 @@ function setup({
     onError: vi.fn(),
     onAnchorChange: vi.fn(),
   };
-  const view = render(
+  const timeline = (interactionKey?: string) => (
     <TableTimeline
+      interactionKey={interactionKey}
       rows={rows}
       startColumn={column("start")}
       endColumn={column("end")}
@@ -57,10 +58,11 @@ function setup({
       label={(item) => String(item.cells.name)}
       dependencies={dependencies}
       {...props}
-    />,
+    />
   );
+  const view = render(timeline());
   const bar = () => screen.getByRole("button", { name: /^Launch:/ }).parentElement!;
-  return { ...props, ...view, bar };
+  return { ...props, ...view, bar, changeView: (key: string) => view.rerender(timeline(key)) };
 }
 
 function drag(target: Element, distance: number, finish: "up" | "escape" = "up") {
@@ -77,6 +79,18 @@ afterEach(() => {
 });
 
 describe("TableTimeline", () => {
+  it("discards a date drag when the view changes", () => {
+    const { bar, changeView, container, onChange } = setup();
+    const target = bar();
+    fireEvent.pointerDown(target, { button: 0, pointerId: 1, clientX: 100 });
+    fireEvent.pointerMove(target, { pointerId: 1, clientX: 170 });
+    expect(container.querySelector(".table-timeline-bar.is-moving")).not.toBeNull();
+    changeView("next-view-revision");
+    expect(container.querySelector(".table-timeline-bar.is-moving")).toBeNull();
+    fireEvent.pointerUp(target, { pointerId: 1, clientX: 170 });
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
   it("draws bars from start to an inclusive end and offers to schedule undated rows", () => {
     const { bar, onChange, onOpen } = setup();
     expect(bar().style.left).toBe(START_LEFT);
@@ -186,10 +200,7 @@ describe("TableTimeline", () => {
       fireEvent.pointerMove(connector, { clientX: 40, clientY: 50, pointerId: 2 });
       fireEvent.pointerUp(connector, { clientX: 40, clientY: 50, pointerId: 2 });
     };
-    const connectorOf = (name: string) =>
-      screen
-        .getByRole("button", { name: new RegExp(`^${name}:`) })
-        .parentElement!.querySelector(".table-timeline-connector")!;
+    const connectorOf = (name: string) => screen.getByRole("button", { name: `Add dependency from ${name}` });
 
     it("draws an arrow per link and removes the selected one", () => {
       const { onLink, dependencies } = linked();
@@ -220,6 +231,25 @@ describe("TableTimeline", () => {
       dropOn("Ship", connectorOf("Build"));
       expect(onLink).toHaveBeenCalledWith(expect.objectContaining({ id: "Ship" }), "Build", true);
       expect(onLink).toHaveBeenCalledTimes(1);
+    });
+
+    it("clears the link preview on browser cancellation and view changes", () => {
+      const { onLink, dependencies } = linked();
+      const { changeView, container } = setup({ rows, dependencies });
+      const connector = connectorOf("Build");
+      for (const cancel of [
+        () => fireEvent.pointerCancel(connector, { pointerId: 2 }),
+        () => fireEvent.lostPointerCapture(connector, { pointerId: 2 }),
+        () => changeView("next-view-revision"),
+      ]) {
+        fireEvent.pointerDown(connector, { button: 0, clientX: 10, clientY: 10, pointerId: 2 });
+        fireEvent.pointerMove(connector, { clientX: 40, clientY: 50, pointerId: 2 });
+        expect(container.querySelector(".table-timeline-link.is-drawing")).not.toBeNull();
+        cancel();
+        expect(container.querySelector(".table-timeline-link.is-drawing")).toBeNull();
+        fireEvent.pointerUp(connector, { clientX: 40, clientY: 50, pointerId: 2 });
+      }
+      expect(onLink).not.toHaveBeenCalled();
     });
 
     it("adds a link with the focusable picker and restores focus", () => {

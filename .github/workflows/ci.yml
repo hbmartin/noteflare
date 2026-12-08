@@ -75,6 +75,7 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm test:coverage
+      - run: pnpm test:property tests/property/timeline.test.ts
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
@@ -168,6 +169,8 @@ jobs:
       - run: pnpm test:e2e
       - name: Mobile sidebar regression
         run: pnpm test:e2e:mobile-sidebar
+      - name: Mobile Timeline touch regression
+        run: pnpm exec playwright test --project=mobile-chromium tests/e2e/table-authority.spec.ts --grep 'Timeline touch'
       - name: Built app production policy
         run: pnpm test:e2e:production
       - name: Client startup diagnostics
