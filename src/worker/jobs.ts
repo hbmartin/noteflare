@@ -522,6 +522,16 @@ async function cloneTemplateTable(env: Env, job: JobRow, options: TemplateCloneO
       id: await mappedId("view", view.id),
       ownerId: view.ownerId ? job.requested_by : null,
       columnId: view.columnId ? (columnIds.get(view.columnId) ?? view.columnId) : null,
+      ...(view.timeline
+        ? {
+            timeline: {
+              ...view.timeline,
+              endColumnId: view.timeline.endColumnId
+                ? (columnIds.get(view.timeline.endColumnId) ?? view.timeline.endColumnId)
+                : null,
+            },
+          }
+        : {}),
       filters: view.filters ? remapFilter(view.filters) : null,
       sorts: view.sorts.map((sort) => ({ ...sort, columnId: columnIds.get(sort.columnId) ?? sort.columnId })),
       visibleColumnIds: view.visibleColumnIds.map((columnId) => columnIds.get(columnId) ?? columnId),
