@@ -30,6 +30,9 @@ describe("document validation", () => {
       "unsupported:futureBlock",
     );
     expect(requiredDocumentCapabilities(page(block("table", { type: "table" })))).toEqual(["native-tables-v1"]);
+    expect(requiredDocumentCapabilities(page(block("list", { type: "pageList", attrs: { mode: "recent" } })))).toEqual([
+      "page-lists-v1",
+    ]);
   });
 
   it("requires mention cards only for mentions displayed as cards", () => {

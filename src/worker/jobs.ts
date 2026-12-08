@@ -308,9 +308,11 @@ async function rewriteSnapshotComments(document: Y.Doc, threadIds: ReadonlyMap<s
         offset += length;
       }
     }
-    for (const key of [...document.getMap("comments").keys()]) document.getMap("comments").delete(key);
+    // Snapshot the keys before deleting, rather than deleting while the map is being iterated.
+    const comments = document.getMap("comments");
+    for (const key of Array.from(comments.keys())) comments.delete(key);
     const receipts = document.getMap("api-operation-receipts");
-    for (const key of [...receipts.keys()]) receipts.delete(key);
+    for (const key of Array.from(receipts.keys())) receipts.delete(key);
   });
 }
 

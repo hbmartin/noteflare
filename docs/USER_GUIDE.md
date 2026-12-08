@@ -14,7 +14,7 @@ Use the sidebar branch menu to sort immediate children by title or update time. 
 
 Document Find searches across formatting and hidden tabs; editors can replace one match or all displayed matches and undo the action. Page information shows creator, last editor and contributors, with labels when historical coverage is partial. If a document cannot render, its recovery controls provide retry, version history and a recovery download.
 
-After an operator enables new block creation, documents can insert status badges, tabs, footnotes and linked table views. Tab selection is personal. Footnotes number themselves by reference order and retain unused definitions. Presentation opens a frozen read-only snapshot; changes to the source do not update its slides. Existing blocks remain readable and exportable when new creation is disabled.
+After an operator enables new block creation, documents can insert status badges, tabs, footnotes, linked table views and live page lists. **Recently updated** and **Pages by tag** list pages from this space or every space you can open. Each reader sees only pages they can open, and lists refresh as pages change. Choose **Settings** on the block to include or leave out tags, require any or every included tag, sort by update time or title, and show up to 50 pages. Exports, shares and publications show only a list's heading, and search ignores it. Tab selection is personal. Footnotes number themselves by reference order and retain unused definitions. Presentation opens a frozen read-only snapshot; changes to the source do not update its slides. Existing blocks remain readable and exportable when new creation is disabled.
 
 ## Tasks and reminders
 

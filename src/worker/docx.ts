@@ -24,6 +24,7 @@ import {
 } from "docx";
 import { dateMentionText } from "../shared/document-projection";
 import { footnoteCatalog, statusBadgeText, tabPanelLabel } from "../shared/editor-features";
+import { pageListNodeHeading } from "../shared/page-lists";
 import type { ImportIssue } from "../shared/import-content";
 import type { ProseMirrorJson } from "../shared/types";
 import { readZip, ZipValidationError } from "../shared/zip";
@@ -557,6 +558,10 @@ export async function writeDocx(
       ];
     }
     if (type === "divider") return [new Paragraph({ thematicBreak: true })];
+    if (type === "pageList") {
+      warnings.add("Live page lists are exported as their heading.");
+      return [paragraph([new TextRun({ text: sanitizeXmlText(pageListNodeHeading(node)), bold: true })])];
+    }
     if (type === "linkedDiagram" || type === "linkToPage") {
       warnings.add("Linked pages and diagrams are exported as links.");
       return [
