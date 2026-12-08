@@ -5,7 +5,7 @@ import {
   type RelationCell,
   type RelationSnapshot,
 } from "../shared/table-relations";
-import { TABLE_ID_PATTERN, TableRequestError, type TableCommand } from "../shared/table-protocol";
+import { isTableIdList, TableRequestError, type TableCommand } from "../shared/table-protocol";
 import type { ProjectionStatement } from "./table-authority";
 const SOURCE_PROJECTION = `INSERT INTO table_relation_sources(source_page_id,relation_id,target_page_id,value_json,revision,deleted) VALUES(?,?,?,?,?,0)
         ON CONFLICT(source_page_id,relation_id) DO UPDATE SET target_page_id=excluded.target_page_id,value_json=excluded.value_json,revision=excluded.revision,deleted=0 WHERE excluded.revision>=revision`;
@@ -203,16 +203,6 @@ export class CanonicalRelations {
   }
 }
 
-function tableIdList(value: unknown) {
-  if (typeof value !== "string") return false;
-  try {
-    const ids: unknown = JSON.parse(value);
-    return Array.isArray(ids) && ids.every((id) => typeof id === "string" && TABLE_ID_PATTERN.test(id));
-  } catch {
-    return false;
-  }
-}
-
 export function relationProjectionIsPure(statement: ProjectionStatement, pageId: string) {
   return (
     (((statement.sql === SOURCE_PROJECTION && statement.binds.length === 5) ||
@@ -225,7 +215,7 @@ export function relationProjectionIsPure(statement: ProjectionStatement, pageId:
     (statement.sql === REMOVE_ROW_PROJECTION &&
       statement.binds.length === 3 &&
       statement.binds[0] === pageId &&
-      tableIdList(statement.binds[1]) &&
+      isTableIdList(statement.binds[1]) &&
       Number.isSafeInteger(statement.binds[2]))
   );
 }

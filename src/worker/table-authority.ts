@@ -27,6 +27,7 @@ import {
   TableRequestError,
   TABLE_ID_PATTERN,
   TABLE_PROTOCOL_VERSION,
+  isTableIdList,
   metadataColumns,
   normalizedColumnName,
   tableFilterDefaults,
@@ -84,6 +85,7 @@ import { publicTaskRowIds } from "./public-task-rows";
 export type ProjectionStatement = { sql: string; binds: (string | number | null)[] };
 const REPAIR_ENTITY_LIMIT = 100;
 const PROJECTION_MAX_BYTES = 1_000_000;
+const DELETE_PROJECTED_ROW = "DELETE FROM table_rows WHERE id=? AND page_id=?";
 const PROJECTION_INSERT_SQL = {
   table_columns:
     "INSERT INTO table_columns(id,page_id,name,type,position,config_json,property_revision,property_generation,name_key) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,type=excluded.type,position=excluded.position,config_json=excluded.config_json,property_revision=excluded.property_revision,property_generation=excluded.property_generation,name_key=excluded.name_key",
@@ -1808,7 +1810,7 @@ export class TableAuthority extends DurableObject<Env> {
             ...column,
             conversion: { ...column.conversion, ...this.conversionCounts(column.conversion.id) },
           });
-      projection.push({ sql: "DELETE FROM table_rows WHERE id=? AND page_id=?", binds: [row.id, meta.pageId] });
+      projection.push({ sql: DELETE_PROJECTED_ROW, binds: [row.id, meta.pageId] });
     } else if (command.kind === "save_view") {
       const viewId = typeof p.id === "string" ? id(p.id) : crypto.randomUUID(),
         previous = this.views(actor).find((view) => view.id === viewId);
@@ -4612,6 +4614,23 @@ export class TableAuthority extends DurableObject<Env> {
   private resumeRepair(ownerRetry = false) {
     return this.trackRepair(() => this.performRepair(ownerRetry));
   }
+  private deleteProjectedRows(rowIds: string[], revision: number) {
+    const { pageId, workspaceId } = this.meta();
+    const ids = JSON.stringify(rowIds);
+    return this.applyOwnedProjection(
+      [
+        {
+          sql: "INSERT OR REPLACE INTO table_publication_guards(page_id,ok) SELECT ?,CASE WHEN NOT EXISTS(SELECT 1 FROM table_row_pages link JOIN pages detail ON detail.id=link.page_id WHERE link.row_id IN (SELECT value FROM json_each(?)) AND detail.workspace_id<>?) THEN 1 ELSE 0 END",
+          binds: [pageId, ids, workspaceId],
+        },
+        {
+          sql: "DELETE FROM table_rows WHERE page_id=? AND id IN (SELECT value FROM json_each(?))",
+          binds: [pageId, ids],
+        },
+      ],
+      revision,
+    );
+  }
   private async performRepair(ownerRetry: boolean) {
     try {
       const initial = this.meta();
@@ -4699,8 +4718,12 @@ export class TableAuthority extends DurableObject<Env> {
                       (step.position === cursor.position && index <= cursor.statement))))
               )
                 continue;
-              if (bookkeepingProjection(statement)) {
-                await this.applyProjection([statement], intent.revision!, false);
+              const deletedRowId = projectedRowDeletion(statement, initial.pageId);
+              // Reconciliation only deletes absent rows. Reused IDs need the original deletion's publication trigger.
+              const reusedRow = deletedRowId && this.rows("SELECT id FROM rows WHERE id=?", deletedRowId).length;
+              if (reusedRow || bookkeepingProjection(statement)) {
+                if (reusedRow) await this.deleteProjectedRows([deletedRowId], intent.revision!);
+                else await this.applyProjection([statement], intent.revision!, false);
                 setIntent({
                   ...intent,
                   bookkeeping: { revision: event.revision, position: step.position, statement: index },
@@ -4784,23 +4807,11 @@ export class TableAuthority extends DurableObject<Env> {
           .bind(initial.pageId, intent.reconcileCursor ?? "")
           .all<{ id: string }>();
         const stale = projected.results.filter((row) => !this.rows("SELECT id FROM rows WHERE id=?", row.id).length);
-        if (stale.length) {
-          const ids = JSON.stringify(stale.map((row) => row.id));
-          await this.applyOwnedProjection(
-            [
-              {
-                sql: "INSERT OR REPLACE INTO table_publication_guards(page_id,ok) SELECT ?,CASE WHEN NOT EXISTS(SELECT 1 FROM table_row_pages link JOIN pages detail ON detail.id=link.page_id WHERE link.row_id IN (SELECT value FROM json_each(?)) AND detail.workspace_id<>?) THEN 1 ELSE 0 END",
-                binds: [initial.pageId, ids, initial.workspaceId],
-              },
-              {
-                sql: "DELETE FROM table_rows WHERE page_id=? AND id IN (SELECT value FROM json_each(?))",
-                binds: [initial.pageId, ids],
-              },
-            ],
+        if (stale.length)
+          await this.deleteProjectedRows(
+            stale.map((row) => row.id),
             intent.revision!,
-            false,
           );
-        }
         if (projected.results.length) setIntent({ ...intent, reconcileCursor: projected.results.at(-1)!.id });
         if (projected.results.length === 1000) {
           await this.scheduleAlarm(1000, "repair");
@@ -5252,13 +5263,26 @@ function chunkPrerequisites(records: Prerequisite[]): string[] {
   flush();
   return chunks;
 }
+function projectedRowDeletion(statement: ProjectionStatement, pageId: string) {
+  const [rowId, ownerPageId] = statement.binds;
+  if (
+    statement.sql === DELETE_PROJECTED_ROW &&
+    statement.binds.length === 2 &&
+    ownerPageId === pageId &&
+    TABLE_ID_PATTERN.test(pageId) &&
+    typeof rowId === "string" &&
+    TABLE_ID_PATTERN.test(rowId)
+  )
+    return rowId;
+  return undefined;
+}
 function pureProjection(statement: ProjectionStatement, pageId: string) {
   if (relationProjectionIsPure(statement, pageId)) return true;
+  if (projectedRowDeletion(statement, pageId)) return true;
   if (insertRecords(statement).length) return true;
   const patterns: Record<string, { count: number; page?: number; json?: number }> = {
     "DELETE FROM table_columns WHERE id=? AND page_id=?": { count: 2, page: 1 },
     "DELETE FROM table_select_options WHERE id=? AND column_id=?": { count: 2 },
-    "DELETE FROM table_rows WHERE id=? AND page_id=?": { count: 2, page: 1 },
     "DELETE FROM table_views WHERE page_id=? AND id=?": { count: 2, page: 0 },
     "DELETE FROM table_computed_cells WHERE row_id=?": { count: 1 },
     "DELETE FROM table_computed_cells WHERE row_id IN (SELECT value FROM json_each(?))": { count: 1, json: 0 },
@@ -5272,16 +5296,8 @@ function pureProjection(statement: ProjectionStatement, pageId: string) {
   )
     return false;
   return statement.binds.every((value, index) => {
-    if (typeof value !== "string") return false;
-    if (index !== pattern.json) return TABLE_ID_PATTERN.test(value);
-    try {
-      const values = JSON.parse(value);
-      return (
-        Array.isArray(values) && values.every((entry) => typeof entry === "string" && TABLE_ID_PATTERN.test(entry))
-      );
-    } catch {
-      return false;
-    }
+    if (index === pattern.json) return isTableIdList(value);
+    return typeof value === "string" && TABLE_ID_PATTERN.test(value);
   });
 }
 function bookkeepingProjection(statement: ProjectionStatement) {

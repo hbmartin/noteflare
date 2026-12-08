@@ -173,6 +173,9 @@ jobs:
       - name: Mobile Timeline touch regression
         if: ${{ !cancelled() && steps.install_chromium.outcome == 'success' }}
         run: pnpm exec playwright test --project=mobile-chromium tests/e2e/table-authority.spec.ts --grep 'Timeline touch'
+      - name: Mobile mention touch regression
+        if: ${{ !cancelled() && steps.install_chromium.outcome == 'success' }}
+        run: pnpm exec playwright test --project=mobile-chromium tests/e2e/editor-features.spec.ts --grep 'touch dismissal of the mention'
       - name: Built app production policy
         run: pnpm test:e2e:production
       - name: Client startup diagnostics

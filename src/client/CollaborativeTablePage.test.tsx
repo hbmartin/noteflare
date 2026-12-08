@@ -1104,6 +1104,41 @@ describe("collaborative table UI", () => {
     await waitFor(() => expect(anchors()).toContain("2027-01-04"));
     expect(anchors()).not.toContain("2027-01-05");
   });
+  it("blocks paging from the previous timeline while a selected view loads", async () => {
+    const first: TableView = { ...grid, id: "first", name: "First", kind: "timeline", columnId: "Due" };
+    data.views.push(first, { ...first, id: "second", name: "Second" });
+    data.timelineAnchor = "2026-11-10";
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => (release = resolve));
+    const read = vi.mocked(api).getMockImplementation()!;
+    vi.mocked(api).mockImplementation(async (path, init) => {
+      const params = new URL(path, "https://test").searchParams;
+      if (params.get("viewId") !== "second") return read(path, init);
+      await pending;
+      const result = (await read(path, init)) as TableQueryResult;
+      return { ...result, timelineAnchor: "2026-12-08" };
+    });
+    const secondAnchors = () =>
+      vi.mocked(api).mock.calls.flatMap(([path]) => {
+        const params = new URL(path, "https://test").searchParams;
+        return params.get("viewId") === "second" ? [params.get("anchor")] : [];
+      });
+
+    show("first");
+    const later = await screen.findByRole("button", { name: "Later" });
+    fireEvent.change(screen.getByLabelText("Saved table view"), { target: { value: "second" } });
+    await waitFor(() => expect(secondAnchors()).toContain("today"));
+    for (const name of ["Earlier", "Today", "Later"]) {
+      const button = screen.getByRole("button", { name });
+      expect(button).toHaveAttribute("aria-disabled", "true");
+      fireEvent.click(button);
+    }
+    expect(new Set(secondAnchors())).toEqual(new Set(["today"]));
+    await act(async () => release());
+    await waitFor(() => expect(later).toHaveAttribute("aria-disabled", "false"));
+    fireEvent.click(later);
+    await waitFor(() => expect(secondAnchors()).toContain("2027-01-05"));
+  });
   it("reschedules waiting rows through the dependency relation and undoes the move", async () => {
     data.columns.push(column("Ends", "date"));
     data.views.push({

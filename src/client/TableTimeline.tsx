@@ -108,6 +108,7 @@ export function TableTimeline({
   anchor,
   timeZone,
   editable,
+  navigationDisabled = false,
   label,
   onAnchorChange,
   onOpen,
@@ -124,6 +125,7 @@ export function TableTimeline({
   timeZone: string;
   /** False while the table is read-only or a change is being saved. */
   editable: boolean;
+  navigationDisabled?: boolean;
   label: (row: CollaborativeRow) => string;
   onAnchorChange: (step: number | "today") => void;
   onOpen: (row: CollaborativeRow) => void;
@@ -146,7 +148,8 @@ export function TableTimeline({
   const links = useRef<SVGSVGElement>(null);
   const linkDrag = useRef<LinkDrag | null>(null);
   const suppressLinkClick = useRef(false);
-  const linkTrigger = useRef<HTMLButtonElement>(null);
+  const toolbar = useRef<HTMLElement>(null);
+  const rowElements = useRef(new Map<string, HTMLDivElement>());
   const pickerForm = useRef<HTMLFormElement>(null);
   const linkTarget = useRef<HTMLSelectElement>(null);
   const [linkSource, setLinkSource] = useState<string | null>(null);
@@ -183,23 +186,33 @@ export function TableTimeline({
       current.capture.releasePointerCapture(current.pointerId);
     setLinkPointer(null);
   }, []);
-  const closePicker = useCallback((restoreFocus: boolean) => {
-    setLinkSource(null);
-    setWaitingRow("");
-    if (restoreFocus) linkTrigger.current?.focus({ preventScroll: true });
-    linkTrigger.current = null;
-  }, []);
+  const closePicker = useCallback(
+    (restoreFocus: boolean) => {
+      if (restoreFocus && linkSource) {
+        const row = rowElements.current.get(linkSource);
+        const target =
+          row?.querySelector<HTMLButtonElement>(".table-timeline-connector") ??
+          row?.querySelector<HTMLButtonElement>(".table-timeline-label .quiet-button") ??
+          toolbar.current;
+        target?.focus({ preventScroll: true });
+      }
+      setLinkSource(null);
+      setWaitingRow("");
+    },
+    [linkSource],
+  );
 
-  const interaction = JSON.stringify([interactionKey, anchor, editable, canEditLinks]);
+  const interaction = JSON.stringify([interactionKey, anchor, editable, canEditLinks, navigationDisabled]);
   const activeInteraction = useRef(interaction);
+  const pickerSourceExists = !linkSource || rows.some((row) => row.id === linkSource);
   useLayoutEffect(() => {
-    if (activeInteraction.current === interaction) return;
+    if (activeInteraction.current === interaction && pickerSourceExists) return;
     activeInteraction.current = interaction;
     clearDateDrag();
     clearLinkDrag();
     // Return focus only when the picker held it; otherwise leave it where the user put it.
-    if (linkTrigger.current) closePicker(pickerForm.current?.contains(document.activeElement) ?? false);
-  }, [interaction, clearDateDrag, clearLinkDrag, closePicker]);
+    if (linkSource) closePicker(pickerForm.current?.contains(document.activeElement) ?? false);
+  }, [interaction, pickerSourceExists, linkSource, clearDateDrag, clearLinkDrag, closePicker]);
 
   useLayoutEffect(() => {
     if (drag.current && !drag.current.capture.isConnected) clearDateDrag();
@@ -218,7 +231,7 @@ export function TableTimeline({
   }, [clearDateDrag, clearLinkDrag]);
 
   const cancelPicker = (event: KeyboardEvent<unknown>) => {
-    if (event.key !== "Escape" || event.defaultPrevented || !linkTrigger.current) return;
+    if (event.key !== "Escape" || event.defaultPrevented || !linkSource) return;
     event.preventDefault();
     event.stopPropagation();
     closePicker(true);
@@ -425,22 +438,21 @@ export function TableTimeline({
   const linkStart = linkPointer && placed.get(linkPointer.from);
 
   const today = timelinePosition(new Date(now).toISOString(), timeZone);
+  const navigate = (step: number | "today") => {
+    if (navigationDisabled) return;
+    if (step === "today") setNow(Date.now());
+    onAnchorChange(step);
+  };
   return (
     <div className="table-timeline">
-      <div className="table-timeline-toolbar">
-        <button type="button" onClick={() => onAnchorChange(-Math.ceil(visible.days / 2))}>
+      <section className="table-timeline-toolbar" ref={toolbar} tabIndex={-1} aria-label="Timeline navigation">
+        <button type="button" aria-disabled={navigationDisabled} onClick={() => navigate(-Math.ceil(visible.days / 2))}>
           Earlier
         </button>
-        <button
-          type="button"
-          onClick={() => {
-            setNow(Date.now());
-            onAnchorChange("today");
-          }}
-        >
+        <button type="button" aria-disabled={navigationDisabled} onClick={() => navigate("today")}>
           Today
         </button>
-        <button type="button" onClick={() => onAnchorChange(Math.ceil(visible.days / 2))}>
+        <button type="button" aria-disabled={navigationDisabled} onClick={() => navigate(Math.ceil(visible.days / 2))}>
           Later
         </button>
         <span>
@@ -457,9 +469,9 @@ export function TableTimeline({
             )}
           </span>
         )}
-      </div>
+      </section>
       {/* Stays mounted until the interaction effect closes it, so that effect can see where focus is. */}
-      {linkSource && dependencies && (
+      {linkSource && (
         <form
           ref={pickerForm}
           onSubmit={(event) => {
@@ -479,7 +491,7 @@ export function TableTimeline({
             >
               <option value="">Choose a row</option>
               {rows
-                .filter((row) => row.id !== linkSource && !dependencies.blockedBy.get(row.id)?.includes(linkSource))
+                .filter((row) => row.id !== linkSource && !dependencies?.blockedBy.get(row.id)?.includes(linkSource))
                 .map((row) => (
                   <option key={row.id} value={row.id}>
                     {label(row)}
@@ -542,7 +554,7 @@ export function TableTimeline({
                   aria-disabled={!canEditLinks}
                   title="Add dependency or drag onto a waiting row"
                   onKeyDown={(event) => {
-                    if (linkTrigger.current === event.currentTarget) cancelPicker(event);
+                    if (linkSource === row.id) cancelPicker(event);
                   }}
                   onPointerDown={(event) => beginLink(event, row)}
                   onPointerMove={moveLink}
@@ -551,14 +563,20 @@ export function TableTimeline({
                   onLostPointerCapture={cancelLink}
                   onClick={(event) => {
                     if (!canEditLinks || (suppressLinkClick.current && event.detail !== 0)) return;
-                    linkTrigger.current = event.currentTarget;
                     setLinkSource(row.id);
                     setWaitingRow("");
                   }}
                 />
               );
               return (
-                <div className="table-timeline-row" key={row.id}>
+                <div
+                  className="table-timeline-row"
+                  key={row.id}
+                  ref={(element) => {
+                    if (element) rowElements.current.set(row.id, element);
+                    else rowElements.current.delete(row.id);
+                  }}
+                >
                   <div className="table-timeline-label">
                     <button type="button" className="quiet-button" onClick={() => onOpen(row)}>
                       {name}

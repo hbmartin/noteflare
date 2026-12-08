@@ -1614,38 +1614,80 @@ describe("per-table authority", () => {
       await env.DB.prepare("DROP TABLE IF EXISTS repair_bookkeeping_calls").run();
     }
   });
-  it("rebuilds in pure mode while a row deletion is still unprojected", async () => {
+  it("rebuilds pending row deletions and invalidates a publication before recreating a row", async () => {
     const { pageId, member } = await fixture();
     await enableTableAuthority(env, member, pageId);
     await write(pageId, member, "create_column", { id: "old", name: "Old", type: "text" });
     await write(pageId, member, "create_row", { id: "row-a", values: { old: "Before" } });
     await write(pageId, member, "create_row", { id: "row-b", values: { old: "Gone" } });
+    await write(pageId, member, "create_row", { id: "row-c", values: { old: "Deleted" } });
+    const relation = (kind: "define_relation" | "set_relation", payload: Record<string, unknown>) =>
+      queryTable(env, member, pageId).then(({ revision }) =>
+        tableCommand(env, member, pageId, {
+          operationId: crypto.randomUUID(),
+          expectedRevision: revision,
+          kind,
+          payload,
+        }),
+      );
+    await relation("define_relation", {
+      definition: { version: 1, id: "related", name: "Related", targetPageId: pageId, multiple: true },
+    });
+    for (const [rowId, target] of [
+      ["row-a", "row-b"],
+      ["row-b", "row-a"],
+      ["row-c", "row-a"],
+    ])
+      await relation("set_relation", { relationId: "related", rowId, rowIds: [target], revision: 0 });
+    const relationRows = async () =>
+      (
+        await env.DB.prepare("SELECT row_id FROM table_relation_cells WHERE source_page_id=? ORDER BY row_id")
+          .bind(pageId)
+          .all<{ row_id: string }>()
+      ).results.map((row) => row.row_id);
+    expect(await relationRows()).toEqual(["row-a", "row-b", "row-c"]);
     await env.DB.prepare(
       "CREATE TRIGGER hold_pure_row_delete BEFORE INSERT ON table_cells BEGIN SELECT RAISE(ABORT,'temporary_failure'); END",
     ).run();
     try {
       const pending = await write(pageId, member, "update_cells", { rowId: "row-a", values: { old: "After" } });
-      const deleted = await write(pageId, member, "delete_row", { rowId: "row-b" });
+      await write(pageId, member, "bulk", {
+        commands: [
+          { kind: "delete_row", payload: { rowId: "row-b" } },
+          { kind: "delete_row", payload: { rowId: "row-c" } },
+          { kind: "create_row", payload: { id: "row-b", values: { old: "Recreated" } } },
+        ],
+      });
       await runInDurableObject(env.TABLE.getByName(pageId), (_instance, state) => {
         state.storage.sql.exec("DELETE FROM projection_steps WHERE revision=? AND position<0", pending.revision);
         state.storage.sql.exec("UPDATE events SET value='[]' WHERE revision=?", pending.revision);
-        const statements = state.storage.sql
-          .exec<{ value: string }>(
-            "SELECT value FROM projection_steps WHERE revision=? AND position>=0",
-            deleted.revision,
-          )
-          .toArray()
-          .flatMap((step) => JSON.parse(step.value) as ProjectionStatement[]);
-        expect(statements.some((statement) => statement.sql.startsWith("DELETE FROM table_relation_cells"))).toBe(true);
       });
       await changeProjection(pageId, [
         { sql: "DELETE FROM table_columns WHERE id='old' AND page_id=?", binds: [pageId] },
       ]);
       await env.DB.prepare("DROP TRIGGER hold_pure_row_delete").run();
+      await env.DB.batch([
+        env.DB.prepare(`INSERT INTO publications(id,workspace_id,space_id,url_key,config_json,active,active_generation,
+          access_generation,active_access_generation,manifest_key,needs_build,created_by,created_at,updated_at)
+          SELECT 'repair-site',workspace_id,space_id,'repair-site','{}',1,1,1,1,'manifest',0,created_by,1,1 FROM pages WHERE id=?`).bind(
+          pageId,
+        ),
+        env.DB.prepare("INSERT INTO publication_roots VALUES('repair-site',?)").bind(pageId),
+      ]);
+      const publication = () =>
+        env.DB.prepare(
+          "SELECT access_generation, active_access_generation, needs_build FROM publications WHERE id='repair-site'",
+        ).first();
+      expect(await requestRepairTableProjection(env, member, pageId)).toHaveProperty("repair");
+      expect(await publication()).toEqual({ access_generation: 2, active_access_generation: 1, needs_build: 1 });
+      // The repair yields before rebuilding rows. Resume with a fresh authority instance.
+      await evictDurableObject(env.TABLE.getByName(pageId));
       expect((await repairTableProjection(env, member, pageId)).projectionMatches).toBe(true);
       expect(
         (await env.DB.prepare("SELECT id FROM table_rows WHERE page_id=? ORDER BY id").bind(pageId).all()).results,
-      ).toEqual([{ id: "row-a" }]);
+      ).toEqual([{ id: "row-a" }, { id: "row-b" }]);
+      expect(await relationRows()).toEqual(["row-a"]);
+      expect(await publication()).toEqual({ access_generation: 3, active_access_generation: 1, needs_build: 1 });
     } finally {
       await env.DB.prepare("DROP TRIGGER IF EXISTS hold_pure_row_delete").run();
     }

@@ -18,6 +18,17 @@ export class TableRequestError extends Error {
 export const TABLE_PROTOCOL_VERSION = 1;
 /** Row, column, view and option ids that table storage and projection accept. */
 export const TABLE_ID_PATTERN = /^[\w:-]{1,300}$/;
+
+export function isTableIdList(value: unknown): boolean {
+  if (typeof value !== "string") return false;
+  try {
+    const ids: unknown = JSON.parse(value);
+    return Array.isArray(ids) && ids.every((id) => typeof id === "string" && TABLE_ID_PATTERN.test(id));
+  } catch {
+    return false;
+  }
+}
+
 const TABLE_PROPERTY_CONFIG_VERSION = 1;
 export function versionedPropertyConfig(input: unknown): Record<string, unknown> {
   if (input !== undefined && input !== null && (typeof input !== "object" || Array.isArray(input)))

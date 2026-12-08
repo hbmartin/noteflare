@@ -8,7 +8,7 @@ import {
 } from "@blocknote/core";
 import { Menu } from "@mantine/core";
 import { createReactInlineContentSpec } from "@blocknote/react";
-import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
+import { useCallback, useEffect, useRef, useState, type PointerEvent, type RefObject } from "react";
 import { mentionInlineConfig } from "../shared/mention-spec";
 import { dateMentionInlineConfig } from "../shared/date-mention-spec";
 import { dateMentionFromProps, dateMentionWireProps, formatDateMention } from "../shared/date-mentions";
@@ -117,8 +117,12 @@ function MentionDisplayMenu({
         <Menu.Dropdown
           ref={focusDropdown}
           className="mention-options-menu"
-          onMouseEnter={cancelClose}
-          onMouseLeave={delayClose}
+          onPointerEnter={(event) => {
+            if (event.pointerType !== "touch") cancelClose();
+          }}
+          onPointerLeave={(event) => {
+            if (event.pointerType !== "touch") delayClose();
+          }}
           onBlur={(event) => {
             if (
               event.relatedTarget &&
@@ -208,8 +212,8 @@ export function MentionChip({
 
   const cancelMenuClose = () => window.clearTimeout(menuTimer.current);
   const changeMenuOpen = (open: boolean) => {
-    // The portalled menu counts as inside the chip, so returning to the chip fires no mouseenter.
-    if (!open && !menuKeyboard.current && !wrapper.current?.matches(":hover")) setHovered(false);
+    // React treats the portal as a child. The DOM hover check tells us whether the pointer is back on the chip.
+    if (!open && !wrapper.current?.matches(":hover")) setHovered(false);
     setMenuOpen(open);
   };
   const delayMenuClose = () => {
@@ -217,14 +221,24 @@ export function MentionChip({
     cancelMenuClose();
     menuTimer.current = window.setTimeout(() => changeMenuOpen(false), 150);
   };
-  const enter = () => {
-    cancelMenuClose();
-    setHovered(true);
-    retry();
-  };
-  const leave = () => {
-    setHovered(false);
-    delayMenuClose();
+  const hoverEvents = {
+    onPointerEnter: (event: PointerEvent) => {
+      if (event.pointerType !== "mouse" && !(event.pointerType === "pen" && event.buttons === 0)) return;
+      cancelMenuClose();
+      setHovered(true);
+      retry();
+    },
+    onPointerLeave: (event: PointerEvent) => {
+      if (event.pointerType === "touch") return;
+      setHovered(false);
+      delayMenuClose();
+    },
+    onPointerDownCapture: (event: PointerEvent) => {
+      if (event.pointerType === "touch") {
+        cancelMenuClose();
+        setHovered(false);
+      }
+    },
   };
   const focus = () => {
     setFocused(true);
@@ -257,7 +271,7 @@ export function MentionChip({
 
   if (card) {
     return (
-      <span ref={ref} className="mention-wrap mention-card-wrap" onMouseEnter={enter} onMouseLeave={leave}>
+      <span ref={ref} className="mention-wrap mention-card-wrap" {...hoverEvents}>
         <button
           type="button"
           className="mention-card"
@@ -287,7 +301,7 @@ export function MentionChip({
   }
 
   return (
-    <span ref={ref} className="mention-wrap" onMouseEnter={enter} onMouseLeave={leave}>
+    <span ref={ref} className="mention-wrap" {...hoverEvents}>
       <button
         type="button"
         className="mention-chip mention-page"
