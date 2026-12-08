@@ -6,6 +6,7 @@ import {
   keyboardScrollDirection,
   keyboardScrollEnded,
   keyboardScrollPolicy,
+  keyReleasesScroll,
   sidebarNavigationKeys,
   type FrameTime,
   type KeyboardScroll,
@@ -1275,18 +1276,17 @@ export function PluginApp({
         ...liveKeyboardScrolls(element, pressed).filter(
           (scroll) => scroll.axis !== direction.axis || scroll.sign !== direction.sign,
         ),
-        { ...direction, key: event.code || event.key, offset, pressed },
+        { ...direction, key: event.code || event.key, commandHeld: event.metaKey, offset, pressed },
       ]);
       countKeyboardFrames();
     }
 
     function releaseKeyboardScroll(event: KeyboardEvent) {
       if (!event.isTrusted || !keyboardScrolls.size) return;
-      const key = event.code || event.key;
       const now = frameTime();
       for (const scrolls of keyboardScrolls.values()) {
         for (const scroll of scrolls) {
-          if (scroll.key === key) scroll.released ??= now;
+          if (keyReleasesScroll(scroll, event)) scroll.released ??= now;
         }
       }
     }
