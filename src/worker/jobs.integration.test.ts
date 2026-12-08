@@ -2700,6 +2700,8 @@ describe("job execution", () => {
     const job = (await queued.json<{ job: Job }>()).job;
     await waitOnExecutionContext(context);
     expect(quickAction).toHaveBeenCalledWith("pdf", expect.objectContaining({ html: expect.any(String) }));
+    expect(quickAction.mock.calls[0]![1]).not.toHaveProperty("addScriptTag");
+    expect(quickAction.mock.calls[0]![1]).not.toHaveProperty("addStyleTag");
     const download = await worker.fetch(
       request(installed.cookie, `/api/jobs/${job.id}/download`),
       env,
@@ -2707,6 +2709,121 @@ describe("job execution", () => {
     );
     expect(download.headers.get("content-type")).toContain("application/pdf");
     expect(new TextDecoder().decode(await download.arrayBuffer())).toBe("%PDF-test");
+  });
+
+  it("draws Mermaid and embeds the math font in browser exports, keeping the source when rendering fails", async () => {
+    const installed = await bootstrap();
+    const source = new Y.Doc();
+    const math = new Y.XmlElement("math");
+    math.setAttribute("formula", "x^2 + y^2");
+    const diagram = new Y.XmlElement("mermaid");
+    diagram.setAttribute("source", "graph TD; A-->B");
+    source.getXmlFragment("document-store").push([math, diagram]);
+    await env.BUCKET.put(`documents/${installed.pageId}/epochs/1/current.bin`, Y.encodeStateAsUpdate(source));
+    await evictDurableObject(env.DOCUMENT.getByName(`${installed.pageId}~1`));
+    const assets = {
+      fetch: vi.fn(async (input: Request) => {
+        const path = new URL(input.url).pathname;
+        if (path === "/export-assets/mermaid.min.js")
+          return new Response("globalThis.mermaid = {};", { headers: { "content-type": "application/javascript" } });
+        if (path === "/export-assets/stix-two-math.woff2")
+          return new Response(new TextEncoder().encode("wOF2"), { headers: { "content-type": "font/woff2" } });
+        return new Response("<!doctype html>", { headers: { "content-type": "text/html" } });
+      }),
+    };
+    type RenderOptions = {
+      html: string;
+      addScriptTag?: { id: string; content: string }[];
+      addStyleTag?: { content: string }[];
+      waitForSelector?: { selector: string };
+      rejectResourceTypes?: string[];
+    };
+    const exportAs = async (
+      format: "pdf" | "html",
+      quickAction: (action: string, options: RenderOptions) => unknown,
+    ) => {
+      const bindings = bindingsWith({
+        WORKFLOW_INLINE: "true",
+        BROWSER: { quickAction } as unknown as BrowserRun,
+        ASSETS: assets,
+      });
+      const context = createExecutionContext();
+      const queued = await worker.fetch(
+        request(installed.cookie, `/api/pages/${installed.pageId}/exports`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ format }),
+        }),
+        bindings,
+        context,
+      );
+      const { job } = await queued.json<{ job: Job }>();
+      await waitOnExecutionContext(context);
+      const status = await worker.fetch(
+        request(installed.cookie, `/api/jobs/${job.id}`),
+        env,
+        createExecutionContext(),
+      );
+      const download = await worker.fetch(
+        request(installed.cookie, `/api/jobs/${job.id}/download`),
+        env,
+        createExecutionContext(),
+      );
+      return { job: (await status.json<{ job: Job }>()).job, body: await download.text() };
+    };
+    const mermaidWarning = "Mermaid diagrams were exported as source text because they could not be rendered.";
+    const sourceBlock = '<pre class="mermaid">graph TD; A--&gt;B</pre>';
+
+    const pdf = vi.fn(async (_action: string, _options: RenderOptions) => new Response("%PDF-drawn"));
+    const drawn = await exportAs("pdf", pdf);
+    expect(drawn).toMatchObject({ job: { status: "succeeded", warnings: [] }, body: "%PDF-drawn" });
+    expect(pdf).toHaveBeenCalledTimes(1);
+    const [action, options] = pdf.mock.calls[0]!;
+    expect(action).toBe("pdf");
+    expect(options.html).toContain('<math xmlns="http://www.w3.org/1998/Math/MathML" display="block">');
+    expect(options.html).toContain(sourceBlock);
+    expect(options.addScriptTag).toEqual([
+      { id: "noteflare-mermaid", content: "globalThis.mermaid = {};" },
+      { id: "noteflare-mermaid-run", content: expect.stringContaining('securityLevel:"strict"') },
+    ]);
+    expect(options.addStyleTag).toEqual([
+      { content: expect.stringContaining('src:url(data:font/woff2;base64,d09GMg==) format("woff2")') },
+    ]);
+    expect(options.waitForSelector).toMatchObject({ selector: "html[data-noteflare-mermaid-done]" });
+
+    const retried = vi
+      .fn(async (_action: string, _options: RenderOptions) => new Response("%PDF-source"))
+      .mockResolvedValueOnce(new Response("browser busy", { status: 500 }));
+    expect(await exportAs("pdf", retried)).toMatchObject({
+      job: { status: "succeeded", warnings: [mermaidWarning] },
+      body: "%PDF-source",
+    });
+    expect(retried).toHaveBeenCalledTimes(2);
+    expect(retried.mock.calls[1]![1]).not.toHaveProperty("addScriptTag");
+    expect(retried.mock.calls[1]![1].addStyleTag).toHaveLength(1);
+
+    const content = vi.fn(async (_action: string, page: RenderOptions) =>
+      Response.json({
+        success: true,
+        result: page.html
+          .replace("<html>", '<html data-noteflare-mermaid-done="">')
+          .replace(sourceBlock, '<pre class="mermaid" data-processed="true"><svg id="drawn"></svg></pre>'),
+      }),
+    );
+    const baked = await exportAs("html", content);
+    expect(baked.job).toMatchObject({ status: "succeeded", warnings: [] });
+    expect(baked.body).toContain('<pre class="mermaid" data-processed="true"><svg id="drawn"></svg></pre>');
+    expect(baked.body).toContain("<math");
+    expect(baked.body).not.toContain("data-noteflare-mermaid-done");
+    expect(content.mock.calls[0]![0]).toBe("content");
+    expect(content.mock.calls[0]![1]).toMatchObject({ rejectResourceTypes: ["image", "media", "font"] });
+    expect(content.mock.calls[0]![1]).not.toHaveProperty("addStyleTag");
+
+    const unavailable = await exportAs("html", async () => {
+      throw new Error("Browser Rendering is unavailable.");
+    });
+    expect(unavailable.job).toMatchObject({ status: "succeeded", warnings: [mermaidWarning] });
+    expect(unavailable.body).toContain(sourceBlock);
   });
 
   it("rejects task-list template creation, instantiation, and retry before creating work", async () => {

@@ -100,6 +100,25 @@ Outline commit `b4bef2c0141c73ba260040bbbdba3ee1add6d752` was consulted only as
 a behavioral reference. No current Outline BSL source or fixtures were copied.
 No AFFiNE branding or assets are included.
 
+## KaTeX, Mermaid, and STIX Two Math
+
+KaTeX (MIT) renders math in the editor and as MathML in exports. Copyright Khan
+Academy and KaTeX contributors. Source: <https://github.com/KaTeX/KaTeX>
+
+Mermaid (MIT) draws diagrams in the editor. Its unmodified `dist/mermaid.min.js`
+is also copied to `public/export-assets/` at build time for browser-rendered
+exports. Copyright Knut Sveidqvist and Mermaid contributors. Source:
+<https://github.com/mermaid-js/mermaid>
+
+The STIX Two Math font is redistributed unmodified from `@fontsource/stix-two-math`
+under the SIL Open Font License 1.1 as `public/export-assets/stix-two-math.woff2`
+and embedded in PDF exports that contain math. Copyright 2001-2021 The STIX Fonts
+Project Authors. Source: <https://github.com/stipub/stixfonts>
+
+AFFiNE #15859 was consulted only for the principle of bundling export fonts
+instead of relying on remote ones. Outline #14920 was consulted only as a
+behavioral reference for drawing Mermaid in exports. No code from either was copied.
+
 ## Mammoth, docx, and htmlparser2
 
 Mammoth is used for Word import under BSD-2-Clause. Copyright Michael Williamson.
