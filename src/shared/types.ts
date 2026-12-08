@@ -369,6 +369,8 @@ export type Job = {
   spaceId: string | null;
   importParentId?: string;
   type: JobType;
+  /** A template_clone job that duplicates a page in place. */
+  duplicate?: true;
   status: JobStatus;
   progress: { current: number; total: number; label: string };
   warnings: string[];
