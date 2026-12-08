@@ -16,6 +16,8 @@ export class TableRequestError extends Error {
 }
 
 export const TABLE_PROTOCOL_VERSION = 1;
+/** Row, column, view and option ids that table storage and projection accept. */
+export const TABLE_ID_PATTERN = /^[\w:-]{1,300}$/;
 const TABLE_PROPERTY_CONFIG_VERSION = 1;
 export function versionedPropertyConfig(input: unknown): Record<string, unknown> {
   if (input !== undefined && input !== null && (typeof input !== "object" || Array.isArray(input)))
