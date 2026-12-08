@@ -7,8 +7,25 @@ import { moveCalendarDate, validateCalendarZone } from "./table-calendar";
  */
 export const TIMELINE_ZOOMS = ["day", "week", "month", "quarter", "year"] as const;
 export type TimelineZoom = (typeof TIMELINE_ZOOMS)[number];
-export type TimelineSettings = { endColumnId: string | null; zoom: TimelineZoom };
-export const DEFAULT_TIMELINE: TimelineSettings = { endColumnId: null, zoom: "week" };
+export const DEPENDENCY_SHIFTS = ["none", "keepGap", "overlap"] as const;
+/**
+ * What happens to waiting rows when a blocker moves: nothing, the same shift (keeping every gap), or
+ * only the pushes needed so no waiting row starts before its blockers end.
+ */
+export type DependencyShift = (typeof DEPENDENCY_SHIFTS)[number];
+export type TimelineSettings = {
+  endColumnId: string | null;
+  zoom: TimelineZoom;
+  /** A relation from the table to itself: each row lists the rows it is blocked by. */
+  dependencyRelationId?: string | null;
+  dependencyShift?: DependencyShift;
+};
+export const DEFAULT_TIMELINE: TimelineSettings = {
+  endColumnId: null,
+  zoom: "week",
+  dependencyRelationId: null,
+  dependencyShift: "none",
+};
 
 const DAY_MS = 86_400_000;
 const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
@@ -210,6 +227,120 @@ export function planTimelineEdit(
     const ends = until === null ? null : isDateOnly(nextEnd) ? until + 1 : until;
     // Compare in UTC so the check doesn't depend on where the viewer is.
     if (ends === null || ends <= from) throw new Error("The end can't be before the start.");
+  }
+  return changes;
+}
+
+export function isDependencyShift(value: unknown): value is DependencyShift {
+  return DEPENDENCY_SHIFTS.includes(value as DependencyShift);
+}
+
+/** The most waiting rows one reschedule may move. */
+export const DEPENDENCY_SHIFT_LIMIT = 500;
+
+export class DependencyLoopError extends Error {
+  readonly code = "dependency_loop";
+  constructor() {
+    super("These rows block each other in a loop. Remove one of the links, then try again.");
+  }
+}
+
+/**
+ * Every row that waits on `movedId`, directly or through other rows, ordered so each row comes after
+ * all of its blockers that are also moving. A loop anywhere in that chain is an error.
+ */
+export function waitingOrder(movedId: string, blockedBy: ReadonlyMap<string, readonly string[]>): string[] {
+  const waitingOn = new Map<string, string[]>();
+  for (const [waiting, blockers] of blockedBy)
+    for (const blocker of new Set(blockers)) waitingOn.set(blocker, [...(waitingOn.get(blocker) ?? []), waiting]);
+  const reached = new Set([movedId]);
+  const queue = [movedId];
+  for (let index = 0; index < queue.length; index++)
+    for (const next of waitingOn.get(queue[index]!) ?? [])
+      if (!reached.has(next)) {
+        reached.add(next);
+        queue.push(next);
+      }
+  const blockersLeft = new Map([...reached].map((id) => [id, 0]));
+  for (const id of reached)
+    for (const next of waitingOn.get(id) ?? []) blockersLeft.set(next, blockersLeft.get(next)! + 1);
+  const ready = [...reached].filter((id) => blockersLeft.get(id) === 0);
+  const order: string[] = [];
+  for (let index = 0; index < ready.length; index++) {
+    const id = ready[index]!;
+    order.push(id);
+    for (const next of waitingOn.get(id) ?? []) {
+      const left = blockersLeft.get(next)! - 1;
+      blockersLeft.set(next, left);
+      if (!left) ready.push(next);
+    }
+  }
+  if (order.length !== reached.size) throw new DependencyLoopError();
+  return order.filter((id) => id !== movedId);
+}
+
+export type TaskDates = { start: unknown; end: unknown };
+
+/** Whole seconds, as minutes, so day arithmetic in floating point doesn't add a stray minute. */
+function minutesBetween(fromDay: number, toDay: number) {
+  return Math.round((toDay - fromDay) * 86_400) / 60;
+}
+
+/**
+ * The new dates for rows waiting on a moved row. `tasks` holds every row's current dates, with the
+ * moved row's new dates; `before` is the moved row's dates before the change. Rows only move later in
+ * "overlap" mode; in "keepGap" mode they follow the moved row's end in either direction. Date-only rows
+ * move by whole days, rounded up so a gap never shrinks.
+ */
+export function planDependencyShift(input: {
+  movedId: string;
+  before: TaskDates;
+  tasks: ReadonlyMap<string, TaskDates>;
+  blockedBy: ReadonlyMap<string, readonly string[]>;
+  mode: DependencyShift;
+  zones?: { start?: string; end?: string };
+  limit?: number;
+}): Map<string, { start: string; end?: string }> {
+  const changes = new Map<string, { start: string; end?: string }>();
+  if (input.mode === "none") return changes;
+  const order = waitingOrder(input.movedId, input.blockedBy);
+  const limit = input.limit ?? DEPENDENCY_SHIFT_LIMIT;
+  if (order.length > limit) throw new Error(`At most ${limit} waiting rows can move at once.`);
+  const zones = input.zones ?? {};
+  const current = new Map(input.tasks);
+  // Compare in UTC so the plan doesn't depend on where the person moving the row is.
+  const barOf = (dates: TaskDates | undefined) => (dates ? timelineBar(dates.start, dates.end, "UTC") : null);
+  const shift = (id: string, minutes: number) => {
+    const dates = current.get(id);
+    if (!dates || typeof dates.start !== "string" || !barOf(dates)) return;
+    const end = typeof dates.end === "string" && dates.end ? dates.end : null;
+    const wholeDays = isDateOnly(dates.start) || (end !== null && isDateOnly(end));
+    const delta = wholeDays ? Math.ceil(minutes / 1_440) * 1_440 : Math.ceil(minutes);
+    if (!delta) return;
+    const next = {
+      start: shiftTimelineValue(dates.start, delta, zones.start),
+      ...(end === null ? {} : { end: shiftTimelineValue(end, delta, zones.end) }),
+    };
+    current.set(id, { start: next.start, end: next.end ?? dates.end });
+    changes.set(id, next);
+  };
+  if (input.mode === "keepGap") {
+    const before = barOf(input.before),
+      after = barOf(current.get(input.movedId));
+    if (!before || !after) return changes;
+    const minutes = minutesBetween(before.end, after.end);
+    if (minutes) for (const id of order) shift(id, minutes);
+    return changes;
+  }
+  for (const id of order) {
+    const bar = barOf(current.get(id));
+    if (!bar) continue;
+    let required = -Infinity;
+    for (const blocker of input.blockedBy.get(id) ?? []) {
+      const blocking = barOf(current.get(blocker));
+      if (blocking) required = Math.max(required, blocking.end);
+    }
+    if (required > bar.start) shift(id, minutesBetween(bar.start, required));
   }
   return changes;
 }

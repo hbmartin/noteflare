@@ -1,4 +1,13 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent } from "react";
+import {
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type KeyboardEvent,
+  type PointerEvent,
+} from "react";
 import type { CollaborativeColumn, CollaborativeRow } from "../shared/table-protocol";
 import {
   addDays,
@@ -12,6 +21,7 @@ import {
   timelinePosition,
   timelineStepMinutes,
   timelineWindow,
+  waitingOrder,
   type TimelineBar,
   type TimelineEdit,
   type TimelineSettings,
@@ -21,6 +31,29 @@ import {
 
 /** Pointer movement below this many pixels is a click, not a drag. */
 const DRAG_THRESHOLD = 3;
+/** Fixed geometry, so dependency arrows can be drawn without measuring the page. */
+const LABEL_WIDTH = 200;
+const ROW_HEIGHT = 36;
+
+export type TimelineDependencies = {
+  /** Each row's blockers, from the view's dependency relation. */
+  blockedBy: ReadonlyMap<string, readonly string[]>;
+  /** Whether links can be added and removed here. */
+  editable: boolean;
+  onLink: (waiting: CollaborativeRow, blockerId: string, linked: boolean) => void;
+};
+type Link = { waiting: string; blocker: string };
+
+/** A right-angled path from a blocker's end to the waiting row's start, and a point on it for its handle. */
+function linkPath(x1: number, y1: number, x2: number, y2: number) {
+  if (x2 - x1 >= 16) return { d: `M${x1} ${y1}H${x1 + 8}V${y2}H${x2}`, handle: { x: x1 + 8, y: (y1 + y2) / 2 } };
+  // The waiting row starts before its blocker ends: go round through the gap between rows.
+  const lane = y2 > y1 ? y2 - ROW_HEIGHT / 2 : y2 + ROW_HEIGHT / 2;
+  return {
+    d: `M${x1} ${y1}H${x1 + 8}V${lane}H${x2 - 8}V${y2}H${x2}`,
+    handle: { x: (x1 + x2) / 2, y: lane },
+  };
+}
 
 type Preview = { rowId: string; edit: TimelineEdit; minutes: number };
 type Pending = Preview & { snapshot: string };
@@ -78,6 +111,7 @@ export function TableTimeline({
   onOpen,
   onChange,
   onError,
+  dependencies = null,
 }: {
   rows: CollaborativeRow[];
   startColumn: CollaborativeColumn;
@@ -93,6 +127,7 @@ export function TableTimeline({
   /** Saves new cell values with the row's current cell revisions; resolves false when it didn't save. */
   onChange: (row: CollaborativeRow, values: Record<string, string>) => Promise<boolean>;
   onError: (message: string) => void;
+  dependencies?: TimelineDependencies | null;
 }) {
   const scale = TIMELINE_SCALE[settings.zoom];
   const visible = useMemo(() => timelineWindow(anchor, settings.zoom), [anchor, settings.zoom]);
@@ -102,6 +137,11 @@ export function TableTimeline({
   const [preview, setPreview] = useState<Preview | null>(null);
   const [pending, setPending] = useState<Map<string, Pending>>(() => new Map());
   const [now] = useState(() => Date.now());
+  const markerId = `${useId()}-arrow`;
+  const links = useRef<SVGSVGElement>(null);
+  const linkDrag = useRef<{ from: string } | null>(null);
+  const [linkPointer, setLinkPointer] = useState<{ from: string; x: number; y: number } | null>(null);
+  const [selectedLink, setSelectedLink] = useState<Link | null>(null);
   // Revisions make a saved preview stop matching once the row refreshes, even if a later change
   // restores the same values.
   const snapshot = (row: CollaborativeRow) =>
@@ -113,7 +153,12 @@ export function TableTimeline({
 
   useEffect(() => {
     const cancel = (event: globalThis.KeyboardEvent) => {
-      if (event.key !== "Escape" || !drag.current) return;
+      if (event.key !== "Escape") return;
+      if (linkDrag.current) {
+        linkDrag.current = null;
+        setLinkPointer(null);
+      }
+      if (!drag.current) return;
       suppressClick.current = drag.current.moved;
       drag.current = null;
       setPreview(null);
@@ -204,6 +249,84 @@ export function TableTimeline({
     void commit(row, event.shiftKey && endColumn ? "end" : "move", step);
   };
 
+  const point = (event: PointerEvent<HTMLElement>) => {
+    const rect = links.current?.getBoundingClientRect();
+    return { x: event.clientX - (rect?.left ?? 0), y: event.clientY - (rect?.top ?? 0) };
+  };
+  const beginLink = (event: PointerEvent<HTMLElement>, row: CollaborativeRow) => {
+    if (!dependencies?.editable || event.button !== 0) return;
+    event.stopPropagation();
+    event.currentTarget.setPointerCapture?.(event.pointerId);
+    linkDrag.current = { from: row.id };
+    setLinkPointer({ from: row.id, ...point(event) });
+  };
+  const moveLink = (event: PointerEvent<HTMLElement>) => {
+    const current = linkDrag.current;
+    if (current) setLinkPointer({ from: current.from, ...point(event) });
+  };
+  const finishLink = (event: PointerEvent<HTMLElement>) => {
+    const from = linkDrag.current?.from;
+    linkDrag.current = null;
+    setLinkPointer(null);
+    event.currentTarget.releasePointerCapture?.(event.pointerId);
+    const target = document
+      .elementFromPoint?.(event.clientX, event.clientY)
+      ?.closest("[data-timeline-row]")
+      ?.getAttribute("data-timeline-row");
+    const waiting = rows.find((row) => row.id === target);
+    if (!dependencies || !from || !waiting || waiting.id === from) return;
+    const blockers = dependencies.blockedBy.get(waiting.id) ?? [];
+    if (blockers.includes(from)) return;
+    try {
+      waitingOrder(waiting.id, new Map(dependencies.blockedBy).set(waiting.id, [...blockers, from]));
+    } catch {
+      onError("That link would make these rows wait on each other in a loop.");
+      return;
+    }
+    dependencies.onLink(waiting, from, true);
+  };
+
+  const placed = new Map(
+    rows.map((row, index) => {
+      const stored = timelineBar(row.cells[startColumn.id], endColumn ? row.cells[endColumn.id] : null, timeZone);
+      const shown = preview?.rowId === row.id ? preview : saving(row) ? pending.get(row.id)! : null;
+      return [
+        row.id,
+        { row, index, stored, shown, bar: stored && shown ? previewBar(stored, shown.edit, shown.minutes) : stored },
+      ];
+    }),
+  );
+  const x = (day: number) => (day - visible.start) * scale.dayWidth;
+  const y = (index: number) => index * ROW_HEIGHT + ROW_HEIGHT / 2;
+  const arrows = dependencies
+    ? rows.flatMap((row) =>
+        (dependencies.blockedBy.get(row.id) ?? []).flatMap((blocker) => {
+          const to = placed.get(row.id),
+            from = placed.get(blocker);
+          return to?.bar && from?.bar
+            ? [
+                {
+                  waiting: row.id,
+                  blocker,
+                  label: `${label(row)} waits on ${label(from.row)}`,
+                  path: linkPath(x(from.bar.end), y(from.index), x(to.bar.start), y(to.index)),
+                },
+              ]
+            : [];
+        }),
+      )
+    : [];
+  const selected = arrows.find(
+    (arrow) => arrow.waiting === selectedLink?.waiting && arrow.blocker === selectedLink.blocker,
+  );
+  const removeSelected = () => {
+    const waiting = selected && placed.get(selected.waiting)?.row;
+    if (!waiting || !selected || !dependencies?.editable) return;
+    setSelectedLink(null);
+    dependencies.onLink(waiting, selected.blocker, false);
+  };
+  const linkStart = linkPointer && placed.get(linkPointer.from);
+
   const today = timelinePosition(new Date(now).toISOString(), timeZone);
   return (
     <div className="table-timeline">
@@ -221,11 +344,21 @@ export function TableTimeline({
           {dayFormat.format(new Date(`${visible.from}T00:00:00Z`))} –{" "}
           {dayFormat.format(new Date(`${visible.to}T00:00:00Z`))}
         </span>
+        {selected && (
+          <span className="table-timeline-selected-link">
+            {selected.label}
+            {dependencies?.editable && (
+              <button type="button" onClick={removeSelected}>
+                Remove dependency
+              </button>
+            )}
+          </span>
+        )}
       </div>
       <div className="table-timeline-scroll">
         <div
           className="table-timeline-grid"
-          style={{ "--timeline-columns": `minmax(150px, 220px) ${width}px` } as CSSProperties}
+          style={{ "--timeline-columns": `${LABEL_WIDTH}px ${width}px` } as CSSProperties}
         >
           <div className="table-timeline-header">
             <div className="table-timeline-corner">{startColumn.name}</div>
@@ -240,83 +373,154 @@ export function TableTimeline({
               )}
             </div>
           </div>
-          {rows.map((row) => {
-            const name = label(row);
-            const stored = timelineBar(row.cells[startColumn.id], endColumn ? row.cells[endColumn.id] : null, timeZone);
-            const shown = preview?.rowId === row.id ? preview : saving(row) ? pending.get(row.id)! : null;
-            const bar = stored && shown ? previewBar(stored, shown.edit, shown.minutes) : stored;
-            const range = stored
-              ? `${describeValue(row.cells[startColumn.id], timeZone)}${
-                  endColumn && row.cells[endColumn.id] ? ` – ${describeValue(row.cells[endColumn.id], timeZone)}` : ""
-                }`
-              : "";
-            return (
-              <div className="table-timeline-row" key={row.id}>
-                <div className="table-timeline-label">
-                  <button type="button" className="quiet-button" onClick={() => onOpen(row)}>
-                    {name}
-                  </button>
-                </div>
-                <div className="table-timeline-track" style={{ width }}>
-                  {bar && stored ? (
-                    <div
-                      className={`table-timeline-bar${shown ? " is-moving" : ""}${stored.invalidEnd ? " has-invalid-end" : ""}`}
-                      style={{
-                        left: (bar.start - visible.start) * scale.dayWidth,
-                        width: Math.max(8, (bar.end - bar.start) * scale.dayWidth),
-                      }}
-                      onPointerDown={(event) => begin(event, row, "move", stored)}
-                      onPointerMove={move}
-                      onPointerUp={(event) => end(event, row)}
-                      onPointerCancel={cancel}
-                    >
-                      {editable && (
-                        <span
-                          className="table-timeline-handle is-start"
-                          aria-hidden="true"
-                          onPointerDown={(event) => begin(event, row, "start", stored)}
-                        />
-                      )}
+          <div className="table-timeline-body">
+            {rows.map((row) => {
+              const name = label(row);
+              const { stored, shown, bar } = placed.get(row.id)!;
+              const range = stored
+                ? `${describeValue(row.cells[startColumn.id], timeZone)}${
+                    endColumn && row.cells[endColumn.id] ? ` – ${describeValue(row.cells[endColumn.id], timeZone)}` : ""
+                  }`
+                : "";
+              return (
+                <div className="table-timeline-row" key={row.id}>
+                  <div className="table-timeline-label">
+                    <button type="button" className="quiet-button" onClick={() => onOpen(row)}>
+                      {name}
+                    </button>
+                  </div>
+                  <div className="table-timeline-track" style={{ width }} data-timeline-row={row.id}>
+                    {bar && stored ? (
+                      <div
+                        className={`table-timeline-bar${shown ? " is-moving" : ""}${stored.invalidEnd ? " has-invalid-end" : ""}`}
+                        style={{
+                          left: (bar.start - visible.start) * scale.dayWidth,
+                          width: Math.max(8, (bar.end - bar.start) * scale.dayWidth),
+                        }}
+                        onPointerDown={(event) => begin(event, row, "move", stored)}
+                        onPointerMove={move}
+                        onPointerUp={(event) => end(event, row)}
+                        onPointerCancel={cancel}
+                      >
+                        {editable && (
+                          <span
+                            className="table-timeline-handle is-start"
+                            aria-hidden="true"
+                            onPointerDown={(event) => begin(event, row, "start", stored)}
+                          />
+                        )}
+                        <button
+                          type="button"
+                          aria-label={`${name}: ${range}${stored.invalidEnd ? " (end date is before the start)" : ""}`}
+                          title={
+                            editable ? "Drag to move. Arrow keys move; Shift with arrow keys changes the end." : range
+                          }
+                          aria-keyshortcuts={
+                            editable ? "ArrowLeft ArrowRight Shift+ArrowLeft Shift+ArrowRight" : undefined
+                          }
+                          onKeyDown={(event) => keyboard(event, row, stored)}
+                          onClick={() => {
+                            if (suppressClick.current) suppressClick.current = false;
+                            else onOpen(row);
+                          }}
+                        >
+                          {name}
+                        </button>
+                        {editable && endColumn && (
+                          <span
+                            className="table-timeline-handle is-end"
+                            aria-hidden="true"
+                            onPointerDown={(event) => begin(event, row, "end", stored)}
+                          />
+                        )}
+                        {editable && dependencies?.editable && (
+                          <span
+                            className="table-timeline-connector"
+                            aria-hidden="true"
+                            title="Drag onto another row to make it wait on this one"
+                            onPointerDown={(event) => beginLink(event, row)}
+                            onPointerMove={moveLink}
+                            onPointerUp={finishLink}
+                          />
+                        )}
+                      </div>
+                    ) : (
                       <button
                         type="button"
-                        aria-label={`${name}: ${range}${stored.invalidEnd ? " (end date is before the start)" : ""}`}
-                        title={
-                          editable ? "Drag to move. Arrow keys move; Shift with arrow keys changes the end." : range
-                        }
-                        aria-keyshortcuts={
-                          editable ? "ArrowLeft ArrowRight Shift+ArrowLeft Shift+ArrowRight" : undefined
-                        }
-                        onKeyDown={(event) => keyboard(event, row, stored)}
-                        onClick={() => {
-                          if (suppressClick.current) suppressClick.current = false;
-                          else onOpen(row);
-                        }}
+                        className="table-timeline-unscheduled"
+                        disabled={!editable || saving(row)}
+                        onClick={() => void onChange(row, { [startColumn.id]: anchor }).catch(() => false)}
+                        style={{ left: (dayNumber(anchor) - visible.start) * scale.dayWidth }}
                       >
-                        {name}
+                        {editable ? `Schedule ${name}` : "No date"}
                       </button>
-                      {editable && endColumn && (
-                        <span
-                          className="table-timeline-handle is-end"
-                          aria-hidden="true"
-                          onPointerDown={(event) => begin(event, row, "end", stored)}
-                        />
-                      )}
-                    </div>
-                  ) : (
-                    <button
-                      type="button"
-                      className="table-timeline-unscheduled"
-                      disabled={!editable || saving(row)}
-                      onClick={() => void onChange(row, { [startColumn.id]: anchor }).catch(() => false)}
-                      style={{ left: (dayNumber(anchor) - visible.start) * scale.dayWidth }}
-                    >
-                      {editable ? `Schedule ${name}` : "No date"}
-                    </button>
-                  )}
+                    )}
+                  </div>
                 </div>
-              </div>
-            );
-          })}
+              );
+            })}
+            {dependencies && (
+              <svg
+                ref={links}
+                aria-hidden="true"
+                className="table-timeline-links"
+                width={width}
+                height={rows.length * ROW_HEIGHT}
+                style={{ left: LABEL_WIDTH }}
+              >
+                <defs>
+                  <marker
+                    id={markerId}
+                    viewBox="0 0 8 8"
+                    refX="7"
+                    refY="4"
+                    markerWidth="8"
+                    markerHeight="8"
+                    orient="auto"
+                  >
+                    <path d="M0 0L8 4L0 8z" />
+                  </marker>
+                </defs>
+                {arrows.map((arrow) => (
+                  <path
+                    key={`${arrow.blocker}>${arrow.waiting}`}
+                    className={`table-timeline-link${arrow === selected ? " is-selected" : ""}`}
+                    d={arrow.path.d}
+                    markerEnd={`url(#${markerId})`}
+                  />
+                ))}
+                {linkPointer && linkStart?.bar && (
+                  <path
+                    className="table-timeline-link is-drawing"
+                    d={`M${x(linkStart.bar.end)} ${y(linkStart.index)}L${linkPointer.x} ${linkPointer.y}`}
+                  />
+                )}
+              </svg>
+            )}
+            {arrows.map((arrow) => {
+              const isSelected = arrow === selected;
+              return (
+                <button
+                  key={`${arrow.blocker}>${arrow.waiting}`}
+                  type="button"
+                  className="table-timeline-link-handle"
+                  style={{ left: LABEL_WIDTH + arrow.path.handle.x, top: arrow.path.handle.y }}
+                  aria-label={arrow.label}
+                  aria-pressed={isSelected}
+                  title={dependencies?.editable ? `${arrow.label}. Select, then press Delete to remove.` : arrow.label}
+                  onClick={() =>
+                    setSelectedLink(isSelected ? null : { waiting: arrow.waiting, blocker: arrow.blocker })
+                  }
+                  onKeyDown={(event) => {
+                    if ((event.key === "Delete" || event.key === "Backspace") && isSelected) {
+                      event.preventDefault();
+                      removeSelected();
+                    }
+                  }}
+                />
+              );
+            })}
+          </div>
         </div>
       </div>
     </div>

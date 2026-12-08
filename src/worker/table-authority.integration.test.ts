@@ -3506,6 +3506,117 @@ describe("per-table authority", () => {
     await write(pageId, member, "delete_column", { columnId: "end" });
     expect((await queryTable(env, member, pageId, "viewId=plan")).invalidView).toBe(true);
   });
+  it("reschedules rows waiting on a moved row in one change and undoes it", async () => {
+    const { pageId, member } = await fixture();
+    await enableTableAuthority(env, member, pageId);
+    await write(pageId, member, "create_column", { id: "start", name: "Start", type: "date" });
+    await write(pageId, member, "create_column", { id: "end", name: "End", type: "date" });
+    for (const [id, start, end] of [
+      ["a", "2026-11-02", "2026-11-04"],
+      ["b", "2026-11-06", "2026-11-07"],
+      ["c", "2026-11-08", null],
+      ["d", "2026-11-20", null],
+    ] as const)
+      await write(pageId, member, "create_row", { id, values: { start, end } });
+    const relation = async (kind: "define_relation" | "set_relation" | "delete_relation", payload: object) =>
+      tableCommand(env, member, pageId, {
+        operationId: crypto.randomUUID(),
+        expectedRevision: (await queryTable(env, member, pageId)).revision,
+        kind,
+        payload: payload as Record<string, unknown>,
+      });
+    await relation("define_relation", {
+      definition: { version: 1, id: "blocked", name: "Blocked by", targetPageId: pageId, multiple: true },
+    });
+    // b waits on a, c waits on b, and d waits on both a and c.
+    for (const [rowId, rowIds] of [
+      ["b", ["a"]],
+      ["c", ["b"]],
+      ["d", ["a", "c"]],
+    ] as const)
+      await relation("set_relation", { rowId, relationId: "blocked", rowIds, revision: 0 });
+    const timeline = (settings: Record<string, unknown>) =>
+      write(pageId, member, "save_view", {
+        id: "plan",
+        name: "Plan",
+        kind: "timeline",
+        columnId: "start",
+        timeline: { endColumnId: "end", zoom: "week", dependencyRelationId: "blocked", ...settings },
+      });
+    await expect(timeline({ dependencyRelationId: "missing" })).rejects.toMatchObject({ status: 422 });
+    await expect(timeline({ dependencyShift: "sideways" })).rejects.toMatchObject({ status: 422 });
+    await timeline({ dependencyShift: "overlap" });
+    const dates = async () =>
+      Object.fromEntries(
+        (await queryTable(env, member, pageId)).rows.map((row) => [row.id, [row.cells.start, row.cells.end]]),
+      );
+    const revisionsOf = async (rowId: string) =>
+      (await queryTable(env, member, pageId)).rows.find((row) => row.id === rowId)!.cellRevisions;
+    const reschedule = async (values: Record<string, string>) =>
+      write(pageId, member, "reschedule_rows", {
+        viewId: "plan",
+        rowId: "a",
+        values,
+        expectedCellRevisions: await revisionsOf("a"),
+      });
+    const moved = await reschedule({ start: "2026-11-04", end: "2026-11-06" });
+    const changes = moved.result.changes as Array<{ rowId: string; before: Record<string, string | null> }>;
+    expect(changes.map((change) => change.rowId)).toEqual(["a", "b", "c"]);
+    expect(await dates()).toEqual({
+      a: ["2026-11-04", "2026-11-06"],
+      b: ["2026-11-07", "2026-11-08"],
+      c: ["2026-11-09", null],
+      d: ["2026-11-20", null],
+    });
+    // Someone moves c before the undo arrives, so the undo leaves c alone.
+    await write(pageId, member, "update_cells", { rowId: "c", values: { start: "2026-11-15" } });
+    const undone = await write(pageId, member, "reschedule_rows", {
+      viewId: "plan",
+      undo: changes.map((change) => ({
+        rowId: change.rowId,
+        values: change.before,
+        expectedCellRevisions: Object.fromEntries(
+          Object.keys(change.before).map((columnId) => [columnId, moved.result.revision]),
+        ),
+      })),
+    });
+    expect(undone.result).toEqual({ restored: 2, skipped: 1 });
+    expect(await dates()).toMatchObject({ a: ["2026-11-02", "2026-11-04"], b: ["2026-11-06", "2026-11-07"] });
+    expect((await dates()).c).toEqual(["2026-11-15", null]);
+    // A stale revision and a dependency loop each reject the whole change.
+    await expect(
+      write(pageId, member, "reschedule_rows", {
+        viewId: "plan",
+        rowId: "a",
+        values: { start: "2026-11-03" },
+        expectedCellRevisions: { start: 1 },
+      }),
+    ).rejects.toMatchObject({ status: 409 });
+    await relation("set_relation", { rowId: "a", relationId: "blocked", rowIds: ["c"], revision: 0 });
+    await expect(reschedule({ start: "2026-11-05", end: "2026-11-07" })).rejects.toMatchObject({
+      status: 422,
+      code: "dependency_loop",
+    });
+    expect((await dates()).a).toEqual(["2026-11-02", "2026-11-04"]);
+    await expect(
+      write(pageId, member, "reschedule_rows", {
+        viewId: "plan",
+        rowId: "a",
+        values: { other: "x" },
+        expectedCellRevisions: {},
+      }),
+    ).rejects.toMatchObject({ status: 422 });
+    // Deleting the relation turns dependency shifting off instead of breaking the view.
+    const definition = (await queryTable(env, member, pageId)).relations!.definitions.find(
+      (item) => item.id === "blocked",
+    )!;
+    await relation("delete_relation", { relationId: "blocked", revision: definition.revision });
+    const cleared = (await queryTable(env, member, pageId, "viewId=plan")).view!;
+    expect(cleared.invalid).toBeFalsy();
+    expect(cleared.timeline).toMatchObject({ dependencyRelationId: null, dependencyShift: "none" });
+    await reschedule({ start: "2026-11-05", end: "2026-11-07" });
+    expect((await dates()).b).toEqual(["2026-11-06", "2026-11-07"]);
+  });
   it("creates timeline views only while the timeline flag is on", async () => {
     const { pageId, member } = await fixture();
     await enableTableAuthority(env, member, pageId);

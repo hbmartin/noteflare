@@ -3,7 +3,7 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CollaborativeColumn, CollaborativeRow } from "../shared/table-protocol";
-import { TableTimeline } from "./TableTimeline";
+import { TableTimeline, type TimelineDependencies } from "./TableTimeline";
 
 const column = (id: string, type: CollaborativeColumn["type"] = "date"): CollaborativeColumn => ({
   id,
@@ -32,7 +32,13 @@ function setup({
   rows = [row("Launch", "2026-11-10", "2026-11-12"), row("Someday", null)],
   editable = true,
   onChange = vi.fn(async () => true),
-}: { rows?: CollaborativeRow[]; editable?: boolean; onChange?: (...args: never[]) => Promise<boolean> } = {}) {
+  dependencies = null,
+}: {
+  rows?: CollaborativeRow[];
+  editable?: boolean;
+  onChange?: (...args: never[]) => Promise<boolean>;
+  dependencies?: TimelineDependencies | null;
+} = {}) {
   const props = {
     onChange: onChange as unknown as (row: CollaborativeRow, values: Record<string, string>) => Promise<boolean>,
     onOpen: vi.fn(),
@@ -49,6 +55,7 @@ function setup({
       timeZone="UTC"
       editable={editable}
       label={(item) => String(item.cells.name)}
+      dependencies={dependencies}
       {...props}
     />,
   );
@@ -63,7 +70,11 @@ function drag(target: Element, distance: number, finish: "up" | "escape" = "up")
   fireEvent.pointerUp(target, { clientX: 100 + distance, pointerId: 1 });
 }
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  // Link tests stub hit-testing on the document itself; the prototype's version comes back.
+  Reflect.deleteProperty(document, "elementFromPoint");
+});
 
 describe("TableTimeline", () => {
   it("draws bars from start to an inclusive end and offers to schedule undated rows", () => {
@@ -157,5 +168,69 @@ describe("TableTimeline", () => {
       fireEvent.keyDown(screen.getByRole("button", { name: /^Launch:/ }), { key: "ArrowLeft", shiftKey: true }),
     );
     expect(second.onChange).toHaveBeenLastCalledWith(expect.anything(), { end: "2026-11-11" });
+  });
+
+  describe("dependencies", () => {
+    const rows = [row("Design", "2026-11-10", "2026-11-12"), row("Build", "2026-11-14", "2026-11-15")];
+    const linked = (editable = true) => {
+      const onLink = vi.fn();
+      return {
+        onLink,
+        dependencies: { blockedBy: new Map([["Build", ["Design"]]]), editable, onLink } as TimelineDependencies,
+      };
+    };
+    const dropOn = (rowId: string, connector: Element) => {
+      const track = document.querySelector(`[data-timeline-row="${rowId}"]`)!;
+      document.elementFromPoint = vi.fn(() => track);
+      fireEvent.pointerDown(connector, { button: 0, clientX: 10, clientY: 10, pointerId: 2 });
+      fireEvent.pointerMove(connector, { clientX: 40, clientY: 50, pointerId: 2 });
+      fireEvent.pointerUp(connector, { clientX: 40, clientY: 50, pointerId: 2 });
+    };
+    const connectorOf = (name: string) =>
+      screen
+        .getByRole("button", { name: new RegExp(`^${name}:`) })
+        .parentElement!.querySelector(".table-timeline-connector")!;
+
+    it("draws an arrow per link and removes the selected one", () => {
+      const { onLink, dependencies } = linked();
+      const { container } = setup({ rows, dependencies });
+      expect(container.querySelectorAll(".table-timeline-links path.table-timeline-link")).toHaveLength(1);
+      const handle = screen.getByRole("button", { name: "Build waits on Design" });
+      fireEvent.click(handle);
+      expect(handle).toHaveAttribute("aria-pressed", "true");
+      fireEvent.click(screen.getByRole("button", { name: "Remove dependency" }));
+      expect(onLink).toHaveBeenCalledWith(expect.objectContaining({ id: "Build" }), "Design", false);
+    });
+
+    it("removes a selected link with Delete", () => {
+      const { onLink, dependencies } = linked();
+      setup({ rows, dependencies });
+      const handle = screen.getByRole("button", { name: "Build waits on Design" });
+      fireEvent.click(handle);
+      fireEvent.keyDown(handle, { key: "Delete" });
+      expect(onLink).toHaveBeenCalledWith(expect.objectContaining({ id: "Build" }), "Design", false);
+    });
+
+    it("links rows by dragging from one bar's end onto another and refuses loops", () => {
+      const { onLink, dependencies } = linked();
+      const view = setup({
+        rows: [...rows, row("Ship", "2026-11-18", null)],
+        dependencies,
+      });
+      dropOn("Ship", connectorOf("Build"));
+      expect(onLink).toHaveBeenCalledWith(expect.objectContaining({ id: "Ship" }), "Build", true);
+      dropOn("Design", connectorOf("Build"));
+      expect(view.onError).toHaveBeenCalledWith("That link would make these rows wait on each other in a loop.");
+      expect(onLink).toHaveBeenCalledTimes(1);
+    });
+
+    it("shows links read-only without connectors or removal", () => {
+      const { dependencies } = linked(false);
+      const { container } = setup({ rows, dependencies });
+      expect(container.querySelector(".table-timeline-connector")).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "Build waits on Design" }));
+      expect(screen.queryByRole("button", { name: "Remove dependency" })).not.toBeInTheDocument();
+      expect(screen.getByText("Build waits on Design")).toBeInTheDocument();
+    });
   });
 });
