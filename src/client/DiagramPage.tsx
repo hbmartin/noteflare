@@ -937,7 +937,7 @@ function DiagramCanvas({
 
   const cancelNodeDrag = useCallback(() => {
     const drag = nodeDrag.current;
-    if (!drag) return;
+    if (!drag || drag.cancelled) return;
     drag.cancelled = true;
     flowStore.setState({ snapToGrid: true });
     const stopped: NodePositionChange[] = drag.latest.map(({ id }) => ({ type: "position", id, dragging: false }));
@@ -953,7 +953,11 @@ function DiagramCanvas({
       const drag = nodeDrag.current;
       if (!drag || drag.cancelled || event.key !== "Shift" || drag.shift === event.shiftKey) return;
       drag.shift = event.shiftKey;
-      if (drag.latest.length) applyChanges(constrainNodeDrag(drag.latest, drag, drag.shift));
+      if (drag.shift && !roots.nodes.has(drag.anchorId)) {
+        cancelNodeDrag();
+        return;
+      }
+      if (drag.latest.length) applyChanges(constrainNodeDrag(drag.latest, drag, drag.shift, roots.nodes));
     };
     window.addEventListener("mousemove", readMouse, true);
     window.addEventListener("mouseup", readMouse, true);
@@ -967,11 +971,13 @@ function DiagramCanvas({
       window.removeEventListener("keyup", readShift, true);
       window.removeEventListener("blur", cancelNodeDrag);
     };
-  }, [applyChanges, cancelNodeDrag]);
+  }, [applyChanges, cancelNodeDrag, roots.nodes]);
 
   useLayoutEffect(() => {
-    if (!editable || !synced) cancelNodeDrag();
-  }, [cancelNodeDrag, editable, synced]);
+    const drag = nodeDrag.current;
+    if (!editable || !synced || (drag?.shift && !records.nodes.some((node) => node.id === drag.anchorId)))
+      cancelNodeDrag();
+  }, [cancelNodeDrag, editable, records.nodes, synced]);
   useLayoutEffect(() => endNodeDrag, [endNodeDrag]);
 
   const onNodesChange = useCallback(
@@ -983,17 +989,18 @@ function DiagramCanvas({
           change.type === "position" && change.dragging !== undefined && drag.origins.has(change.id),
       );
       if (!positions.length) return applyChanges(changes);
+      if (drag.shift && !roots.nodes.has(drag.anchorId)) cancelNodeDrag();
       if (drag.cancelled) {
         const cancelled = new Set<NodeChange<FlowNode>>(positions);
         applyChanges(changes.filter((change) => !cancelled.has(change)));
       } else {
         drag.latest = positions;
-        applyChanges(constrainNodeDrag(changes, drag, drag.shift));
+        applyChanges(constrainNodeDrag(changes, drag, drag.shift, roots.nodes));
       }
       // Aborted drags can emit this batch without calling onNodeDragStop.
       if (positions.some((position) => position.dragging === false)) endNodeDrag();
     },
-    [applyChanges, endNodeDrag],
+    [applyChanges, cancelNodeDrag, endNodeDrag, roots.nodes],
   );
 
   const onEdgesChange = useCallback(

@@ -582,6 +582,21 @@ test("mention display menu stays in view and restores keyboard focus", async ({ 
   const previewResponse = await page.request.get("/api/pages/" + target.id + "/preview");
   expect(previewResponse.ok()).toBeTruthy();
   expect(previewResponse.headers()["cache-control"]).toBe("private, no-store");
+  let releasePreview!: () => void;
+  const pendingPreview = new Promise<void>((resolve) => (releasePreview = resolve));
+  const previewPattern = `**/api/pages/${target.id}/preview`;
+  const preview = await previewResponse.json();
+  await page.route(previewPattern, async (route) => {
+    await pendingPreview;
+    await route
+      .fulfill({
+        json: {
+          ...preview,
+          preview: { ...preview.preview, excerpt: "A two-line preview with enough text to wrap. ".repeat(8) },
+        },
+      })
+      .catch(() => {});
+  });
   await documentPage(page, "Mention menu");
   await page.locator(".bn-editor").click();
   await page.keyboard.type("@" + target.title);
@@ -617,17 +632,27 @@ test("mention display menu stays in view and restores keyboard focus", async ({ 
 
   await mention.hover();
   await trigger.click();
+  await inline.click();
+  await expect(page.getByRole("tooltip")).toHaveCount(0);
+  await mention.hover();
+  await trigger.click();
   await card.hover();
   await expect(card).toBeVisible();
   await card.click();
-  await expect(page.locator("button.mention-card")).toContainText(target.title);
+  const renderedCard = page.locator("button.mention-card");
+  await expect(renderedCard).toContainText("Loading preview…");
+  const loadingHeight = (await renderedCard.boundingBox())!.height;
+  releasePreview();
+  await expect(renderedCard).toContainText("A two-line preview");
+  expect((await renderedCard.boundingBox())!.height).toBe(loadingHeight);
   await page.setViewportSize({ width: 1280, height: 740 });
   await page.getByRole("button", { name: "Read mode", exact: true }).click();
   await expect(page.locator("button.mention-card")).toBeVisible();
   await expect(trigger).toBeHidden();
 });
 
-test("diagram drags switch between grid and angle snap before the drop", async ({ page }) => {
+test("diagram drags switch between grid and angle snap before the drop", async ({ page }, testInfo) => {
+  test.skip(testInfo.project.use.hasTouch === true, "Requires a desktop mouse and keyboard");
   await signInOwner(page);
   const result = await page.request.post("/api/pages", { data: { kind: "diagram", title: "Constrained drag" } });
   expect(result.ok()).toBeTruthy();
@@ -728,4 +753,37 @@ test("diagram drags switch between grid and angle snap before the drop", async (
         { type: "decision", ...secondMoved },
       ]),
     );
+  const peer = await page.context().newPage();
+  await peer.goto("/?page=" + diagram.id);
+  const remove = peer.locator(".react-flow__node").filter({ has: peer.locator(".diagram-node-process") });
+  await expect(
+    peer.getByRole("navigation", { name: "Diagram stencils" }).getByRole("button", { name: /Process/ }),
+  ).toBeEnabled();
+  await remove.press("Enter");
+  await expect(remove).toHaveClass(/selected/);
+  await page.bringToFront();
+  const active = (await second.boundingBox())!;
+  const held = { x: active.x + 20, y: active.y + 20 };
+  await page.mouse.move(held.x, held.y);
+  await page.mouse.down();
+  await page.mouse.move(held.x + 8, held.y);
+  await page.mouse.move(held.x + 8 + 19 * groupZoom, held.y + 11 * groupZoom);
+  try {
+    await remove.dispatchEvent("keydown", { key: "Delete", code: "Delete", bubbles: true });
+    await expect(remove).toHaveCount(0);
+    await expect(node).toHaveCount(0);
+    await page.mouse.move(held.x + 8 + 69 * groupZoom, held.y + 27 * groupZoom);
+  } finally {
+    await page.mouse.up();
+    await peer.close();
+  }
+  const survivor = { x: Math.round((secondMoved.x + 69) / 16) * 16, y: Math.round((secondMoved.y + 27) / 16) * 16 };
+  await expect.poll(() => position(second)).toEqual(survivor);
+  await expect
+    .poll(async () => {
+      const content = await page.request.get("/api/pages/" + diagram.id + "/content");
+      const { nodes } = (await content.json()) as DiagramContentEnvelope;
+      return nodes.map(({ type, x, y }) => ({ type, x, y }));
+    })
+    .toEqual([{ type: "decision", ...survivor }]);
 });

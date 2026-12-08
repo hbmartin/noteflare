@@ -21,7 +21,7 @@ import { useMentionPreview } from "./mention-preview";
 import { useNearViewport } from "./near-viewport";
 
 export { PAGE_NAVIGATE_EVENT };
-export { invalidateAllPagePreviews, invalidatePagePreview } from "./mention-preview";
+export { clearPagePreview, invalidateAllPagePreviews, invalidatePagePreview } from "./mention-preview";
 
 type MentionDisplay = "inline" | "card";
 const MENTION_DISPLAYS: { value: MentionDisplay; label: string }[] = [
@@ -145,7 +145,13 @@ function MentionDisplayMenu({
             }}
           >
             {MENTION_DISPLAYS.map((option) => (
-              <Menu.RadioItem key={option.value} value={option.value} closeMenuOnClick onClick={returnFocus}>
+              <Menu.RadioItem
+                key={option.value}
+                value={option.value}
+                closeMenuOnClick
+                onPointerDown={() => setKeyboard(false)}
+                onClick={returnFocus}
+              >
                 {option.label}
               </Menu.RadioItem>
             ))}
@@ -189,7 +195,7 @@ export function MentionChip({
   );
   const intent = entityType === "page" && (hovered || focused);
   const eligible = intent || (card && viewport.ready);
-  const { preview, status, retry } = useMentionPreview(entityId, eligible);
+  const { preview, status, retry } = useMentionPreview(entityId, eligible, intent);
   const kind = preview?.page.kind;
   useEffect(() => {
     if (!intent || !kind) return undefined;
@@ -199,10 +205,14 @@ export function MentionChip({
   useEffect(() => () => window.clearTimeout(menuTimer.current), []);
 
   const cancelMenuClose = () => window.clearTimeout(menuTimer.current);
+  const changeMenuOpen = (open: boolean) => {
+    if (!open && !menuKeyboard.current) setHovered(false);
+    setMenuOpen(open);
+  };
   const delayMenuClose = () => {
     if (!menuOpen || menuKeyboard.current) return;
     cancelMenuClose();
-    menuTimer.current = window.setTimeout(() => setMenuOpen(false), 150);
+    menuTimer.current = window.setTimeout(() => changeMenuOpen(false), 150);
   };
   const enter = () => {
     cancelMenuClose();
@@ -223,7 +233,7 @@ export function MentionChip({
       label={label}
       display={display}
       open={menuOpen}
-      setOpen={setMenuOpen}
+      setOpen={changeMenuOpen}
       onChange={onDisplayChange}
       keyboard={menuKeyboard}
       setKeyboard={(keyboard) => {
@@ -257,15 +267,15 @@ export function MentionChip({
           </span>
           <span className="mention-card-body">
             <strong>{preview?.page.title || label}</strong>
-            {eligible && (
-              <span>
-                {preview
+            <span>
+              {eligible
+                ? preview
                   ? preview.excerpt || "No preview yet."
                   : status === "loading"
                     ? "Loading preview…"
-                    : "Preview unavailable."}
-              </span>
-            )}
+                    : "Preview unavailable."
+                : null}
+            </span>
           </span>
         </button>
         {menu}

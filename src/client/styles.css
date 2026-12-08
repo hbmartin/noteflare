@@ -1292,6 +1292,7 @@ button.mention-chip:focus-visible {
   color: var(--muted);
   font-size: 12px;
   line-height: 1.45;
+  min-block-size: 2.9em;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
 }

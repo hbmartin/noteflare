@@ -5,7 +5,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Page, PagePreview } from "../shared/types";
 import { api } from "./api";
-import { invalidatePagePreview, MentionChip, PAGE_NAVIGATE_EVENT } from "./mentions";
+import { clearPagePreview, invalidatePagePreview, MentionChip, PAGE_NAVIGATE_EVENT } from "./mentions";
 import { setRealtimeAccessAccount } from "./realtime-access-status";
 
 vi.mock("./api", async (importOriginal) => ({
@@ -97,11 +97,12 @@ describe("MentionChip", () => {
     render(card());
     expect(await screen.findByText("Original preview")).toBeVisible();
     act(() => invalidatePagePreview(page.id));
-    expect(screen.queryByText("Original preview")).not.toBeInTheDocument();
-    expect(screen.getByText("Saved title")).toBeVisible();
+    expect(screen.getByText("Original preview")).toBeVisible();
 
     const oldSignal = apiMock.mock.calls[1]?.[1]?.signal;
     act(() => setRealtimeAccessAccount(""));
+    expect(screen.queryByText("Original preview")).not.toBeInTheDocument();
+    expect(screen.getByText("Saved title")).toBeVisible();
     expect(oldSignal?.aborted).toBe(true);
     act(() => setRealtimeAccessAccount("member\0workspace-1"));
     await act(async () => oldRequest.resolve(result("Obsolete completion")));
@@ -123,6 +124,88 @@ describe("MentionChip", () => {
     expect(screen.getByText("Saved title")).toBeVisible();
     fireEvent.mouseEnter(screen.getByRole("button", { name: /Saved title/ }));
     expect(await screen.findByText("Retried preview")).toBeVisible();
+  });
+
+  it("retains the displayed preview during refresh and clears it immediately on removal", async () => {
+    const pending = pendingPreview();
+    const latest = pendingPreview();
+    apiMock
+      .mockResolvedValueOnce(result("Original excerpt"))
+      .mockReturnValueOnce(pending.promise)
+      .mockReturnValueOnce(latest.promise)
+      .mockResolvedValueOnce(result("Replacement excerpt"));
+    render(card());
+    expect(await screen.findByText("Original excerpt")).toBeVisible();
+    act(() => {
+      invalidatePagePreview(page.id);
+      invalidatePagePreview(page.id);
+    });
+    expect(screen.getByText("Original excerpt")).toBeVisible();
+    expect(apiMock).toHaveBeenCalledTimes(2);
+    await act(async () => pending.resolve(result("Obsolete excerpt")));
+    expect(screen.queryByText("Obsolete excerpt")).toBeNull();
+    expect(apiMock).toHaveBeenCalledTimes(3);
+    act(() => clearPagePreview(page.id));
+    expect(screen.queryByText("Original excerpt")).toBeNull();
+    await act(async () => latest.resolve(result("Obsolete after removal")));
+    expect(screen.queryByText("Obsolete after removal")).toBeNull();
+  });
+
+  it("reuses a completed hover preview until the idle cache expires", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-08T10:00:00Z"));
+    apiMock.mockResolvedValue(result("Cached excerpt"));
+    render(<MentionChip entityType="page" entityId={page.id} label="Plan" contentRef={contentRef} />);
+    const chip = screen.getByRole("button", { name: "@Plan" }).parentElement!;
+    await act(async () => fireEvent.mouseEnter(chip));
+    expect(screen.getByText("Cached excerpt")).toBeVisible();
+    fireEvent.mouseLeave(chip);
+    await act(async () => fireEvent.mouseEnter(chip));
+    expect(screen.getByText("Cached excerpt")).toBeVisible();
+    expect(apiMock).toHaveBeenCalledOnce();
+    fireEvent.mouseLeave(chip);
+    vi.setSystemTime(new Date("2026-12-08T10:00:31Z"));
+    await act(async () => fireEvent.mouseEnter(chip));
+    expect(apiMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("runs a hovered preview before cards when a slot opens", async () => {
+    const pending = pendingPreview();
+    apiMock
+      .mockReturnValueOnce(pending.promise)
+      .mockImplementation(
+        (_path, options) =>
+          new Promise((_resolve, reject) =>
+            options?.signal?.addEventListener("abort", () => reject(options.signal?.reason)),
+          ),
+      );
+    render(
+      <>
+        {["one", "two", "three", "four", "five"].map((id) => (
+          <div key={id}>{card(id)}</div>
+        ))}
+        <MentionChip entityType="page" entityId={page.id} label="Plan" contentRef={contentRef} />
+      </>,
+    );
+    expect(apiMock).toHaveBeenCalledTimes(4);
+    fireEvent.mouseEnter(screen.getByRole("button", { name: "@Plan" }).parentElement!);
+    await act(async () => pending.resolve(result("Loaded")));
+    expect(apiMock.mock.calls[4]?.[0]).toBe("/api/pages/page-2/preview");
+  });
+
+  it("shows an unavailable first preview offline and fetches it on reconnect", async () => {
+    const online = vi.spyOn(navigator, "onLine", "get").mockReturnValue(false);
+    try {
+      apiMock.mockResolvedValue(result("Reconnected"));
+      render(card());
+      expect(screen.getByText("Preview unavailable.")).toBeVisible();
+      expect(apiMock).not.toHaveBeenCalled();
+      online.mockReturnValue(true);
+      await act(async () => window.dispatchEvent(new Event("online")));
+      expect(screen.getByText("Reconnected")).toBeVisible();
+    } finally {
+      online.mockRestore();
+    }
   });
 
   it("shares a target request and starts waiting previews only when a slot opens", async () => {
