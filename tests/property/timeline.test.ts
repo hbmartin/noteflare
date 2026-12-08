@@ -75,7 +75,7 @@ function apply(graph: ReturnType<typeof build>, mode: DependencyShift) {
 
 const bar = (dates: TaskDates | undefined) => timelineBar(dates?.start, dates?.end, "UTC")!;
 
-it("rejects a move exactly when the waiting rows it reaches form a loop", () => {
+it("rejects a dependency traversal exactly when its reachable rows form a loop", () => {
   fc.assert(
     fc.property(graphs, fc.constantFrom<DependencyShift>("keepGap", "overlap"), (input, mode) => {
       const graph = build(input);
@@ -87,7 +87,8 @@ it("rejects a move exactly when the waiting rows it reaches form a loop", () => 
           return error instanceof DependencyLoopError ? "loop" : "error";
         }
       })();
-      expect(outcome).toBe(reachableLoop(graph.blockedBy) ? "loop" : "planned");
+      const traverses = mode === "overlap" || input.delta !== 0;
+      expect(outcome).toBe(traverses && reachableLoop(graph.blockedBy) ? "loop" : "planned");
     }),
     parameters,
   );

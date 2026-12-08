@@ -119,6 +119,7 @@ type CommandProjection = {
   projection: ProjectionStatement[];
   prerequisites: Map<string, Prerequisite>;
   createdRows: Set<string>;
+  deletedRows: Set<string>;
   createdColumns: Set<string>;
   createdOptions: Set<string>;
 };
@@ -1470,6 +1471,7 @@ export class TableAuthority extends DurableObject<Env> {
       projection: ProjectionStatement[] = sub?.projection ?? [];
     const prerequisites = sub?.prerequisites ?? new Map<string, Prerequisite>(),
       createdRows = sub?.createdRows ?? new Set<string>(),
+      deletedRows = sub?.deletedRows ?? new Set<string>(),
       createdColumns = sub?.createdColumns ?? new Set<string>(),
       createdOptions = sub?.createdOptions ?? new Set<string>();
     const remember = (statement: ProjectionStatement) => {
@@ -1590,7 +1592,7 @@ export class TableAuthority extends DurableObject<Env> {
               JSON.stringify(requested),
             ).map((row) => row.id),
           );
-          if (requested.some((blocker) => !existing.has(blocker) && (!timelineDependency || !previous.has(blocker))))
+          if (requested.some((blocker) => !existing.has(blocker) && !previous.has(blocker)))
             return fail("A selected target row is unavailable.", 422, "relation_validation");
           const rowIds = requested.filter((blocker) => existing.has(blocker));
           const additions = rowIds.filter((blocker) => !previous.has(blocker));
@@ -1794,7 +1796,7 @@ export class TableAuthority extends DurableObject<Env> {
       rememberRow(row);
       if (row.detail_page_id && !actor.allowDeleteDetail)
         return fail("Archive the row detail page before deleting its row.", 409, "row_detail_archive_required");
-      this.relations.removeRow(meta.pageId, row.id, revision, projection, this.timelineDependencyRelationIds());
+      deletedRows.add(row.id);
       this.ctx.storage.sql.exec("DELETE FROM computed WHERE row_id=?", row.id);
       this.ctx.storage.sql.exec("DELETE FROM cells WHERE row_id=?", row.id);
       this.ctx.storage.sql.exec("DELETE FROM rows WHERE id=?", row.id);
@@ -2086,7 +2088,7 @@ export class TableAuthority extends DurableObject<Env> {
             { ...actor, effects: [], effectsAfter: [] },
             { operationId: `${command.operationId}:${index}`, kind: item.kind, payload: item.payload },
             hash,
-            { revision, time, projection, prerequisites, createdRows, createdColumns, createdOptions },
+            { revision, time, projection, prerequisites, createdRows, deletedRows, createdColumns, createdOptions },
           ).result,
       );
       result = { results };
@@ -2100,6 +2102,9 @@ export class TableAuthority extends DurableObject<Env> {
         result,
         projectionPending: true,
       };
+    // Bulk subcommands cannot modify relations. Clean them once after every row delete succeeds.
+    if (deletedRows.size)
+      this.relations.removeRows(meta.pageId, deletedRows, revision, projection, this.timelineDependencyRelationIds());
     if (schemaChanged) {
       const original = this.columns();
       const invalidTypes = new Set<string>();
@@ -2880,11 +2885,18 @@ export class TableAuthority extends DurableObject<Env> {
     const invalidRange = rangeError({ ...current.cells, ...values });
     if (invalidRange) return fail(invalidRange);
 
+    const before = days(current.cells);
+    const rescheduledDates = days({ ...current.cells, ...values });
+    const blockerEndUnchanged =
+      settings.dependencyShift === "keepGap" &&
+      timelineInterval(before.start, before.end, zone, zones)?.end ===
+        timelineInterval(rescheduledDates.start, rescheduledDates.end, zone, zones)?.end;
     const relationId = settings.dependencyRelationId;
     const shifts = new Map<string, Record<string, unknown>>();
     if (
       relationId &&
       settings.dependencyShift !== "none" &&
+      !blockerEndUnchanged &&
       !dateColumns.includes(dueId ?? "") &&
       this.relations
         .definitions()
@@ -2904,10 +2916,10 @@ export class TableAuthority extends DurableObject<Env> {
             (row) => [row.id, { start: JSON.parse(row.start ?? "null"), end: JSON.parse(row.end ?? "null") }] as const,
           ),
         );
-        tasks.set(rowId, days({ ...current.cells, ...values }));
+        tasks.set(rowId, rescheduledDates);
         for (const [target, shift] of planDependencyShift({
           movedId: rowId,
-          before: days(current.cells),
+          before,
           tasks,
           blockedBy,
           order: waiting,
@@ -2985,11 +2997,6 @@ export class TableAuthority extends DurableObject<Env> {
       const zone = settings.timeZone ?? "UTC";
       const anchor = parseTimelineDay(requested === "today" ? calendarDay(new Date().toISOString(), zone) : requested);
       if (!anchor) return fail("Invalid timeline day.");
-      try {
-        if (url.searchParams.has("timeZone")) validateCalendarZone(url.searchParams.get("timeZone"));
-      } catch {
-        return fail("Choose a valid timeline display timezone.");
-      }
       timeline = {
         ...timelineInstantWindow(timelineWindow(anchor, settings.zoom), zone),
         anchor,

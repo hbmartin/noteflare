@@ -11,6 +11,8 @@ const SOURCE_PROJECTION = `INSERT INTO table_relation_sources(source_page_id,rel
         ON CONFLICT(source_page_id,relation_id) DO UPDATE SET target_page_id=excluded.target_page_id,value_json=excluded.value_json,revision=excluded.revision,deleted=0 WHERE excluded.revision>=revision`;
 const CELL_PROJECTION = `INSERT INTO table_relation_cells(source_page_id,relation_id,row_id,row_ids_json,revision) VALUES(?,?,?,?,?)
       ON CONFLICT(source_page_id,relation_id,row_id) DO UPDATE SET row_ids_json=excluded.row_ids_json,revision=excluded.revision WHERE excluded.revision>=revision`;
+const REMOVE_ROW_PROJECTION =
+  "DELETE FROM table_relation_cells WHERE source_page_id=? AND row_id IN (SELECT value FROM json_each(?)) AND revision<=?";
 const fail = (message: string): never => {
   throw new TableRequestError(message, 409, "relation_conflict");
 };
@@ -123,43 +125,49 @@ export class CanonicalRelations {
     }
     throw new TableRequestError("Unsupported relation command.", 422, "relation_validation");
   }
-  removeRow(
+  removeRows(
     pageId: string,
-    rowId: string,
+    rowIds: ReadonlySet<string>,
     revision: number,
     projection: ProjectionStatement[],
     dependencyRelations: ReadonlySet<string>,
   ) {
-    const incoming = dependencyRelations.size
-      ? this.sql
-          .exec<{ relation_id: string; row_id: string; value: string }>(
-            `SELECT rc.relation_id,rc.row_id,rc.value FROM relation_cells rc
-       JOIN relation_definitions d ON d.id=rc.relation_id AND d.deleted=0
-       WHERE json_extract(d.value,'$.targetPageId')=? AND rc.row_id<>?
-         AND rc.relation_id IN (SELECT value FROM json_each(?))
-         AND EXISTS (SELECT 1 FROM json_each(rc.value) WHERE value=?)`,
-            pageId,
-            rowId,
-            JSON.stringify([...dependencyRelations]),
-            rowId,
-          )
-          .toArray()
-      : [];
-    let removed = 0;
-    for (const cell of incoming) {
-      const previous = JSON.parse(cell.value) as string[];
-      const rowIds = previous.filter((target) => target !== rowId);
-      removed += previous.length - rowIds.length;
-      this.saveCell(pageId, { relationId: cell.relation_id, rowId: cell.row_id, rowIds, revision }, projection);
+    if (!rowIds.size) return;
+    const removedIds = JSON.stringify([...rowIds]);
+    let removed = this.sql
+      .exec<{ count: number }>(
+        "SELECT COALESCE(sum(json_array_length(value)),0) count FROM relation_cells WHERE row_id IN (SELECT value FROM json_each(?))",
+        removedIds,
+      )
+      .one().count;
+    // A recreated row has no outgoing cells. Remove older projection cells too, including legacy empty entries.
+    projection.push({ sql: REMOVE_ROW_PROJECTION, binds: [pageId, removedIds, revision] });
+    this.sql.exec("DELETE FROM relation_cells WHERE row_id IN (SELECT value FROM json_each(?))", removedIds);
+    if (dependencyRelations.size) {
+      const incoming = this.sql
+        .exec<{ relation_id: string; row_id: string; value: string }>(
+          `SELECT rc.relation_id,rc.row_id,rc.value FROM relation_cells rc
+         JOIN relation_definitions d ON d.id=rc.relation_id AND d.deleted=0
+         WHERE json_extract(d.value,'$.targetPageId')=?
+           AND rc.relation_id IN (SELECT value FROM json_each(?))
+           AND EXISTS (SELECT 1 FROM json_each(rc.value) WHERE value IN (SELECT value FROM json_each(?)))`,
+          pageId,
+          JSON.stringify([...dependencyRelations]),
+          removedIds,
+        )
+        .toArray();
+      for (const cell of incoming) {
+        const previous = JSON.parse(cell.value) as string[];
+        const remaining = previous.filter((target) => !rowIds.has(target));
+        removed += previous.length - remaining.length;
+        this.saveCell(
+          pageId,
+          { relationId: cell.relation_id, rowId: cell.row_id, rowIds: remaining, revision },
+          projection,
+        );
+      }
     }
-    for (const cell of this.snapshot([rowId]).cells)
-      projection.push(this.cellProjection(pageId, { ...cell, rowIds: [], revision }));
-    this.sql.exec(
-      "UPDATE relation_stats SET reference_count=reference_count-?-(SELECT COALESCE(sum(json_array_length(value)),0) FROM relation_cells WHERE row_id=?) WHERE id=1",
-      removed,
-      rowId,
-    );
-    this.sql.exec("DELETE FROM relation_cells WHERE row_id=?", rowId);
+    this.sql.exec("UPDATE relation_stats SET reference_count=reference_count-? WHERE id=1", removed);
   }
   headerProjection(pageId: string): ProjectionStatement[] {
     return [

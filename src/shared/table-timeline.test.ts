@@ -15,6 +15,7 @@ import {
   timelineTimestamp,
   timelineWindow,
   waitingOrder,
+  validateTimelineRange,
   type TaskDates,
 } from "./table-timeline";
 
@@ -53,8 +54,11 @@ describe("timeline positions and bars", () => {
     });
     expect(timelineBar("2026-11-03T10:00:00Z", "2026-11-03T10:00:00Z", "UTC")).toMatchObject({
       end: day("2026-11-03") + 11 / 24,
-      invalidEnd: false,
+      invalidEnd: true,
     });
+    expect(() => validateTimelineRange("2026-11-03T10:00:00Z", "2026-11-03T11:00:00+01:00", "UTC")).toThrow(
+      "The end must be after the start.",
+    );
     expect(timelineBar(null, "2026-11-03", "UTC")).toBeNull();
   });
 
@@ -183,7 +187,7 @@ describe("dependency shifts", () => {
     expect(plan("overlap", { start: "2026-10-31", end: "2026-11-02" })).toEqual({});
     expect(plan("none", { start: "2026-11-04", end: "2026-11-06" })).toEqual({});
     expect(() => plan("overlap", { start: "2026-11-04", end: "2026-11-06" }, 1)).toThrow(
-      "At most 1 waiting rows can move at once.",
+      "At most 1 waiting rows can be checked in one reschedule.",
     );
   });
 
@@ -338,3 +342,36 @@ it("keeps a mixed interval's duration when its date-only edge crosses the fall t
   const after = timelineInterval(shifted.start, shifted.end, timeZone)!;
   expect(after.end - after.start).toBe(initial.end - initial.start);
 });
+
+it.each([
+  ["2026-10-31", "2026-11-01", "2026-11-03", "2026-11-04", "2026-11-05", "2026-11-06", "13"],
+  ["2026-11-01", "2026-10-31", "2026-11-04", "2026-11-03", "2026-11-06", "2026-11-05", "11"],
+  ["2026-03-07", "2026-03-08", "2026-03-10", "2026-03-11", "2026-03-12", "2026-03-13", "11"],
+  ["2026-03-08", "2026-03-07", "2026-03-11", "2026-03-10", "2026-03-13", "2026-03-12", "13"],
+])(
+  "shifts whole days from %s to %s across clock changes",
+  (previous, moved, start, shifted, joined, shiftedJoin, hour) => {
+    const changes = planDependencyShift({
+      movedId: "root",
+      before: { start: previous, end: null },
+      tasks: new Map<string, TaskDates>([
+        ["root", { start: moved, end: null }],
+        ["undated", { start: null, end: null }],
+        ["dated", { start, end: start }],
+        ["join", { start: joined, end: null }],
+        ["timed", { start: `${start}T12:00:00Z`, end: null }],
+      ]),
+      blockedBy: new Map([
+        ["undated", ["root"]],
+        ["dated", ["undated"]],
+        ["join", ["dated", "undated"]],
+        ["timed", ["undated"]],
+      ]),
+      mode: "keepGap",
+      timeZone: "America/New_York",
+    });
+    expect(changes.get("dated")).toEqual({ start: shifted, end: shifted });
+    expect(changes.get("join")).toEqual({ start: shiftedJoin });
+    expect(changes.get("timed")).toEqual({ start: `${shifted}T${hour}:00:00Z` });
+  },
+);
