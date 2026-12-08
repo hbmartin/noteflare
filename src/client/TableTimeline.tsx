@@ -147,6 +147,7 @@ export function TableTimeline({
   const linkDrag = useRef<LinkDrag | null>(null);
   const suppressLinkClick = useRef(false);
   const linkTrigger = useRef<HTMLButtonElement>(null);
+  const pickerForm = useRef<HTMLFormElement>(null);
   const linkTarget = useRef<HTMLSelectElement>(null);
   const [linkSource, setLinkSource] = useState<string | null>(null);
   const [waitingRow, setWaitingRow] = useState("");
@@ -196,7 +197,8 @@ export function TableTimeline({
     activeInteraction.current = interaction;
     clearDateDrag();
     clearLinkDrag();
-    if (linkTrigger.current) closePicker(false);
+    // Return focus only when the picker held it; otherwise leave it where the user put it.
+    if (linkTrigger.current) closePicker(pickerForm.current?.contains(document.activeElement) ?? false);
   }, [interaction, clearDateDrag, clearLinkDrag, closePicker]);
 
   useLayoutEffect(() => {
@@ -456,8 +458,10 @@ export function TableTimeline({
           </span>
         )}
       </div>
-      {linkSource && canEditLinks && dependencies && (
+      {/* Stays mounted until the interaction effect closes it, so that effect can see where focus is. */}
+      {linkSource && dependencies && (
         <form
+          ref={pickerForm}
           onSubmit={(event) => {
             event.preventDefault();
             if (!waitingRow) return;
