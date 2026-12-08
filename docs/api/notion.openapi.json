@@ -42,7 +42,8 @@
                   "icon": {},
                   "cover": {},
                   "archived": {},
-                  "in_trash": { "type": "boolean" }
+                  "in_trash": { "type": "boolean" },
+                  "is_locked": { "type": "boolean" }
                 },
                 "additionalProperties": {}
               }

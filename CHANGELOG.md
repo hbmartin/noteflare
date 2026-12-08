@@ -4,6 +4,8 @@ User-visible and operator-relevant changes. The dated summaries below are retros
 
 ## Unreleased
 
+- Editors can lock a page from its menu so its content, title, icon and cover stay read-only for everyone until an editor unlocks it. Connected editors drop to read-only, and the lock is enforced for MCP, the `/v1` API (`is_locked`) and table commands. Documents also gain a personal Read mode toggle. Requires migration 0123.
+
 - MCP and plugin clients that lose a refresh-token response, or refresh twice at once, can replay the used token within 60 seconds and receive the same rotated pair instead of being disconnected. Reuse after the new token is used, or after the window, still revokes the connection. Requires migration 0122.
 
 - Preserve comment anchors during concurrent edits, isolate cell drafts across remounts, reject invalid table sockets safely, and complete diagram/auth recovery. Order owner access status by revision, bound relation refreshes, and avoid expansion-only grant fences with migration 0102. Chromium fixtures now wait for editable documents and isolate space permissions. Keep browser schema validation compatible with strict CSP and enforce read-only offline behavior in production tests.

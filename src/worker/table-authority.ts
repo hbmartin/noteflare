@@ -492,12 +492,13 @@ export class TableAuthority extends DurableObject<Env> {
       };
     }
     const page =
-      await this.env.DB.prepare(`SELECT p.id,p.is_task_list,wm.role,s.visibility,sm.role space_role,a.state,a.generation FROM pages p JOIN spaces s ON s.id=p.space_id
+      await this.env.DB.prepare(`SELECT p.id,p.is_task_list,p.locked_at,wm.role,s.visibility,sm.role space_role,a.state,a.generation FROM pages p JOIN spaces s ON s.id=p.space_id
       JOIN workspace_members wm ON wm.workspace_id=p.workspace_id AND wm.user_id=? LEFT JOIN space_members sm ON sm.space_id=s.id AND sm.user_id=wm.user_id
       JOIN table_authority a ON a.page_id=p.id WHERE p.id=? AND p.workspace_id=? AND p.kind='table' AND p.archived_at IS NULL AND p.import_job_id IS NULL ${actor.authorization ? `AND (${actor.authorization.sql})` : ""}`)
         .bind(actor.userId, actor.pageId, actor.workspaceId, ...(actor.authorization?.binds ?? []))
         .first<{
           is_task_list: number;
+          locked_at: number | null;
           role: string;
           visibility: string;
           space_role: string | null;
@@ -515,6 +516,7 @@ export class TableAuthority extends DurableObject<Env> {
       return fail("Projection repair is running. Retry shortly.", 503, "table_projection_repairing");
     if (write && (page.role === "viewer" || (page.role !== "owner" && page.space_role === "viewer")))
       return fail("This table is read-only.", 403, "read_only");
+    if (write && page.locked_at) return fail("This page is locked. Unlock it to edit.", 409, "page_locked");
     if (actor.authGeneration !== undefined) {
       const current =
         (await this.env.DB.prepare("SELECT revision FROM realtime_revocations WHERE workspace_id=?")

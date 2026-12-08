@@ -14,6 +14,8 @@ export type PageJsonRow = {
   cover_x?: number;
   cover_y?: number;
   is_task_list?: number;
+  locked_at?: number | null;
+  locked_by?: string | null;
   revision: number;
   content_epoch: number;
   is_template?: number;
@@ -39,6 +41,7 @@ export function pageJson(row: PageJsonRow): Page {
       ? { attachmentId: row.cover_attachment_id, x: row.cover_x ?? 0.5, y: row.cover_y ?? 0.5 }
       : null,
     taskList: Boolean(row.is_task_list),
+    lock: row.locked_at ? { at: row.locked_at, by: row.locked_by ?? null } : null,
     revision: row.revision,
     contentEpoch: row.content_epoch,
     isTemplate: Boolean(row.is_template),

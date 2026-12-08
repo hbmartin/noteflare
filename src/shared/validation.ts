@@ -83,6 +83,12 @@ const PAGE_FIELD_VALIDATORS = {
           Number((value as Record<string, unknown>)[key]) >= 0 &&
           Number((value as Record<string, unknown>)[key]) <= 1,
       )),
+  lock: (value: unknown) =>
+    value === undefined ||
+    value === null ||
+    (typeof value === "object" &&
+      typeof (value as { at?: unknown }).at === "number" &&
+      ((value as { by?: unknown }).by === null || typeof (value as { by?: unknown }).by === "string")),
   icon: (value: unknown) => value === null || typeof value === "string",
   revision: (value: unknown) => typeof value === "number",
   contentEpoch: (value: unknown) => typeof value === "number",

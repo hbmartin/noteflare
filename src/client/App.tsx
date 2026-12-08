@@ -2892,6 +2892,25 @@ function Workspace({
     }
   }
 
+  async function togglePageLock(page: Page) {
+    setPendingOrganizationAction(`lock:${page.id}`);
+    try {
+      const result = await api<{ page: Page }>(`/api/pages/${encodeURIComponent(page.id)}/lock`, {
+        method: "POST",
+        body: json({ locked: !page.lock, revision: page.revision }),
+      });
+      updatePage(result.page);
+      clearWorkspaceErrors({ source: "organization" });
+    } catch (error) {
+      reportWorkspaceError(
+        { source: "organization" },
+        apiErrorMessage(error, page.lock ? "The page could not be unlocked." : "The page could not be locked."),
+      );
+    } finally {
+      setPendingOrganizationAction(null);
+    }
+  }
+
   async function togglePin(page: Page) {
     const pinned = pins.some((candidate) => candidate.id === page.id);
     setPendingOrganizationAction(`pin:${page.id}`);
@@ -3357,6 +3376,13 @@ function Workspace({
   const activeMember = useMemo(
     () => (activeSpace ? { ...member, role: activeSpace.effectiveRole } : member),
     [activeSpace, member],
+  );
+  const activeLocked = Boolean(activeSelected?.lock);
+  // A locked page opens read-only for everyone; App keeps the real role for structure and the lock itself.
+  const pageMember = useMemo(
+    () =>
+      activeLocked && activeMember.role !== "viewer" ? { ...activeMember, role: "viewer" as const } : activeMember,
+    [activeLocked, activeMember],
   );
   useEffect(() => {
     if (!pagesLoaded) return;
@@ -4655,6 +4681,13 @@ function Workspace({
                   {canEditActiveSpace && (
                     <>
                       <button
+                        data-close-menu
+                        disabled={pendingOrganizationAction === `lock:${activeSelected.id}`}
+                        onClick={() => void togglePageLock(activeSelected)}
+                      >
+                        {activeSelected.lock ? "Unlock page" : "Lock page"}
+                      </button>
+                      <button
                         disabled={!activeSelected.parentId || sidebarHiddenPageIds.has(activeSelected.id)}
                         data-close-menu
                         onClick={() => void move(activeSelected.id, null)}
@@ -4818,15 +4851,24 @@ function Workspace({
             <PageCover
               key={activeSelected.id}
               page={activeSelected}
-              editable={activeMember.role !== "viewer" && activeMember.features?.images === true}
+              editable={pageMember.role !== "viewer" && activeMember.features?.images === true}
               enabled={activeMember.features?.images === true}
               onChanged={updatePage}
             />
+            {activeSelected.lock && (
+              <PageLockNotice
+                lock={activeSelected.lock}
+                userId={member.user.id}
+                canUnlock={canEditActiveSpace}
+                busy={pendingOrganizationAction === `lock:${activeSelected.id}`}
+                onUnlock={() => void togglePageLock(activeSelected)}
+              />
+            )}
             {activeSelected.taskList ? (
               <TasksView
                 key={activeSelected.id}
                 page={activeSelected}
-                member={activeMember}
+                member={pageMember}
                 metadata={metadata}
                 onSelectPage={navigateToPage}
                 onPageChanged={updatePage}
@@ -4847,7 +4889,7 @@ function Workspace({
                     : undefined
                 }
                 metadata={metadata}
-                member={activeMember}
+                member={pageMember}
                 spaceName={activeSpace?.name ?? "Space"}
                 onPageChanged={updatePage}
                 onPageUnavailable={pageUnavailable}
@@ -4863,7 +4905,7 @@ function Workspace({
                 key={activeSelected.id}
                 page={activeSelected}
                 metadata={metadata}
-                member={activeMember}
+                member={pageMember}
                 onPageChanged={updatePage}
                 onPageUnavailable={pageUnavailable}
                 onSelectPage={navigateToPage}
@@ -4876,7 +4918,7 @@ function Workspace({
                   key={`${activeSelected.id}:${activeSelected.contentEpoch}`}
                   page={activeSelected}
                   metadata={metadata}
-                  member={activeMember}
+                  member={pageMember}
                   onPageChanged={updatePage}
                   onPageUnavailable={pageUnavailable}
                   onAccessDenied={documentAccessDenied}
@@ -5290,6 +5332,36 @@ function TrashView({
       {!pages.length && !loading && !loadFailed && <p className="empty-copy">Trash is empty.</p>}
       {owner && <PendingDeletions key={workspaceId} />}
     </main>
+  );
+}
+
+export function PageLockNotice({
+  lock,
+  userId,
+  canUnlock,
+  busy,
+  onUnlock,
+}: {
+  lock: NonNullable<Page["lock"]>;
+  userId: string;
+  canUnlock: boolean;
+  busy: boolean;
+  onUnlock: () => void;
+}) {
+  const when = new Date(lock.at).toLocaleDateString(undefined, { dateStyle: "medium" });
+  return (
+    <output className="page-lock-notice">
+      <Icon name="lock" />
+      <span>
+        {lock.by === userId ? `You locked this page on ${when}.` : `This page was locked on ${when}.`} Its content is
+        read-only; comments stay open.
+      </span>
+      {canUnlock && (
+        <button className="quiet-button" disabled={busy} onClick={onUnlock}>
+          {busy ? "Unlocking…" : "Unlock"}
+        </button>
+      )}
+    </output>
   );
 }
 

@@ -1885,3 +1885,56 @@ describe("Notion-compatible API", () => {
     );
   });
 });
+
+describe("page locks", () => {
+  const patch = (token: string, path: string, body: unknown) =>
+    SELF.fetch(
+      notionRequest(token, path, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    );
+  const paragraph = { type: "paragraph", paragraph: { rich_text: [{ type: "text", text: { content: "Blocked" } }] } };
+  const title = (content: string) => ({ title: { title: [{ type: "text", text: { content } }] } });
+
+  it("reports and changes is_locked and keeps locked content read-only", async () => {
+    const { cookie, pageId } = await bootstrap();
+    const { token } = await integration(cookie, pageId);
+    expect(await (await patch(token, `/pages/${pageId}`, { is_locked: "yes" })).json()).toMatchObject({
+      status: 400,
+      code: "validation_error",
+    });
+
+    const locked = await patch(token, `/pages/${pageId}`, { is_locked: true });
+    expect(locked.status).toBe(200);
+    expect(await locked.json()).toMatchObject({ is_locked: true });
+    const tree = await (
+      await SELF.fetch(authenticated(cookie, "/api/pages/tree"))
+    ).json<{ pages: Array<{ id: string; lock: { at: number; by: string } | null }> }>();
+    expect(tree.pages.find((page) => page.id === pageId)?.lock).toEqual({
+      at: expect.any(Number),
+      by: expect.any(String),
+    });
+
+    for (const response of [
+      await patch(token, `/blocks/${pageId}/children`, { children: [paragraph] }),
+      await patch(token, `/pages/${pageId}`, { properties: title("Renamed") }),
+      await patch(token, `/pages/${pageId}`, { icon: { type: "emoji", emoji: "📌" } }),
+    ]) {
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({
+        code: "conflict_error",
+        message: expect.stringContaining("locked"),
+      });
+    }
+
+    const unlocked = await patch(token, `/pages/${pageId}`, { is_locked: false, properties: title("Renamed") });
+    expect(unlocked.status).toBe(200);
+    expect(await unlocked.json()).toMatchObject({
+      is_locked: false,
+      properties: { title: { title: [expect.objectContaining({ plain_text: "Renamed" })] } },
+    });
+    expect((await patch(token, `/blocks/${pageId}/children`, { children: [paragraph] })).status).toBe(200);
+  });
+});

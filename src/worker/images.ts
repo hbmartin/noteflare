@@ -3,7 +3,7 @@ import { privateImageBytes } from "./webp-privacy";
 import { broadcastWorkspaceEvent } from "./workspace-events";
 import type { Env } from "./env";
 import { requireMember } from "./auth";
-import { pageForMember, requirePageEditor } from "./page-access";
+import { pageForMember, requirePageEditor, requirePageUnlocked } from "./page-access";
 import { pageJson } from "./page-row";
 import { HttpError, assertSameOrigin } from "./http";
 import { sha256Hex } from "../shared/import-integrity";
@@ -111,6 +111,7 @@ export async function coverResponse(request: Request, env: Env, pageId: string):
       : imagePlaceholder();
   assertSameOrigin(request, env.BETTER_AUTH_URL);
   requirePageEditor(page);
+  requirePageUnlocked(page);
   const input = await publicJson(request, 10000);
   const attachmentId = input.attachmentId === null ? null : input.attachmentId;
   if (attachmentId !== null) {
