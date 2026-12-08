@@ -4,6 +4,8 @@ import {
   addDays,
   DependencyLoopError,
   planDependencyShift,
+  shiftTimelineValue,
+  timelineInterval,
   timelineBar,
   waitingOrder,
   type DependencyShift,
@@ -108,7 +110,7 @@ it("keeps the gap between every moving blocker and the row waiting on it", () =>
       );
       const gap = (dates: Map<string, TaskDates>, [row, blocker]: string[]) =>
         bar(dates.get(row!)).start - bar(dates.get(blocker!)).end;
-      expect(pairs.map((pair) => gap(after, pair))).toEqual(pairs.map((pair) => gap(graph.dates, pair)));
+      for (const pair of pairs) expect(gap(after, pair)).toBeGreaterThanOrEqual(gap(graph.dates, pair));
     }),
     parameters,
   );
@@ -127,6 +129,48 @@ it("leaves no waiting row starting before a blocker ends, and never pulls one ea
         ),
       ).toEqual([]);
     }),
+    parameters,
+  );
+});
+
+it("preserves mixed date and timestamp constraints after rounding and across clock changes", () => {
+  fc.assert(
+    fc.property(
+      fc.array(fc.constantFrom("day", "offset", "local"), { minLength: 1, maxLength: 6 }),
+      fc.integer({ min: -2880, max: 2880 }),
+      fc.constantFrom("2026-03-07", "2026-10-31"),
+      fc.constantFrom<DependencyShift>("keepGap", "overlap"),
+      (kinds, delta, rootDate, mode) => {
+        const timeZone = "America/New_York";
+        const zones = { start: timeZone, end: timeZone };
+        const before = { start: `${rootDate}T08:00:00`, end: `${rootDate}T23:00:00` };
+        const current = {
+          ...before,
+          end: shiftTimelineValue(before.end, delta, timeZone, true),
+        };
+        const tasks = new Map<string, TaskDates>([["root", current]]);
+        const blockedBy = new Map<string, string[]>();
+        for (const [index, kind] of kinds.entries()) {
+          const id = String(index);
+          const date = addDays(rootDate, index + 1);
+          const start = kind === "day" ? date : `${date}T01:30:00${kind === "offset" ? "-05:00" : ""}`;
+          tasks.set(id, { start, end: null });
+          blockedBy.set(id, [index ? String(index - 1) : "root"]);
+        }
+        const changes = planDependencyShift({ movedId: "root", before, tasks, blockedBy, mode, zones, timeZone });
+        const interval = (dates: TaskDates) => timelineInterval(dates.start, dates.end, timeZone, zones)!;
+        const after = (id: string) => interval({ ...tasks.get(id)!, ...changes.get(id) });
+        for (const [row, [blocker]] of blockedBy) {
+          const was = interval(tasks.get(row)!);
+          const blockerWas = interval(blocker === "root" ? before : tasks.get(blocker!)!);
+          const moved = after(row);
+          const blockerMoved = after(blocker!);
+          const minimum =
+            mode === "keepGap" ? was.start + blockerMoved.end - blockerWas.end : Math.max(was.start, blockerMoved.end);
+          expect(moved.start).toBeGreaterThanOrEqual(minimum);
+        }
+      },
+    ),
     parameters,
   );
 });

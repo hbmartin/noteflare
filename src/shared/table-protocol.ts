@@ -161,6 +161,7 @@ export type TableQueryResult = {
   rowCount: number;
   groupCounts: Record<string, number>;
   nextCursor: string | null;
+  timelineAnchor?: string;
   invalidView: boolean;
   calculations?: Record<string, CalculationResult>;
   people?: Array<{ id: string; name: string; active: boolean }>;
@@ -179,6 +180,7 @@ export type TableQueryCoverage = Pick<
   | "views"
   | "view"
   | "invalidView"
+  | "timelineAnchor"
   | "people"
 >;
 export type TableDraftRows = Pick<TableQueryResult, "pageId" | "generation" | "revision" | "columns" | "rows"> & {

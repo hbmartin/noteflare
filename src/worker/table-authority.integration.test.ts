@@ -25,6 +25,7 @@ import { logger } from "./observability";
 import { HttpError } from "./http";
 import { pageForMember } from "./page-access";
 import { tableActorSignature } from "./table-authority";
+import { taskColumns } from "../shared/tasks";
 import type { ProjectionStatement, TableActor } from "./table-authority";
 
 beforeEach(async () => {
@@ -3483,11 +3484,26 @@ describe("per-table authority", () => {
       "Spanning",
       "Unscheduled",
     ]);
-    expect(await names("viewId=plan&anchor=2026-11-10&timeZone=America%2FLos_Angeles")).toEqual([
-      "Inside",
-      "Late",
-      "Spanning",
-    ]);
+    const la = "viewId=plan&anchor=2026-11-10&timeZone=America%2FLos_Angeles";
+    expect(await names(la)).toEqual(["Inside", "Spanning"]);
+    await write(pageId, member, "save_view", {
+      id: "plan",
+      revision: 1,
+      timeline: { endColumnId: "end", zoom: "week", timeZone: "America/Los_Angeles" },
+    });
+    expect(await names(la)).toEqual(["Inside", "Late", "Spanning"]);
+    expect(await names("viewId=plan&anchor=2026-11-10&timeZone=Asia%2FTokyo")).toEqual(["Inside", "Late", "Spanning"]);
+    await write(pageId, member, "save_view", {
+      id: "plan",
+      revision: 2,
+      filters: { kind: "condition", columnId: "name", operator: "neq", value: "Inside" },
+      calculations: { name: "nonempty_count" },
+    });
+    const filtered = await queryTable(env, member, pageId, "viewId=plan&anchor=2026-11-10&q=Late");
+    expect(filtered.rows.map((row) => row.cells.name)).toEqual(["Late"]);
+    expect(filtered.calculations?.name).toMatchObject({ value: 1 });
+    const today = await queryTable(env, member, pageId, "viewId=plan&anchor=today&limit=1");
+    expect(today.timelineAnchor).toMatch(/^\d{4}-\d{2}-\d{2}$/);
     // Other views ignore the anchor, and a bad anchor or zone is rejected.
     expect((await queryTable(env, member, pageId, "anchor=2026-11-10")).rowCount).toBe(6);
     await expect(queryTable(env, member, pageId, "viewId=plan&anchor=2026-11-31")).rejects.toMatchObject({
@@ -3511,6 +3527,12 @@ describe("per-table authority", () => {
     await enableTableAuthority(env, member, pageId);
     await write(pageId, member, "create_column", { id: "start", name: "Start", type: "date" });
     await write(pageId, member, "create_column", { id: "end", name: "End", type: "date" });
+    await write(pageId, member, "create_column", {
+      id: "mirror",
+      name: "Start mirror",
+      type: "formula",
+      source: 'prop("Start")',
+    });
     for (const [id, start, end] of [
       ["a", "2026-11-02", "2026-11-04"],
       ["b", "2026-11-06", "2026-11-07"],
@@ -3546,6 +3568,15 @@ describe("per-table authority", () => {
     await expect(timeline({ dependencyRelationId: "missing" })).rejects.toMatchObject({ status: 422 });
     await expect(timeline({ dependencyShift: "sideways" })).rejects.toMatchObject({ status: 422 });
     await timeline({ dependencyShift: "overlap" });
+    await write(pageId, member, "save_view", {
+      id: "computed",
+      name: "Computed",
+      kind: "grid",
+      filters: { kind: "condition", columnId: "mirror", operator: "eq", value: "2026-11-07" },
+    });
+    const rows = async () => (await queryTable(env, member, pageId)).rows;
+    const formula = async (id: string) => (await rows()).find((row) => row.id === id)!.computedCells?.mirror?.value;
+    const viewRevision = async () => (await queryTable(env, member, pageId, "viewId=plan")).view!.revision;
     const dates = async () =>
       Object.fromEntries(
         (await queryTable(env, member, pageId)).rows.map((row) => [row.id, [row.cells.start, row.cells.end]]),
@@ -3555,12 +3586,27 @@ describe("per-table authority", () => {
     const reschedule = async (values: Record<string, string>) =>
       write(pageId, member, "reschedule_rows", {
         viewId: "plan",
+        expectedViewRevision: await viewRevision(),
         rowId: "a",
         values,
         expectedCellRevisions: await revisionsOf("a"),
       });
-    const moved = await reschedule({ start: "2026-11-04", end: "2026-11-06" });
-    const changes = moved.result.changes as Array<{ rowId: string; before: Record<string, string | null> }>;
+    const action = {
+      viewId: "plan",
+      expectedViewRevision: await viewRevision(),
+      rowId: "a",
+      values: { start: "2026-11-04", end: "2026-11-06" },
+      expectedCellRevisions: await revisionsOf("a"),
+    };
+    const moved = await write(pageId, member, "reschedule_rows", action, "timeline-move");
+    const replayed = await write(pageId, member, "reschedule_rows", action, "timeline-move");
+    expect(replayed.replayed).toBe(true);
+    expect(replayed.result).toEqual(moved.result);
+    const changes = moved.result.changes as Array<{
+      rowId: string;
+      before: Record<string, string | null>;
+      expectedCellRevisions: Record<string, number>;
+    }>;
     expect(changes.map((change) => change.rowId)).toEqual(["a", "b", "c"]);
     expect(await dates()).toEqual({
       a: ["2026-11-04", "2026-11-06"],
@@ -3568,39 +3614,62 @@ describe("per-table authority", () => {
       c: ["2026-11-09", null],
       d: ["2026-11-20", null],
     });
-    // Someone moves c before the undo arrives, so the undo leaves c alone.
-    await write(pageId, member, "update_cells", { rowId: "c", values: { start: "2026-11-15" } });
+    expect(await formula("b")).toBe("2026-11-07");
+    expect((await queryTable(env, member, pageId, "viewId=computed")).rows.map((row) => row.id)).toEqual(["b"]);
+    const currentPlan = await viewRevision();
+    // Only c's untouched end changes. Undo must preserve its start too.
+    await write(pageId, member, "update_cells", { rowId: "c", values: { end: "2026-11-15" } });
     const undone = await write(pageId, member, "reschedule_rows", {
       viewId: "plan",
+      expectedViewRevision: currentPlan,
       undo: changes.map((change) => ({
         rowId: change.rowId,
         values: change.before,
-        expectedCellRevisions: Object.fromEntries(
-          Object.keys(change.before).map((columnId) => [columnId, moved.result.revision]),
-        ),
+        expectedCellRevisions: change.expectedCellRevisions,
       })),
     });
     expect(undone.result).toEqual({ restored: 2, skipped: 1 });
     expect(await dates()).toMatchObject({ a: ["2026-11-02", "2026-11-04"], b: ["2026-11-06", "2026-11-07"] });
-    expect((await dates()).c).toEqual(["2026-11-15", null]);
-    // A stale revision and a dependency loop each reject the whole change.
+    expect((await dates()).c).toEqual(["2026-11-09", "2026-11-15"]);
+    expect(await formula("a")).toBe("2026-11-02");
+    expect(await formula("b")).toBe("2026-11-06");
+    expect((await queryTable(env, member, pageId, "viewId=computed")).rows).toHaveLength(0);
+    expect(await formula("c")).toBe("2026-11-09");
+    expect((await verifyTableProjection(env, pageId)).projectionMatches).toBe(true);
+    // A stale edge or view revision rejects the whole change.
     await expect(
       write(pageId, member, "reschedule_rows", {
         viewId: "plan",
+        expectedViewRevision: await viewRevision(),
         rowId: "a",
         values: { start: "2026-11-03" },
-        expectedCellRevisions: { start: 1 },
+        expectedCellRevisions: { ...(await revisionsOf("a")), end: 1 },
       }),
     ).rejects.toMatchObject({ status: 409 });
-    await relation("set_relation", { rowId: "a", relationId: "blocked", rowIds: ["c"], revision: 0 });
-    await expect(reschedule({ start: "2026-11-05", end: "2026-11-07" })).rejects.toMatchObject({
-      status: 422,
-      code: "dependency_loop",
-    });
+    await expect(
+      write(pageId, member, "reschedule_rows", {
+        viewId: "plan",
+        expectedViewRevision: 0,
+        rowId: "a",
+        values: { end: "2026-11-05" },
+        expectedCellRevisions: await revisionsOf("a"),
+      }),
+    ).rejects.toMatchObject({ status: 409, code: "table_revision_conflict" });
+    const first = await queryTable(env, member, pageId, "viewId=plan&limit=1&anchor=2026-11-04");
+    expect(first.rows).toHaveLength(1);
+    await expect(
+      relation("set_relation", {
+        rowId: "a",
+        relationId: "blocked",
+        rowIds: ["c"],
+        revision: 0,
+      }),
+    ).rejects.toMatchObject({ status: 422, code: "dependency_loop" });
     expect((await dates()).a).toEqual(["2026-11-02", "2026-11-04"]);
     await expect(
       write(pageId, member, "reschedule_rows", {
         viewId: "plan",
+        expectedViewRevision: await viewRevision(),
         rowId: "a",
         values: { other: "x" },
         expectedCellRevisions: {},
@@ -3617,6 +3686,98 @@ describe("per-table authority", () => {
     await reschedule({ start: "2026-11-05", end: "2026-11-07" });
     expect((await dates()).b).toEqual(["2026-11-06", "2026-11-07"]);
   });
+  it("guards custom timeline edges on tasks and reserves Due edits for the task service", async () => {
+    const { pageId, member } = await fixture(true);
+    await enableTableAuthority(env, member, pageId);
+    const read = () => queryTable(env, member, pageId);
+    const task = await mutateTask(env, member, pageId, null, {
+      operationId: crypto.randomUUID(),
+      expectedRevision: (await read()).revision,
+      title: "Task",
+      dueDate: "2026-11-01",
+    });
+    const due = taskColumns(pageId).due;
+    await write(pageId, member, "create_column", { id: "end", name: "End", type: "date" });
+    await tableCommand(env, member, pageId, {
+      operationId: crypto.randomUUID(),
+      expectedRevision: (await read()).revision,
+      kind: "define_relation",
+      payload: { definition: { version: 1, id: "blocked", name: "Blocked by", targetPageId: pageId, multiple: true } },
+    });
+    const save = (dependencyShift: string) =>
+      write(pageId, member, "save_view", {
+        id: "plan",
+        name: "Plan",
+        kind: "timeline",
+        columnId: due,
+        timeline: { endColumnId: "end", zoom: "week", dependencyRelationId: "blocked", dependencyShift },
+      });
+    await expect(save("overlap")).rejects.toMatchObject({ code: "task_service_required" });
+    await save("none");
+    const row = (await read()).rows[0]!;
+    const action = {
+      viewId: "plan",
+      expectedViewRevision: 1,
+      rowId: task.rowId,
+      values: { end: "2026-11-05" },
+      expectedCellRevisions: { [due]: row.cellRevisions[due], end: 0 },
+    };
+    await expect(
+      write(pageId, member, "reschedule_rows", { ...action, values: { [due]: "2026-11-02" } }),
+    ).rejects.toMatchObject({ code: "task_service_required" });
+    await write(pageId, member, "reschedule_rows", action);
+    const before = await read();
+    await mutateTask(env, member, pageId, task.rowId, {
+      operationId: crypto.randomUUID(),
+      expectedRevision: before.revision,
+      dueDate: "2026-11-02",
+    });
+    const after = (await read()).rows[0]!;
+    expect(after.cells).toMatchObject({ [due]: "2026-11-02", end: "2026-11-05" });
+  });
+
+  it("hydrates only the requested timeline page at the 20,000-row limit", async () => {
+    const { pageId, member } = await fixture();
+    await enableTableAuthority(env, member, pageId);
+    await write(pageId, member, "create_column", { id: "start", name: "Start", type: "date" });
+    await write(pageId, member, "save_view", { id: "plan", name: "Plan", kind: "timeline", columnId: "start" });
+    const stub = env.TABLE.getByName(pageId);
+    await runInDurableObject(stub, (_instance, state) => {
+      state.storage.sql.exec(`
+        WITH RECURSIVE ids(pos) AS (SELECT 1 UNION ALL SELECT pos+1 FROM ids WHERE pos<20000)
+        INSERT INTO rows(id,position,created_at,edited_at) SELECT printf('r%d',pos),pos,1,1 FROM ids
+      `);
+      state.storage.sql.exec(`
+        INSERT INTO cells(row_id,column_id,value,revision)
+        SELECT id,'start',json_quote(CASE WHEN position<=200 THEN '2026-11-10' ELSE '2026-01-01' END),1 FROM rows
+      `);
+    });
+    const checkPage = (cursor?: string) =>
+      runInDurableObject(stub, (instance) => {
+        const table = instance as unknown as {
+          query(url: URL, actor: TableActor): Awaited<ReturnType<typeof queryTable>>;
+          rowValue(row: unknown): unknown;
+        };
+        const hydrate = vi.spyOn(table, "rowValue");
+        const url = new URL("https://table.internal/?viewId=plan&limit=50&anchor=2026-11-10");
+        if (cursor) url.searchParams.set("cursor", cursor);
+        try {
+          const result = table.query(url, { userId: member.user.id } as TableActor);
+          expect(hydrate).toHaveBeenCalledTimes(50);
+          return { rowCount: result.rowCount, first: result.rows[0]?.id, nextCursor: result.nextCursor };
+        } finally {
+          hydrate.mockRestore();
+        }
+      });
+    const start = performance.now();
+    const first = await checkPage();
+    const next = performance.now();
+    expect(first).toMatchObject({ rowCount: 200, first: "r1", nextCursor: expect.any(String) });
+    const second = await checkPage(first.nextCursor!);
+    expect(second).toMatchObject({ rowCount: 200, first: "r51" });
+    console.log("20,000-row Timeline query (ms)", { first: next - start, continuation: performance.now() - next });
+  });
+
   it("creates timeline views only while the timeline flag is on", async () => {
     const { pageId, member } = await fixture();
     await enableTableAuthority(env, member, pageId);

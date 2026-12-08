@@ -327,7 +327,7 @@
         "TABLE_BOARD_ENABLED": "true",
         "TABLE_CALENDAR_ENABLED": "true",
         "TABLE_TIMELINE_ENABLED": "true",
-        "TABLE_RELATIONS_ENABLED": "false",
+        "TABLE_RELATIONS_ENABLED": "true",
         "NOTION_MARKDOWN_WRITES_ENABLED": "true",
         "OFFLINE_EDITING_ENABLED": "true",
         "BLOCK_LINKS_ENABLED": "true",

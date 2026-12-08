@@ -11,6 +11,7 @@ import {
   timelineBar,
   timelinePosition,
   timelineStepMinutes,
+  timelineTimestamp,
   timelineWindow,
   waitingOrder,
   type TaskDates,
@@ -45,12 +46,12 @@ describe("timeline positions and bars", () => {
     const start = day("2026-11-03") + 10 / 24;
     expect(timelineBar("2026-11-03T10:00:00Z", undefined, "UTC")).toEqual({
       start,
-      end: start + 1 / 24,
+      end: day("2026-11-03") + 11 / 24,
       dateOnly: false,
       invalidEnd: false,
     });
     expect(timelineBar("2026-11-03T10:00:00Z", "2026-11-03T10:00:00Z", "UTC")).toMatchObject({
-      end: start + 1 / 24,
+      end: day("2026-11-03") + 11 / 24,
       invalidEnd: false,
     });
     expect(timelineBar(null, "2026-11-03", "UTC")).toBeNull();
@@ -88,7 +89,7 @@ describe("timeline moves", () => {
     expect(() => shiftTimelineValue("2026-11-03", 90)).toThrow("Dates move in whole days.");
     expect(shiftTimelineValue("2026-11-03T10:00:00Z", 90)).toBe("2026-11-03T11:30:00Z");
     expect(shiftTimelineValue("2026-11-03T10:00:00.125+02:00", -60)).toBe("2026-11-03T09:00:00.125+02:00");
-    expect(shiftTimelineValue("2026-11-03T23:30", 60)).toBe("2026-11-04T00:30");
+    expect(shiftTimelineValue("2026-11-03T23:30", 60)).toBe("2026-11-04T00:30Z");
     expect(shiftTimelineValue("2026-11-03T10:00:00Z", 1_440)).toBe("2026-11-04T10:00:00Z");
     // Whole days keep 10:00 in the property's zone across the end of daylight saving time.
     expect(shiftTimelineValue("2026-10-31T10:00:00-04:00", 2_880, "America/New_York")).toBe(
@@ -180,8 +181,8 @@ describe("dependency shifts", () => {
     });
     expect(plan("overlap", { start: "2026-10-31", end: "2026-11-02" })).toEqual({});
     expect(plan("none", { start: "2026-11-04", end: "2026-11-06" })).toEqual({});
-    expect(() => plan("overlap", { start: "2026-11-04", end: "2026-11-06" }, 2)).toThrow(
-      "At most 2 waiting rows can move at once.",
+    expect(() => plan("overlap", { start: "2026-11-04", end: "2026-11-06" }, 1)).toThrow(
+      "At most 1 waiting rows can move at once.",
     );
   });
 
@@ -201,4 +202,70 @@ describe("dependency shifts", () => {
     expect(shifted("keepGap")).toEqual({ b: { start: "2026-11-02T12:30:00Z" }, c: { start: "2026-11-04" } });
     expect(shifted("overlap")).toEqual({ b: { start: "2026-11-02T11:30:00Z" } });
   });
+});
+
+it("resolves legacy timestamps and mixed ranges in explicit zones across DST", () => {
+  const zone = "America/New_York";
+  expect(timelineTimestamp("2026-11-01T01:15", zone)).toBe(Date.parse("2026-11-01T01:15:00-04:00"));
+  expect(timelineTimestamp("2026-03-08T02:30", zone)).toBe(Date.parse("2026-03-08T03:00:00-04:00"));
+  const repeated = timelineBar("2026-11-01T01:45:00-04:00", "2026-11-01T01:15:00-05:00", zone)!;
+  expect(repeated.invalidEnd).toBe(false);
+  expect(repeated.end - repeated.start).toBeCloseTo(0.5 / 25, 8);
+  expect(planTimelineEdit("move", "2026-11-03", "2026-11-03T01:00:00+09:00", 1440, {}, "Asia/Tokyo")).toEqual({
+    start: "2026-11-04",
+    end: "2026-11-04T01:00:00+09:00",
+  });
+});
+
+it("propagates the actual end change when date rounding differs down a chain", () => {
+  const result = planDependencyShift({
+    movedId: "a",
+    before: { start: "2026-11-02T20:00:00Z", end: "2026-11-02T23:00:00Z" },
+    tasks: new Map([
+      ["a", { start: "2026-11-02T20:00:00Z", end: "2026-11-03T00:00:00Z" }],
+      ["b", { start: "2026-11-03", end: null }],
+      ["c", { start: "2026-11-04T00:00:00Z", end: null }],
+    ]),
+    blockedBy: new Map([
+      ["b", ["a"]],
+      ["c", ["b"]],
+    ]),
+    mode: "keepGap",
+  });
+  expect(Object.fromEntries(result)).toEqual({ b: { start: "2026-11-04" }, c: { start: "2026-11-05T00:00:00Z" } });
+});
+
+it("pushes timed dependents by the elapsed duration across spring-forward", () => {
+  const result = planDependencyShift({
+    movedId: "a",
+    before: { start: "2026-03-06T08:00:00-08:00", end: "2026-03-06T09:00:00-08:00" },
+    tasks: new Map([
+      ["a", { start: "2026-03-08T08:00:00-07:00", end: "2026-03-08T09:00:00-07:00" }],
+      ["b", { start: "2026-03-07T08:00:00-08:00", end: null }],
+    ]),
+    blockedBy: new Map([["b", ["a"]]]),
+    zones: { start: "America/Los_Angeles" },
+    timeZone: "America/Los_Angeles",
+    mode: "overlap",
+  });
+  expect(result.get("b")).toEqual({ start: "2026-03-08T09:00:00-07:00" });
+});
+
+it("applies the hard limit to actual waiting-row writes", () => {
+  const waiting = Array.from(
+    { length: 501 },
+    (_, index) => [String(index), { start: "2026-11-20", end: null }] as const,
+  );
+  const tasks = new Map<string, TaskDates>(waiting);
+  tasks.set("root", { start: "2026-11-02", end: "2026-11-03" });
+  const args = {
+    movedId: "root",
+    before: { start: "2026-11-01", end: null },
+    tasks,
+    blockedBy: new Map(waiting.map(([id]) => [id, ["root"]])),
+    mode: "overlap" as const,
+  };
+  expect(planDependencyShift(args).size).toBe(0);
+  tasks.set("root", { start: "2026-11-02", end: "2026-11-20" });
+  expect(() => planDependencyShift(args)).toThrow("At most 500 waiting rows");
 });

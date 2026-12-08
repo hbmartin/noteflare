@@ -3355,7 +3355,7 @@ describe("job execution", () => {
     );
   });
 
-  it("clones typed table state into a staged template", async () => {
+  it.each(["template", "duplicate"] as const)("clones typed table state into a %s", async (copyKind) => {
     const installed = await bootstrap();
     const created = await worker.fetch(
       request(installed.cookie, "/api/pages", {
@@ -3420,7 +3420,23 @@ describe("job execution", () => {
       label: "Important",
       color: "red",
     });
-    await command("create_row", { values: { "template-amount": 2, "template-labels": ["template-label"] } });
+    await command("create_column", { id: "template-start", name: "Starts", type: "date" });
+    await command("create_column", { id: "template-end", name: "Ends", type: "date" });
+    await command("create_row", {
+      values: {
+        "template-amount": 2,
+        "template-labels": ["template-label"],
+        "template-start": "2026-11-03",
+        "template-end": "2026-11-06",
+      },
+    });
+    await command("save_view", {
+      id: "template-timeline",
+      name: "Timeline",
+      kind: "timeline",
+      columnId: "template-start",
+      timeline: { endColumnId: "template-end", zoom: "week", timeZone: "Asia/Tokyo" },
+    });
     await command("save_view", {
       id: "template-board",
       name: "Ready board",
@@ -3468,10 +3484,10 @@ describe("job execution", () => {
     const bindings = bindingsWith({ NOTES_WORKFLOW: { create } });
     const context = createExecutionContext();
     const response = await worker.fetch(
-      request(installed.cookie, "/api/templates", {
+      request(installed.cookie, copyKind === "template" ? "/api/templates" : `/api/pages/${sourcePageId}/duplicate`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ pageId: sourcePageId, title: "Status tracker" }),
+        body: JSON.stringify(copyKind === "template" ? { pageId: sourcePageId, title: "Status tracker" } : {}),
       }),
       bindings,
       context,
@@ -3500,7 +3516,7 @@ describe("job execution", () => {
     )
       .bind(result.pageId)
       .first<{ is_template: number; name: string; label: string; select_value: string }>();
-    expect(cloned).toMatchObject({ is_template: 1, name: "Status", label: "Ready" });
+    expect(cloned).toMatchObject({ is_template: copyKind === "template" ? 1 : 0, name: "Status", label: "Ready" });
     expect(cloned?.select_value).toContain(":option:");
     const properties = (
       await env.DB.prepare("SELECT id,name,config_json FROM table_columns WHERE page_id=?")
@@ -3523,12 +3539,24 @@ describe("job execution", () => {
         .first(),
     ).toEqual({ color: "blue" });
     const clonedView = JSON.parse(
-      (await env.DB.prepare("SELECT value_json FROM table_views WHERE page_id=?")
+      (await env.DB.prepare(
+        "SELECT value_json FROM table_views WHERE page_id=? AND json_extract(value_json,'$.kind')='board' ",
+      )
         .bind(result.pageId)
         .first<{ value_json: string }>())!.value_json,
     );
     expect(clonedView.columnId).toBe(properties.find((property) => property.name === "Status")!.id);
     expect(clonedView.calculations).toHaveProperty(properties.find((property) => property.name === "Twice")!.id, "sum");
+    const clonedTimeline = JSON.parse(
+      (await env.DB.prepare(
+        "SELECT value_json FROM table_views WHERE page_id=? AND json_extract(value_json,'$.kind')='timeline'",
+      )
+        .bind(result.pageId)
+        .first<{ value_json: string }>())!.value_json,
+    );
+    const starts = properties.find((property) => property.name === "Starts")!.id;
+    const ends = properties.find((property) => property.name === "Ends")!.id;
+    expect(clonedTimeline).toMatchObject({ columnId: starts, timeline: { endColumnId: ends, timeZone: "Asia/Tokyo" } });
     const migratedClone = await worker.fetch(
       request(installed.cookie, `/api/tables/${result.pageId}/authority`, { method: "POST" }),
       env,
@@ -3545,6 +3573,15 @@ describe("job execution", () => {
         (clonedRow) => Object.values(clonedRow.computedCells).some((value) => value.value === 4),
       ),
     ).toBe(true);
+    const timelineQuery = await worker.fetch(
+      request(installed.cookie, `/api/tables/${result.pageId}/query?viewId=${clonedTimeline.id}&anchor=2026-11-03`),
+      env,
+      createExecutionContext(),
+    );
+    expect(await timelineQuery.json()).toMatchObject({
+      invalidView: false,
+      rows: [{ cells: { [starts]: "2026-11-03", [ends]: "2026-11-06" } }],
+    });
   });
 
   it("permanently deletes a migrated whole table and completes its authority purge receipt", async () => {

@@ -229,13 +229,23 @@
 .table-timeline-connector {
   position: absolute;
   top: 50%;
-  right: -6px;
-  width: 10px;
-  height: 10px;
+  right: -24px;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
   border-radius: 50%;
-  background: var(--mantine-primary-color-filled, #5b5bd6);
+  background: transparent;
+  touch-action: none;
   transform: translateY(-50%);
   cursor: crosshair;
+}
+.table-timeline-connector::before {
+  content: "";
+  position: absolute;
+  inset: 7px;
+  border-radius: 50%;
+  background: var(--mantine-primary-color-filled, #5b5bd6);
 }
 .table-timeline-selected-link {
   display: inline-flex;
@@ -261,7 +271,7 @@
 .table-timeline-bar.has-invalid-end {
   border-style: dashed;
 }
-.table-timeline-bar button {
+.table-timeline-bar > button:not(.table-timeline-connector) {
   flex: 1;
   min-width: 0;
   overflow: hidden;

@@ -39,6 +39,8 @@ import { tableWorkspaceChange } from "./table-workspace-change";
 import { calendarDay } from "../shared/table-calendar";
 import {
   DEFAULT_TIMELINE,
+  timelineDateZones,
+  validateTimelineRange,
   DEPENDENCY_SHIFTS,
   TIMELINE_ZOOMS,
   type DependencyShift,
@@ -374,14 +376,12 @@ export function CollaborativeTablePage({
 
   const [searchDraft, setSearchDraft] = useTableViewState("query", "", viewState);
   const [month, setMonth] = useTableViewState("month", () => new Date().toISOString().slice(0, 7), viewState);
-  const [timelineAnchor, setTimelineAnchor] = useTableViewState(
-    "timelineAnchor",
-    () => calendarDay(new Date().toISOString(), viewerTimeZone())!,
-    viewState,
-  );
+  const [timelineOpenedAt] = useState(Date.now);
+  const [timelineAnchor, setTimelineAnchor] = useTableViewState("timelineAnchor", "today", viewState);
   /** After a reschedule moves waiting rows, offers to put them all back. */
   const [timelineNotice, setTimelineNotice] = useState<{
     viewId: string;
+    expectedViewRevision?: number;
     message: string;
     undo?: Array<{ rowId: string; values: Record<string, TableValue>; expectedCellRevisions: Record<string, number> }>;
   } | null>(null);
@@ -572,7 +572,10 @@ export function CollaborativeTablePage({
         if (!queryBase) {
           const prefix = canonicalPrefix.current;
           const current = prefix.window?.data;
-          const sameCoverage = current?.revision === result.revision && current.generation === result.generation;
+          const sameCoverage =
+            current?.revision === result.revision &&
+            current.generation === result.generation &&
+            current.timelineAnchor === result.timelineAnchor;
           const retainPrefix = sameCoverage && (verifying || intent?.kind === "page");
           canonicalPrefix.current = { id: retainPrefix ? prefix.id : prefix.id + 1, window: checked.window };
           if (!retainPrefix)
@@ -1215,6 +1218,9 @@ export function CollaborativeTablePage({
   const reschedule = async (row: CollaborativeRow, values: Record<string, string>) => {
     const entries = Object.entries(values);
     if (!canCommit() || !entries.length) return false;
+    if (view?.kind !== "timeline" || !view.columnId) return false;
+    const endId = view.timeline?.endColumnId;
+
     if (taskList) {
       const reserved = new Set(Object.values(taskColumns(page.id)));
       if (entries.some(([columnId]) => reserved.has(columnId))) {
@@ -1222,44 +1228,61 @@ export function CollaborativeTablePage({
           setError("Task due dates change one edge at a time. Drag the bar's edge instead.");
           return false;
         }
+        try {
+          validateTimelineRange(
+            values[view.columnId] ?? row.cells[view.columnId],
+            endId ? (values[endId] ?? row.cells[endId]) : null,
+            view.timeline?.timeZone ?? "UTC",
+            timelineDateZones(
+              data.columns.find((candidate) => candidate.id === view.columnId),
+              data.columns.find((candidate) => candidate.id === endId),
+            ),
+          );
+        } catch (cause) {
+          setError(cause instanceof Error ? cause.message : "Choose valid timeline dates.");
+          return false;
+        }
         const column = data.columns.find((candidate) => candidate.id === entries[0]![0]);
         return column ? changeCell(row, column, entries[0]![1]) : false;
       }
     }
     const expectedCellRevisions = Object.fromEntries(
-      entries.map(([columnId]) => [columnId, row.cellRevisions[columnId] ?? 0]),
+      [view.columnId, endId]
+        .filter((columnId): columnId is string => Boolean(columnId))
+        .map((columnId) => [columnId, row.cellRevisions[columnId] ?? 0]),
     );
-    const timeline = view?.kind === "timeline" ? { ...DEFAULT_TIMELINE, ...view.timeline } : null;
-    if (!view || !timeline?.dependencyRelationId || timeline.dependencyShift === "none")
-      return send({
-        operationId: crypto.randomUUID(),
-        kind: "update_cells",
-        payload: { rowId: row.id, values, expectedCellRevisions },
-      });
     // The server moves waiting rows in the same change and reports every row's earlier dates.
     const timelineViewId = view.id;
     return send(
       {
         operationId: crypto.randomUUID(),
         kind: "reschedule_rows",
-        payload: { viewId: timelineViewId, rowId: row.id, values, expectedCellRevisions },
+        payload: {
+          viewId: timelineViewId,
+          expectedViewRevision: view.revision,
+          rowId: row.id,
+          values,
+          expectedCellRevisions,
+        },
       },
       undefined,
       {
         onResult: (result) => {
-          const changes = (result.changes ?? []) as Array<{ rowId: string; before: Record<string, TableValue> }>;
-          const revision = Number(result.revision);
+          const changes = (result.changes ?? []) as Array<{
+            rowId: string;
+            before: Record<string, TableValue>;
+            expectedCellRevisions: Record<string, number>;
+          }>;
           setTimelineNotice(
             changes.length > 1
               ? {
                   viewId: timelineViewId,
+                  expectedViewRevision: view.revision,
                   message: `Moved ${changes.length - 1} waiting ${changes.length === 2 ? "row" : "rows"} too.`,
                   undo: changes.map((change) => ({
                     rowId: change.rowId,
                     values: change.before,
-                    expectedCellRevisions: Object.fromEntries(
-                      Object.keys(change.before).map((columnId) => [columnId, revision]),
-                    ),
+                    expectedCellRevisions: change.expectedCellRevisions,
                   })),
                 }
               : null,
@@ -1276,7 +1299,11 @@ export function CollaborativeTablePage({
       {
         operationId: crypto.randomUUID(),
         kind: "reschedule_rows",
-        payload: { viewId: pendingUndo.viewId, undo: pendingUndo.undo },
+        payload: {
+          viewId: pendingUndo.viewId,
+          expectedViewRevision: pendingUndo.expectedViewRevision,
+          undo: pendingUndo.undo,
+        },
       },
       undefined,
       {
@@ -1495,6 +1522,7 @@ export function CollaborativeTablePage({
               key={data.view?.id ?? "new"}
               view={data.view}
               columns={data.columns}
+              taskDueId={taskList ? taskColumns(page.id).due : null}
               people={data.people ?? []}
               enabledKinds={[
                 "grid",
@@ -1620,8 +1648,13 @@ export function CollaborativeTablePage({
                 null
               }
               settings={view.timeline ?? DEFAULT_TIMELINE}
-              anchor={timelineAnchor}
-              timeZone={viewerTimeZone()}
+              anchor={
+                data.timelineAnchor ??
+                (timelineAnchor === "today"
+                  ? calendarDay(new Date(timelineOpenedAt).toISOString(), view.timeline?.timeZone ?? "UTC")!
+                  : timelineAnchor)
+              }
+              timeZone={view.timeline?.timeZone ?? "UTC"}
               editable={editable && !busy}
               label={rowLabel}
               onAnchorChange={setTimelineAnchor}
@@ -2075,23 +2108,28 @@ function viewDraft(view: TableView | null, columns: CollaborativeColumn[]) {
       columns.map((column) => column.id),
     calculations: view?.calculations ?? {},
     gallery: view?.gallery ?? { preview: "pageCover" as const, cardSize: "medium" as const },
-    timeline: { ...DEFAULT_TIMELINE, ...view?.timeline } as TimelineSettings,
+    timeline: {
+      ...DEFAULT_TIMELINE,
+      timeZone: view?.kind === "timeline" ? "UTC" : viewerTimeZone(),
+      ...view?.timeline,
+    } as TimelineSettings,
   };
 }
 
 const DEPENDENCY_SHIFT_LABELS: Record<DependencyShift, string> = {
   none: "Leave waiting rows where they are",
-  keepGap: "Move waiting rows by the same amount",
+  keepGap: "Keep gaps between waiting rows",
   overlap: "Push waiting rows only when they would overlap",
 };
 
 function viewerTimeZone() {
-  return new Intl.DateTimeFormat().resolvedOptions().timeZone;
+  return new Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
 }
 
 function ViewEditor({
   view,
   columns,
+  taskDueId,
   people,
   enabledKinds,
   dependencyRelations = [],
@@ -2102,6 +2140,7 @@ function ViewEditor({
 }: {
   view: TableView | null;
   columns: CollaborativeColumn[];
+  taskDueId: string | null;
   people: NonNullable<TableQueryResult["people"]>;
   enabledKinds: TableView["kind"][];
   /** Relations from this table to itself, which timelines can follow as dependencies. */
@@ -2120,6 +2159,13 @@ function ViewEditor({
     setDraft((current) => ({ ...(current ?? viewDraft(view, columns)), ...change }));
   };
   const { name, kind, columnId, personal, filters, join, sorts, visible, calculations } = draft;
+  const hasTaskDue = taskDueId !== null && [columnId, draft.timeline.endColumnId].includes(taskDueId);
+  const endColumnMissing = Boolean(
+    draft.timeline.endColumnId &&
+    !columns.some(
+      (column) => column.id === draft.timeline.endColumnId && column.type === "date" && column.id !== columnId,
+    ),
+  );
   const payload = {
     name,
     kind,
@@ -2134,6 +2180,8 @@ function ViewEditor({
       ? {
           timeline: {
             ...draft.timeline,
+            dependencyShift:
+              hasTaskDue || !draft.timeline.dependencyRelationId ? "none" : draft.timeline.dependencyShift,
             dependencyRelationId: dependencyRelations.some(
               (definition) => definition.id === draft.timeline.dependencyRelationId,
             )
@@ -2192,7 +2240,7 @@ function ViewEditor({
       className="table-settings"
       onSubmit={(event) => {
         event.preventDefault();
-        if (busy) return;
+        if (busy || (kind === "timeline" && endColumnMissing)) return;
         void saveDraft({
           ...payload,
           ...(view ? { id: view.id, revision: draft.revision } : {}),
@@ -2269,6 +2317,7 @@ function ViewEditor({
               }
             >
               <option value="">None (one day or one hour)</option>
+              {endColumnMissing && <option value={draft.timeline.endColumnId ?? ""}>Missing date property</option>}
               {columns
                 .filter((column) => column.type === "date" && column.id !== columnId)
                 .map((column) => (
@@ -2291,6 +2340,17 @@ function ViewEditor({
                 <option key={zoom}>{zoom}</option>
               ))}
             </select>
+          </label>
+          <label>
+            Timeline timezone
+            <input
+              value={draft.timeline.timeZone ?? "UTC"}
+              disabled={busy}
+              placeholder="America/Los_Angeles"
+              onChange={(event) => updateDraft({ timeline: { ...draft.timeline, timeZone: event.target.value } })}
+              maxLength={100}
+              required
+            />
           </label>
           <label>
             Dependencies
@@ -2317,8 +2377,8 @@ function ViewEditor({
           <label>
             When a row moves
             <select
-              value={draft.timeline.dependencyShift ?? "none"}
-              disabled={busy || !draft.timeline.dependencyRelationId}
+              value={hasTaskDue ? "none" : (draft.timeline.dependencyShift ?? "none")}
+              disabled={busy || !draft.timeline.dependencyRelationId || hasTaskDue}
               onChange={(event) =>
                 updateDraft({
                   timeline: { ...draft.timeline, dependencyShift: event.target.value as DependencyShift },
@@ -2333,6 +2393,10 @@ function ViewEditor({
             </select>
           </label>
         </>
+      )}
+      {kind === "timeline" && hasTaskDue && <p>Automatic shifting is unavailable for task due dates.</p>}
+      {kind === "timeline" && endColumnMissing && (
+        <p>Choose an end date property or select None to repair this view.</p>
       )}
       {kind === "gallery" && (
         <>
@@ -2588,7 +2652,7 @@ function ViewEditor({
           </label>
         ))}
       </fieldset>
-      <button disabled={busy}>Save view</button>
+      <button disabled={busy || (kind === "timeline" && endColumnMissing)}>Save view</button>
       {view && (
         <>
           <button

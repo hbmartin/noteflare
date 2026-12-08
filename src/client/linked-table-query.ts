@@ -35,6 +35,7 @@ const coverageFields: Record<keyof TableQueryCoverage, true> = {
   view: true,
   invalidView: true,
   people: true,
+  timelineAnchor: true,
 };
 const coverageMetadata = (probe: TableQueryCoverage) =>
   Object.fromEntries(
@@ -93,7 +94,11 @@ export async function readLinkedTable(
         const probe = await options.verifyCoverage();
         signal?.throwIfAborted();
         network = true;
-        if (probe.generation === reusable.data.generation && probe.revision === reusable.data.revision) {
+        if (
+          probe.generation === reusable.data.generation &&
+          probe.revision === reusable.data.revision &&
+          probe.timelineAnchor === reusable.data.timelineAnchor
+        ) {
           reusable = {
             ...reusable,
             data: {
@@ -126,9 +131,28 @@ export async function readLinkedTable(
         cursors.add(cursor);
         const page = await read(cursor, pageSize);
         network = true;
-        if (page.revision !== data.revision || page.generation !== data.generation) throw new CursorChanged();
+        if (
+          page.revision !== data.revision ||
+          page.generation !== data.generation ||
+          page.timelineAnchor !== data.timelineAnchor
+        )
+          throw new CursorChanged();
         rows = mergeRows(rows, page.rows);
-        data = page;
+        const relations =
+          data.relations && page.relations
+            ? {
+                definitions: page.relations.definitions,
+                cells: [
+                  ...new Map(
+                    [...data.relations.cells, ...page.relations.cells].map((cell) => [
+                      JSON.stringify([cell.relationId, cell.rowId]),
+                      cell,
+                    ]),
+                  ).values(),
+                ],
+              }
+            : (page.relations ?? data.relations);
+        data = { ...page, ...(relations ? { relations } : {}) };
         cursor = page.nextCursor;
       }
       signal?.throwIfAborted();

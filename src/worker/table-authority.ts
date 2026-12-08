@@ -55,6 +55,7 @@ import { compareTableProjectionContent, type TableSnapshot } from "./table-proje
 import { broadcastWorkspaceEvent } from "./workspace-events";
 import { calendarDay, moveCalendarDate, validateCalendarZone } from "../shared/table-calendar";
 import {
+  closesDependencyLoop,
   DEFAULT_TIMELINE,
   DEPENDENCY_SHIFT_LIMIT,
   DependencyLoopError,
@@ -62,10 +63,14 @@ import {
   isTimelineZoom,
   overlapsWindow,
   parseTimelineDay,
-  timelineBar,
+  timelineDateZones,
+  timelineInterval,
+  timelineInstantWindow,
   timelineWindow,
   planDependencyShift,
   waitingOrder,
+  validateTimelineRange,
+  type TimelineZones,
   type TaskDates,
   type TimelineSettings,
 } from "../shared/table-timeline";
@@ -1511,6 +1516,7 @@ export class TableAuthority extends DurableObject<Env> {
           Array.isArray(p.commands) &&
           p.commands.some((item) => item?.kind === "add_option")));
     let result: Record<string, unknown> = {};
+    const writtenRows = new Set<string>();
     const saveColumn = (column: CollaborativeColumn) => {
       const original = this.rows<{ value: string }>("SELECT value FROM properties WHERE id=?", column.id)[0];
       if (original) rememberColumn(JSON.parse(original.value) as CollaborativeColumn);
@@ -1566,8 +1572,28 @@ export class TableAuthority extends DurableObject<Env> {
       );
       this.ctx.storage.sql.exec("INSERT OR REPLACE INTO row_revisions VALUES(?,?)", rowId, revision);
       projection.push(...this.rowProjection({ ...row, edited_at: time, edited_by: actor.form ? null : actor.userId }));
+      writtenRows.add(rowId);
     };
     if (["define_relation", "set_relation", "delete_relation"].includes(command.kind)) {
+      if (command.kind === "set_relation") {
+        const definition = this.relations.definition(String(p.relationId));
+        if (
+          definition.targetPageId === meta.pageId &&
+          this.rows(
+            "SELECT id FROM views WHERE json_extract(value,'$.timeline.dependencyRelationId')=? LIMIT 1",
+            definition.id,
+          ).length
+        ) {
+          const rowId = id(p.rowId);
+          const blockers = relationRowIds(p.rowIds, definition.multiple);
+          const previous = new Set(
+            this.relations.snapshot([rowId]).cells.find((cell) => cell.relationId === definition.id)?.rowIds,
+          );
+          const additions = blockers.filter((blocker) => !previous.has(blocker));
+          if (additions.length && closesDependencyLoop(rowId, additions, this.dependencyGraph(definition.id)))
+            return fail(new DependencyLoopError().message, 422, "dependency_loop");
+        }
+      }
       result = this.relations.apply(command, revision, meta.pageId, projection);
       if (command.kind === "delete_relation")
         for (const stored of this.rows<{ id: string; value: string }>("SELECT id,value FROM views")) {
@@ -1823,7 +1849,30 @@ export class TableAuthority extends DurableObject<Env> {
           return fail("Dependencies use a relation from this table to itself.");
         const dependencyShift = input.dependencyShift ?? "none";
         if (!isDependencyShift(dependencyShift)) return fail("Invalid timeline settings.");
-        timeline = { endColumnId, zoom: input.zoom, dependencyRelationId, dependencyShift };
+        if (dependencyRelationId && dependencyRelationId !== previous?.timeline?.dependencyRelationId) {
+          try {
+            waitingOrder(undefined, this.dependencyGraph(dependencyRelationId));
+          } catch (error) {
+            if (error instanceof DependencyLoopError) return fail(error.message, 422, error.code);
+            throw error;
+          }
+        }
+        if (
+          dependencyRelationId &&
+          dependencyShift !== "none" &&
+          actor.taskList &&
+          [columnId, endColumnId].includes(taskColumns(meta.pageId).due)
+        )
+          return fail("Automatic shifting is unavailable for task due dates.", 422, "task_service_required");
+        let timeZone: string;
+        try {
+          timeZone = validateCalendarZone(
+            input.timeZone === undefined ? (previous?.timeline?.timeZone ?? "UTC") : input.timeZone,
+          );
+        } catch {
+          return fail("Choose a valid timeline timezone.");
+        }
+        timeline = { endColumnId, zoom: input.zoom, timeZone, dependencyRelationId, dependencyShift };
       }
       const filters = (p.filters === undefined ? (previous?.filters ?? null) : p.filters) as TableFilter | null;
       this.filterSql(filters);
@@ -2091,11 +2140,13 @@ export class TableAuthority extends DurableObject<Env> {
     const affectedRows =
       schemaChanged || labelsChanged
         ? this.rows<StoredRow>("SELECT * FROM rows ORDER BY id")
-        : result.rowId
-          ? [this.row(result.rowId)]
-          : command.kind === "bulk"
-            ? this.rows<StoredRow>("SELECT * FROM rows ORDER BY id")
-            : [];
+        : command.kind === "reschedule_rows"
+          ? [...writtenRows].map((rowId) => this.row(rowId))
+          : result.rowId
+            ? [this.row(result.rowId)]
+            : command.kind === "bulk"
+              ? this.rows<StoredRow>("SELECT * FROM rows ORDER BY id")
+              : [];
     this.ctx.storage.sql.exec("DELETE FROM staged_computed");
     for (const row of affectedRows) {
       const computed = computeRowFormulas({
@@ -2685,10 +2736,16 @@ export class TableAuthority extends DurableObject<Env> {
       nextCursor: offset + rows.length < metadata.rowCount ? base64({ handle, offset: offset + rows.length }) : null,
     };
   }
-  /**
-   * Moves a timeline row and, when the view follows a dependency relation, every row waiting on it, in one
-   * change. The `undo` form restores earlier dates, skipping rows that changed since.
-   */
+  private dependencyGraph(relationId: string) {
+    return new Map(
+      this.rows<{ row_id: string; value: string }>(
+        "SELECT rc.row_id,rc.value FROM relation_cells rc JOIN rows r ON r.id=rc.row_id WHERE rc.relation_id=?",
+        relationId,
+      ).map((row) => [row.row_id, JSON.parse(row.value) as string[]]),
+    );
+  }
+
+  /** Apply and validate a timeline date edit or an Undo in the command transaction. */
   private reschedule(
     actor: TableActor,
     p: Record<string, unknown>,
@@ -2699,15 +2756,19 @@ export class TableAuthority extends DurableObject<Env> {
     const view = this.view(p.viewId, actor);
     if (view.invalid || view.kind !== "timeline" || !view.columnId)
       return fail("Repair this view before rescheduling rows.");
+    if (p.expectedViewRevision !== view.revision)
+      return fail("The timeline changed. Reload before retrying.", 409, "table_revision_conflict");
     const settings: TimelineSettings = { ...DEFAULT_TIMELINE, ...view.timeline };
-    const startId = view.columnId,
-      endId = settings.endColumnId;
+    const startId = view.columnId;
+    const endId = settings.endColumnId;
     const dateColumns = endId ? [startId, endId] : [startId];
-    if (actor.taskList && !actor.taskMutation) {
-      const reserved = new Set(Object.values(taskColumns(meta.pageId)));
-      if (dateColumns.some((columnId) => reserved.has(columnId)))
-        return fail("Use the task editor to change task dates.", 422, "task_service_required");
-    }
+    const zone = settings.timeZone ?? "UTC";
+    const startColumn = this.column(startId);
+    const endColumn = endId ? this.column(endId) : null;
+    if (startColumn.type !== "date" || (endColumn && endColumn.type !== "date"))
+      return fail("Repair this view before rescheduling rows.");
+    const zones = timelineDateZones(startColumn, endColumn);
+    const dueId = actor.taskList && !actor.taskMutation ? taskColumns(meta.pageId).due : null;
     const dates = (input: unknown) => {
       if (
         !input ||
@@ -2717,15 +2778,44 @@ export class TableAuthority extends DurableObject<Env> {
         Object.keys(input).some((columnId) => !dateColumns.includes(columnId))
       )
         return fail("Reschedule only this timeline's dates.");
+      if (dueId && Object.hasOwn(input, dueId))
+        return fail("Use the task editor to change task due dates.", 422, "task_service_required");
       return input as Record<string, unknown>;
     };
     const revisions = (input: unknown) => {
-      if (!input || typeof input !== "object" || Array.isArray(input)) return fail("Include the cell revisions.");
-      return input as Record<string, unknown>;
+      if (!input || typeof input !== "object" || Array.isArray(input))
+        return fail("Include both timeline date revisions.");
+      const expected = input as Record<string, unknown>;
+      if (dateColumns.some((columnId) => !Number.isSafeInteger(expected[columnId]) || Number(expected[columnId]) < 0))
+        return fail("Reload the timeline before moving dates.", 409, "cell_revision_conflict");
+      return expected;
     };
-    const cellRevision = (rowId: string, columnId: string) =>
-      this.rows<{ revision: number }>("SELECT revision FROM cells WHERE row_id=? AND column_id=?", rowId, columnId)[0]
-        ?.revision ?? 0;
+    const read = (rowId: string) => {
+      const records = this.rows<{ column_id: string; value: string; revision: number }>(
+        "SELECT column_id,value,revision FROM cells WHERE row_id=? AND column_id IN (?,?)",
+        rowId,
+        startId,
+        endId,
+      );
+      return {
+        cells: Object.fromEntries(records.map((cell) => [cell.column_id, JSON.parse(cell.value) as TableValue])),
+        revisions: Object.fromEntries(records.map((cell) => [cell.column_id, cell.revision])),
+      };
+    };
+    const days = (cells: Record<string, unknown>): TaskDates => ({
+      start: cells[startId] ?? null,
+      end: endId ? (cells[endId] ?? null) : null,
+    });
+    const validate = (cells: Record<string, unknown>): void => {
+      const { start, end } = days(cells);
+      try {
+        validateTimelineRange(start, end, zone, zones);
+      } catch (error) {
+        fail(error instanceof Error ? error.message : "Choose valid timeline dates.");
+      }
+    };
+    const matches = (expected: Record<string, unknown>, actual: Record<string, number>) =>
+      dateColumns.every((columnId) => expected[columnId] === (actual[columnId] ?? 0));
     if (p.undo !== undefined) {
       if (!Array.isArray(p.undo) || !p.undo.length || p.undo.length > DEPENDENCY_SHIFT_LIMIT + 1)
         return fail("Invalid undo.");
@@ -2734,85 +2824,65 @@ export class TableAuthority extends DurableObject<Env> {
       for (const item of p.undo as unknown[]) {
         if (!item || typeof item !== "object") return fail("Invalid undo.");
         const entry = item as Record<string, unknown>;
-        const rowId = id(entry.rowId),
-          values = dates(entry.values),
-          expected = revisions(entry.expectedCellRevisions);
-        // Rows deleted or edited since the reschedule keep their newer state.
-        if (
-          !this.rows("SELECT id FROM rows WHERE id=?", rowId).length ||
-          Object.keys(values).some((columnId) => expected[columnId] !== cellRevision(rowId, columnId))
-        ) {
+        const rowId = id(entry.rowId);
+        const values = dates(entry.values);
+        const expected = revisions(entry.expectedCellRevisions);
+        const current = read(rowId);
+        if (!this.rows("SELECT id FROM rows WHERE id=?", rowId).length || !matches(expected, current.revisions)) {
           skipped++;
           continue;
         }
+        validate({ ...current.cells, ...values });
         setCells(rowId, values, expected);
         restored++;
       }
       return { restored, skipped };
     }
     const rowId = id(p.rowId);
-    const datesOf = (cells: Record<string, TableValue>): TaskDates => ({
-      start: cells[startId] ?? null,
-      end: endId ? (cells[endId] ?? null) : null,
-    });
-    const changes: Array<{ rowId: string; before: Record<string, TableValue>; after: Record<string, TableValue> }> = [];
-    const write = (target: string, values: Record<string, unknown>, expected?: Record<string, unknown>) => {
-      const before = this.rowValue(this.row(target)).cells;
-      setCells(target, values, expected);
-      const after = this.rowValue(this.row(target)).cells;
-      const columns = Object.keys(values);
-      changes.push({
-        rowId: target,
-        before: Object.fromEntries(columns.map((columnId) => [columnId, before[columnId] ?? null])),
-        after: Object.fromEntries(columns.map((columnId) => [columnId, after[columnId] ?? null])),
-      });
-      return { before: datesOf(before), after: datesOf(after) };
-    };
-    const moved = write(rowId, dates(p.values), revisions(p.expectedCellRevisions));
+    this.row(rowId);
+    const current = read(rowId);
+    const values = dates(p.values);
+    const expected = revisions(p.expectedCellRevisions);
+    if (!matches(expected, current.revisions))
+      return fail("The timeline dates changed. Reload before retrying.", 409, "cell_revision_conflict");
+    validate({ ...current.cells, ...values });
+
     const relationId = settings.dependencyRelationId;
+    const shifts = new Map<string, Record<string, unknown>>();
     if (
       relationId &&
       settings.dependencyShift !== "none" &&
+      !dateColumns.includes(dueId ?? "") &&
       this.relations
         .definitions()
         .some((definition) => definition.id === relationId && definition.targetPageId === meta.pageId)
     ) {
-      const blockedBy = new Map(
-        this.rows<{ row_id: string; value: string }>(
-          "SELECT row_id,value FROM relation_cells WHERE relation_id=?",
-          relationId,
-        ).map((row) => [row.row_id, JSON.parse(row.value) as string[]]),
-      );
-      const columns = new Map(this.columns().map((column) => [column.id, column]));
+      const blockedBy = this.dependencyGraph(relationId);
       try {
         const waiting = waitingOrder(rowId, blockedBy);
         const needed = new Set([rowId, ...waiting, ...waiting.flatMap((target) => blockedBy.get(target) ?? [])]);
         const tasks = new Map(
-          this.rows<StoredRow>(
-            "SELECT * FROM rows WHERE id IN (SELECT value FROM json_each(?))",
+          this.rows<{ id: string; start: string | null; end: string | null }>(
+            "SELECT r.id,s.value start,e.value end FROM rows r LEFT JOIN cells s ON s.row_id=r.id AND s.column_id=? LEFT JOIN cells e ON e.row_id=r.id AND e.column_id=? WHERE r.id IN (SELECT value FROM json_each(?))",
+            startId,
+            endId,
             JSON.stringify([...needed]),
-          ).map((row) => [row.id, datesOf(this.rowValue(row).cells)] as const),
+          ).map(
+            (row) => [row.id, { start: JSON.parse(row.start ?? "null"), end: JSON.parse(row.end ?? "null") }] as const,
+          ),
         );
-        const shifts = planDependencyShift({
+        tasks.set(rowId, days({ ...current.cells, ...values }));
+        for (const [target, shift] of planDependencyShift({
           movedId: rowId,
-          before: moved.before,
+          before: days(current.cells),
           tasks,
           blockedBy,
+          order: waiting,
           mode: settings.dependencyShift ?? "none",
-          zones: Object.fromEntries(
-            (
-              [
-                ["start", startId],
-                ["end", endId],
-              ] as const
-            ).flatMap(([edge, columnId]) => {
-              const zone = columnId ? columns.get(columnId)?.config?.timeZone : undefined;
-              return typeof zone === "string" ? [[edge, zone]] : [];
-            }),
-          ),
-        });
-        for (const [target, shift] of shifts)
-          write(target, {
+          zones,
+          timeZone: zone,
+        }))
+          shifts.set(target, {
             [startId]: shift.start,
             ...(endId && shift.end !== undefined ? { [endId]: shift.end } : {}),
           });
@@ -2822,6 +2892,21 @@ export class TableAuthority extends DurableObject<Env> {
         return fail(error instanceof Error ? error.message : "These rows can't be rescheduled.");
       }
     }
+    const write = (target: string, updates: Record<string, unknown>, previous: ReturnType<typeof read>) => {
+      setCells(target, updates);
+      const after = read(target);
+      const keys = Object.keys(updates);
+      return {
+        rowId: target,
+        before: Object.fromEntries(keys.map((columnId) => [columnId, previous.cells[columnId] ?? null])),
+        after: Object.fromEntries(keys.map((columnId) => [columnId, after.cells[columnId] ?? null])),
+        expectedCellRevisions: Object.fromEntries(
+          dateColumns.map((columnId) => [columnId, after.revisions[columnId] ?? 0]),
+        ),
+      };
+    };
+    const changes = [write(rowId, values, current)];
+    for (const [target, updates] of shifts) changes.push(write(target, updates, read(target)));
     return { rowId, revision, changes };
   }
   private queryInputs(url: URL, actor: TableActor) {
@@ -2830,7 +2915,14 @@ export class TableAuthority extends DurableObject<Env> {
       views = this.views(actor);
     const viewId = url.searchParams.get("viewId"),
       view = viewId ? this.view(viewId, actor) : null;
-    const invalidView = Boolean(view?.invalid);
+    const validDate = (columnId: string | null | undefined) =>
+      columns.some((column) => column.id === columnId && column.type === "date");
+    const invalidView = Boolean(
+      view?.invalid ||
+      (view?.kind === "timeline" &&
+        (!validDate(view.columnId) || (view.timeline?.endColumnId && !validDate(view.timeline.endColumnId)))),
+    );
+
     // Compilation validates references; execution belongs exclusively to query().
     const filter = this.filterSql(invalidView ? null : (view?.filters ?? null));
     let calendar: { month: string; zone: string; columnId: string } | null = null;
@@ -2845,23 +2937,34 @@ export class TableAuthority extends DurableObject<Env> {
       }
       calendar = { month, zone, columnId: view.columnId };
     }
-    let timeline: { start: number; end: number; zone: string; columnId: string; endColumnId: string | null } | null =
-      null;
+    let timeline: {
+      start: number;
+      end: number;
+      zone: string;
+      anchor: string;
+      zones: TimelineZones;
+      columnId: string;
+      endColumnId: string | null;
+    } | null = null;
     if (url.searchParams.has("anchor") && view?.kind === "timeline" && view.columnId && !invalidView) {
-      const anchor = url.searchParams.get("anchor"),
-        settings = view.timeline ?? DEFAULT_TIMELINE;
-      if (!parseTimelineDay(anchor)) return fail("Invalid timeline day.");
-      let zone: string;
+      const requested = url.searchParams.get("anchor");
+      const settings = view.timeline ?? DEFAULT_TIMELINE;
+      const zone = settings.timeZone ?? "UTC";
+      const anchor = parseTimelineDay(requested === "today" ? calendarDay(new Date().toISOString(), zone) : requested);
+      if (!anchor) return fail("Invalid timeline day.");
       try {
-        zone = validateCalendarZone(url.searchParams.get("timeZone") ?? "UTC");
+        if (url.searchParams.has("timeZone")) validateCalendarZone(url.searchParams.get("timeZone"));
       } catch {
         return fail("Choose a valid timeline display timezone.");
       }
-      const range = timelineWindow(anchor!, settings.zoom);
       timeline = {
-        start: range.start,
-        end: range.end,
+        ...timelineInstantWindow(timelineWindow(anchor, settings.zoom), zone),
+        anchor,
         zone,
+        zones: timelineDateZones(
+          columns.find((column) => column.id === view.columnId),
+          columns.find((column) => column.id === settings.endColumnId),
+        ),
         columnId: view.columnId,
         endColumnId: settings.endColumnId,
       };
@@ -2871,7 +2974,7 @@ export class TableAuthority extends DurableObject<Env> {
     return { meta, columns, views, viewId, view, invalidView, filter, calendar, timeline, limit };
   }
   private queryCoverage(url: URL, actor: TableActor): TableQueryCoverage {
-    const { meta, columns, views, view, invalidView } = this.queryInputs(url, actor);
+    const { meta, columns, views, view, invalidView, timeline } = this.queryInputs(url, actor);
     return {
       protocolVersion: TABLE_PROTOCOL_VERSION,
       pageId: meta.pageId,
@@ -2882,6 +2985,7 @@ export class TableAuthority extends DurableObject<Env> {
       views,
       view,
       invalidView,
+      ...(timeline ? { timelineAnchor: timeline.anchor } : {}),
     };
   }
   private query(url: URL, actor: TableActor, publicTaskIds: string[] | null = null): TableQueryResult {
@@ -2920,35 +3024,48 @@ export class TableAuthority extends DurableObject<Env> {
       filter.sql += " AND r.id IN (SELECT value FROM json_each(?))";
       filter.binds.push(JSON.stringify(matching.map((row) => row.id)));
     }
-    if (timeline) {
-      // Bars that touch the loaded days, plus rows without a start so they can be scheduled.
-      const matching = this.rows<StoredRow>(`SELECT r.* FROM rows r WHERE ${filter.sql}`, ...filter.binds).filter(
-        (row) => {
-          const cells = this.rowValue(row).cells;
-          const bar = timelineBar(
-            cells[timeline.columnId],
-            timeline.endColumnId ? cells[timeline.endColumnId] : null,
-            timeline.zone,
-          );
-          return bar ? overlapsWindow(bar, timeline) : url.searchParams.get("includeUnscheduled") === "true";
-        },
-      );
-      filter.sql += " AND r.id IN (SELECT value FROM json_each(?))";
-      filter.binds.push(JSON.stringify(matching.map((row) => row.id)));
-    }
     const cursor = url.searchParams.get("cursor"),
       decoded = cursor
-        ? (unbase64(cursor) as { revision: number; offset: number; viewId: string | null; query: string })
+        ? (unbase64(cursor) as {
+            revision: number;
+            offset: number;
+            viewId: string | null;
+            query: string;
+            timelineAnchor?: string;
+          })
         : null;
     if (
       decoded &&
       (decoded.revision !== meta.revision ||
         decoded.viewId !== viewId ||
+        decoded.timelineAnchor !== timeline?.anchor ||
         decoded.query !== JSON.stringify([...url.searchParams].filter(([key]) => key !== "cursor")))
     )
       return fail("The table changed. Restart pagination.", 409, "table_cursor_stale");
     const offset = decoded?.offset ?? 0;
     if (!Number.isSafeInteger(offset) || offset < 0 || offset > TABLE_MAX_ROWS) return fail("Invalid cursor.");
+    if (timeline) {
+      const includeUnscheduled = url.searchParams.get("includeUnscheduled") === "true";
+      const matching = this.rows<{ id: string; start: string | null; end: string | null }>(
+        `WITH candidates AS (SELECT r.id FROM rows r WHERE ${filter.sql})
+         SELECT r.id,s.value start,e.value end FROM candidates r
+         LEFT JOIN cells s ON s.row_id=r.id AND s.column_id=?
+         LEFT JOIN cells e ON e.row_id=r.id AND e.column_id=?`,
+        ...filter.binds,
+        timeline.columnId,
+        timeline.endColumnId,
+      ).filter((row) => {
+        const bar = timelineInterval(
+          JSON.parse(row.start ?? "null"),
+          JSON.parse(row.end ?? "null"),
+          timeline.zone,
+          timeline.zones,
+        );
+        return bar ? overlapsWindow(bar, timeline) : includeUnscheduled;
+      });
+      filter.sql += " AND r.id IN (SELECT value FROM json_each(?))";
+      filter.binds.push(JSON.stringify(matching.map((row) => row.id)));
+    }
     const count = this.rows<{ count: number }>(
       `SELECT count(*) count FROM rows r WHERE ${filter.sql}`,
       ...filter.binds,
@@ -2975,10 +3092,21 @@ export class TableAuthority extends DurableObject<Env> {
     const calculations: Record<string, CalculationResult> = {};
     for (const [columnId, kind] of Object.entries(invalidView ? {} : (view?.calculations ?? {}))) {
       const property = this.column(columnId);
-      const inputs = this.rows<StoredRow>(`SELECT r.* FROM rows r WHERE ${filter.sql}`, ...filter.binds).map((row) => {
-        const value = this.rowValue(row);
-        return property.type === "formula" ? value.computedCells?.[columnId]?.value : value.cells[columnId];
-      });
+      const inputs = metadataColumns.has(property.type)
+        ? this.rows<{ value: string | number | null }>(
+            `SELECT ${this.expression(columnId)} value FROM rows r WHERE ${filter.sql}`,
+            ...filter.binds,
+          ).map(({ value }) => (typeof value === "number" ? new Date(value).toISOString() : value))
+        : this.rows<{ value: string | null }>(
+            `WITH candidates AS (SELECT r.id FROM rows r WHERE ${filter.sql})
+             SELECT c.value FROM candidates r LEFT JOIN ${property.type === "formula" ? "computed" : "cells"} c
+             ON c.row_id=r.id AND c.column_id=?`,
+            ...filter.binds,
+            columnId,
+          ).map(({ value }) => {
+            const cell = JSON.parse(value ?? "null") as TableValue | ComputedValue;
+            return property.type === "formula" ? (cell as ComputedValue | null)?.value : cell;
+          });
       calculations[columnId] = calculateColumn(kind, inputs);
     }
     return {
@@ -3001,10 +3129,12 @@ export class TableAuthority extends DurableObject<Env> {
               revision: meta.revision,
               offset: offset + rows.length,
               viewId,
+              ...(timeline ? { timelineAnchor: timeline.anchor } : {}),
               query: JSON.stringify([...url.searchParams].filter(([key]) => key !== "cursor")),
             })
           : null,
       invalidView,
+      ...(timeline ? { timelineAnchor: timeline.anchor } : {}),
     };
   }
   private async verification() {

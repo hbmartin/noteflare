@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { completeEnrollment, signInOwner, createTestSpace } from "./security-helpers";
+import { completeEnrollment, signInOwner, createTestSpace, editableDocument } from "./security-helpers";
 
 async function migratedTable(page: Page) {
   await signInOwner(page);
@@ -11,9 +11,9 @@ async function migratedTable(page: Page) {
   const table = (await created.json()).page;
   const enabled = await page.request.post(`/api/tables/${table.id}/authority`);
   expect(enabled.status()).toBe(200);
-  const command = async (kind: string, payload: Record<string, unknown>) => {
+  const command = async (kind: string, payload: Record<string, unknown>, expectedRevision?: number) => {
     const response = await page.request.post(`/api/tables/${table.id}/commands`, {
-      data: { operationId: crypto.randomUUID(), kind, payload },
+      data: { operationId: crypto.randomUUID(), kind, payload, expectedRevision },
     });
     expect(response.status()).toBe(200);
     return response.json();
@@ -28,7 +28,7 @@ async function migratedTable(page: Page) {
   await command("create_column", { id: state, name: "State", type: "select" });
   await command("add_option", { columnId: state, id: todo, label: "Todo" });
   await command("add_option", { columnId: state, id: done, label: "Done" });
-  return { table, title, state, amount, todo, done, command };
+  return { table, space, title, state, amount, todo, done, command };
 }
 
 test("migrated Grid and Board insert the explicit group over saved equality defaults", async ({ page }) => {
@@ -62,6 +62,114 @@ test("migrated Grid and Board insert the explicit group over saved equality defa
   await page.getByLabel("Saved table view").selectOption("");
   await expect(page.getByLabel("Title", { exact: true })).toHaveValue("Board insertion");
   await expect(page.getByLabel("State", { exact: true })).toHaveValue(f.done);
+});
+
+test("Timeline pointer activation, linked dependency picker, paging and Undo", async ({ page }) => {
+  test.setTimeout(90_000);
+  await page.context().route("**/api/me", async (route) => {
+    const response = await route.fetch();
+    const data = await response.json();
+    await route.fulfill({ response, json: { ...data, features: { ...data.features, editorBlocksV2: true } } });
+  });
+  const f = await migratedTable(page);
+  const viewId = "timeline-plan";
+  const start = "timeline-start";
+  const end = "timeline-end";
+  const relationId = "timeline-blocked";
+  const day = (offset: number) => new Date(Date.now() + offset * 86_400_000).toISOString().slice(0, 10);
+  const baseline = day(0),
+    waiting = day(1),
+    pushed = day(2),
+    later = day(5);
+  await f.command("create_column", { id: start, name: "Starts", type: "date" });
+  await f.command("create_column", { id: end, name: "Ends", type: "date" });
+  await f.command("bulk", {
+    commands: [
+      {
+        kind: "create_row",
+        payload: { id: "blocker", values: { [f.title]: "Blocker", [start]: baseline, [end]: baseline } },
+      },
+      { kind: "create_row", payload: { id: "waiting", values: { [f.title]: "Waiting", [start]: waiting } } },
+      ...Array.from({ length: 101 }, (_, i) => ({
+        kind: "create_row",
+        payload: { id: `filler-${i}`, values: { [f.title]: `Filler ${i}`, [start]: later } },
+      })),
+    ],
+  });
+  const query = () => page.request.get(`/api/tables/${f.table.id}/query`).then((response) => response.json());
+  await f.command(
+    "define_relation",
+    {
+      definition: { version: 1, id: relationId, name: "Blocked by", targetPageId: f.table.id, multiple: true },
+    },
+    (await query()).revision,
+  );
+  await f.command("save_view", {
+    id: viewId,
+    name: "Timeline plan",
+    kind: "timeline",
+    columnId: start,
+    timeline: {
+      endColumnId: end,
+      zoom: "week",
+      timeZone: "UTC",
+      dependencyRelationId: relationId,
+      dependencyShift: "overlap",
+    },
+  });
+  await page.goto(`/?page=${f.table.id}`);
+  await page.getByLabel("Saved table view").selectOption(viewId);
+  const bar = page.getByRole("button", { name: /^Blocker:/ });
+  const opened = page.waitForResponse(
+    (response) =>
+      new URL(response.url()).pathname === `/api/tables/${f.table.id}/rows/blocker/page` &&
+      response.request().method() === "POST",
+  );
+  await bar.click();
+  expect((await opened).ok()).toBe(true);
+
+  const created = await page.request.post("/api/pages", {
+    data: { kind: "document", title: "Linked timeline", spaceId: f.space.id },
+  });
+  expect(created.ok()).toBe(true);
+  const host = (await created.json()).page;
+  await page.goto(`/?page=${host.id}`);
+  const editor = await editableDocument(page, host.id);
+  await editor.click();
+  await page.keyboard.type("/database");
+  await page.getByText("Linked database", { exact: true }).last().click();
+  const linked = page.locator(".editor-linked-table");
+  await linked.getByLabel("Find a table").fill(f.table.title);
+  await linked.getByRole("button", { name: f.table.title, exact: true }).click();
+  await linked.getByLabel("Saved table view").selectOption(viewId);
+
+  await linked.getByRole("button", { name: "Add dependency from Blocker" }).press("Enter");
+  const picker = linked.getByLabel("Waiting row");
+  await expect(picker).toBeFocused();
+  await picker.selectOption("waiting");
+  await linked.getByRole("button", { name: "Add dependency", exact: true }).press("Enter");
+  await expect(linked.getByRole("button", { name: "Waiting waits on Blocker" })).toHaveCount(1);
+  await linked.getByRole("button", { name: "Load more rows" }).click();
+  await expect(linked.getByRole("button", { name: "Filler 100", exact: true })).toHaveCount(1);
+  await expect(linked.getByRole("button", { name: "Waiting waits on Blocker" })).toHaveCount(1);
+
+  const linkedBar = linked.getByRole("button", { name: /^Blocker:/ });
+  await linkedBar.scrollIntoViewIfNeeded();
+  const rect = (await linkedBar.boundingBox())!;
+  const x = rect.x + rect.width / 2;
+  const y = rect.y + rect.height / 2;
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(x + 32, y, { steps: 6 });
+  await page.mouse.up();
+  await expect(linked.getByText("Moved 1 waiting row too.")).toBeVisible();
+  const dateOfWaiting = async () =>
+    (await query()).rows.find((row: { id: string; cells: Record<string, string> }) => row.id === "waiting")?.cells[
+      start
+    ];
+  await expect.poll(dateOfWaiting).toBe(pushed);
+  await linked.getByRole("button", { name: "Undo", exact: true }).click();
+  await expect.poll(dateOfWaiting).toBe(waiting);
 });
 
 test("two browser writers converge on ordered cells and reload canonical data after reconnect", async ({
