@@ -38,6 +38,7 @@ const ATOM_BLOCKS = new Set([
   "linkToPage",
   "linkedDiagram",
   "linkedTableView",
+  "pageList",
   "tabs",
   "tabPanel",
   "footnotes",
@@ -249,6 +250,7 @@ export function requiredDocumentCapabilities(document: ProseMirrorJson) {
     footnoteReference: "footnotes-v1",
     statusBadge: "status-badges-v1",
     linkedTableView: "linked-table-views-v1",
+    pageList: "page-lists-v1",
   };
   const structural = new Set([
     "doc",

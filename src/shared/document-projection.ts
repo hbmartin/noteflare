@@ -1,3 +1,4 @@
+import { pageListNodeHeading } from "./page-lists.ts";
 import { collapseWhitespace as normalizeText, hasUrlControls } from "./text.ts";
 import type { ProseMirrorJson } from "./types";
 import { dateMentionFromProps, readableDateMention, type DateMention } from "./date-mentions.ts";
@@ -417,6 +418,13 @@ function serializeNode(
       : `${fence}${language}\n${code}\n${fence}\n\n`;
   }
   if (type === "divider" || type === "horizontalRule") return format === "html" ? "<hr>" : "---\n\n";
+  if (type === "pageList") {
+    // The listed pages depend on who reads, so exports and shares keep only the heading.
+    const heading = pageListNodeHeading(node);
+    return format === "html"
+      ? `<p class="page-list"><strong>${escapeHtml(heading)}</strong></p>`
+      : `**${escapeMarkdownText(heading)}**\n\n`;
+  }
   if (["image", "audio", "video", "file", "pdf"].includes(type)) {
     const source = safeUrl(node.attrs?.url) ?? "";
     const url = safeUrl(options.mediaHref ? options.mediaHref(source) : source) ?? "";

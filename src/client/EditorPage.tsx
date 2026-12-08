@@ -68,6 +68,7 @@ import { downloadOfflineMarkdown, offlineCopyMarkdown, offlineCopyMarkdownFromKe
 import { createDocumentCloseReconciler } from "./document-connection";
 import { reportClientError } from "./telemetry";
 import { editorBlockFactories, EmbedFeatureContext, safeBookmarkUrl } from "./editor-blocks";
+import { requestPageListSettings } from "./PageListBlock";
 import { resolveEmbed } from "../shared/embed-providers";
 import { notesCommentSchema, notesSchema } from "./mentions";
 import { DateMentionContext } from "./DateMentionChip";
@@ -1901,6 +1902,31 @@ function MountedCollaborativeEditor({
                     ],
                   });
                 },
+              },
+              {
+                title: "Recently updated",
+                subtext: "List the pages that changed most recently",
+                aliases: ["recent", "page list", "recently updated"],
+                group: "NoteFlare",
+                icon: <span>↻</span>,
+                onItemClick: () =>
+                  requestPageListSettings(
+                    insertOrUpdateBlockForSlashMenu(editor, { type: "pageList", props: { mode: "recent" } }).id,
+                  ),
+              },
+              {
+                title: "Pages by tag",
+                subtext: "List the pages that carry chosen tags",
+                aliases: ["tags", "labels", "pages by tag", "page list"],
+                group: "NoteFlare",
+                icon: <span>#</span>,
+                onItemClick: () =>
+                  requestPageListSettings(
+                    insertOrUpdateBlockForSlashMenu(editor, {
+                      type: "pageList",
+                      props: { mode: "tags", scope: "workspace" },
+                    }).id,
+                  ),
               },
               {
                 title: "Linked database",

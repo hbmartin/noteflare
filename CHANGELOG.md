@@ -4,6 +4,8 @@ User-visible and operator-relevant changes. The dated summaries below are retros
 
 ## Unreleased
 
+- Documents can insert live **Recently updated** and **Pages by tag** lists (behind `EDITOR_BLOCKS_V2_ENABLED`). Lists query `POST /api/page-lists/query` with each reader's access, refresh as pages change, and store only their settings. Exports, shares and search see only the heading. Older editors open documents with page lists read-only (`page-lists-v1`). No migration is required.
+
 - Pages can be duplicated from the page or sidebar menu. The copy lands right after the original and can include its comment threads, copied without notifications. Templates made from a page no longer carry comment highlights or API receipts that belong to the original. No migration is required.
 
 - Editors can lock a page from its menu so its content, title, icon and cover stay read-only for everyone until an editor unlocks it. Connected editors drop to read-only, and the lock is enforced for MCP, the `/v1` API (`is_locked`) and table commands. Documents also gain a personal Read mode toggle. Requires migration 0123.

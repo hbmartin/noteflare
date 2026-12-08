@@ -25,6 +25,8 @@ import {
 } from "../shared/editor-features";
 
 import { LinkedTableView } from "./LinkedTableView";
+import { PageListBlock } from "./PageListBlock";
+import { pageListConfig, pageListHeading, parsePageListConfig } from "../shared/page-lists";
 import { remapFeatureSlice } from "./editor-copy";
 import { moveTabPanel, duplicateTabPanel } from "./tab-operations";
 
@@ -306,6 +308,26 @@ function revealFootnote(editor: FeatureEditor, id: string, type: "footnoteDefini
 }
 
 export const featureBlockSpecs = {
+  pageList: createReactBlockSpec(pageListConfig, {
+    render: ({ block, editor }) => (
+      <PageListBlock
+        id={block.id}
+        props={block.props}
+        editable={editor.isEditable}
+        save={(changes) => {
+          // Merge with the block as it is now, so a collaborator's edit to another setting survives.
+          const current = editor.getBlock(block.id);
+          if (current?.type === "pageList" && editor.isEditable)
+            editor.updateBlock(current, { props: { ...current.props, ...changes } });
+        }}
+      />
+    ),
+    toExternalHTML: ({ block }) => (
+      <p>
+        <strong>{pageListHeading(parsePageListConfig(block.props))}</strong>
+      </p>
+    ),
+  })(),
   linkedTableView: createReactBlockSpec(linkedTableViewConfig, {
     render: ({ block, editor }) => (
       <LinkedTableView

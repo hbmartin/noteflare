@@ -20,7 +20,7 @@ import {
 } from "./offline-catalog";
 
 const EDITOR_CAPABILITIES =
-  "native-tables-v1,tabs-v1,footnotes-v1,status-badges-v1,linked-table-views-v1,diagram-links-v1";
+  "native-tables-v1,tabs-v1,footnotes-v1,status-badges-v1,linked-table-views-v1,diagram-links-v1,page-lists-v1";
 
 export const OFFLINE_COPY_MISSING_MESSAGE = "This offline document copy is no longer on this device.";
 const OFFLINE_STORAGE_TIMEOUT_MESSAGE = "Offline document storage did not finish loading.";
