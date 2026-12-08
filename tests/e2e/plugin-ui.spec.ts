@@ -2391,10 +2391,10 @@ async function pressKeyAndObserveScroll(
   page: Page,
   scroller: Locator,
   key: string,
-  { axis = "top", waitForEnd = false }: { axis?: "left" | "top"; waitForEnd?: boolean } = {},
+  { axis = "top", sign = 1, waitForEnd = false }: { axis?: "left" | "top"; sign?: -1 | 1; waitForEnd?: boolean } = {},
 ) {
   await scroller.evaluate(
-    (element, { scrollAxis, expectedKey, untilEnd }) => {
+    (element, { scrollAxis, scrollSign, expectedKey, untilEnd }) => {
       element.removeAttribute("data-key-scroll");
       element.removeAttribute("data-key-scroll-duration");
       const offset = () => (scrollAxis === "left" ? element.scrollLeft : element.scrollTop);
@@ -2406,7 +2406,7 @@ async function pressKeyAndObserveScroll(
         const start = performance.now();
         const before = offset();
         function onScroll() {
-          if (offset() <= before) return;
+          if ((offset() - before) * scrollSign <= 0) return;
           element.setAttribute("data-key-scroll", "true");
           target.removeEventListener("scroll", onScroll);
         }
@@ -2421,7 +2421,7 @@ async function pressKeyAndObserveScroll(
       }
       window.addEventListener("keydown", onKey, true);
     },
-    { scrollAxis: axis, expectedKey: key.split("+").at(-1), untilEnd: waitForEnd },
+    { scrollAxis: axis, scrollSign: sign, expectedKey: key.split("+").at(-1), untilEnd: waitForEnd },
   );
   await page.keyboard.press(key);
   await expect(scroller).toHaveAttribute("data-key-scroll", "true");
@@ -2525,7 +2525,9 @@ test("a key with nothing focused scrolls a held nested scroller without taking p
     await loadMore();
     const scroller = await mountScrollFixture(ui);
     await scroller.evaluate((element) => {
-      // A trusted content press establishes Chromium's scroll target without starting a thumb drag.
+      // A trusted content press establishes Chromium's scroll target without starting a thumb drag. A held thumb
+      // pulls its scroller back once a key's scroll ends, which is real drag evidence. The "nested scrollbar with a
+      // withheld release" drag scenarios cover a held nested thumb whose release is seen only on hover.
       const child = element.firstElementChild as HTMLElement;
       child.style.pointerEvents = "none";
       const focusableChild = document.createElement("button");
@@ -2588,11 +2590,11 @@ test("modified navigation keys preserve paging focus during a held press in Fire
   await dispatchPointer(root, "pointerdown", contact);
   try {
     await completeListingWhileHeld(page, pager);
-    const arrow = horizontal ? "ArrowRight" : "ArrowDown";
     const axis = horizontal ? "left" : "top";
     await pressKeyAndObserveScroll(page, root, horizontal ? "Alt+ArrowRight" : "Control+ArrowDown", { axis });
     await waitForViewportScrollToSettle(root);
-    await pressKeyAndObserveScroll(page, root, arrow, { axis });
+    // A modified key can scroll to the end, so scroll back. Any navigation key would take focus after a drag.
+    await pressKeyAndObserveScroll(page, root, horizontal ? "ArrowLeft" : "ArrowUp", { axis, sign: -1 });
     await expect(body).toBeFocused();
   } finally {
     await dispatchPointer(root, "pointerup", { ...contact, buttons: 0 });

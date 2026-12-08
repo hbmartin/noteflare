@@ -2,6 +2,8 @@ export type ScrollDirection = { axis: "left" | "top"; sign: -1 | 1 };
 export type FrameTime = { frame: number; time: number };
 export type KeyboardScroll = ScrollDirection & {
   key: string;
+  // macOS sends no keyup for a key released while Cmd is held.
+  commandHeld: boolean;
   offset: number;
   pressed: FrameTime;
   released?: FrameTime;
@@ -32,7 +34,8 @@ export const sidebarNavigationKeys = new Map<string, ScrollDirection>([
 ]);
 
 function scrollBrowser(userAgent: string): KeyboardScrollPolicy["browser"] {
-  if (/\b(?:Chrome|Chromium)\//.test(userAgent)) return "chromium";
+  // Headless Chromium reports HeadlessChrome/.
+  if (/(?:Chrome|Chromium)\//.test(userAgent)) return "chromium";
   if (/\bGecko\//.test(userAgent)) return "firefox";
   if (/\bAppleWebKit\//.test(userAgent)) return "webkit";
   return "other";
@@ -47,7 +50,8 @@ export function keyboardScrollPolicy({
   const mac = /Mac/.test(platform);
   const macWebKit = browser === "webkit" && mac;
   const macFirefox = browser === "firefox" && mac;
-  const desktopFirefox = browser === "firefox" && /^(Win|Linux)/.test(platform) && !userAgent.includes("Android");
+  // Unix desktops other than macOS share Linux's bindings.
+  const desktopFirefox = browser === "firefox" && !apple && !userAgent.includes("Android");
   const controlArrows = macWebKit || desktopFirefox;
   return {
     browser,
@@ -76,8 +80,17 @@ export function keyboardScrollDirection(
   return sidebarNavigationKeys.get(key);
 }
 
+type Budget = { frames: number; ms: number };
+// A key that has moved nothing for this long has stopped scrolling.
+const keyboardScrollIdle: Budget = { frames: 6, ms: 100 };
+// Chromium animates a key's scroll for about 150 ms. WebKit's limit starts at keyup.
+const keyboardScrollLimit: Budget = { frames: 24, ms: 400 };
+// Firefox animates for a user-configured duration, and WebKit can miss a keyup. Movement that keeps a key
+// active this long after its last keydown can be a drag. It also outlasts macOS's longest key-repeat delay.
+const extendedKeyboardScrollLimit: Budget = { frames: 120, ms: 2000 };
+
 // Rendered frames keep a long task from aging a key while the browser cannot deliver scroll events.
-function elapsed(since: FrameTime, frames: number, ms: number, now: FrameTime) {
+function elapsed(since: FrameTime, { frames, ms }: Budget, now: FrameTime) {
   return now.frame - since.frame >= frames && now.time - since.time >= ms;
 }
 
@@ -86,9 +99,17 @@ export function keyboardScrollEnded(
   now: FrameTime,
   browser: KeyboardScrollPolicy["browser"],
 ) {
-  if (elapsed(lastMovement ?? pressed, 6, 100, now)) return true;
-  // Firefox can keep scrolling for a user-configured duration. WebKit can scroll until keyup.
-  if (browser === "firefox") return false;
-  const limitStart = browser === "webkit" ? released : pressed;
-  return !!limitStart && elapsed(limitStart, 24, 400, now);
+  if (elapsed(lastMovement ?? pressed, keyboardScrollIdle, now)) return true;
+  // WebKit can scroll until keyup.
+  if (browser === "webkit" && released) return elapsed(released, keyboardScrollLimit, now);
+  const extended = browser === "firefox" || browser === "webkit";
+  return elapsed(pressed, extended ? extendedKeyboardScrollLimit : keyboardScrollLimit, now);
+}
+
+// Cmd's own keyup ends the keys pressed with it.
+export function keyReleasesScroll(
+  { key, commandHeld }: Pick<KeyboardScroll, "key" | "commandHeld">,
+  event: Pick<KeyboardEvent, "code" | "key">,
+) {
+  return key === (event.code || event.key) || (commandHeld && event.key === "Meta");
 }
