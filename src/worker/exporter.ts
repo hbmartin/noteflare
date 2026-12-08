@@ -30,6 +30,15 @@ const LINKED_DIAGRAM_ASSET_LIMIT = 64;
 const PORTABLE_COVER_METADATA_PATH = ".noteflare-page.json";
 // Browser Rendering loads the HTML from about:blank, so session-gated attachment URLs never resolve there.
 const PDF_INLINE_ASSET_LIMIT = 24 * 1024 * 1024;
+// Copied into the static assets by scripts/build-export-assets.mjs so the Worker bundle stays small.
+const MERMAID_SCRIPT_PATH = "/export-assets/mermaid.min.js";
+const MATH_FONT_PATH = "/export-assets/stix-two-math.woff2";
+const MERMAID_BLOCK = '<pre class="mermaid">';
+const MERMAID_DONE = "data-noteflare-mermaid-done";
+const MERMAID_SCRIPT_IDS = ["noteflare-mermaid", "noteflare-mermaid-run"] as const;
+// Invalid diagrams keep their source. The scripts remove themselves so the HTML export doesn't carry them.
+const MERMAID_RUN = `(async()=>{try{const m=globalThis.mermaid;if(m){m.initialize({startOnLoad:false,securityLevel:"strict",suppressErrorRendering:true});await m.run({querySelector:"pre.mermaid",suppressErrors:true})}}finally{for(const s of document.querySelectorAll("${MERMAID_SCRIPT_IDS.map((id) => `#${id}`).join(",")}"))s.remove();document.documentElement.setAttribute("${MERMAID_DONE}","")}})();`;
+const MERMAID_SOURCE_WARNING = "Mermaid diagrams were exported as source text because they could not be rendered.";
 
 type ExportOptions = { pageId: string; format: ExportFormat; portable: boolean };
 type ExportPage = {
@@ -473,6 +482,103 @@ async function portableExport(
   }
 }
 
+type BrowserInjection = {
+  addScriptTag?: { id: string; content: string }[];
+  addStyleTag?: { content: string }[];
+  waitForSelector?: { selector: string; timeout: number };
+};
+
+/** Reads a vendored export asset. The SPA fallback answers a missing file with index.html, so the type is checked. */
+async function exportAsset(env: Env, path: string, type: RegExp) {
+  try {
+    const response = await env.ASSETS.fetch(new Request(new URL(path, env.BETTER_AUTH_URL)));
+    if (!response.ok || !type.test(response.headers.get("content-type") ?? "")) {
+      await response.body?.cancel();
+      return null;
+    }
+    return new Uint8Array(await response.arrayBuffer());
+  } catch {
+    return null;
+  }
+}
+
+/** Embeds the bundled math font so MathML never depends on the renderer's system fonts. */
+async function mathFontInjection(env: Env, html: string): Promise<BrowserInjection> {
+  if (!html.includes("<math")) return {};
+  const font = await exportAsset(env, MATH_FONT_PATH, /^font\/woff2\b/);
+  if (!font) return {};
+  return {
+    addStyleTag: [
+      {
+        content: `@font-face{font-family:"NoteFlare Math";src:url(data:font/woff2;base64,${base64(font)}) format("woff2")}math{font-family:"NoteFlare Math",math}`,
+      },
+    ],
+  };
+}
+
+/** Draws Mermaid blocks in the page before it is captured. Null means the diagrams stay as source. */
+async function mermaidInjection(env: Env, html: string): Promise<BrowserInjection | null> {
+  if (!html.includes(MERMAID_BLOCK)) return {};
+  const script = await exportAsset(env, MERMAID_SCRIPT_PATH, /javascript/);
+  if (!script) return null;
+  return {
+    addScriptTag: [
+      { id: MERMAID_SCRIPT_IDS[0], content: new TextDecoder().decode(script) },
+      { id: MERMAID_SCRIPT_IDS[1], content: MERMAID_RUN },
+    ],
+    waitForSelector: { selector: `html[${MERMAID_DONE}]`, timeout: 30_000 },
+  };
+}
+
+async function renderPdf(env: Env, browser: BrowserRun, html: string, landscape: boolean) {
+  const warnings: string[] = [];
+  const font = await mathFontInjection(env, html);
+  const mermaid = await mermaidInjection(env, html);
+  const render = (injection: BrowserInjection) =>
+    browser.quickAction("pdf", {
+      html,
+      pdfOptions: {
+        format: "a4",
+        landscape,
+        printBackground: true,
+        margin: { top: "24mm", right: "18mm", bottom: "24mm", left: "18mm" },
+      },
+      ...injection,
+    });
+  if (mermaid?.addScriptTag) {
+    const response = await render({ ...font, ...mermaid }).catch(() => null);
+    if (response?.ok) return { response, warnings };
+    await response?.body?.cancel();
+  }
+  if (mermaid?.addScriptTag || mermaid === null) warnings.push(MERMAID_SOURCE_WARNING);
+  return { response: await render(font), warnings };
+}
+
+/** Replaces Mermaid source with drawn SVG in an HTML export. Any failure keeps the source. */
+async function bakeMermaidHtml(env: Env, html: string) {
+  if (!env.BROWSER || !html.includes(MERMAID_BLOCK)) return { html, warnings: [] };
+  const mermaid = await mermaidInjection(env, html);
+  if (mermaid?.addScriptTag) {
+    try {
+      const response = await env.BROWSER.quickAction("content", {
+        html,
+        rejectResourceTypes: ["image", "media", "font"],
+        ...mermaid,
+      });
+      if (response.ok) {
+        const body = await response.json<{ success?: boolean; result?: unknown }>();
+        const result = body.success === true && typeof body.result === "string" ? body.result : "";
+        if (result.includes(MERMAID_DONE) && !MERMAID_SCRIPT_IDS.some((id) => result.includes(`id="${id}"`))) {
+          return { html: result.replace(` ${MERMAID_DONE}=""`, ""), warnings: [] };
+        }
+      } else await response.body?.cancel();
+    } catch {
+      // Keep the source below.
+    }
+  }
+  return { html, warnings: [MERMAID_SOURCE_WARNING] };
+}
+
 function base64(bytes: Uint8Array) {
   let binary = "";
   for (let offset = 0; offset < bytes.length; offset += 0x8000) {
@@ -633,15 +739,14 @@ async function runExportObserved(env: Env, job: JobRow, step: Pick<WorkflowStep,
       contentType = DOCX_MIME;
     } else if (options.format === "pdf") {
       if (!env.BROWSER) throw new Error("PDF export is not configured.");
-      const response = await env.BROWSER.quickAction("pdf", {
-        html: await browserExportHtml(env, job, page, serialized.html, diagramAssets),
-        pdfOptions: {
-          format: "a4",
-          landscape: page.kind === "diagram",
-          printBackground: true,
-          margin: { top: "24mm", right: "18mm", bottom: "24mm", left: "18mm" },
-        },
-      });
+      const rendered = await renderPdf(
+        env,
+        env.BROWSER,
+        await browserExportHtml(env, job, page, serialized.html, diagramAssets),
+        page.kind === "diagram",
+      );
+      const response = rendered.response;
+      warnings = rendered.warnings;
       if (!response.ok) throw new Error(`PDF rendering failed (${response.status}).`);
       bytes = new Uint8Array(await response.arrayBuffer());
       contentType = "application/pdf";
@@ -661,6 +766,12 @@ async function runExportObserved(env: Env, job: JobRow, step: Pick<WorkflowStep,
         throw new HttpError(413, "job_failed", "The ChatGPT diagram preview exceeds 8 MiB. Export it as JSON instead.");
       contentType = "application/json; charset=utf-8";
     } else {
+      if (options.format === "html" && page.kind === "document") {
+        const baked = await bakeMermaidHtml(env, serialized.html);
+        serialized.html = baked.html;
+        warnings = baked.warnings;
+        await assertExportActive(env, job);
+      }
       const content =
         options.format === "markdown"
           ? "markdown" in serialized
