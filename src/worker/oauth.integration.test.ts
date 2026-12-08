@@ -465,6 +465,129 @@ describe("OAuth MCP foundation", () => {
     expect((await exchangeTokens(next.tokenRequest)).status).toBe(200);
   });
 
+  describe("refresh token reuse grace", () => {
+    type TokenPair = { access_token: string; refresh_token: string; expires_in: number };
+    const refreshWith = (clientId: string, refreshToken: string) =>
+      exchangeTokens({
+        grant_type: "refresh_token",
+        client_id: clientId,
+        refresh_token: refreshToken,
+        resource: RESOURCE,
+      });
+    const liveGrants = async () =>
+      (
+        await env.DB.prepare("SELECT COUNT(*) count FROM oauth_grants WHERE revoked_at IS NULL").first<{
+          count: number;
+        }>()
+      )?.count;
+    const connected = async () => {
+      const issued = await issueCode(await bootstrap());
+      const tokens = await (await exchangeTokens(issued.tokenRequest)).json<TokenPair>();
+      return { clientId: issued.clientId, tokens };
+    };
+
+    it("replays a lost rotation response with the same pair until the successor is used", async () => {
+      const { clientId, tokens } = await connected();
+      const rotated = await refreshWith(clientId, tokens.refresh_token);
+      expect(rotated.status).toBe(200);
+      const successor = await rotated.json<TokenPair>();
+
+      const replay = await refreshWith(clientId, tokens.refresh_token);
+      expect(replay.status).toBe(200);
+      const replayed = await replay.json<TokenPair>();
+      expect(replayed).toMatchObject({
+        access_token: successor.access_token,
+        refresh_token: successor.refresh_token,
+        token_type: "Bearer",
+      });
+      expect(replayed.expires_in).toBeGreaterThan(0);
+      expect(replayed.expires_in).toBeLessThanOrEqual(900);
+      expect(await liveGrants()).toBe(1);
+      expect(
+        await env.DB.prepare("SELECT COUNT(*) count FROM oauth_refresh_tokens").first<{ count: number }>(),
+      ).toEqual({ count: 2 });
+
+      // Once the successor has been used, the parent can no longer be replayed.
+      expect((await refreshWith(clientId, successor.refresh_token)).status).toBe(200);
+      const reuse = await refreshWith(clientId, tokens.refresh_token);
+      expect(reuse.status).toBe(400);
+      expect((await reuse.json<{ error_description: string }>()).error_description).toBe(
+        "The refresh token was already used.",
+      );
+      expect(await liveGrants()).toBe(0);
+    });
+
+    it("revokes reuse after the grace window and prunes the sealed successor", async () => {
+      const { clientId, tokens } = await connected();
+      const successor = await (await refreshWith(clientId, tokens.refresh_token)).json<TokenPair>();
+      const parentHash = await sha256(tokens.refresh_token);
+      await env.DB.prepare("UPDATE oauth_refresh_tokens SET consumed_at=consumed_at-? WHERE token_hash=?")
+        .bind(61_000, parentHash)
+        .run();
+      await pruneOAuthSecurityRecords(env);
+      expect(
+        await env.DB.prepare("SELECT successor_hash,successor_sealed FROM oauth_refresh_tokens WHERE token_hash=?")
+          .bind(parentHash)
+          .first(),
+      ).toEqual({ successor_hash: await sha256(successor.refresh_token), successor_sealed: null });
+
+      const reuse = await refreshWith(clientId, tokens.refresh_token);
+      expect(reuse.status).toBe(400);
+      expect(await liveGrants()).toBe(0);
+      expect(
+        await mcpAccess(new Request(RESOURCE, { headers: { authorization: `Bearer ${successor.access_token}` } }), env),
+      ).toBeNull();
+    });
+
+    it("keeps a sealed successor through pruning while it is inside the window", async () => {
+      const { clientId, tokens } = await connected();
+      expect((await refreshWith(clientId, tokens.refresh_token)).status).toBe(200);
+      await pruneOAuthSecurityRecords(env);
+      expect((await refreshWith(clientId, tokens.refresh_token)).status).toBe(200);
+      expect(await liveGrants()).toBe(1);
+    });
+
+    it("lets a concurrent refresh of the same token receive the winning pair", async () => {
+      const { clientId, tokens } = await connected();
+      let winner: TokenPair | undefined;
+      const bindings = afterDatabaseRead("SELECT refresh.grant_id", async () => {
+        const response = await refreshWith(clientId, tokens.refresh_token);
+        expect(response.status).toBe(200);
+        winner = await response.json<TokenPair>();
+      });
+      const response = await oauthToken(
+        new Request(`${ORIGIN}/oauth/token`, {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: form({
+            grant_type: "refresh_token",
+            client_id: clientId,
+            refresh_token: tokens.refresh_token,
+            resource: RESOURCE,
+          }),
+        }),
+        bindings,
+      );
+      expect(response.status).toBe(200);
+      const loser = await response.json<TokenPair>();
+      expect(winner).toBeDefined();
+      expect(loser.access_token).toBe(winner!.access_token);
+      expect(loser.refresh_token).toBe(winner!.refresh_token);
+      expect(await liveGrants()).toBe(1);
+      expect(
+        await mcpAccess(new Request(RESOURCE, { headers: { authorization: `Bearer ${loser.access_token}` } }), env),
+      ).not.toBeNull();
+    });
+
+    it("does not replay to a different client", async () => {
+      const { clientId, tokens } = await connected();
+      expect((await refreshWith(clientId, tokens.refresh_token)).status).toBe(200);
+      const otherClient = await register();
+      expect((await refreshWith(otherClient, tokens.refresh_token)).status).toBe(400);
+      expect(await liveGrants()).toBe(1);
+    });
+  });
+
   it("accepts live public and native comment IDs, including nested blocks, and replays after deletion", async () => {
     const connection = await connect(await bootstrap());
     const blocks = await seedCommentBlocks(connection);
@@ -1557,6 +1680,10 @@ describe("OAuth MCP foundation", () => {
     expect(refreshed.status).toBe(200);
     const refreshedTokens = await refreshed.json<{ access_token: string; refresh_token: string }>();
     expect(refreshedTokens.refresh_token).not.toBe(tokens.refresh_token);
+    // Outside the lost-response grace window, a replay revokes the whole grant.
+    await env.DB.prepare("UPDATE oauth_refresh_tokens SET consumed_at=consumed_at-? WHERE token_hash=?")
+      .bind(61_000, await sha256(tokens.refresh_token))
+      .run();
     const replay = await SELF.fetch(`${ORIGIN}/oauth/token`, {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded" },

@@ -59,6 +59,13 @@ NoteFlare's table authority, scalar boundaries, whole filtered sets, and typed
 results. Linked-card behavior and deletion scenarios reference the MIT frontend
 model/tests from that commit. No upstream editor/canvas runtime or backend is included.
 
+OAuth refresh-token replay recovery follows the MIT design of
+`packages/backend/native/src/runtime/backend_runtime/auth_session/refresh.rs` at commit
+`8bbbfcf07874078bcb37cf88c40b81002382d0ba`: a short grace window in which a consumed
+refresh token returns its stored successor once rotation already happened, with any
+other reuse revoking the session. NoteFlare's implementation is new TypeScript on its
+own D1 token store; no upstream source is included.
+
 Copyright AFFiNE contributors. Source: <https://github.com/toeverything/AFFiNE>
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of
