@@ -295,6 +295,22 @@
   width: 6px;
   cursor: ew-resize;
 }
+/* Keep a move target between the resize handles even at the smallest zoom. */
+.table-timeline-bar.is-compact > button {
+  padding-inline: 0;
+}
+.table-timeline-bar.is-compact .table-timeline-handle {
+  position: absolute;
+  inset-inline: 0;
+  width: auto;
+  height: 6px;
+}
+.table-timeline-bar.is-compact .table-timeline-handle.is-start {
+  top: 0;
+}
+.table-timeline-bar.is-compact .table-timeline-handle.is-end {
+  bottom: 0;
+}
 .table-timeline-unscheduled {
   position: absolute;
   top: 0.35rem;

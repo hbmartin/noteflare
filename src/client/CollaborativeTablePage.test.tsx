@@ -1123,6 +1123,7 @@ describe("collaborative table UI", () => {
       }),
     );
     expect(await screen.findByText("Moved 1 waiting row too.")).toBeInTheDocument();
+    failure = new ApiClientError(409, "table_revision_conflict", "Timeline settings changed.");
     commandResults.reschedule_rows = { restored: 1, skipped: 1 };
     fireEvent.click(screen.getByRole("button", { name: "Undo" }));
     await waitFor(() =>
@@ -1142,6 +1143,9 @@ describe("collaborative table UI", () => {
         },
       }),
     );
+    await waitFor(() => expect(screen.getByRole("button", { name: "Undo" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+    await waitFor(() => expect(writes[2]).toEqual(writes[1]));
     expect(
       await screen.findByText("Put back 1 row. Skipped 1 row that changed or could not be restored."),
     ).toBeInTheDocument();

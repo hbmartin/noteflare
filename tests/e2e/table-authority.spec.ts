@@ -152,6 +152,7 @@ test("Timeline pointer activation, linked dependency picker, paging and Undo", a
   await picker.selectOption(waitingId);
   await linked.getByRole("button", { name: "Add dependency", exact: true }).press("Enter");
   await expect(linked.getByRole("button", { name: "Waiting waits on Blocker" })).toHaveCount(1);
+  await expect(linked.getByRole("button", { name: "Add dependency from Blocker" })).toBeFocused();
   await linked.getByRole("button", { name: "Load more rows" }).click();
   await expect(linked.getByRole("button", { name: "Filler 100", exact: true })).toHaveCount(1);
   await expect(linked.getByRole("button", { name: "Waiting waits on Blocker" })).toHaveCount(1);
@@ -203,6 +204,152 @@ test("Timeline pointer activation, linked dependency picker, paging and Undo", a
   await page.mouse.up();
   await expect(linked.getByRole("button", { name: "Waiting waits on Blocker" })).toHaveCount(1);
   expect(await dateOfWaiting()).toBe(waiting);
+  await connector.press("Enter");
+  const earlier = linked.getByRole("button", { name: "Earlier" });
+  await earlier.focus();
+  await page.keyboard.press("Escape");
+  await expect(picker).toBeVisible();
+  await expect(earlier).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(picker).toBeHidden();
+  await expect(earlier).toBeFocused();
+
+  const restoredRange = page.waitForResponse(
+    (response) => response.ok() && new URL(response.url()).searchParams.get("anchor") === baseline,
+  );
+  await linked.getByRole("button", { name: "Today" }).click();
+  await restoredRange;
+  await expect(connector).not.toHaveClass(/is-in-label/);
+  await connector.scrollIntoViewIfNeeded();
+  const current = (await connector.boundingBox())!;
+  await page.mouse.move(current.x + current.width / 2, current.y + current.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(current.x + current.width / 2 + 12, current.y + current.height / 2);
+  await expect(linked.locator(".is-drawing")).toHaveCount(1);
+  await f.command("update_cells", { rowId: blockerId, values: { [start]: day(41), [end]: day(41) } });
+  try {
+    await expect(connector).toHaveClass(/is-in-label/);
+    await expect(linked.locator(".is-drawing")).toHaveCount(0);
+  } finally {
+    await page.mouse.up();
+  }
+});
+
+test("Timeline keeps compact drags and date navigation usable", async ({ page }, testInfo) => {
+  test.skip(testInfo.project.use.hasTouch === true, "Requires desktop mouse input");
+  const f = await migratedTable(page);
+  const start = `${f.table.id}-start`,
+    end = `${f.table.id}-end`;
+  const rowId = `${f.table.id}-compact`,
+    removedId = `${f.table.id}-removed`;
+  const day = (offset: number) => new Date(Date.now() + offset * 86_400_000).toISOString().slice(0, 10);
+  const initial = day(0),
+    tomorrow = day(1);
+  await f.command("create_column", { id: start, name: "Start", type: "date" });
+  await f.command("create_column", { id: end, name: "End", type: "date" });
+  await f.command("create_row", { id: rowId, values: { [f.title]: "Compact", [start]: initial, [end]: initial } });
+  await f.command("create_row", { id: removedId, values: { [f.title]: "Removed", [start]: tomorrow } });
+  await f.command("save_view", {
+    id: "compact",
+    name: "Compact",
+    kind: "timeline",
+    columnId: start,
+    timeline: { endColumnId: end, zoom: "month", timeZone: "UTC" },
+  });
+  await page.goto(`/?page=${f.table.id}`);
+  await page.getByLabel("Saved table view").selectOption("compact");
+  const bar = page.getByRole("button", { name: /^Compact:/ });
+  const holder = bar.locator("..");
+  const dates = async () => {
+    const response = await page.request.get(`/api/tables/${f.table.id}/query`);
+    const result = (await response.json()) as { rows: Array<{ id: string; cells: Record<string, string> }> };
+    const cells = result.rows.find((row) => row.id === rowId)!.cells;
+    return [cells[start], cells[end]];
+  };
+  for (const edge of ["start", "end"] as const) {
+    const handle = holder.locator(`.table-timeline-handle.is-${edge}`);
+    await handle.scrollIntoViewIfNeeded();
+    const bounds = (await handle.boundingBox())!;
+    const direction = edge === "start" ? -1 : 1;
+    const x = bounds.x + (direction < 0 ? 1 : bounds.width - 1);
+    const y = bounds.y + bounds.height / 2;
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.mouse.move(x + direction * 2.75, y);
+    await page.mouse.move(x + direction * 12, y);
+    await page.mouse.up();
+    await expect.poll(dates).toEqual([day(-1), edge === "start" ? initial : tomorrow]);
+  }
+
+  await f.command("update_cells", { rowId, values: { [start]: initial, [end]: initial } });
+  await expect(holder).toHaveClass(/is-compact/);
+  const removed = page.getByRole("button", { name: /^Removed:/ });
+  await removed.scrollIntoViewIfNeeded();
+  const source = (await removed.boundingBox())!;
+  await page.mouse.move(source.x + source.width / 2, source.y + source.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(source.x + source.width / 2 + 12, source.y + source.height / 2);
+  await expect(removed.locator("..")).toHaveClass(/is-moving/);
+  try {
+    await f.command("delete_row", { rowId: removedId });
+    await expect(removed).toHaveCount(0);
+  } finally {
+    await page.mouse.move(5, 5);
+    await page.mouse.up();
+  }
+
+  let completeSave!: () => void;
+  const save = new Promise<void>((resolve) => (completeSave = resolve));
+  const commands = `**/api/tables/${f.table.id}/commands`;
+  await page.route(commands, async (route) => {
+    await save;
+    await route.continue();
+  });
+  const details = `**/api/tables/${f.table.id}/rows/${rowId}/page`;
+  await page.route(details, (route) => route.fulfill({ status: 503, json: { error: "Deferred row open" } }));
+  await bar.scrollIntoViewIfNeeded();
+  const barBounds = (await bar.boundingBox())!;
+  const x = barBounds.x + barBounds.width / 2,
+    y = barBounds.y + barBounds.height / 2;
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(x + 12, y);
+  await page.mouse.up();
+  try {
+    const opened = page.waitForRequest((request) => request.url().endsWith(`/rows/${rowId}/page`));
+    await bar.click();
+    await opened;
+  } finally {
+    completeSave();
+  }
+  await expect.poll(dates).toEqual([tomorrow, tomorrow]);
+  await page.unroute(commands);
+
+  let releaseFirstPage!: () => void;
+  const firstPage = new Promise<void>((resolve) => (releaseFirstPage = resolve));
+  const queryPattern = `**/api/tables/${f.table.id}/query?**`;
+  await page.route(queryPattern, async (route) => {
+    if (new URL(route.request().url()).searchParams.get("anchor") === day(92)) await firstPage;
+    await route.continue().catch(() => {});
+  });
+  const responseFor = (anchor: string) =>
+    page.waitForResponse((response) => response.ok() && new URL(response.url()).searchParams.get("anchor") === anchor);
+  const later = page.getByRole("button", { name: "Later" });
+  const twice = responseFor(day(184));
+  try {
+    await later.click();
+    await later.click();
+    await twice;
+  } finally {
+    releaseFirstPage();
+  }
+  await page.clock.setFixedTime(new Date(`${tomorrow}T12:00:00Z`));
+  const today = page.getByRole("button", { name: "Today" });
+  for (let click = 0; click < 2; click++) {
+    const response = responseFor(tomorrow);
+    await today.click();
+    await response;
+  }
 });
 
 test("Timeline touch opens the link picker without moving either bar", async ({ page }, testInfo) => {

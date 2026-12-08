@@ -12,7 +12,6 @@ import {
 } from "react";
 import type { CollaborativeColumn, CollaborativeRow } from "../shared/table-protocol";
 import {
-  addDays,
   dayNumber,
   isDateOnly,
   planTimelineEdit,
@@ -62,7 +61,7 @@ type Preview = { rowId: string; edit: TimelineEdit; minutes: number };
 type Pending = { changes: { start?: string; end?: string }; snapshot: string };
 type Drag = Preview & {
   pointerId: number;
-  capture?: HTMLElement;
+  capture: HTMLElement;
   snapshot: string;
   x: number;
   step: number;
@@ -126,7 +125,7 @@ export function TableTimeline({
   /** False while the table is read-only or a change is being saved. */
   editable: boolean;
   label: (row: CollaborativeRow) => string;
-  onAnchorChange: (anchor: string) => void;
+  onAnchorChange: (step: number | "today") => void;
   onOpen: (row: CollaborativeRow) => void;
   /** Saves new cell values with the row's current cell revisions; resolves false when it didn't save. */
   onChange: (row: CollaborativeRow, values: Record<string, string>) => Promise<boolean>;
@@ -142,7 +141,7 @@ export function TableTimeline({
   const suppressClick = useRef(false);
   const [preview, setPreview] = useState<Preview | null>(null);
   const [pending, setPending] = useState<Map<string, Pending>>(() => new Map());
-  const [now] = useState(() => Date.now());
+  const [now, setNow] = useState(() => Date.now());
   const markerId = `${useId()}-arrow`;
   const links = useRef<SVGSVGElement>(null);
   const linkDrag = useRef<LinkDrag | null>(null);
@@ -170,7 +169,7 @@ export function TableTimeline({
     if (!current) return;
     drag.current = null;
     suppressClick.current = current.moved;
-    if (current.capture?.hasPointerCapture?.(current.pointerId))
+    if (current.capture.hasPointerCapture?.(current.pointerId))
       current.capture.releasePointerCapture(current.pointerId);
     setPreview(null);
   }, []);
@@ -183,10 +182,10 @@ export function TableTimeline({
       current.capture.releasePointerCapture(current.pointerId);
     setLinkPointer(null);
   }, []);
-  const closePicker = useCallback(() => {
+  const closePicker = useCallback((restoreFocus: boolean) => {
     setLinkSource(null);
     setWaitingRow("");
-    linkTrigger.current?.focus();
+    if (restoreFocus) linkTrigger.current?.focus({ preventScroll: true });
     linkTrigger.current = null;
   }, []);
 
@@ -197,20 +196,31 @@ export function TableTimeline({
     activeInteraction.current = interaction;
     clearDateDrag();
     clearLinkDrag();
-    if (linkTrigger.current) closePicker();
+    if (linkTrigger.current) closePicker(false);
   }, [interaction, clearDateDrag, clearLinkDrag, closePicker]);
+
+  useLayoutEffect(() => {
+    if (drag.current && !drag.current.capture.isConnected) clearDateDrag();
+    if (linkDrag.current && !linkDrag.current.capture.isConnected) clearLinkDrag();
+  });
 
   useEffect(() => {
     const cancel = (event: globalThis.KeyboardEvent) => {
-      if (event.key === "Escape") {
-        clearDateDrag();
-        clearLinkDrag();
-        if (linkTrigger.current) closePicker();
-      }
+      if (event.key !== "Escape" || event.defaultPrevented || (!drag.current && !linkDrag.current)) return;
+      event.preventDefault();
+      clearDateDrag();
+      clearLinkDrag();
     };
     document.addEventListener("keydown", cancel);
     return () => document.removeEventListener("keydown", cancel);
-  }, [clearDateDrag, clearLinkDrag, closePicker]);
+  }, [clearDateDrag, clearLinkDrag]);
+
+  const cancelPicker = (event: KeyboardEvent<unknown>) => {
+    if (event.key !== "Escape" || event.defaultPrevented || !linkTrigger.current) return;
+    event.preventDefault();
+    event.stopPropagation();
+    closePicker(true);
+  };
 
   /** A saved change shows until its row refreshes; the bar can't be edited again before that. */
   const saving = (row: CollaborativeRow) => pending.get(row.id)?.snapshot === snapshot(row);
@@ -250,12 +260,16 @@ export function TableTimeline({
   };
 
   const begin = (event: PointerEvent<HTMLElement>, row: CollaborativeRow, edit: TimelineEdit, bar: TimelineBar) => {
-    if (!editable || event.button !== 0 || saving(row) || drag.current) return;
+    if (event.button !== 0) return;
     suppressClick.current = false;
+    if (drag.current && !drag.current.capture.isConnected) clearDateDrag();
+    if (!editable || saving(row) || drag.current) return;
     event.stopPropagation();
+    const capture = event.target instanceof HTMLElement ? event.target : event.currentTarget;
     drag.current = {
       rowId: row.id,
       pointerId: event.pointerId,
+      capture,
       snapshot: snapshot(row),
       edit,
       minutes: 0,
@@ -263,16 +277,23 @@ export function TableTimeline({
       step: timelineStepMinutes(settings.zoom, bar.dateOnly),
       moved: false,
     };
+    capture.setPointerCapture?.(event.pointerId);
   };
-  const move = (event: PointerEvent<HTMLElement>) => {
+  const dateDragFor = (event: PointerEvent<HTMLElement>, row: CollaborativeRow) => {
     const current = drag.current;
-    if (!current || current.pointerId !== event.pointerId) return;
+    return current?.pointerId === event.pointerId &&
+      current.rowId === row.id &&
+      event.currentTarget.contains(current.capture)
+      ? current
+      : null;
+  };
+  const move = (event: PointerEvent<HTMLElement>, row: CollaborativeRow) => {
+    const current = dateDragFor(event, row);
+    if (!current) return;
     const distance = event.clientX - current.x;
     if (!current.moved) {
       if (Math.abs(distance) < DRAG_THRESHOLD) return;
       current.moved = true;
-      current.capture = event.currentTarget;
-      current.capture.setPointerCapture?.(event.pointerId);
     }
     const minutes = snapMinutes((distance / scale.dayWidth) * 1_440, current.step);
     if (minutes !== current.minutes || !preview) {
@@ -281,14 +302,14 @@ export function TableTimeline({
     }
   };
   const end = (event: PointerEvent<HTMLElement>, row: CollaborativeRow) => {
-    const current = drag.current;
-    if (!current || current.pointerId !== event.pointerId || current.rowId !== row.id) return;
+    const current = dateDragFor(event, row);
+    if (!current) return;
     clearDateDrag();
     if (editable && current.snapshot === snapshot(row) && current.moved && current.minutes)
       void commit(row, current.edit, current.minutes);
   };
-  const cancel = (event: PointerEvent<HTMLElement>) => {
-    if (event.pointerId === drag.current?.pointerId) clearDateDrag();
+  const cancel = (event: PointerEvent<HTMLElement>, row: CollaborativeRow) => {
+    if (dateDragFor(event, row)) clearDateDrag();
   };
   const keyboard = (event: KeyboardEvent<HTMLButtonElement>, row: CollaborativeRow, bar: TimelineBar) => {
     if (!editable || (event.key !== "ArrowLeft" && event.key !== "ArrowRight") || saving(row)) return;
@@ -308,8 +329,10 @@ export function TableTimeline({
     dependencies.onLink(waiting, from, true);
   };
   const beginLink = (event: PointerEvent<HTMLElement>, row: CollaborativeRow) => {
-    if (!canEditLinks || event.button !== 0 || linkDrag.current) return;
+    if (event.button !== 0) return;
     suppressLinkClick.current = false;
+    if (linkDrag.current && !linkDrag.current.capture.isConnected) clearLinkDrag();
+    if (!canEditLinks || linkDrag.current) return;
     // Touch and pen activate the button normally. Mouse users can also draw a link.
     if (event.pointerType && event.pointerType !== "mouse") return;
     linkDrag.current = {
@@ -322,20 +345,24 @@ export function TableTimeline({
     };
     event.currentTarget.setPointerCapture?.(event.pointerId);
   };
-  const moveLink = (event: PointerEvent<HTMLElement>) => {
+  const linkDragFor = (event: PointerEvent<HTMLElement>) => {
     const current = linkDrag.current;
-    if (!current || current.pointerId !== event.pointerId) return;
+    return current?.pointerId === event.pointerId && current.capture === event.currentTarget ? current : null;
+  };
+  const moveLink = (event: PointerEvent<HTMLElement>) => {
+    const current = linkDragFor(event);
+    if (!current) return;
     if (!current.moved && Math.hypot(event.clientX - current.x, event.clientY - current.y) < DRAG_THRESHOLD) return;
     current.moved = true;
     setLinkPointer({ from: current.from, ...point(event) });
   };
   const cancelLink = (event: PointerEvent<HTMLElement>) => {
-    if (event.pointerId === linkDrag.current?.pointerId) clearLinkDrag();
+    if (linkDragFor(event)) clearLinkDrag();
   };
   const finishLink = (event: PointerEvent<HTMLElement>) => {
     event.stopPropagation();
-    const current = linkDrag.current;
-    if (!current || current.pointerId !== event.pointerId) return;
+    const current = linkDragFor(event);
+    if (!current) return;
     const target = document
       .elementFromPoint?.(event.clientX, event.clientY)
       ?.closest("[data-timeline-row]")
@@ -399,13 +426,19 @@ export function TableTimeline({
   return (
     <div className="table-timeline">
       <div className="table-timeline-toolbar">
-        <button type="button" onClick={() => onAnchorChange(addDays(anchor, -Math.ceil(visible.days / 2)))}>
+        <button type="button" onClick={() => onAnchorChange(-Math.ceil(visible.days / 2))}>
           Earlier
         </button>
-        <button type="button" onClick={() => onAnchorChange("today")}>
+        <button
+          type="button"
+          onClick={() => {
+            setNow(Date.now());
+            onAnchorChange("today");
+          }}
+        >
           Today
         </button>
-        <button type="button" onClick={() => onAnchorChange(addDays(anchor, Math.ceil(visible.days / 2)))}>
+        <button type="button" onClick={() => onAnchorChange(Math.ceil(visible.days / 2))}>
           Later
         </button>
         <span>
@@ -428,13 +461,18 @@ export function TableTimeline({
           onSubmit={(event) => {
             event.preventDefault();
             if (!waitingRow) return;
-            closePicker();
+            closePicker(true);
             addLink(linkSource, waitingRow);
           }}
         >
           <label>
             Waiting row
-            <select ref={linkTarget} value={waitingRow} onChange={(event) => setWaitingRow(event.target.value)}>
+            <select
+              ref={linkTarget}
+              value={waitingRow}
+              onKeyDown={cancelPicker}
+              onChange={(event) => setWaitingRow(event.target.value)}
+            >
               <option value="">Choose a row</option>
               {rows
                 .filter((row) => row.id !== linkSource && !dependencies.blockedBy.get(row.id)?.includes(linkSource))
@@ -445,10 +483,10 @@ export function TableTimeline({
                 ))}
             </select>
           </label>
-          <button type="submit" disabled={!waitingRow}>
+          <button type="submit" disabled={!waitingRow} onKeyDown={cancelPicker}>
             Add dependency
           </button>
-          <button type="button" onClick={closePicker}>
+          <button type="button" onClick={() => closePicker(true)} onKeyDown={cancelPicker}>
             Cancel
           </button>
         </form>
@@ -499,6 +537,9 @@ export function TableTimeline({
                   aria-label={`Add dependency from ${name}`}
                   aria-disabled={!canEditLinks}
                   title="Add dependency or drag onto a waiting row"
+                  onKeyDown={(event) => {
+                    if (linkTrigger.current === event.currentTarget) cancelPicker(event);
+                  }}
                   onPointerDown={(event) => beginLink(event, row)}
                   onPointerMove={moveLink}
                   onPointerUp={finishLink}
@@ -523,19 +564,16 @@ export function TableTimeline({
                   <div className="table-timeline-track" style={{ width }} data-timeline-row={row.id}>
                     {bar && stored ? (
                       <div
-                        className={`table-timeline-bar${shown ? " is-moving" : ""}${stored.invalidEnd ? " has-invalid-end" : ""}`}
+                        className={`table-timeline-bar${shown ? " is-moving" : ""}${stored.invalidEnd ? " has-invalid-end" : ""}${barWidth < 24 ? " is-compact" : ""}`}
                         style={{
                           left: barLeft,
                           width: barWidth,
                         }}
                         onPointerDown={(event) => begin(event, row, "move", stored)}
-                        onPointerMove={move}
+                        onPointerMove={(event) => move(event, row)}
                         onPointerUp={(event) => end(event, row)}
-                        onPointerCancel={cancel}
-                        onPointerLeave={(event) => {
-                          if (!drag.current?.moved) cancel(event);
-                        }}
-                        onLostPointerCapture={cancel}
+                        onPointerCancel={(event) => cancel(event, row)}
+                        onLostPointerCapture={(event) => cancel(event, row)}
                       >
                         {editable && (
                           <span
@@ -546,7 +584,7 @@ export function TableTimeline({
                         )}
                         <button
                           type="button"
-                          aria-label={`${name}: ${range}${stored.invalidEnd ? " (end date is before the start)" : ""}`}
+                          aria-label={`${name}: ${range}${stored.invalidEnd ? " (end date must be after the start)" : ""}`}
                           title={
                             editable ? "Drag to move. Arrow keys move; Shift with arrow keys changes the end." : range
                           }
