@@ -14,7 +14,10 @@ export function documentCapabilitiesChanged(
     if (kind === "diagram") {
       if (type instanceof Y.Map && type.parent === root && (keys.has("linkedPageId") || keys.has("linkedViewId")))
         return true;
-    } else if (type instanceof Y.XmlElement && keys.has(null)) {
+    } else if (
+      type instanceof Y.XmlElement &&
+      (keys.has(null) || (type.nodeName === "mention" && keys.has("display")))
+    ) {
       let parent: Y.AbstractType<any> | null = type;
       while (parent && parent !== root) parent = parent.parent;
       if (parent === root) return true;

@@ -13,6 +13,8 @@ import { BlockNoteView } from "@blocknote/mantine";
 import {
   getDefaultReactSlashMenuItems,
   SuggestionMenuController,
+  GridSuggestionMenuController,
+  getDefaultReactEmojiPickerItems,
   useCreateBlockNote,
   FormattingToolbarController,
   FormattingToolbar,
@@ -69,6 +71,7 @@ import { createDocumentCloseReconciler } from "./document-connection";
 import { reportClientError } from "./telemetry";
 import { editorBlockFactories, EmbedFeatureContext, safeBookmarkUrl } from "./editor-blocks";
 import { requestPageListSettings } from "./PageListBlock";
+import { emojiUsageKey, rankEmojiItems } from "./emoji-frequency";
 import { resolveEmbed } from "../shared/embed-providers";
 import { notesCommentSchema, notesSchema } from "./mentions";
 import { DateMentionContext } from "./DateMentionChip";
@@ -2036,6 +2039,10 @@ function MountedCollaborativeEditor({
       ].filter((item) => item.title !== "Tabs" || !selectionInsideTabs(editor.prosemirrorState.selection)),
       query,
     );
+  const emojiKey = emojiUsageKey(member.workspace.id, member.user.id);
+  const getEmojiItems = async (query: string) =>
+    rankEmojiItems(await getDefaultReactEmojiPickerItems(editor, query), emojiKey);
+
   const getMentionItems = async (query: string) => {
     const detectedTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
     const browserTimezone = validTimezone(detectedTimezone) ? detectedTimezone : "UTC";
@@ -2126,6 +2133,7 @@ function MountedCollaborativeEditor({
                 entityType: suggestion.entityType,
                 entityId: suggestion.entityId,
                 label: suggestion.label,
+                display: "inline",
               },
             },
             " ",
@@ -2213,6 +2221,7 @@ function MountedCollaborativeEditor({
                 className="notes-editor"
                 theme={colorScheme}
                 slashMenu={false}
+                emojiPicker={false}
                 formattingToolbar={false}
                 sideMenu={member.features?.blockLinks ? false : undefined}
                 comments={false}
@@ -2232,6 +2241,14 @@ function MountedCollaborativeEditor({
                   </WritingLaunchContext.Provider>
                   {editable && <SuggestionMenuController triggerCharacter="/" getItems={getSlashItems} />}
                   {editable && <SuggestionMenuController triggerCharacter="@" getItems={getMentionItems} />}
+                  {editable && (
+                    <GridSuggestionMenuController
+                      triggerCharacter=":"
+                      columns={10}
+                      minQueryLength={2}
+                      getItems={getEmojiItems}
+                    />
+                  )}
                   {commentsOpen &&
                     panelTarget &&
                     createPortal(

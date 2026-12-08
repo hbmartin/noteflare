@@ -1,4 +1,5 @@
 import { pageListNodeHeading } from "./page-lists.ts";
+import { renderMathMl } from "./math.ts";
 import { collapseWhitespace as normalizeText, hasUrlControls } from "./text.ts";
 import type { ProseMirrorJson } from "./types";
 import { dateMentionFromProps, readableDateMention, type DateMention } from "./date-mentions.ts";
@@ -221,7 +222,8 @@ function serializeInline(
   if (node.type === "mention") {
     const label = stringAttr(node, "label") ?? "Mention";
     const id = stringAttr(node, "entityId");
-    if (format === "html") return `<span data-mention-id="${escapeHtml(id ?? "")}">${escapeHtml(label)}</span>`;
+    if (format === "html")
+      return `<span${node.attrs?.display === "card" ? ' class="mention-card"' : ""} data-mention-id="${escapeHtml(id ?? "")}">${escapeHtml(label)}</span>`;
     return `@${escapeMarkdownInline(label)}`;
   }
   if (node.type === "dateMention") {
@@ -234,7 +236,7 @@ function serializeInline(
   if (node.type === "inlineMath") {
     const formula = stringAttr(node, "formula") ?? nodeText(node);
     return format === "html"
-      ? `<span class="math" data-formula="${escapeHtml(formula)}">${escapeHtml(formula)}</span>`
+      ? `<span class="math" data-formula="${escapeHtml(formula)}">${renderMathMl(formula, false) ?? escapeHtml(formula)}</span>`
       : `$${formula.replaceAll("$", "\\$")}$`;
   }
   return (node.content ?? []).map((child) => serializeInline(child, format, options)).join("");
@@ -449,7 +451,7 @@ function serializeNode(
     const formula = stringAttr(node, "formula") ?? nodeText(node);
     const fence = markdownFence(formula, "$");
     return format === "html"
-      ? `<div class="math" data-formula="${escapeHtml(formula)}"><pre>${escapeHtml(formula)}</pre></div>`
+      ? `<div class="math" data-formula="${escapeHtml(formula)}">${renderMathMl(formula, true) ?? `<pre>${escapeHtml(formula)}</pre>`}</div>`
       : `${fence}\n${formula}\n${fence}\n\n`;
   }
   if (type === "mermaid") {

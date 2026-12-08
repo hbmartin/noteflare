@@ -1199,6 +1199,112 @@ button.mention-chip:focus-visible {
   font-size: 12px;
   line-height: 1.45;
 }
+.mention-options {
+  position: relative;
+  display: inline-block;
+  margin-left: 2px;
+  visibility: hidden;
+  transition: visibility 0s linear 150ms;
+}
+.mention-wrap:hover .mention-options,
+.mention-wrap:focus-within .mention-options {
+  visibility: visible;
+  transition-delay: 0s;
+}
+.ProseMirror[contenteditable="false"] .mention-options {
+  display: none;
+}
+.mention-options-toggle {
+  border: 0;
+  border-radius: 4px;
+  background: var(--surface-hover);
+  color: var(--ink);
+  padding: 0 4px;
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+.mention-options-menu {
+  position: absolute;
+  z-index: 31;
+  top: calc(100% + 4px);
+  right: 0;
+  display: flex;
+  flex-direction: column;
+  min-width: 170px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-elevated);
+  padding: 4px;
+  box-shadow: 0 12px 36px #25231f24;
+}
+.mention-options-menu button {
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink);
+  padding: 6px 8px;
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.mention-options-menu button:hover,
+.mention-options-menu button:focus-visible {
+  background: var(--surface-hover);
+}
+.mention-options-menu button[aria-checked="true"]::after {
+  content: " ✓";
+}
+.mention-wrap.mention-card-wrap {
+  display: inline-block;
+  max-width: min(420px, 100%);
+  vertical-align: top;
+}
+.mention-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--surface-elevated);
+  color: var(--ink);
+  padding: 9px 30px 9px 11px;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.mention-card:hover,
+.mention-card:focus-visible {
+  background: var(--surface-muted);
+}
+.mention-card-body {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.mention-card-body strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mention-card-body > span {
+  display: -webkit-box;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.45;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+.mention-card-wrap .mention-options {
+  position: absolute;
+  top: 7px;
+  right: 7px;
+  margin: 0;
+}
 .date-mention-wrap {
   display: inline;
 }

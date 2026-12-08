@@ -279,6 +279,7 @@ export function requiredDocumentCapabilities(document: ProseMirrorJson) {
     }
     const capability = node.type ? capabilities[node.type] : undefined;
     if (capability) required.add(capability);
+    else if (node.type === "mention" && node.attrs?.display === "card") required.add("mention-cards-v1");
     else if (
       node.type &&
       !structural.has(node.type) &&

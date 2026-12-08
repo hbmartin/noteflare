@@ -19,5 +19,8 @@ export const mentionInlineConfig = {
     entityType: { default: "page", values: ["page", "user"] },
     entityId: { default: "" },
     label: { default: "" },
+    // "card" shows a page mention as a preview card. Older editors open such documents read-only
+    // through the mention-cards-v1 capability, so they can't silently drop the setting.
+    display: { default: "inline", values: ["inline", "card"] },
   },
 } as const;
