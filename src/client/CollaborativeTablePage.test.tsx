@@ -1079,6 +1079,31 @@ describe("collaborative table UI", () => {
     expect(within(screen.getByLabelText("Layout")).getByRole("option", { name: "timeline" })).toBeInTheDocument();
     expect(screen.getByLabelText("End date property")).toHaveValue("Ends");
   });
+  it("pages a timeline from the day it shows after the date changes", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    // Loaded just before midnight: the server resolved "today" to the 7th, and the clock has since moved on.
+    vi.setSystemTime(new Date("2026-12-08T00:10:00Z"));
+    data.columns.push(column("Ends", "date"));
+    data.views.push({
+      ...grid,
+      id: "timeline",
+      name: "Timeline",
+      kind: "timeline",
+      columnId: "Due",
+      timeline: { endColumnId: "Ends", zoom: "week" },
+    });
+    data.timelineAnchor = "2026-12-07";
+    show("timeline", {
+      ...member,
+      features: { expandedEmbeds: false, tableBoard: true, tableCalendar: true, tableTimeline: true },
+    });
+    const anchors = () =>
+      vi.mocked(api).mock.calls.map(([path]) => new URL(path, "https://test").searchParams.get("anchor"));
+    fireEvent.click(await screen.findByRole("button", { name: "Later" }));
+    // The week zoom pages by half of its 56 days.
+    await waitFor(() => expect(anchors()).toContain("2027-01-04"));
+    expect(anchors()).not.toContain("2027-01-05");
+  });
   it("reschedules waiting rows through the dependency relation and undoes the move", async () => {
     data.columns.push(column("Ends", "date"));
     data.views.push({

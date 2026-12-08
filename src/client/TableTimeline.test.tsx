@@ -45,7 +45,7 @@ function setup({
     onError: vi.fn(),
     onAnchorChange: vi.fn(),
   };
-  const timeline = (interactionKey?: string) => (
+  const timeline = (interactionKey?: string, canEdit = editable) => (
     <TableTimeline
       interactionKey={interactionKey}
       rows={rows}
@@ -54,7 +54,7 @@ function setup({
       settings={{ endColumnId: "end", zoom: "week" }}
       anchor="2026-11-10"
       timeZone="UTC"
-      editable={editable}
+      editable={canEdit}
       label={(item) => String(item.cells.name)}
       dependencies={dependencies}
       {...props}
@@ -62,7 +62,13 @@ function setup({
   );
   const view = render(timeline());
   const bar = () => screen.getByRole("button", { name: /^Launch:/ }).parentElement!;
-  return { ...props, ...view, bar, changeView: (key: string) => view.rerender(timeline(key)) };
+  return {
+    ...props,
+    ...view,
+    bar,
+    changeView: (key: string) => view.rerender(timeline(key)),
+    setEditable: (canEdit: boolean) => view.rerender(timeline(undefined, canEdit)),
+  };
 }
 
 function drag(target: Element, distance: number, finish: "up" | "escape" = "up") {
@@ -263,6 +269,31 @@ describe("TableTimeline", () => {
       fireEvent.click(screen.getByRole("button", { name: /^Add dependency$/ }));
       expect(onLink).toHaveBeenCalledWith(expect.objectContaining({ id: "Ship" }), "Build", true);
       expect(trigger).toHaveFocus();
+    });
+
+    it("returns focus from a picker that closes on its own, but only when the picker held it", () => {
+      const { dependencies } = linked();
+      const { changeView, setEditable } = setup({ rows: [...rows, row("Ship", "2026-11-18", null)], dependencies });
+      const trigger = connectorOf("Build");
+      fireEvent.click(trigger);
+      expect(screen.getByLabelText("Waiting row")).toHaveFocus();
+      setEditable(false);
+      expect(screen.queryByLabelText("Waiting row")).not.toBeInTheDocument();
+      expect(trigger).toHaveFocus();
+      setEditable(true);
+
+      fireEvent.click(trigger);
+      expect(screen.getByLabelText("Waiting row")).toHaveFocus();
+      changeView("next-view-revision");
+      expect(screen.queryByLabelText("Waiting row")).not.toBeInTheDocument();
+      expect(trigger).toHaveFocus();
+
+      fireEvent.click(trigger);
+      const elsewhere = screen.getByRole("button", { name: "Ship" });
+      elsewhere.focus();
+      changeView("later-view-revision");
+      expect(screen.queryByLabelText("Waiting row")).not.toBeInTheDocument();
+      expect(elsewhere).toHaveFocus();
     });
 
     it("shows links read-only without connectors or removal", () => {

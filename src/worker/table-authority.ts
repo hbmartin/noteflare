@@ -25,6 +25,7 @@ import { TABLE_MAX_ROWS, TABLE_PAGE_MAX, TABLE_BULK_MAX_BODY_BYTES } from "../sh
 import {
   TABLE_COLUMN_TYPES,
   TableRequestError,
+  TABLE_ID_PATTERN,
   TABLE_PROTOCOL_VERSION,
   metadataColumns,
   normalizedColumnName,
@@ -81,7 +82,6 @@ import { logger } from "./observability";
 import { publicTaskRowIds } from "./public-task-rows";
 
 export type ProjectionStatement = { sql: string; binds: (string | number | null)[] };
-const TABLE_ID_PATTERN = /^[\w:-]{1,300}$/;
 const REPAIR_ENTITY_LIMIT = 100;
 const PROJECTION_MAX_BYTES = 1_000_000;
 const PROJECTION_INSERT_SQL = {

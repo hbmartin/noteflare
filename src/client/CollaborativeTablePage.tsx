@@ -1348,6 +1348,12 @@ export function CollaborativeTablePage({
       },
     );
   };
+  /** The day the drawn window is built around; the server resolves "today" when it answers. */
+  const shownTimelineAnchor =
+    data.timelineAnchor ??
+    (timelineAnchor === "today"
+      ? calendarDay(new Date(timelineOpenedAt).toISOString(), view?.timeline?.timeZone ?? "UTC")!
+      : timelineAnchor);
   const navigateTimeline = (step: number | "today") => {
     const today = calendarDay(new Date().toISOString(), view?.timeline?.timeZone ?? "UTC")!;
     if (step === "today") {
@@ -1355,7 +1361,8 @@ export function CollaborativeTablePage({
       else setTimelineAnchor(today);
       return;
     }
-    setTimelineAnchor((requested) => addDays(requested === "today" ? today : requested, step));
+    // Step from the window on screen, not the current day, which may have changed since it loaded.
+    setTimelineAnchor((requested) => addDays(requested === "today" ? shownTimelineAnchor : requested, step));
   };
   /** Adds or removes one "waits on" link in the view's dependency relation. */
   const link = (relationId: string) => (waiting: CollaborativeRow, blockerId: string, linked: boolean) => {
@@ -1687,12 +1694,7 @@ export function CollaborativeTablePage({
                 null
               }
               settings={view.timeline ?? DEFAULT_TIMELINE}
-              anchor={
-                data.timelineAnchor ??
-                (timelineAnchor === "today"
-                  ? calendarDay(new Date(timelineOpenedAt).toISOString(), view.timeline?.timeZone ?? "UTC")!
-                  : timelineAnchor)
-              }
+              anchor={shownTimelineAnchor}
               timeZone={view.timeline?.timeZone ?? "UTC"}
               editable={editable && !busy}
               label={rowLabel}

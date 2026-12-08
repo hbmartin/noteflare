@@ -1614,6 +1614,42 @@ describe("per-table authority", () => {
       await env.DB.prepare("DROP TABLE IF EXISTS repair_bookkeeping_calls").run();
     }
   });
+  it("rebuilds in pure mode while a row deletion is still unprojected", async () => {
+    const { pageId, member } = await fixture();
+    await enableTableAuthority(env, member, pageId);
+    await write(pageId, member, "create_column", { id: "old", name: "Old", type: "text" });
+    await write(pageId, member, "create_row", { id: "row-a", values: { old: "Before" } });
+    await write(pageId, member, "create_row", { id: "row-b", values: { old: "Gone" } });
+    await env.DB.prepare(
+      "CREATE TRIGGER hold_pure_row_delete BEFORE INSERT ON table_cells BEGIN SELECT RAISE(ABORT,'temporary_failure'); END",
+    ).run();
+    try {
+      const pending = await write(pageId, member, "update_cells", { rowId: "row-a", values: { old: "After" } });
+      const deleted = await write(pageId, member, "delete_row", { rowId: "row-b" });
+      await runInDurableObject(env.TABLE.getByName(pageId), (_instance, state) => {
+        state.storage.sql.exec("DELETE FROM projection_steps WHERE revision=? AND position<0", pending.revision);
+        state.storage.sql.exec("UPDATE events SET value='[]' WHERE revision=?", pending.revision);
+        const statements = state.storage.sql
+          .exec<{ value: string }>(
+            "SELECT value FROM projection_steps WHERE revision=? AND position>=0",
+            deleted.revision,
+          )
+          .toArray()
+          .flatMap((step) => JSON.parse(step.value) as ProjectionStatement[]);
+        expect(statements.some((statement) => statement.sql.startsWith("DELETE FROM table_relation_cells"))).toBe(true);
+      });
+      await changeProjection(pageId, [
+        { sql: "DELETE FROM table_columns WHERE id='old' AND page_id=?", binds: [pageId] },
+      ]);
+      await env.DB.prepare("DROP TRIGGER hold_pure_row_delete").run();
+      expect((await repairTableProjection(env, member, pageId)).projectionMatches).toBe(true);
+      expect(
+        (await env.DB.prepare("SELECT id FROM table_rows WHERE page_id=? ORDER BY id").bind(pageId).all()).results,
+      ).toEqual([{ id: "row-a" }]);
+    } finally {
+      await env.DB.prepare("DROP TRIGGER IF EXISTS hold_pure_row_delete").run();
+    }
+  });
   it.each([false, true])(
     "restores task links before the original status activity checkpoint (missing row=%s)",
     async (missingRow) => {
