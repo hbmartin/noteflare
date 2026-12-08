@@ -37,6 +37,12 @@ describe("document capability changes", () => {
       expect(capture(document, "document", () => paragraph.insert(0, [new Y.XmlElement(type)]))).toBe(true);
       expect(capture(document, "document", () => paragraph.delete(0, 1))).toBe(true);
     }
+    const mention = new Y.XmlElement("mention");
+    mention.setAttribute("label", "Plan");
+    expect(capture(document, "document", () => paragraph.insert(0, [mention]))).toBe(true);
+    expect(capture(document, "document", () => mention.setAttribute("label", "Renamed"))).toBe(false);
+    expect(capture(document, "document", () => mention.setAttribute("display", "card"))).toBe(true);
+    expect(capture(document, "document", () => paragraph.setAttribute("display", "card"))).toBe(false);
     expect(capture(document, "document", () => root.delete(0, 1))).toBe(true);
     expect(documentCapabilitiesChanged(document, "document")).toBe(true);
     document.destroy();

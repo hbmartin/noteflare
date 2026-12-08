@@ -12,7 +12,7 @@ export type DiagramNodeData = {
   updateLabel: (id: string, label: string) => void;
 };
 export type FlowNode = Node<DiagramNodeData, "diagram">;
-export type FlowEdge = Edge<{ record: DiagramEdge }, "default" | "straight" | "smoothstep">;
+export type FlowEdge = Edge<{ record: DiagramEdge }, "straight" | "step" | "smoothstep">;
 
 function StencilShape({ type }: { type: DiagramNodeType }) {
   if (type === "decision") return <polygon points="50,2 98,35 50,68 2,35" />;
@@ -97,7 +97,8 @@ export function flowEdge(edge: DiagramEdge): FlowEdge {
     sourceHandle: edge.sourceHandle,
     targetHandle: edge.targetHandle,
     label: edge.label,
-    type: edge.path === "step" ? "default" : edge.path,
+    // Matches the SVG export: "step" is orthogonal, not React Flow's default curve.
+    type: edge.path,
     markerEnd: edge.arrow ? { type: MarkerType.ArrowClosed } : undefined,
     data: { record: edge },
   };

@@ -7,7 +7,7 @@ import {
   type Extension,
 } from "@blocknote/core";
 import { createReactInlineContentSpec } from "@blocknote/react";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { mentionInlineConfig } from "../shared/mention-spec";
 import { dateMentionInlineConfig } from "../shared/date-mention-spec";
 import { dateMentionFromProps, dateMentionWireProps, formatDateMention } from "../shared/date-mentions";
@@ -41,25 +41,117 @@ function loadPreview(pageId: string) {
   return pending;
 }
 
-function MentionChip({
+type MentionDisplay = "inline" | "card";
+const MENTION_DISPLAYS: { value: MentionDisplay; label: string }[] = [
+  { value: "inline", label: "Display as mention" },
+  { value: "card", label: "Display as card" },
+];
+
+/** Lets editors switch a page mention between an inline chip and a preview card. */
+function MentionDisplayMenu({
+  label,
+  display,
+  open,
+  setOpen,
+  onChange,
+}: {
+  label: string;
+  display: MentionDisplay;
+  open: boolean;
+  setOpen: (open: boolean) => void;
+  onChange: (display: MentionDisplay) => void;
+}) {
+  return (
+    <span className="mention-options">
+      <button
+        type="button"
+        className="mention-options-toggle"
+        aria-label={`Display options for ${label}`}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+      >
+        …
+      </button>
+      {open && (
+        <span
+          role="menu"
+          tabIndex={-1}
+          className="mention-options-menu"
+          onKeyDown={(event) => {
+            if (event.key === "Escape") setOpen(false);
+          }}
+        >
+          {MENTION_DISPLAYS.map((option) => (
+            <button
+              key={option.value}
+              type="button"
+              role="menuitemradio"
+              aria-checked={display === option.value}
+              onClick={() => {
+                setOpen(false);
+                if (option.value !== display) onChange(option.value);
+              }}
+            >
+              {option.label}
+            </button>
+          ))}
+        </span>
+      )}
+    </span>
+  );
+}
+
+export function MentionChip({
   entityType,
   entityId,
   label,
+  display = "inline",
   contentRef,
+  onDisplayChange,
 }: {
   entityType: "page" | "user";
   entityId: string;
   label: string;
+  display?: "inline" | "card";
   contentRef: (element: HTMLElement | null) => void;
+  /** Present only while the editor is editable. */
+  onDisplayChange?: ((display: "inline" | "card") => void) | undefined;
 }) {
   const [preview, setPreview] = useState<PagePreview | null>(null);
+  const [previewFailed, setPreviewFailed] = useState(false);
   const [open, setOpen] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
   const intent = useRef(false);
+  const menuTimer = useRef<number | undefined>(undefined);
+  const card = entityType === "page" && display === "card";
+
+  useEffect(() => {
+    let active = card;
+    if (card)
+      void loadPreview(entityId).then(
+        (loaded) => {
+          if (active) setPreview(loaded);
+        },
+        () => {
+          if (active) setPreviewFailed(true);
+        },
+      );
+    return () => {
+      active = false;
+    };
+  }, [card, entityId]);
+  useEffect(() => () => window.clearTimeout(menuTimer.current), []);
 
   const showPreview = () => {
+    window.clearTimeout(menuTimer.current);
     if (entityType !== "page") return;
-    setOpen(true);
     intent.current = true;
+    if (card) {
+      if (preview) schedulePagePrefetch(entityId, preview.page.kind);
+      return;
+    }
+    setOpen(true);
     void loadPreview(entityId)
       .then((loaded) => {
         setPreview(loaded);
@@ -72,12 +164,53 @@ function MentionChip({
     setOpen(false);
     intent.current = false;
     cancelPagePrefetch();
+    // A short delay keeps the menu open while the pointer crosses the gap to it.
+    window.clearTimeout(menuTimer.current);
+    menuTimer.current = window.setTimeout(() => setMenuOpen(false), 150);
   };
+  const navigate = () => window.dispatchEvent(new CustomEvent(PAGE_NAVIGATE_EVENT, { detail: entityId }));
+  const menu = onDisplayChange && (
+    <MentionDisplayMenu
+      label={label}
+      display={display}
+      open={menuOpen}
+      setOpen={setMenuOpen}
+      onChange={onDisplayChange}
+    />
+  );
 
   if (entityType === "user") {
     return (
       <span ref={contentRef} className="mention-chip mention-user">
         @{label}
+      </span>
+    );
+  }
+
+  if (card) {
+    return (
+      <span
+        ref={contentRef}
+        className="mention-wrap mention-card-wrap"
+        onMouseEnter={showPreview}
+        onMouseLeave={hidePreview}
+      >
+        <button type="button" className="mention-card" onClick={navigate}>
+          <span className="mention-card-icon" aria-hidden="true">
+            {preview?.page.icon ?? "□"}
+          </span>
+          <span className="mention-card-body">
+            <strong>{preview?.page.title || label}</strong>
+            <span>
+              {preview
+                ? preview.excerpt || "No preview yet."
+                : previewFailed
+                  ? "Preview unavailable."
+                  : "Loading preview…"}
+            </span>
+          </span>
+        </button>
+        {menu}
       </span>
     );
   }
@@ -89,10 +222,11 @@ function MentionChip({
         className="mention-chip mention-page"
         onFocus={showPreview}
         onBlur={hidePreview}
-        onClick={() => window.dispatchEvent(new CustomEvent(PAGE_NAVIGATE_EVENT, { detail: entityId }))}
+        onClick={navigate}
       >
         @{label}
       </button>
+      {menu}
       {open && (
         <span className="mention-preview" role="tooltip">
           {preview ? (
@@ -112,12 +246,22 @@ function MentionChip({
 }
 
 const mentionInlineSpec = createReactInlineContentSpec(mentionInlineConfig, {
-  render: ({ inlineContent, contentRef }) => (
+  render: ({ inlineContent, contentRef, editor, updateInlineContent }) => (
     <MentionChip
       entityType={inlineContent.props.entityType}
       entityId={inlineContent.props.entityId}
       label={inlineContent.props.label}
+      display={inlineContent.props.display}
       contentRef={contentRef}
+      onDisplayChange={
+        inlineContent.props.entityType === "page" && editor.isEditable
+          ? (display) => {
+              // The editor can turn read-only after this view rendered, for example when the page is locked.
+              if (editor.isEditable)
+                updateInlineContent({ type: "mention", props: { ...inlineContent.props, display } });
+            }
+          : undefined
+      }
     />
   ),
   toExternalHTML: ({ inlineContent, contentRef }) => <span ref={contentRef}>@{inlineContent.props.label}</span>,

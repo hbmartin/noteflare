@@ -157,8 +157,9 @@ describe("mention html", () => {
 
   it("uses the prop names the shared config declares", () => {
     // The data-* attribute names are derived from these prop names by BlockNote, so a
-    // rename in the shared config has to be mirrored in mentionHtml.
-    expect(Object.keys(mentionInlineConfig.propSchema)).toEqual(["entityType", "entityId", "label"]);
+    // rename in the shared config has to be mirrored in mentionHtml. Imports keep the default display.
+    expect(Object.keys(mentionInlineConfig.propSchema)).toEqual(["entityType", "entityId", "label", "display"]);
+    expect(mentionInlineConfig.propSchema.display.default).toBe("inline");
   });
 
   it("escapes only what needs escaping", () => {

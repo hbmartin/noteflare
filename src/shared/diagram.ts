@@ -139,6 +139,24 @@ function edgeFromMap(id: string, value: Y.Map<unknown>): DiagramEdge | null {
   };
 }
 
+/**
+ * Keeps a point's distance from origin and rounds its direction to the nearest step, so Shift-drag moves
+ * in 15° increments. Adapted from AFFiNE's `snapPointToAngle` (MIT, commit 046ce1e31e743b5b8a3c7214b0f93ab2cde59784).
+ */
+export function snapPointToAngle(
+  origin: { x: number; y: number },
+  point: { x: number; y: number },
+  stepDegrees = 15,
+): { x: number; y: number } {
+  const dx = point.x - origin.x;
+  const dy = point.y - origin.y;
+  const radius = Math.hypot(dx, dy);
+  if (radius === 0) return point;
+  const step = (stepDegrees * Math.PI) / 180;
+  const angle = Math.round(Math.atan2(dy, dx) / step) * step;
+  return { x: origin.x + radius * Math.cos(angle), y: origin.y + radius * Math.sin(angle) };
+}
+
 export function diagramRoots(document: Y.Doc, initialize = true) {
   const meta = document.getMap<unknown>(DIAGRAM_META_ROOT);
   if (initialize && !meta.has("schemaVersion")) meta.set("schemaVersion", DIAGRAM_SCHEMA_VERSION);

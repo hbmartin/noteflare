@@ -4,6 +4,8 @@ User-visible and operator-relevant changes. The dated summaries below are retros
 
 ## Unreleased
 
+- Page mentions can be shown as preview cards from a **…** menu on hover. Documents with mention cards open read-only in older editors (`mention-cards-v1`). The `:` emoji picker lists each member's frequently used matches first. Shift-dragging a diagram node moves it in 15° steps, and orthogonal edges now draw as right-angle steps on the canvas, matching exports. No migration is required.
+
 - HTML and PDF exports draw Mermaid diagrams when the browser service is configured, and math renders as MathML in exports, shares and publications. PDFs embed a bundled STIX Two Math font. Diagrams that can't be drawn keep their source and add a job warning. Builds now copy Mermaid and the font into `public/export-assets/` (`pnpm build:export-assets`). No migration is required.
 
 - Pages can be duplicated from the page or sidebar menu. The copy lands right after the original and can include its comment threads, copied without notifications. Templates made from a page no longer carry comment highlights or API receipts that belong to the original. No migration is required.

@@ -170,7 +170,12 @@ describe("link rewriting", () => {
     const editor = await createImportEditor();
     const blocks = await htmlToBlocks(editor, html);
     const mention = blocks[0].content.find((item) => item.type === "mention");
-    expect(mention.props).toEqual({ entityType: "page", entityId: "page-uuid", label: "Target Page" });
+    expect(mention.props).toEqual({
+      entityType: "page",
+      entityId: "page-uuid",
+      label: "Target Page",
+      display: "inline",
+    });
   });
 
   it("turns a child-page block into a paragraph holding the mention", () => {
