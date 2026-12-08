@@ -381,9 +381,11 @@ export function CollaborativeTablePage({
   /** After a reschedule moves waiting rows, offers to put them all back. */
   const [timelineNotice, setTimelineNotice] = useState<{
     viewId: string;
-    expectedViewRevision?: number;
     message: string;
-    undo?: Array<{ rowId: string; values: Record<string, TableValue>; expectedCellRevisions: Record<string, number> }>;
+    undo?: {
+      dateColumns: { start: string; end: string | null };
+      rows: Array<{ rowId: string; values: Record<string, TableValue>; expectedCellRevisions: Record<string, number> }>;
+    };
   } | null>(null);
   const searchContext = useMemo(
     () => ({ base, viewId, month, timelineAnchor, owner: currentOwner }),
@@ -1219,7 +1221,8 @@ export function CollaborativeTablePage({
     const entries = Object.entries(values);
     if (!canCommit() || !entries.length) return false;
     if (view?.kind !== "timeline" || !view.columnId) return false;
-    const endId = view.timeline?.endColumnId;
+    const startId = view.columnId;
+    const endId = view.timeline?.endColumnId ?? null;
 
     if (taskList) {
       const reserved = new Set(Object.values(taskColumns(page.id)));
@@ -1230,11 +1233,11 @@ export function CollaborativeTablePage({
         }
         try {
           validateTimelineRange(
-            values[view.columnId] ?? row.cells[view.columnId],
+            values[startId] ?? row.cells[startId],
             endId ? (values[endId] ?? row.cells[endId]) : null,
             view.timeline?.timeZone ?? "UTC",
             timelineDateZones(
-              data.columns.find((candidate) => candidate.id === view.columnId),
+              data.columns.find((candidate) => candidate.id === startId),
               data.columns.find((candidate) => candidate.id === endId),
             ),
           );
@@ -1247,7 +1250,7 @@ export function CollaborativeTablePage({
       }
     }
     const expectedCellRevisions = Object.fromEntries(
-      [view.columnId, endId]
+      [startId, endId]
         .filter((columnId): columnId is string => Boolean(columnId))
         .map((columnId) => [columnId, row.cellRevisions[columnId] ?? 0]),
     );
@@ -1277,13 +1280,19 @@ export function CollaborativeTablePage({
             changes.length > 1
               ? {
                   viewId: timelineViewId,
-                  expectedViewRevision: view.revision,
                   message: `Moved ${changes.length - 1} waiting ${changes.length === 2 ? "row" : "rows"} too.`,
-                  undo: changes.map((change) => ({
-                    rowId: change.rowId,
-                    values: change.before,
-                    expectedCellRevisions: change.expectedCellRevisions,
-                  })),
+                  ...(changes.every((change) => change.expectedCellRevisions)
+                    ? {
+                        undo: {
+                          dateColumns: { start: startId, end: endId },
+                          rows: changes.map((change) => ({
+                            rowId: change.rowId,
+                            values: change.before,
+                            expectedCellRevisions: change.expectedCellRevisions,
+                          })),
+                        },
+                      }
+                    : {}),
                 }
               : null,
           );
@@ -1301,8 +1310,8 @@ export function CollaborativeTablePage({
         kind: "reschedule_rows",
         payload: {
           viewId: pendingUndo.viewId,
-          expectedViewRevision: pendingUndo.expectedViewRevision,
-          undo: pendingUndo.undo,
+          expectedDateColumns: pendingUndo.undo.dateColumns,
+          undo: pendingUndo.undo.rows,
         },
       },
       undefined,
@@ -1313,7 +1322,7 @@ export function CollaborativeTablePage({
           setTimelineNotice({
             viewId: pendingUndo.viewId,
             message: skipped
-              ? `Put back ${restored} ${restored === 1 ? "row" : "rows"}. ${skipped} changed since and kept ${skipped === 1 ? "its" : "their"} new dates.`
+              ? `Put back ${restored} ${restored === 1 ? "row" : "rows"}. Skipped ${skipped} ${skipped === 1 ? "row" : "rows"} that changed or could not be restored.`
               : `Put back ${restored} ${restored === 1 ? "row" : "rows"}.`,
           });
         },
@@ -1641,6 +1650,7 @@ export function CollaborativeTablePage({
               </output>
             )}
             <TableTimeline
+              interactionKey={JSON.stringify([view.id, view.revision, groupColumn.revision, data.generation])}
               rows={data.rows}
               startColumn={groupColumn}
               endColumn={
@@ -1671,7 +1681,8 @@ export function CollaborativeTablePage({
                       .filter((cell) => cell.relationId === relationId)
                       .map((cell) => [cell.rowId, cell.rowIds] as const),
                   ),
-                  editable: editable && !busy && Boolean(member.features?.tableRelations),
+                  editable:
+                    member.role !== "viewer" && data.canEdit !== false && Boolean(member.features?.tableRelations),
                   onLink: link(relationId),
                 };
               })()}

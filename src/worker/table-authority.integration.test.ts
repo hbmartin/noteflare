@@ -26,6 +26,7 @@ import { HttpError } from "./http";
 import { pageForMember } from "./page-access";
 import { tableActorSignature } from "./table-authority";
 import { taskColumns } from "../shared/tasks";
+import { canonicalJson, sha256Hex } from "../shared/import-integrity";
 import type { ProjectionStatement, TableActor } from "./table-authority";
 
 beforeEach(async () => {
@@ -3616,19 +3617,61 @@ describe("per-table authority", () => {
     });
     expect(await formula("b")).toBe("2026-11-07");
     expect((await queryTable(env, member, pageId, "viewId=computed")).rows.map((row) => row.id)).toEqual(["b"]);
-    const currentPlan = await viewRevision();
+    const legacy = {
+      operationId: "legacy-timeline-move",
+      kind: "reschedule_rows" as const,
+      payload: {
+        viewId: "plan",
+        rowId: "a",
+        values: action.values,
+        expectedCellRevisions: action.expectedCellRevisions,
+      },
+    };
+    await expect(tableCommand(env, member, pageId, legacy)).rejects.toMatchObject({
+      status: 409,
+      code: "timeline_reload_required",
+    });
+    const legacyHash = await sha256Hex(canonicalJson(legacy));
+    const legacyReceipt = { ...moved, operationId: legacy.operationId };
+    await runInDurableObject(env.TABLE.getByName(pageId), (_instance, state) => {
+      state.storage.sql.exec(
+        "INSERT INTO receipts VALUES(?,?,?,?)",
+        member.user.id,
+        legacy.operationId,
+        legacyHash,
+        JSON.stringify(legacyReceipt),
+      );
+    });
+    expect(await tableCommand(env, member, pageId, legacy)).toEqual({ ...legacyReceipt, replayed: true });
     // Only c's untouched end changes. Undo must preserve its start too.
     await write(pageId, member, "update_cells", { rowId: "c", values: { end: "2026-11-15" } });
+    const currentPlan = await viewRevision();
+    await write(pageId, member, "save_view", {
+      id: "plan",
+      revision: currentPlan,
+      timeline: { endColumnId: "end", zoom: "month", dependencyRelationId: "blocked", dependencyShift: "overlap" },
+    });
+    const undo = changes.map((change) => ({
+      rowId: change.rowId,
+      values: change.before,
+      expectedCellRevisions: change.expectedCellRevisions,
+    }));
+    await expect(write(pageId, member, "reschedule_rows", { viewId: "plan", undo })).rejects.toMatchObject({
+      code: "timeline_reload_required",
+    });
+    await expect(
+      write(pageId, member, "reschedule_rows", {
+        viewId: "plan",
+        expectedDateColumns: { start: "end", end: "start" },
+        undo,
+      }),
+    ).rejects.toMatchObject({ code: "table_revision_conflict" });
     const undone = await write(pageId, member, "reschedule_rows", {
       viewId: "plan",
-      expectedViewRevision: currentPlan,
-      undo: changes.map((change) => ({
-        rowId: change.rowId,
-        values: change.before,
-        expectedCellRevisions: change.expectedCellRevisions,
-      })),
+      expectedDateColumns: { start: "start", end: "end" },
+      undo: [...undo, { rowId: "d", values: { end: "2026-11-01" }, expectedCellRevisions: await revisionsOf("d") }],
     });
-    expect(undone.result).toEqual({ restored: 2, skipped: 1 });
+    expect(undone.result).toEqual({ restored: 2, skipped: 2 });
     expect(await dates()).toMatchObject({ a: ["2026-11-02", "2026-11-04"], b: ["2026-11-06", "2026-11-07"] });
     expect((await dates()).c).toEqual(["2026-11-09", "2026-11-15"]);
     expect(await formula("a")).toBe("2026-11-02");
@@ -3686,6 +3729,124 @@ describe("per-table authority", () => {
     await reschedule({ start: "2026-11-05", end: "2026-11-07" });
     expect((await dates()).b).toEqual(["2026-11-06", "2026-11-07"]);
   });
+  it("removes a deleted row from Timeline dependencies and reconciles legacy missing blockers on edit", async () => {
+    const { pageId, member } = await fixture();
+    await enableTableAuthority(env, member, pageId);
+    await write(pageId, member, "create_column", { id: "start", name: "Start", type: "date" });
+    for (const id of ["a", "b", "c", "d"])
+      await write(pageId, member, "create_row", { id, values: { start: "2026-11-01" } });
+    const relation = async (kind: "define_relation" | "set_relation", payload: Record<string, unknown>) =>
+      tableCommand(env, member, pageId, {
+        operationId: crypto.randomUUID(),
+        expectedRevision: (await queryTable(env, member, pageId)).revision,
+        kind,
+        payload,
+      });
+    await relation("define_relation", {
+      definition: { version: 1, id: "blocked", name: "Blocked by", targetPageId: pageId, multiple: true },
+    });
+    await relation("set_relation", { relationId: "blocked", rowId: "b", rowIds: ["a", "c"], revision: 0 });
+    await relation("set_relation", { relationId: "blocked", rowId: "c", rowIds: ["d"], revision: 0 });
+    await write(pageId, member, "save_view", {
+      id: "plan",
+      name: "Plan",
+      kind: "timeline",
+      columnId: "start",
+      timeline: { endColumnId: null, zoom: "week", dependencyRelationId: "blocked", dependencyShift: "none" },
+    });
+    const readRelation = async () =>
+      (await queryTable(env, member, pageId)).relations!.cells.find((cell) => cell.rowId === "b")!;
+    const previous = await readRelation();
+    await write(pageId, member, "delete_row", { rowId: "c" });
+    const current = await readRelation();
+    expect(current.rowIds).toEqual(["a"]);
+    expect(current.revision).toBeGreaterThan(previous.revision);
+    const stub = env.TABLE.getByName(pageId);
+    const count = () =>
+      runInDurableObject(
+        stub,
+        (_instance, state) =>
+          state.storage.sql.exec<{ reference_count: number }>("SELECT reference_count FROM relation_stats").one()
+            .reference_count,
+      );
+    expect(await count()).toBe(1);
+    expect((await verifyTableProjection(env, pageId)).projectionMatches).toBe(true);
+    await expect(
+      relation("set_relation", {
+        relationId: "blocked",
+        rowId: "b",
+        rowIds: ["a", "missing"],
+        revision: current.revision,
+      }),
+    ).rejects.toMatchObject({ code: "relation_validation" });
+    // Model a reference stored before row deletion cleaned up inbound links.
+    await runInDurableObject(stub, (_instance, state) => {
+      state.storage.sql.exec(
+        "UPDATE relation_cells SET value=? WHERE relation_id=? AND row_id=?",
+        '["a","c"]',
+        "blocked",
+        "b",
+      );
+      state.storage.sql.exec("UPDATE relation_stats SET reference_count=2 WHERE id=1");
+    });
+    await relation("set_relation", {
+      relationId: "blocked",
+      rowId: "b",
+      rowIds: ["c", "d"],
+      revision: current.revision,
+    });
+    expect((await readRelation()).rowIds).toEqual(["d"]);
+    expect(await count()).toBe(1);
+    expect((await verifyTableProjection(env, pageId)).projectionMatches).toBe(true);
+  });
+
+  it("rejects a move with more than 500 reachable waiting rows before reading their dates", async () => {
+    const { pageId, member } = await fixture();
+    await enableTableAuthority(env, member, pageId);
+    await write(pageId, member, "create_column", { id: "start", name: "Start", type: "date" });
+    await write(pageId, member, "create_row", { id: "root", values: { start: "2026-11-01" } });
+    const waiting = Array.from({ length: 501 }, (_, index) => `waiting-${index}`);
+    await writeRows(
+      pageId,
+      member,
+      waiting.map((id) => ({ kind: "create_row", payload: { id } })),
+    );
+    await tableCommand(env, member, pageId, {
+      operationId: crypto.randomUUID(),
+      expectedRevision: (await queryTable(env, member, pageId)).revision,
+      kind: "define_relation",
+      payload: { definition: { version: 1, id: "blocked", name: "Blocked by", targetPageId: pageId, multiple: true } },
+    });
+    await runInDurableObject(env.TABLE.getByName(pageId), (_instance, state) => {
+      state.storage.sql.exec(
+        "INSERT INTO relation_cells SELECT 'blocked', value, ?, 1 FROM json_each(?)",
+        JSON.stringify(["root"]),
+        JSON.stringify(waiting),
+      );
+      state.storage.sql.exec("UPDATE relation_stats SET reference_count=? WHERE id=1", waiting.length);
+    });
+    await write(pageId, member, "save_view", {
+      id: "plan",
+      name: "Plan",
+      kind: "timeline",
+      columnId: "start",
+      timeline: { endColumnId: null, zoom: "week", dependencyRelationId: "blocked", dependencyShift: "overlap" },
+    });
+    const before = await queryTable(env, member, pageId, "viewId=plan&limit=1");
+    await expect(
+      write(pageId, member, "reschedule_rows", {
+        viewId: "plan",
+        expectedViewRevision: before.view!.revision,
+        rowId: "root",
+        values: { start: "2026-11-02" },
+        expectedCellRevisions: { start: before.rows[0]!.cellRevisions.start },
+      }),
+    ).rejects.toThrow("At most 500 waiting rows");
+    const after = await queryTable(env, member, pageId, "viewId=plan&limit=1");
+    expect(after.revision).toBe(before.revision);
+    expect(after.rows[0]!.cells.start).toBe("2026-11-01");
+  });
+
   it("guards custom timeline edges on tasks and reserves Due edits for the task service", async () => {
     const { pageId, member } = await fixture(true);
     await enableTableAuthority(env, member, pageId);
