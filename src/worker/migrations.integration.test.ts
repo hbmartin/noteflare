@@ -7,6 +7,45 @@ import { redriveRound2Outbox } from "./slack-recovery";
 beforeEach(() => reset());
 
 describe("D1 migrations", () => {
+  it("0122 keeps existing refresh tokens and leaves them without a replayable successor", async () => {
+    await applyD1Migrations(
+      env.DB,
+      env.TEST_MIGRATIONS!.filter((migration) => migration.name < "0122"),
+    );
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO workspaces(id,name,created_at) VALUES('workspace','Workspace',1)"),
+      env.DB.prepare(
+        "INSERT INTO user(id,name,email,createdAt,updatedAt) VALUES('owner','Owner','owner@example.test',1,1)",
+      ),
+      env.DB.prepare(
+        `INSERT INTO oauth_clients(client_id,name,redirect_uris_json,created_at,updated_at)
+         VALUES('client','Client','[]',1,1)`,
+      ),
+      env.DB.prepare(
+        `INSERT INTO oauth_grants(id,client_id,user_id,workspace_id,scopes,security_generation,created_at)
+         VALUES('grant','client','owner','workspace','pages:read',1,1)`,
+      ),
+      env.DB.prepare(
+        `INSERT INTO oauth_refresh_tokens(token_hash,grant_id,family_id,expires_at,consumed_at,rotation_id)
+         VALUES('consumed','grant','family',9,5,'rotation'),('live','grant','family',9,NULL,NULL)`,
+      ),
+    ]);
+    const tokens = () =>
+      env.DB.prepare(
+        "SELECT token_hash,grant_id,family_id,expires_at,consumed_at,rotation_id FROM oauth_refresh_tokens ORDER BY token_hash",
+      ).all();
+    const before = (await tokens()).results;
+    await applyD1Migrations(env.DB, env.TEST_MIGRATIONS!);
+    expect((await tokens()).results).toEqual(before);
+    expect(
+      (
+        await env.DB.prepare(
+          "SELECT COUNT(*) count FROM oauth_refresh_tokens WHERE successor_hash IS NOT NULL OR successor_sealed IS NOT NULL",
+        ).first<{ count: number }>()
+      )?.count,
+    ).toBe(0);
+  });
+
   it("0117 retires the legacy search index while earlier Workers can still write it", async () => {
     await applyD1Migrations(
       env.DB,

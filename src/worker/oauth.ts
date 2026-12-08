@@ -1,3 +1,4 @@
+import { seal, unseal } from "./ai-auth";
 import { setAuditActor } from "./audit";
 import { escapeHtml } from "./html";
 import type { Env, MemberContext } from "./env";
@@ -12,6 +13,7 @@ const SCOPE_SET = new Set<string>(MCP_SCOPES);
 const CODE_TTL = 5 * 60_000;
 const ACCESS_TTL = 15 * 60_000;
 const REFRESH_TTL = 30 * 24 * 60 * 60_000;
+const REFRESH_REUSE_GRACE = 60_000;
 const MAX_CLIENT_DOCUMENT = 32 * 1024;
 const CLIENT_CACHE_TTL = 5 * 60_000;
 const ABANDONED_CLIENT_TTL = 7 * 24 * 60 * 60_000;
@@ -761,6 +763,73 @@ type RefreshRow = {
   codes_saved: number;
 };
 
+type RefreshSuccessor = { access_token: string; refresh_token: string; access_expires_at: number };
+
+function successorContext(tokenHash: string, grantId: string) {
+  return `oauth-refresh-successor:${grantId}:${tokenHash}`;
+}
+
+async function revokeReusedGrant(env: Env, grantId: string, description: string) {
+  await env.DB.prepare("UPDATE oauth_grants SET revoked_at=? WHERE id=? AND revoked_at IS NULL")
+    .bind(Date.now(), grantId)
+    .run();
+  return oauthError("invalid_grant", description);
+}
+
+/**
+ * Returns the pair a recent rotation already issued, so a client that lost the token response (or refreshed twice
+ * concurrently) keeps its connection. It never mints a new branch of the family: the replay is only honored within
+ * REFRESH_REUSE_GRACE, while the successor refresh token is still unused and the grant is still valid. Any other
+ * reuse falls through to revocation. The design follows AFFiNE's MIT-licensed refresh recovery (see
+ * THIRD_PARTY_NOTICES.md).
+ */
+async function replayRotation(env: Env, tokenHash: string, grantId: string, scopes: string, resource: string) {
+  const now = Date.now();
+  const row = await env.DB.prepare(
+    `SELECT parent.successor_sealed FROM oauth_refresh_tokens parent
+       JOIN oauth_refresh_tokens successor ON successor.token_hash=parent.successor_hash
+         AND successor.grant_id=parent.grant_id
+       JOIN oauth_grants grant ON grant.id=parent.grant_id
+       JOIN account_security security ON security.user_id=grant.user_id
+       JOIN workspaces workspace ON workspace.id=grant.workspace_id
+       JOIN workspace_members member ON member.workspace_id=grant.workspace_id AND member.user_id=grant.user_id
+      WHERE parent.token_hash=? AND parent.grant_id=? AND parent.consumed_at>=?
+        AND parent.successor_sealed IS NOT NULL
+        AND successor.consumed_at IS NULL AND successor.expires_at>?
+        AND grant.revoked_at IS NULL AND workspace.mcp_enabled=1
+        AND grant.security_generation=security.generation
+        AND security.recovery_required=0 AND security.codes_saved=1`,
+  )
+    .bind(tokenHash, grantId, now - REFRESH_REUSE_GRACE, now)
+    .first<{ successor_sealed: string }>();
+  if (!row) return null;
+  let successor: RefreshSuccessor;
+  try {
+    successor = await unseal<RefreshSuccessor>(
+      env.BETTER_AUTH_SECRET,
+      successorContext(tokenHash, grantId),
+      row.successor_sealed,
+    );
+  } catch {
+    return null;
+  }
+  if (successor.access_expires_at <= now) return null;
+  const access = await env.DB.prepare(
+    "SELECT 1 live FROM oauth_access_tokens WHERE token_hash=? AND grant_id=? AND expires_at>?",
+  )
+    .bind(await sha256(successor.access_token), grantId, now)
+    .first();
+  if (!access) return null;
+  return json({
+    access_token: successor.access_token,
+    token_type: "Bearer",
+    expires_in: Math.max(1, Math.floor((successor.access_expires_at - now) / 1000)),
+    refresh_token: successor.refresh_token,
+    scope: scopes,
+    resource,
+  });
+}
+
 async function refreshGrant(params: URLSearchParams, env: Env) {
   const clientId = singleton(params, "client_id");
   const tokenHash = await sha256(singleton(params, "refresh_token"));
@@ -791,20 +860,25 @@ async function refreshGrant(params: URLSearchParams, env: Env) {
     !row.member_role
   )
     return oauthError("invalid_grant", "The refresh token is invalid.");
-  if (row.consumed_at !== null) {
-    await env.DB.prepare("UPDATE oauth_grants SET revoked_at=? WHERE id=? AND revoked_at IS NULL")
-      .bind(Date.now(), row.grant_id)
-      .run();
-    return oauthError("invalid_grant", "The refresh token was already used.");
-  }
+  if (row.consumed_at !== null)
+    return (
+      (await replayRotation(env, tokenHash, row.grant_id, row.scopes, resource)) ??
+      revokeReusedGrant(env, row.grant_id, "The refresh token was already used.")
+    );
   const rotatedAt = Date.now();
   const rotationId = crypto.randomUUID();
   const accessToken = randomCredential();
   const refreshToken = randomCredential();
+  const refreshHash = await sha256(refreshToken);
+  const successor = await seal(env.BETTER_AUTH_SECRET, successorContext(tokenHash, row.grant_id), {
+    access_token: accessToken,
+    refresh_token: refreshToken,
+    access_expires_at: rotatedAt + ACCESS_TTL,
+  } satisfies RefreshSuccessor);
   const issued = await env.DB.batch([
     env.DB.prepare(
-      `UPDATE oauth_refresh_tokens SET consumed_at=?,rotation_id=? WHERE token_hash=?
-         AND consumed_at IS NULL AND expires_at>?
+      `UPDATE oauth_refresh_tokens SET consumed_at=?,rotation_id=?,successor_hash=?,successor_sealed=?
+         WHERE token_hash=? AND consumed_at IS NULL AND expires_at>?
          AND EXISTS (SELECT 1 FROM oauth_grants grant JOIN account_security security
            ON security.user_id=grant.user_id
            JOIN workspaces workspace ON workspace.id=grant.workspace_id
@@ -813,7 +887,7 @@ async function refreshGrant(params: URLSearchParams, env: Env) {
              AND workspace.mcp_enabled=1
              AND grant.security_generation=security.generation
              AND security.recovery_required=0 AND security.codes_saved=1)`,
-    ).bind(rotatedAt, rotationId, tokenHash, rotatedAt),
+    ).bind(rotatedAt, rotationId, refreshHash, successor, tokenHash, rotatedAt),
     env.DB.prepare(
       `INSERT INTO oauth_access_tokens(token_hash,grant_id,resource,expires_at)
          SELECT ?,grant_id,?,? FROM oauth_refresh_tokens WHERE token_hash=? AND rotation_id=?`,
@@ -821,14 +895,14 @@ async function refreshGrant(params: URLSearchParams, env: Env) {
     env.DB.prepare(
       `INSERT INTO oauth_refresh_tokens(token_hash,grant_id,family_id,expires_at)
          SELECT ?,grant_id,family_id,? FROM oauth_refresh_tokens WHERE token_hash=? AND rotation_id=?`,
-    ).bind(await sha256(refreshToken), rotatedAt + REFRESH_TTL, tokenHash, rotationId),
+    ).bind(refreshHash, rotatedAt + REFRESH_TTL, tokenHash, rotationId),
   ]);
-  if (issued[0]?.meta.changes !== 1 || issued[1]?.meta.changes !== 1 || issued[2]?.meta.changes !== 1) {
-    await env.DB.prepare("UPDATE oauth_grants SET revoked_at=? WHERE id=? AND revoked_at IS NULL")
-      .bind(Date.now(), row.grant_id)
-      .run();
-    return oauthError("invalid_grant", "The refresh token is no longer valid.");
-  }
+  if (issued[0]?.meta.changes !== 1 || issued[1]?.meta.changes !== 1 || issued[2]?.meta.changes !== 1)
+    // A concurrent request may have rotated the same token first; its pair is replayable.
+    return (
+      (issued[0]?.meta.changes === 0 && (await replayRotation(env, tokenHash, row.grant_id, row.scopes, resource))) ||
+      revokeReusedGrant(env, row.grant_id, "The refresh token is no longer valid.")
+    );
   return json({
     access_token: accessToken,
     token_type: "Bearer",
@@ -851,6 +925,10 @@ export async function pruneOAuthSecurityRecords(env: Env) {
     env.DB.prepare(
       "DELETE FROM oauth_refresh_tokens WHERE token_hash IN (SELECT token_hash FROM oauth_refresh_tokens WHERE expires_at<=? ORDER BY expires_at LIMIT 100)",
     ).bind(timestamp),
+    // A sealed successor is only needed while its parent can still be replayed.
+    env.DB.prepare(
+      "UPDATE oauth_refresh_tokens SET successor_sealed=NULL WHERE token_hash IN (SELECT token_hash FROM oauth_refresh_tokens WHERE successor_sealed IS NOT NULL AND consumed_at<? ORDER BY consumed_at LIMIT 100)",
+    ).bind(timestamp - REFRESH_REUSE_GRACE),
     env.DB.prepare(
       "DELETE FROM oauth_operation_receipts WHERE (grant_id,operation_id) IN (SELECT grant_id,operation_id FROM oauth_operation_receipts WHERE expires_at<=? ORDER BY expires_at LIMIT 100)",
     ).bind(timestamp),

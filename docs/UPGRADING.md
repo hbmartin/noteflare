@@ -301,6 +301,16 @@ new Worker compares against the latest version recorded in D1 after a code
 rollback or database restore. Version retention checks also run when compaction
 skips an identical version.
 
+## Migration 0122: OAuth refresh reuse grace
+
+Migration 0122 adds `successor_hash` and `successor_sealed` to `oauth_refresh_tokens`. Apply it before uploading
+the Worker. A rotated refresh token now keeps an encrypted copy of the pair it was exchanged for, sealed with
+`BETTER_AUTH_SECRET` and bound to that token and grant. A client that replays the used token within 60 seconds,
+while the new refresh token is still unused, receives the same pair. Any other reuse still revokes the grant.
+Scheduled pruning clears the sealed copy once the window has passed. Earlier Workers ignore the new columns, so a
+code rollback keeps today's revoke-on-reuse behavior. Rotating `BETTER_AUTH_SECRET` only disables replay for tokens
+rotated before the change.
+
 ## Workspace event stream positions
 
 Workspace event sockets open with separate positions for workspace-visible

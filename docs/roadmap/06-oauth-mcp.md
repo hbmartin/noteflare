@@ -66,12 +66,12 @@ reauthorize. Do not log bearer tokens, authorization codes, tool payloads, or pa
 
 ## Exit matrix
 
-| Scenario                                                                  | Required result                                                                         |
-| ------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| Real OAuth MCP client discovery and connection                            | Metadata, PKCE, consent, and Streamable HTTP initialize succeed                         |
-| CIMD client and legacy DCR client                                         | Both register safely and bind exact redirects/audience                                  |
-| Search, fetch, create, update, comment                                    | Tool schemas and content work with member-scoped permissions                            |
-| Scope missing, page revoked, workspace removed, grant revoked mid-session | Next call denied; no stale cached content or write                                      |
-| Invalid audience, code reuse, bad PKCE, refresh replay, internal CIMD URL | Rejected without token issuance or network fetch to private address                     |
-| Duplicate create/comment call and transport retry                         | One page/comment per operation ID; consistent receipt                                   |
-| OAuth schema upgrade, token-store outage, signing-key rotation            | Existing valid grants migrate; outage fails closed; rotation preserves unexpired grants |
+| Scenario                                                                  | Required result                                                                                                                                                                                       |
+| ------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Real OAuth MCP client discovery and connection                            | Metadata, PKCE, consent, and Streamable HTTP initialize succeed                                                                                                                                       |
+| CIMD client and legacy DCR client                                         | Both register safely and bind exact redirects/audience                                                                                                                                                |
+| Search, fetch, create, update, comment                                    | Tool schemas and content work with member-scoped permissions                                                                                                                                          |
+| Scope missing, page revoked, workspace removed, grant revoked mid-session | Next call denied; no stale cached content or write                                                                                                                                                    |
+| Invalid audience, code reuse, bad PKCE, refresh replay, internal CIMD URL | Rejected without token issuance or network fetch to private address. A refresh replay within 60 s, while its successor is unused, returns the same successor pair; any later replay revokes the grant |
+| Duplicate create/comment call and transport retry                         | One page/comment per operation ID; consistent receipt                                                                                                                                                 |
+| OAuth schema upgrade, token-store outage, signing-key rotation            | Existing valid grants migrate; outage fails closed; rotation preserves unexpired grants                                                                                                               |
