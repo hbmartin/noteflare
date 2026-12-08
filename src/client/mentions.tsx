@@ -7,39 +7,20 @@ import {
   type Extension,
 } from "@blocknote/core";
 import { createReactInlineContentSpec } from "@blocknote/react";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { mentionInlineConfig } from "../shared/mention-spec";
 import { dateMentionInlineConfig } from "../shared/date-mention-spec";
 import { dateMentionFromProps, dateMentionWireProps, formatDateMention } from "../shared/date-mentions";
-import type { PagePreview } from "../shared/types";
-import { api } from "./api";
 import { coreBlockSpecs, inlineMathSpec } from "./editor-blocks";
 import { DateMentionChip } from "./DateMentionChip";
 import { featureBlockSpecs, featureInlineSpecs } from "./editor-feature-blocks";
 import { PAGE_NAVIGATE_EVENT } from "./page-links";
 import { cancelPagePrefetch, schedulePagePrefetch } from "./page-prefetch";
+import { useMentionPreview } from "./mention-preview";
+import { useNearViewport } from "./near-viewport";
 
 export { PAGE_NAVIGATE_EVENT };
-
-const previewCache = new Map<string, Promise<PagePreview>>();
-
-export function invalidatePagePreview(pageId: string) {
-  previewCache.delete(pageId);
-}
-
-export function invalidateAllPagePreviews() {
-  previewCache.clear();
-}
-
-function loadPreview(pageId: string) {
-  let pending = previewCache.get(pageId);
-  if (!pending) {
-    pending = api<{ preview: PagePreview }>(`/api/pages/${pageId}/preview`).then((data) => data.preview);
-    previewCache.set(pageId, pending);
-    pending.catch(() => previewCache.delete(pageId));
-  }
-  return pending;
-}
+export { invalidateAllPagePreviews, invalidatePagePreview } from "./mention-preview";
 
 type MentionDisplay = "inline" | "card";
 const MENTION_DISPLAYS: { value: MentionDisplay; label: string }[] = [
@@ -118,55 +99,45 @@ export function MentionChip({
   /** Present only while the editor is editable. */
   onDisplayChange?: ((display: "inline" | "card") => void) | undefined;
 }) {
-  const [preview, setPreview] = useState<PagePreview | null>(null);
-  const [previewFailed, setPreviewFailed] = useState(false);
-  const [open, setOpen] = useState(false);
+  const [hovered, setHovered] = useState(false);
+  const [focused, setFocused] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
-  const intent = useRef(false);
   const menuTimer = useRef<number | undefined>(undefined);
   const card = entityType === "page" && display === "card";
-
+  const viewport = useNearViewport();
+  const viewportRef = viewport.ref;
+  const ref = useCallback(
+    (element: HTMLElement | null) => {
+      contentRef(element);
+      if (card) viewportRef(element);
+    },
+    [card, contentRef, viewportRef],
+  );
+  const intent = entityType === "page" && (hovered || focused);
+  const eligible = intent || (card && viewport.ready);
+  const { preview, status, retry } = useMentionPreview(entityId, eligible);
+  const kind = preview?.page.kind;
   useEffect(() => {
-    let active = card;
-    if (card)
-      void loadPreview(entityId).then(
-        (loaded) => {
-          if (active) setPreview(loaded);
-        },
-        () => {
-          if (active) setPreviewFailed(true);
-        },
-      );
-    return () => {
-      active = false;
-    };
-  }, [card, entityId]);
+    if (!intent || !kind) return undefined;
+    schedulePagePrefetch(entityId, kind);
+    return cancelPagePrefetch;
+  }, [entityId, intent, kind]);
   useEffect(() => () => window.clearTimeout(menuTimer.current), []);
 
-  const showPreview = () => {
+  const enter = () => {
     window.clearTimeout(menuTimer.current);
-    if (entityType !== "page") return;
-    intent.current = true;
-    if (card) {
-      if (preview) schedulePagePrefetch(entityId, preview.page.kind);
-      return;
-    }
-    setOpen(true);
-    void loadPreview(entityId)
-      .then((loaded) => {
-        setPreview(loaded);
-        // The preview names the page kind, which decides what opening it requests.
-        if (intent.current) schedulePagePrefetch(entityId, loaded.page.kind);
-      })
-      .catch(() => setPreview(null));
+    setHovered(true);
+    retry();
   };
-  const hidePreview = () => {
-    setOpen(false);
-    intent.current = false;
-    cancelPagePrefetch();
+  const leave = () => {
+    setHovered(false);
     // A short delay keeps the menu open while the pointer crosses the gap to it.
     window.clearTimeout(menuTimer.current);
     menuTimer.current = window.setTimeout(() => setMenuOpen(false), 150);
+  };
+  const focus = () => {
+    setFocused(true);
+    retry();
   };
   const navigate = () => window.dispatchEvent(new CustomEvent(PAGE_NAVIGATE_EVENT, { detail: entityId }));
   const menu = onDisplayChange && (
@@ -189,25 +160,28 @@ export function MentionChip({
 
   if (card) {
     return (
-      <span
-        ref={contentRef}
-        className="mention-wrap mention-card-wrap"
-        onMouseEnter={showPreview}
-        onMouseLeave={hidePreview}
-      >
-        <button type="button" className="mention-card" onClick={navigate}>
+      <span ref={ref} className="mention-wrap mention-card-wrap" onMouseEnter={enter} onMouseLeave={leave}>
+        <button
+          type="button"
+          className="mention-card"
+          onFocus={focus}
+          onBlur={() => setFocused(false)}
+          onClick={navigate}
+        >
           <span className="mention-card-icon" aria-hidden="true">
             {preview?.page.icon ?? "□"}
           </span>
           <span className="mention-card-body">
             <strong>{preview?.page.title || label}</strong>
-            <span>
-              {preview
-                ? preview.excerpt || "No preview yet."
-                : previewFailed
-                  ? "Preview unavailable."
-                  : "Loading preview…"}
-            </span>
+            {eligible && (
+              <span>
+                {preview
+                  ? preview.excerpt || "No preview yet."
+                  : status === "loading"
+                    ? "Loading preview…"
+                    : "Preview unavailable."}
+              </span>
+            )}
           </span>
         </button>
         {menu}
@@ -216,18 +190,18 @@ export function MentionChip({
   }
 
   return (
-    <span ref={contentRef} className="mention-wrap" onMouseEnter={showPreview} onMouseLeave={hidePreview}>
+    <span ref={contentRef} className="mention-wrap" onMouseEnter={enter} onMouseLeave={leave}>
       <button
         type="button"
         className="mention-chip mention-page"
-        onFocus={showPreview}
-        onBlur={hidePreview}
+        onFocus={focus}
+        onBlur={() => setFocused(false)}
         onClick={navigate}
       >
         @{label}
       </button>
       {menu}
-      {open && (
+      {intent && !menuOpen && (
         <span className="mention-preview" role="tooltip">
           {preview ? (
             <>
@@ -237,7 +211,7 @@ export function MentionChip({
               <span>{preview.excerpt || "No preview yet."}</span>
             </>
           ) : (
-            <span>Loading preview…</span>
+            <span>{status === "loading" ? "Loading preview…" : "Preview unavailable."}</span>
           )}
         </span>
       )}
