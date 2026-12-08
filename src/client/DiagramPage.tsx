@@ -3,6 +3,7 @@ import { DiagramRestoreOwner } from "./diagram-restore-owner";
 import { createDocumentCloseReconciler } from "./document-connection";
 import { useOnlineStatus } from "./online-status";
 import { nodeTypes, flowEdge, type FlowNode, type FlowEdge } from "./diagram-rendering";
+import { constrainNodeDrag, type NodeDrag } from "./diagram-drag";
 import type { ReactNode } from "react";
 import { ActionMenu, PageTools } from "./WorkspaceUI";
 import {
@@ -868,8 +869,13 @@ function DiagramCanvas({
     [bundle.doc, editable, roots.edges, synced, transactionOrigin],
   );
 
+  const nodeDrag = useRef<NodeDrag | null>(null);
+  const shiftHeld = useRef(false);
   const onNodesChange = useCallback(
-    (changes: NodeChange<FlowNode>[]) => {
+    (incoming: NodeChange<FlowNode>[]) => {
+      const changes = constrainNodeDrag(incoming, nodeDrag.current, shiftHeld.current);
+      // An aborted drag skips onNodeDragStop, so its final position change ends the drag too.
+      if (incoming.some((change) => change.type === "position" && change.dragging === false)) nodeDrag.current = null;
       const accepted = editable && synced ? changes : changes.filter((change) => change.type === "select");
       setNodes((current) => applyNodeChanges(accepted, current));
       bundle.doc.transact(() => {
@@ -1014,6 +1020,19 @@ function DiagramCanvas({
           nodeTypes={nodeTypes}
           onInit={setInstance}
           onNodesChange={onNodesChange}
+          onNodeDragStart={(event, node, dragged) => {
+            shiftHeld.current = event.shiftKey;
+            nodeDrag.current = {
+              anchorId: node.id,
+              origins: new Map(dragged.map((candidate) => [candidate.id, { ...candidate.position }])),
+            };
+          }}
+          onNodeDrag={(event) => {
+            shiftHeld.current = event.shiftKey;
+          }}
+          onNodeDragStop={() => {
+            nodeDrag.current = null;
+          }}
           onEdgesChange={onEdgesChange}
           onConnect={onConnect}
           onSelectionChange={selection}

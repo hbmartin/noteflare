@@ -9,6 +9,7 @@ import {
   diagramRoots,
   projectDiagram,
   renderDiagramSvg,
+  snapPointToAngle,
 } from "./diagram";
 import type { DiagramEdge, DiagramNode } from "./types";
 
@@ -118,5 +119,35 @@ describe("diagram projection", () => {
     expect(renderDiagramSvg({ nodes: [null] as unknown as DiagramNode[], edges: [] })).toContain(
       "Diagram preview unavailable",
     );
+  });
+});
+
+describe("snapPointToAngle", () => {
+  const origin = { x: 10, y: 20 };
+  const angle = (point: { x: number; y: number }) =>
+    (Math.atan2(point.y - origin.y, point.x - origin.x) * 180) / Math.PI;
+
+  it("rounds the direction to 15° steps and keeps the distance", () => {
+    for (const point of [
+      { x: 110, y: 25 },
+      { x: 110, y: 50 },
+      { x: -60, y: 95 },
+      { x: 30, y: -300 },
+    ]) {
+      const snapped = snapPointToAngle(origin, point);
+      expect(Math.abs(angle(snapped) / 15 - Math.round(angle(snapped) / 15))).toBeLessThan(1e-9);
+      expect(Math.hypot(snapped.x - origin.x, snapped.y - origin.y)).toBeCloseTo(
+        Math.hypot(point.x - origin.x, point.y - origin.y),
+        9,
+      );
+    }
+    expect(snapPointToAngle(origin, { x: 110, y: 25 })).toEqual({ x: 10 + Math.hypot(100, 5), y: 20 });
+    const diagonal = snapPointToAngle(origin, { x: 110, y: 120 });
+    expect(diagonal.x).toBeCloseTo(110, 9);
+    expect(diagonal.y).toBeCloseTo(120, 9);
+  });
+
+  it("leaves a point at the origin alone", () => {
+    expect(snapPointToAngle(origin, { ...origin })).toEqual(origin);
   });
 });

@@ -32,6 +32,24 @@ describe("document validation", () => {
     expect(requiredDocumentCapabilities(page(block("table", { type: "table" })))).toEqual(["native-tables-v1"]);
   });
 
+  it("requires mention cards only for mentions displayed as cards", () => {
+    const mention = (display?: string) =>
+      page(
+        block("mention", {
+          type: "paragraph",
+          content: [
+            {
+              type: "mention",
+              attrs: { entityType: "page", entityId: "page-2", label: "Plan", ...(display ? { display } : {}) },
+            },
+          ],
+        }),
+      );
+    expect(requiredDocumentCapabilities(mention())).toEqual([]);
+    expect(requiredDocumentCapabilities(mention("inline"))).toEqual([]);
+    expect(requiredDocumentCapabilities(mention("card"))).toEqual(["mention-cards-v1"]);
+  });
+
   it("counts structural elements for capabilities while retaining complete write limits and rejecting text children", () => {
     const manyTextRuns = page(
       block("runs", { type: "paragraph", content: Array.from({ length: 250_000 }, () => ({ ...text })) }),

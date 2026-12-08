@@ -4,7 +4,7 @@ NoteFlare is one private workspace with documents, diagrams, and typed tables. Y
 
 ## Write and organize
 
-Create nested pages in a workspace or private space, use favorites/pins/tags to return to them, and use the command palette to find pages and actions. Documents collaborate through Yjs with presence and local Undo. Diagrams collaborate through the same room model but require a live connection for edits.
+Create nested pages in a workspace or private space, use favorites/pins/tags to return to them, and use the command palette to find pages and actions. Documents collaborate through Yjs with presence and local Undo. Diagrams collaborate through the same room model but require a live connection for edits. Hold Shift while dragging a diagram node to move it in 15° steps from where it started; other selected nodes move with it. Orthogonal edges draw as right-angle steps on the canvas, as they do in exports. Typing `:` and two letters opens the emoji picker with your frequently used matches first; the ranking is personal and stays in this browser.
 
 Comments are anchored to document blocks or diagram elements. Watches and notification preferences control in-app, email, and configured Slack delivery. Search, backlinks, and mentions can lag edits until the next compaction.
 
@@ -30,13 +30,13 @@ A production build offers an installable app shell and a catalog of opened docum
 
 ## Links embeds and sharing
 
-Page/member mentions and backlinks help connect knowledge. Expanded provider embeds, block-link copy/highlighting, and live diagram viewports each have separate flags. A link conveys no additional permissions. Live diagram viewports are read-only and require authorization and a network connection.
+Page/member mentions and backlinks help connect knowledge. Hover a page mention and choose **…** to display it as a card with the page's icon, title and opening lines, or switch it back to an inline mention. Editors on older versions open documents with mention cards read-only until they reload. Expanded provider embeds, block-link copy/highlighting, and live diagram viewports each have separate flags. A link conveys no additional permissions. Live diagram viewports are read-only and require authorization and a network connection.
 
 Public document/table share links expose the content explicitly shared through that link. Share only intended material and revoke a link when access should end. Diagram public rendering is outside v1.
 
 ## Import export and capture
 
-Import Markdown, sanitized HTML, Word, or a Notion ZIP. Export documents as Markdown, HTML, Word, portable ZIP, or PDF. Diagrams export as JSON, SVG, PNG, PDF, or a ChatGPT Desktop preview file. PDF needs the optional browser service. Long jobs continue through resumable Workflows and appear in activity/job status.
+Import Markdown, sanitized HTML, Word, or a Notion ZIP. Export documents as Markdown, HTML, Word, portable ZIP, or PDF. Diagrams export as JSON, SVG, PNG, PDF, or a ChatGPT Desktop preview file. PDF needs the optional browser service. Math renders as MathML in HTML, PDF, shares and publications, and PDFs embed a bundled math font. With the browser service, HTML and PDF exports draw Mermaid diagrams. A diagram that can't be drawn keeps its source, and the job shows a warning. Long jobs continue through resumable Workflows and appear in activity/job status.
 
 Configured Slack offers Save to Notes and New page from thread with a verified linked identity. Rich channel digests, share refresh, and document comparison summaries require additional controls. Diff digests show comparison unavailable when there is no valid historical baseline.
 

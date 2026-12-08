@@ -136,6 +136,8 @@ These use the architecture as an _advantage_ rather than apologizing for it.
 68. **End-to-end encrypted private spaces.** _Status: Open._ The DO stores only ciphertext Yjs updates; search index lives client-side. It breaks server search and export, so it must be scoped to spaces that opt in — but "the server literally cannot read my private space" is a claim no hosted competitor can make, and self-hosting is exactly the audience that wants it.
 69. **A local-first desktop client** _Status: Open._ (Tauri) speaking the same Yjs protocol with a local full-text index — turning the offline story from a fallback into a feature.
 70. **Read heatmaps, privacy-guarded.** _Status: Open._ Aggregate dwell/scroll depth per section, k-anonymized, shown to page owners: "nobody reads section 4." Wikis rot because nobody knows what's dead.
+71. **Rounded orthogonal diagram edges in exports (S).** _Status: Open._ "Smooth step" edges draw with rounded corners on the canvas but as a curve in SVG, PNG and PDF exports. Rendering them as rounded right angles in `src/shared/diagram.ts` would make exports match.
+72. **Drawn Mermaid and math everywhere (S).** _Status: Open._ HTML and PDF exports now draw Mermaid through Browser Rendering, and every HTML projection renders math as MathML. Shares and publications still show Mermaid source, and Word exports keep both math and Mermaid as source text. A cached SVG per block revision would cover shares and publications without a browser per view; Word needs OMML for math and a PNG per diagram.
 
 ---
 

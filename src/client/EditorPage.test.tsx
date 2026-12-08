@@ -35,6 +35,8 @@ const mocks = vi.hoisted(() => {
     ready: Promise.resolve() as Promise<void>,
     lateReady: Promise.resolve() as Promise<void>,
     slashItems: null as null | ((query: string) => Promise<Array<{ title: string; onItemClick: () => void }>>),
+    emojiItems: null as null | ((query: string) => Promise<Array<{ id: string; onItemClick: () => void }>>),
+    emojiPicked: vi.fn(),
     unsynced: false,
     writingPanel: vi.fn(),
     editorCreated: vi.fn(),
@@ -127,6 +129,12 @@ vi.mock("./CommentDrafts", async () => {
 });
 vi.mock("@blocknote/react", () => ({
   getDefaultReactSlashMenuItems: () => [],
+  getDefaultReactEmojiPickerItems: async () =>
+    ["😀", "😄", "😁"].map((id) => ({ id, onItemClick: () => mocks.emojiPicked(id) })),
+  GridSuggestionMenuController: ({ getItems }: { getItems: typeof mocks.emojiItems }) => {
+    mocks.emojiItems = getItems;
+    return null;
+  },
   SuggestionMenuController: ({
     getItems,
     triggerCharacter,
@@ -232,6 +240,8 @@ describe("EditorPage close reconciliation", () => {
     mocks.ready = Promise.resolve();
     mocks.lateReady = Promise.resolve();
     mocks.slashItems = null;
+    mocks.emojiItems = null;
+    mocks.emojiPicked.mockClear();
     mocks.unsynced = false;
     mocks.writingPanel.mockClear();
     mocks.editorCreated.mockClear();
@@ -850,6 +860,33 @@ describe("EditorPage close reconciliation", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Add icon" }));
 
     expect(await screen.findByRole("alert")).toHaveTextContent(message);
+  });
+
+  it("lists the member's frequently used emojis first and counts each pick", async () => {
+    vi.useRealTimers();
+    const key = "notes:ui:workspace-1:user-1:emoji-frequency";
+    localStorage.setItem(key, JSON.stringify([{ emoji: "😁", count: 2 }]));
+    render(
+      <EditorPage
+        page={page}
+        member={member}
+        onPageChanged={vi.fn()}
+        onPageUnavailable={vi.fn()}
+        onAccessDenied={vi.fn()}
+        onSelectPage={vi.fn()}
+        backlinksRevision={0}
+      />,
+    );
+    await waitFor(() => expect(mocks.emojiItems).toBeTypeOf("function"));
+    const items = await mocks.emojiItems!("sm");
+    expect(items.map((item) => item.id)).toEqual(["😁", "😀", "😄"]);
+    act(() => items[2]!.onItemClick());
+    expect(mocks.emojiPicked).toHaveBeenCalledWith("😄");
+    expect(JSON.parse(localStorage.getItem(key)!)).toEqual([
+      { emoji: "😄", count: 1 },
+      { emoji: "😁", count: 2 },
+    ]);
+    expect((await mocks.emojiItems!("sm")).map((item) => item.id)).toEqual(["😁", "😄", "😀"]);
   });
 
   it("keeps an editor error through an icon failure and successful retry", async () => {

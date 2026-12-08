@@ -6,6 +6,10 @@ User-visible and operator-relevant changes. The dated summaries below are retros
 
 - Tables can save **Timeline** views (behind `TABLE_TIMELINE_ENABLED`). Rows draw as bars from a start date property to an optional end date property, at day, week, month, quarter or year zoom. Editors move bars and their edges by dragging or with the arrow keys; both dates save together with `update_cells` and each cell's expected revision, and a failed save snaps the bar back. Table queries accept `anchor` (a day) for Timeline views and return the rows whose bars touch the loaded days, plus undated rows with `includeUnscheduled=true`. Shares and publications show Timeline views as grids. No migration is required.
 
+- Page mentions can be shown as preview cards from a **…** menu on hover. Documents with mention cards open read-only in older editors (`mention-cards-v1`). The `:` emoji picker lists each member's frequently used matches first. Shift-dragging a diagram node moves it in 15° steps, and orthogonal edges now draw as right-angle steps on the canvas, matching exports. No migration is required.
+
+- HTML and PDF exports draw Mermaid diagrams when the browser service is configured, and math renders as MathML in exports, shares and publications. PDFs embed a bundled STIX Two Math font. Diagrams that can't be drawn keep their source and add a job warning. Builds now copy Mermaid and the font into `public/export-assets/` (`pnpm build:export-assets`). No migration is required.
+
 - Pages can be duplicated from the page or sidebar menu. The copy lands right after the original and can include its comment threads, copied without notifications. Templates made from a page no longer carry comment highlights or API receipts that belong to the original. No migration is required.
 
 - Editors can lock a page from its menu so its content, title, icon and cover stay read-only for everyone until an editor unlocks it. Connected editors drop to read-only, and the lock is enforced for MCP, the `/v1` API (`is_locked`) and table commands. Documents also gain a personal Read mode toggle. Requires migration 0123.
