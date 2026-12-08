@@ -134,7 +134,7 @@
 .table-timeline-header {
   position: sticky;
   top: 0;
-  z-index: 2;
+  z-index: 4;
   background: var(--mantine-color-body, Canvas);
   border-bottom: 1px solid var(--border-color, #aaa);
 }
@@ -142,7 +142,7 @@
 .table-timeline-label {
   position: sticky;
   left: 0;
-  z-index: 1;
+  z-index: 3;
   display: flex;
   align-items: center;
   min-width: 0;
@@ -179,8 +179,68 @@
   background: var(--mantine-primary-color-filled, #5b5bd6);
 }
 .table-timeline-track {
-  height: 2.25rem;
+  /* Matches ROW_HEIGHT in TableTimeline.tsx, which places dependency arrows. */
+  box-sizing: border-box;
+  height: 36px;
   border-bottom: 1px solid rgba(128, 128, 128, 0.18);
+}
+.table-timeline-body {
+  position: relative;
+}
+.table-timeline-links {
+  position: absolute;
+  top: 0;
+  z-index: 1;
+  overflow: visible;
+  pointer-events: none;
+}
+.table-timeline-links path {
+  fill: none;
+  stroke: color-mix(in srgb, CanvasText 55%, transparent);
+  stroke-width: 1.5;
+}
+.table-timeline-links marker path {
+  fill: color-mix(in srgb, CanvasText 55%, transparent);
+  stroke: none;
+}
+.table-timeline-links .is-selected {
+  stroke: var(--mantine-primary-color-filled, #5b5bd6);
+  stroke-width: 2.5;
+}
+.table-timeline-links .is-drawing {
+  stroke-dasharray: 4 3;
+}
+.table-timeline-link-handle {
+  position: absolute;
+  z-index: 2;
+  width: 10px;
+  height: 10px;
+  margin: -5px 0 0 -5px;
+  padding: 0;
+  border: 1px solid color-mix(in srgb, CanvasText 55%, transparent);
+  border-radius: 50%;
+  background: var(--mantine-color-body, Canvas);
+  cursor: pointer;
+}
+.table-timeline-link-handle[aria-pressed="true"] {
+  border-color: var(--mantine-primary-color-filled, #5b5bd6);
+  background: var(--mantine-primary-color-filled, #5b5bd6);
+}
+.table-timeline-connector {
+  position: absolute;
+  top: 50%;
+  right: -6px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--mantine-primary-color-filled, #5b5bd6);
+  transform: translateY(-50%);
+  cursor: crosshair;
+}
+.table-timeline-selected-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
 }
 .table-timeline-bar {
   position: absolute;

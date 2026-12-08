@@ -129,6 +129,7 @@ export type TableCommand = {
     | "save_view"
     | "delete_view"
     | "move_row"
+    | "reschedule_rows"
     | "prepare_type"
     | "commit_type"
     | "cancel_type"
