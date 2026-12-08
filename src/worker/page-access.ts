@@ -32,6 +32,11 @@ export function requirePageEditor(page: PageRow) {
   if (page.effective_role === "viewer") throw new HttpError(403, "read_only", "Your role in this space is read-only.");
 }
 
+/** Content writes stop while a page is locked; structure, comments and sharing do not. */
+export function requirePageUnlocked(page: Pick<PageJsonRow, "locked_at">) {
+  if (page.locked_at) throw new HttpError(409, "page_locked", "This page is locked. Unlock it to edit.");
+}
+
 /** SQL expressions supplied here are fixed by callers, never request input. */
 export function spaceVisibleSql(role = "?", aliases = { space: "s", grant: "sm" }) {
   return `(${role} = 'owner' OR ${aliases.space}.visibility = 'workspace' OR ${aliases.grant}.user_id IS NOT NULL)`;

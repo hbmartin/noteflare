@@ -7,6 +7,36 @@ import { redriveRound2Outbox } from "./slack-recovery";
 beforeEach(() => reset());
 
 describe("D1 migrations", () => {
+  it("0123 leaves existing pages unlocked and fences realtime grants only when a lock changes", async () => {
+    await applyD1Migrations(
+      env.DB,
+      env.TEST_MIGRATIONS!.filter((migration) => migration.name < "0123"),
+    );
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO workspaces(id,name,created_at) VALUES('workspace','Workspace',1)"),
+      env.DB.prepare(
+        "INSERT INTO user(id,name,email,createdAt,updatedAt) VALUES('owner','Owner','owner@example.test',1,1)",
+      ),
+      env.DB.prepare(
+        "INSERT INTO pages(id,workspace_id,space_id,kind,position,title,created_by,created_at,updated_at) VALUES('page','workspace','workspace-general','document','a0','Page','owner',1,1)",
+      ),
+    ]);
+    await applyD1Migrations(env.DB, env.TEST_MIGRATIONS!);
+    const state = () =>
+      env.DB.prepare(
+        "SELECT p.locked_at,p.locked_by,coalesce(r.revision,0) revision FROM pages p LEFT JOIN realtime_revocations r ON r.workspace_id=p.workspace_id WHERE p.id='page'",
+      ).first<{ locked_at: number | null; locked_by: string | null; revision: number }>();
+    expect(await state()).toEqual({ locked_at: null, locked_by: null, revision: 0 });
+    await env.DB.prepare("UPDATE pages SET title='Renamed' WHERE id='page'").run();
+    expect((await state())?.revision).toBe(0);
+    await env.DB.prepare("UPDATE pages SET locked_at=5,locked_by='owner' WHERE id='page'").run();
+    expect(await state()).toEqual({ locked_at: 5, locked_by: "owner", revision: 1 });
+    await env.DB.prepare("UPDATE pages SET locked_at=6 WHERE id='page'").run();
+    expect((await state())?.revision).toBe(1);
+    await env.DB.prepare("UPDATE pages SET locked_at=NULL,locked_by=NULL WHERE id='page'").run();
+    expect((await state())?.revision).toBe(2);
+  });
+
   it("0122 keeps existing refresh tokens and leaves them without a replayable successor", async () => {
     await applyD1Migrations(
       env.DB,

@@ -266,6 +266,31 @@ describe("EditorPage close reconciliation", () => {
     expect(screen.getByText("Reading cached copy · connect to edit")).toBeInTheDocument();
   });
 
+  it("offers a personal reading mode only while the page is writable", async () => {
+    mocks.api.mockResolvedValue({ page });
+    const props = {
+      page,
+      onPageChanged: vi.fn(),
+      onPageUnavailable: vi.fn(),
+      onAccessDenied: vi.fn(),
+      onSelectPage: vi.fn(),
+      backlinksRevision: 0,
+    };
+    const { rerender } = render(<EditorPage {...props} member={member} />);
+    await act(async () => Promise.resolve());
+    const title = screen.getByRole("textbox", { name: "Page title" });
+    expect(title).not.toHaveAttribute("readonly");
+    fireEvent.click(screen.getByRole("button", { name: "Read mode" }));
+    expect(screen.getByRole("button", { name: "Reading" })).toHaveAttribute("aria-pressed", "true");
+    expect(title).toHaveAttribute("readonly");
+    fireEvent.click(screen.getByRole("button", { name: "Reading" }));
+    expect(title).not.toHaveAttribute("readonly");
+
+    rerender(<EditorPage {...props} member={{ ...member, role: "viewer" }} />);
+    expect(screen.queryByRole("button", { name: /^(Read mode|Reading)$/ })).not.toBeInTheDocument();
+    expect(title).toHaveAttribute("readonly");
+  });
+
   it("discards a presentation snapshot when source permissions change", async () => {
     mocks.api.mockResolvedValue({ page });
     const props = {

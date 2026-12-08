@@ -301,6 +301,14 @@ new Worker compares against the latest version recorded in D1 after a code
 rollback or database restore. Version retention checks also run when compaction
 skips an identical version.
 
+## Migration 0123: page locks
+
+Migration 0123 adds nullable `pages.locked_at` and `pages.locked_by`, an audit trigger that records `page.lock` and
+`page.unlock`, and a realtime trigger that fences connected editors when a lock changes so they reconnect with the
+role the lock allows. Apply it before uploading the Worker. Existing pages stay unlocked. A Worker from before this
+change ignores the columns, so after a code rollback locked pages become editable again until the new Worker returns;
+their lock state is kept.
+
 ## Migration 0122: OAuth refresh reuse grace
 
 Migration 0122 adds `successor_hash` and `successor_sealed` to `oauth_refresh_tokens`. Apply it before uploading

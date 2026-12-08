@@ -4,6 +4,8 @@ User-visible and operator-relevant changes. The dated summaries below are retros
 
 ## Unreleased
 
+- Editors can lock a page from its menu so its content, title, icon and cover stay read-only for everyone until an editor unlocks it. Connected editors drop to read-only, and the lock is enforced for MCP, the `/v1` API (`is_locked`) and table commands. Documents also gain a personal Read mode toggle. Requires migration 0123.
+
 - MCP clients can read the member's notification inbox with `list_notifications` and mark notifications read or archived with `update_notifications`. The tools require the new `notifications:read` and `notifications:write` scopes, so existing connections must reconnect to use them. No migration is required.
 
 - With auditing enabled, the audit log records password, authenticator, passkey and recovery attempts (successful and failed), authenticator changes, sign-outs, and connections revoked for refresh-token reuse. Owners can filter the log to security events or failed attempts. No migration is required.

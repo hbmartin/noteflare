@@ -507,7 +507,7 @@ async function pageObject(env: Env, page: IntegrationPage, origin: string, prelo
     icon,
     parent: parentId ? { type: "page_id", page_id: parentId } : { type: "workspace", workspace: true },
     in_trash: page.archived_at !== null,
-    is_locked: false,
+    is_locked: Boolean(page.locked_at),
     properties: { title },
     url: `${origin}/?page=${encodeURIComponent(page.id)}`,
     public_url: publicUrl,
@@ -618,6 +618,10 @@ async function locatedBlock(env: Env, principal: IntegrationPrincipal, id: strin
   };
 }
 
+function lockedPageError() {
+  return new NotionError(409, "conflict_error", "This page is locked. Unlock it before editing its content.");
+}
+
 async function mutateDocument(
   env: Env,
   page: IntegrationPage,
@@ -626,6 +630,11 @@ async function mutateDocument(
   suppressExternalEffects = false,
   options: { expectedSequence?: number; operationId?: string } = {},
 ) {
+  // Reread at commit time: the caller's row may predate a lock taken by another member.
+  const lock = await env.DB.prepare("SELECT locked_at FROM pages WHERE id=? AND workspace_id=?")
+    .bind(page.id, principal.workspaceId)
+    .first<{ locked_at: number | null }>();
+  if (lock?.locked_at) throw lockedPageError();
   const unknownOutcome = () =>
     options.expectedSequence !== undefined && !options.operationId
       ? new UnknownMutationOutcome()
@@ -1126,6 +1135,7 @@ notionApi.patch("/pages/:pageId/markdown", async (c) => {
   capability(principal, "updateContent");
   capability(principal, "readContent");
   const page = await accessiblePage(c.env, principal, c.req.param("pageId"));
+  if (page.locked_at) throw lockedPageError();
   const input = await body(c.req.raw);
   if (input.allow_async !== undefined && typeof input.allow_async !== "boolean")
     throw new NotionError(400, "validation_error", "allow_async must be a boolean.");
@@ -1364,7 +1374,7 @@ notionApi.post("/pages", async (c) => {
     throw new NotionError(
       400,
       "validation_error",
-      "Create the page and upload its cover image before setting a cover. Templates and locking are not supported.",
+      "Create the page and upload its cover image before setting a cover. Lock the page after creating it. Templates are not supported.",
     );
   }
   const parent = (input.parent ?? {}) as Record<string, unknown>;
@@ -1593,6 +1603,11 @@ async function changePage(c: Context<ApiContext>, mode?: "move" | "trash") {
     if (inTrash !== undefined && typeof inTrash !== "boolean") {
       throw new NotionError(400, "validation_error", "in_trash must be true or false.");
     }
+    if (input.is_locked !== undefined && typeof input.is_locked !== "boolean")
+      throw new NotionError(400, "validation_error", "is_locked must be true or false.");
+    // Title, icon and cover are page content: they change only while the page is, or is becoming, unlocked.
+    if (page.locked_at && input.is_locked !== false && (title !== null || icon !== undefined || cover !== undefined))
+      throw lockedPageError();
     const eventType: WebhookEventType =
       inTrash === true ? "page.deleted" : inTrash === false ? "page.undeleted" : "page.properties_updated";
     const archiveTimestamp = inTrash === true ? (page.archived_at ?? timestamp) : null;
@@ -1610,6 +1625,17 @@ async function changePage(c: Context<ApiContext>, mode?: "move" | "trash") {
       : "archive_operation_id IS NULL AND archived_at = ?";
     const restoreOwnership = restoreOperationId ?? page.archived_at;
     const statements: D1PreparedStatement[] = [];
+    if (typeof input.is_locked === "boolean")
+      statements.push(
+        c.env.DB.prepare(
+          "UPDATE pages SET locked_at=?, locked_by=? WHERE id=? AND (locked_at IS NULL) <> (? IS NULL)",
+        ).bind(
+          input.is_locked ? timestamp : null,
+          input.is_locked ? principal.botUserId : null,
+          page.id,
+          input.is_locked ? timestamp : null,
+        ),
+      );
     if (inTrash === true) {
       statements.push(
         c.env.DB.prepare(

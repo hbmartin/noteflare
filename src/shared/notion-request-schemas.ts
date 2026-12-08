@@ -17,7 +17,7 @@ const schemas = {
     children: children.optional(),
     in_trash: z.unknown().optional(),
   }),
-  updatePage: pageWrite,
+  updatePage: pageWrite.extend({ is_locked: z.boolean().optional() }),
   movePage: z.looseObject({
     parent: object.nullable().optional(),
     page_id: z.unknown().optional(),

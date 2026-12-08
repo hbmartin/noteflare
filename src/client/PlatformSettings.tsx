@@ -43,6 +43,8 @@ const AUDIT_ACTION_LABELS: Record<string, string> = {
   "auth.factor_removed": "Authenticator or passkey removed",
   "auth.sign_out": "Signed out",
   "oauth_grant.revoke": "Connection revoked",
+  "page.lock": "Page locked",
+  "page.unlock": "Page unlocked",
 };
 const AUDIT_DETAIL_LABELS: Record<string, string> = {
   totp: "Authenticator code",
