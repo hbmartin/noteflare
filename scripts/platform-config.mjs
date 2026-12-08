@@ -58,6 +58,7 @@ export function validatePlatformConfiguration(config, { secretNames, publicWorke
     need(!!vars.PUBLIC_BASE_URL, "Forms requires the canonical PUBLIC_BASE_URL");
   }
   if (enabled("TABLE_GALLERY_ENABLED")) need(enabled("TABLE_AUTHORITY_ENABLED"), "Galleries require TableAuthority");
+  if (enabled("TABLE_TIMELINE_ENABLED")) need(enabled("TABLE_AUTHORITY_ENABLED"), "Timelines require TableAuthority");
   if (enabled("PUBLIC_PUBLISHING_ENABLED") || publicWorker) {
     need(has("r2_buckets", "PUBLICATIONS_BUCKET"), "a separate private PUBLICATIONS_BUCKET is required");
     const original = config.r2_buckets?.find((row) => row.binding === "BUCKET"),

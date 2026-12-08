@@ -1,3 +1,4 @@
+import type { TimelineSettings } from "./table-timeline";
 import type { RelationSnapshot } from "./table-relations";
 import type { ComputedValue } from "./formula";
 import { CALCULATION_KINDS, type CalculationKind, type CalculationResult } from "./table-computed";
@@ -96,7 +97,7 @@ export type TableFilter =
 export type TableView = {
   id: string;
   name: string;
-  kind: "grid" | "board" | "calendar" | "gallery";
+  kind: "grid" | "board" | "calendar" | "gallery" | "timeline";
   revision: number;
   ownerId: string | null;
   columnId: string | null;
@@ -106,6 +107,8 @@ export type TableView = {
   invalid?: boolean;
   calculations?: Record<string, CalculationKind>;
   gallery?: { preview: "pageCover" | "none"; cardSize: "small" | "medium" | "large" };
+  /** Timeline views start bars at `columnId` and may end them at another date property. */
+  timeline?: TimelineSettings;
 };
 export type TableCommand = {
   operationId: string;

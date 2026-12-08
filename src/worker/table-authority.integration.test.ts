@@ -3444,6 +3444,88 @@ describe("per-table authority", () => {
     });
     expect((await queryTable(env, member, pageId)).rows[0]!.cells.timestamp).toBe("2026-04-01T01:00:00.125+00:00");
   });
+  it("saves timeline views and loads the rows whose bars touch the visible days", async () => {
+    const { pageId, member } = await fixture();
+    await enableTableAuthority(env, member, pageId);
+    for (const [id, type] of [
+      ["name", "text"],
+      ["start", "date"],
+      ["end", "date"],
+    ] as const)
+      await write(pageId, member, "create_column", { id, name: id, type });
+    const timeline = (settings: Record<string, unknown>, columnId = "start") =>
+      write(pageId, member, "save_view", { id: "plan", name: "Plan", kind: "timeline", columnId, timeline: settings });
+    for (const [settings, columnId] of [
+      [{ endColumnId: null, zoom: "week" }, "name"],
+      [{ endColumnId: "start", zoom: "week" }, "start"],
+      [{ endColumnId: "name", zoom: "week" }, "start"],
+      [{ endColumnId: null, zoom: "decade" }, "start"],
+    ] as const)
+      await expect(timeline(settings, columnId)).rejects.toMatchObject({ status: 422 });
+    await timeline({ endColumnId: "end", zoom: "week" });
+    for (const [name, start, end] of [
+      ["Inside", "2026-11-10", null],
+      ["Spanning", "2026-10-01", "2026-11-01"],
+      ["Before", "2026-10-01", "2026-10-20"],
+      ["After", "2027-01-05", null],
+      ["Unscheduled", null, null],
+      // 23:30 in Los Angeles on the window's last day is already the next day in UTC.
+      ["Late", "2026-12-21T23:30:00-08:00", null],
+    ])
+      await write(pageId, member, "create_row", { values: { name, start, end } });
+    const names = async (query: string) =>
+      (await queryTable(env, member, pageId, query)).rows
+        .map((row) => String(row.cells.name))
+        .sort((a, b) => a.localeCompare(b));
+    // The week zoom loads 14 days before the anchor and 56 days in all: 2026-10-27 to 2026-12-21.
+    expect(await names("viewId=plan&anchor=2026-11-10&timeZone=UTC&includeUnscheduled=true")).toEqual([
+      "Inside",
+      "Spanning",
+      "Unscheduled",
+    ]);
+    expect(await names("viewId=plan&anchor=2026-11-10&timeZone=America%2FLos_Angeles")).toEqual([
+      "Inside",
+      "Late",
+      "Spanning",
+    ]);
+    // Other views ignore the anchor, and a bad anchor or zone is rejected.
+    expect((await queryTable(env, member, pageId, "anchor=2026-11-10")).rowCount).toBe(6);
+    await expect(queryTable(env, member, pageId, "viewId=plan&anchor=2026-11-31")).rejects.toMatchObject({
+      status: 422,
+    });
+    await expect(
+      queryTable(env, member, pageId, "viewId=plan&anchor=2026-11-10&timeZone=Mars%2FOlympus"),
+    ).rejects.toMatchObject({ status: 422 });
+    const saved = (await queryTable(env, member, pageId, "viewId=plan")).view!;
+    expect(saved).toMatchObject({
+      kind: "timeline",
+      columnId: "start",
+      timeline: { endColumnId: "end", zoom: "week" },
+    });
+    // Removing the end property sends the view to repair, like any other referenced property.
+    await write(pageId, member, "delete_column", { columnId: "end" });
+    expect((await queryTable(env, member, pageId, "viewId=plan")).invalidView).toBe(true);
+  });
+  it("creates timeline views only while the timeline flag is on", async () => {
+    const { pageId, member } = await fixture();
+    await enableTableAuthority(env, member, pageId);
+    await write(pageId, member, "create_column", { id: "start", name: "Start", type: "date" });
+    const off = { ...env, TABLE_TIMELINE_ENABLED: "false" } as Env;
+    const save = (target: Env, payload: Record<string, unknown>) =>
+      tableCommand(target, member, pageId, { operationId: crypto.randomUUID(), kind: "save_view", payload });
+    await expect(save(off, { id: "plan", name: "Plan", kind: "timeline", columnId: "start" })).rejects.toMatchObject({
+      status: 503,
+      code: "table_view_creation_disabled",
+    });
+    const created = await save(env, { id: "plan", name: "Plan", kind: "timeline", columnId: "start" });
+    expect(created.result.view).toMatchObject({ timeline: { endColumnId: null, zoom: "week" } });
+    // An existing timeline stays editable after the flag is turned off.
+    await save(off, { id: "plan", name: "Renamed", revision: (created.result.view as { revision: number }).revision });
+    expect((await queryTable(env, member, pageId, "viewId=plan")).view).toMatchObject({
+      name: "Renamed",
+      kind: "timeline",
+    });
+  });
   it("projects a bounded 2,000-cell bulk atomically and rejects cross-table identity claims", async () => {
     const { pageId, member } = await fixture();
     await enableTableAuthority(env, member, pageId);

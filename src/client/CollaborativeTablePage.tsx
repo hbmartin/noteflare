@@ -37,6 +37,8 @@ import { api, apiErrorMessage, ApiClientError, isPageNotFoundError, json } from 
 import { taskColumns } from "../shared/tasks";
 import { tableWorkspaceChange } from "./table-workspace-change";
 import { calendarDay } from "../shared/table-calendar";
+import { DEFAULT_TIMELINE, TIMELINE_ZOOMS, type TimelineZoom } from "../shared/table-timeline";
+import { TableTimeline } from "./TableTimeline";
 import "./collaborative-table.css";
 
 import {
@@ -362,9 +364,14 @@ export function CollaborativeTablePage({
 
   const [searchDraft, setSearchDraft] = useTableViewState("query", "", viewState);
   const [month, setMonth] = useTableViewState("month", () => new Date().toISOString().slice(0, 7), viewState);
+  const [timelineAnchor, setTimelineAnchor] = useTableViewState(
+    "timelineAnchor",
+    () => calendarDay(new Date().toISOString(), viewerTimeZone())!,
+    viewState,
+  );
   const searchContext = useMemo(
-    () => ({ base, viewId, month, owner: currentOwner }),
-    [base, viewId, month, currentOwner],
+    () => ({ base, viewId, month, timelineAnchor, owner: currentOwner }),
+    [base, viewId, month, timelineAnchor, currentOwner],
   );
   const search = useTableSearch(searchDraft, setSearchDraft, searchContext);
   const query = search.query;
@@ -372,7 +379,7 @@ export function CollaborativeTablePage({
   const detachSearch = search.detach;
   // React runs this cleanup when the actual input is detached.
   const searchInput = useCallback(() => detachSearch, [detachSearch]);
-  const queryIdentity = JSON.stringify([base, viewId, query, month]);
+  const queryIdentity = JSON.stringify([base, viewId, query, month, timelineAnchor]);
   const queryOwner = useRef({ queryIdentity, account, incarnation, host, tableId: page.id });
   const [error, setError] = useState("");
   const reportMutation = (notice: MutationNotice, message: string) => {
@@ -478,8 +485,10 @@ export function CollaborativeTablePage({
       const params = new URLSearchParams({ limit: "100" });
       if (viewId) params.set("viewId", viewId);
       if (query) params.set("q", query);
-      // Grid queries are reusable in a linked host; month is applied only to the selected Calendar.
+      // Grid queries are reusable in a linked host; month is applied only to the selected Calendar,
+      // and anchor only to the selected Timeline.
       params.set("month", month);
+      params.set("anchor", timelineAnchor);
       params.set("includeUnscheduled", "true");
       params.set("timeZone", Intl.DateTimeFormat().resolvedOptions().timeZone);
       try {
@@ -614,6 +623,7 @@ export function CollaborativeTablePage({
       viewId,
       query,
       month,
+      timelineAnchor,
       queryIdentity,
       discardDenied,
       queryBase,
@@ -1173,6 +1183,43 @@ export function CollaborativeTablePage({
       if (version && !submission) return Promise.resolve(false);
       return changeCell(row, column, value, revision, submission);
     };
+  const openRow = (row: CollaborativeRow) => {
+    if (row.detailPageId) onSelectPage(row.detailPageId);
+    else if (editable)
+      void api<{ pageId: string }>(
+        `/api/tables/${encodeURIComponent(page.id)}/rows/${encodeURIComponent(row.id)}/page`,
+        { method: "POST", body: JSON.stringify({}) },
+      )
+        .then((result) => onSelectPage(result.pageId))
+        .catch((cause) => setError(apiErrorMessage(cause, "The row page could not be opened.")));
+  };
+  /** Timeline moves change the start and end together, guarded by both cells' revisions. */
+  const reschedule = async (row: CollaborativeRow, values: Record<string, string>) => {
+    const entries = Object.entries(values);
+    if (!canCommit() || !entries.length) return false;
+    if (taskList) {
+      const reserved = new Set(Object.values(taskColumns(page.id)));
+      if (entries.some(([columnId]) => reserved.has(columnId))) {
+        if (entries.length > 1) {
+          setError("Task due dates change one edge at a time. Drag the bar's edge instead.");
+          return false;
+        }
+        const column = data.columns.find((candidate) => candidate.id === entries[0]![0]);
+        return column ? changeCell(row, column, entries[0]![1]) : false;
+      }
+    }
+    return send({
+      operationId: crypto.randomUUID(),
+      kind: "update_cells",
+      payload: {
+        rowId: row.id,
+        values,
+        expectedCellRevisions: Object.fromEntries(
+          entries.map(([columnId]) => [columnId, row.cellRevisions[columnId] ?? 0]),
+        ),
+      },
+    });
+  };
   const card = (row: CollaborativeRow) => (
     <div
       className="table-card"
@@ -1192,20 +1239,7 @@ export function CollaborativeTablePage({
             style={{ width: "100%", aspectRatio: "8/5", objectFit: "cover" }}
           />
         )}
-      <button
-        className="quiet-button"
-        disabled={!row.detailPageId && !editable}
-        onClick={() => {
-          if (row.detailPageId) onSelectPage(row.detailPageId);
-          else
-            void api<{ pageId: string }>(
-              `/api/tables/${encodeURIComponent(page.id)}/rows/${encodeURIComponent(row.id)}/page`,
-              { method: "POST", body: JSON.stringify({}) },
-            )
-              .then((result) => onSelectPage(result.pageId))
-              .catch((cause) => setError(apiErrorMessage(cause, "The row page could not be opened.")));
-        }}
-      >
+      <button className="quiet-button" disabled={!row.detailPageId && !editable} onClick={() => openRow(row)}>
         {rowLabel(row)}
       </button>
       {columns
@@ -1379,6 +1413,7 @@ export function CollaborativeTablePage({
                 ...(member.features?.tableBoard ? ["board" as const] : []),
                 ...(member.features?.tableCalendar ? ["calendar" as const] : []),
                 ...(member.features?.tableGallery ? ["gallery" as const] : []),
+                ...(member.features?.tableTimeline ? ["timeline" as const] : []),
               ]}
               busy={busy || !editable}
               save={async (payload, form) => {
@@ -1453,6 +1488,23 @@ export function CollaborativeTablePage({
               </section>
             ))}
           </div>
+        ) : view?.kind === "timeline" && groupColumn ? (
+          <TableTimeline
+            rows={data.rows}
+            startColumn={groupColumn}
+            endColumn={
+              data.columns.find((column) => column.id === view.timeline?.endColumnId && column.type === "date") ?? null
+            }
+            settings={view.timeline ?? DEFAULT_TIMELINE}
+            anchor={timelineAnchor}
+            timeZone={viewerTimeZone()}
+            editable={editable && !busy}
+            label={rowLabel}
+            onAnchorChange={setTimelineAnchor}
+            onOpen={openRow}
+            onChange={reschedule}
+            onError={setError}
+          />
         ) : view?.kind === "calendar" && groupColumn ? (
           <>
             <div className="table-calendar">
@@ -1884,7 +1936,12 @@ function viewDraft(view: TableView | null, columns: CollaborativeColumn[]) {
       columns.map((column) => column.id),
     calculations: view?.calculations ?? {},
     gallery: view?.gallery ?? { preview: "pageCover" as const, cardSize: "medium" as const },
+    timeline: view?.timeline ?? DEFAULT_TIMELINE,
   };
+}
+
+function viewerTimeZone() {
+  return new Intl.DateTimeFormat().resolvedOptions().timeZone;
 }
 
 function ViewEditor({
@@ -1923,6 +1980,19 @@ function ViewEditor({
     visibleColumnIds: visible.filter((id) => columns.some((column) => column.id === id)),
     calculations,
     gallery: draft.gallery,
+    ...(kind === "timeline"
+      ? {
+          timeline: {
+            ...draft.timeline,
+            endColumnId:
+              draft.timeline.endColumnId &&
+              draft.timeline.endColumnId !== columnId &&
+              columns.some((column) => column.id === draft.timeline.endColumnId && column.type === "date")
+                ? draft.timeline.endColumnId
+                : null,
+          },
+        }
+      : {}),
   };
   const [filterColumn, setFilterColumn] = useTableViewState("view:filter-column", ""),
     [filterValue, setFilterValue] = useTableViewState("view:filter-value", ""),
@@ -2010,9 +2080,9 @@ function ViewEditor({
           ))}
         </select>
       </label>
-      {(kind === "board" || kind === "calendar") && (
+      {(kind === "board" || kind === "calendar" || kind === "timeline") && (
         <label>
-          {kind === "board" ? "Group property" : "Date property"}
+          {kind === "board" ? "Group property" : kind === "timeline" ? "Start date property" : "Date property"}
           <select
             required
             value={columnId}
@@ -2031,6 +2101,43 @@ function ViewEditor({
               ))}
           </select>
         </label>
+      )}
+      {kind === "timeline" && (
+        <>
+          <label>
+            End date property
+            <select
+              value={draft.timeline.endColumnId ?? ""}
+              disabled={busy}
+              onChange={(event) =>
+                updateDraft({ timeline: { ...draft.timeline, endColumnId: event.target.value || null } })
+              }
+            >
+              <option value="">None (one day or one hour)</option>
+              {columns
+                .filter((column) => column.type === "date" && column.id !== columnId)
+                .map((column) => (
+                  <option key={column.id} value={column.id}>
+                    {column.name}
+                  </option>
+                ))}
+            </select>
+          </label>
+          <label>
+            Zoom
+            <select
+              value={draft.timeline.zoom}
+              disabled={busy}
+              onChange={(event) =>
+                updateDraft({ timeline: { ...draft.timeline, zoom: event.target.value as TimelineZoom } })
+              }
+            >
+              {TIMELINE_ZOOMS.map((zoom) => (
+                <option key={zoom}>{zoom}</option>
+              ))}
+            </select>
+          </label>
+        </>
       )}
       {kind === "gallery" && (
         <>

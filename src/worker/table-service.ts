@@ -136,6 +136,7 @@ async function fetchResolvedTable(
       board: env.TABLE_BOARD_ENABLED === "true",
       calendar: env.TABLE_CALENDAR_ENABLED === "true",
       gallery: env.TABLE_GALLERY_ENABLED === "true",
+      timeline: env.TABLE_TIMELINE_ENABLED === "true",
     },
     ...extras,
   };

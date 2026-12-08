@@ -57,6 +57,7 @@ export interface AppBindings {
   TABLE_BOARD_ENABLED?: "true" | "false";
   TABLE_RELATIONS_ENABLED?: "true" | "false";
   TABLE_CALENDAR_ENABLED?: "true" | "false";
+  TABLE_TIMELINE_ENABLED?: "true" | "false";
   NOTION_MARKDOWN_WRITES_ENABLED?: "true" | "false";
   OFFLINE_EDITING_ENABLED?: "true" | "false";
   BLOCK_LINKS_ENABLED?: "true" | "false";
@@ -133,6 +134,7 @@ declare global {
       | "TABLE_BOARD_ENABLED"
       | "TABLE_RELATIONS_ENABLED"
       | "TABLE_CALENDAR_ENABLED"
+      | "TABLE_TIMELINE_ENABLED"
       | "NOTION_MARKDOWN_WRITES_ENABLED"
       | "OFFLINE_EDITING_ENABLED"
       | "BLOCK_LINKS_ENABLED"

@@ -54,6 +54,15 @@ import { compileFormula, retypeFormulaProperties, prepareFormulaEvaluation } fro
 import { compareTableProjectionContent, type TableSnapshot } from "./table-projection";
 import { broadcastWorkspaceEvent } from "./workspace-events";
 import { calendarDay, moveCalendarDate, validateCalendarZone } from "../shared/table-calendar";
+import {
+  DEFAULT_TIMELINE,
+  isTimelineZoom,
+  overlapsWindow,
+  parseTimelineDay,
+  timelineBar,
+  timelineWindow,
+  type TimelineSettings,
+} from "../shared/table-timeline";
 import { validateTaskTableCommand } from "../shared/task-table-policy";
 import { acceptedPageDeletionSql } from "./deletion-policy";
 import { logger } from "./observability";
@@ -110,7 +119,7 @@ export type TableActor = {
   socketExpiresAt?: number;
   socketRenewable?: boolean;
   authGeneration?: number;
-  creation?: { board: boolean; calendar: boolean; gallery?: boolean };
+  creation?: { board: boolean; calendar: boolean; gallery?: boolean; timeline?: boolean };
   authorization?: { sql: string; binds: unknown[] };
   effects?: ProjectionStatement[];
   effectsAfter?: ProjectionStatement[];
@@ -717,6 +726,9 @@ export class TableAuthority extends DurableObject<Env> {
             view.sorts.some((sort) => !properties.has(sort.columnId) || !["asc", "desc"].includes(sort.direction)) ||
             (view.kind === "board" && (!group || !["select", "status"].includes(group.type))) ||
             (view.kind === "calendar" && group?.type !== "date") ||
+            (view.kind === "timeline" &&
+              (group?.type !== "date" ||
+                (view.timeline?.endColumnId && properties.get(view.timeline.endColumnId)?.type !== "date"))) ||
             Object.entries(view.calculations ?? {}).some(([propertyId, kind]) => {
               const column = properties.get(propertyId);
               return !column || !allowedCalculationKinds(column).includes(kind);
@@ -1602,6 +1614,7 @@ export class TableAuthority extends DurableObject<Env> {
       )) {
         const invalid =
           view.columnId === column.id ||
+          view.timeline?.endColumnId === column.id ||
           view.sorts.some((sort) => sort.columnId === column.id) ||
           JSON.stringify(view.filters).includes(column.id) ||
           Object.hasOwn(view.calculations ?? {}, column.id);
@@ -1745,21 +1758,37 @@ export class TableAuthority extends DurableObject<Env> {
         return fail("This table has reached its saved-view limit.");
       if (this.rows("SELECT id FROM views WHERE id=?", viewId).length && !previous) return fail("View not found.", 404);
       const kind = p.kind ?? previous?.kind ?? "grid";
-      if (!["grid", "board", "calendar", "gallery"].includes(String(kind))) return fail("Unknown view kind.");
+      if (!["grid", "board", "calendar", "gallery", "timeline"].includes(String(kind)))
+        return fail("Unknown view kind.");
       if (
         previous?.kind !== kind &&
         ((kind === "board" && !(actor.creation?.board ?? this.env.TABLE_BOARD_ENABLED === "true")) ||
           (kind === "calendar" && !(actor.creation?.calendar ?? this.env.TABLE_CALENDAR_ENABLED === "true")) ||
-          (kind === "gallery" && !(actor.creation?.gallery ?? this.env.TABLE_GALLERY_ENABLED === "true")))
+          (kind === "gallery" && !(actor.creation?.gallery ?? this.env.TABLE_GALLERY_ENABLED === "true")) ||
+          (kind === "timeline" && !(actor.creation?.timeline ?? this.env.TABLE_TIMELINE_ENABLED === "true")))
       )
         return fail("This view layout is awaiting release acceptance.", 503, "table_view_creation_disabled");
       const columnId =
         p.columnId === undefined ? (previous?.columnId ?? null) : p.columnId === null ? null : id(p.columnId);
-      if (kind === "board" || kind === "calendar") {
+      if (kind === "board" || kind === "calendar" || kind === "timeline") {
         const column = this.column(columnId);
         if (kind === "board" && !["select", "status"].includes(column.type))
           return fail("Boards group by select or status.");
         if (kind === "calendar" && column.type !== "date") return fail("Calendars use a date property.");
+        if (kind === "timeline" && column.type !== "date") return fail("Timelines start at a date property.");
+      }
+      let timeline: TimelineSettings | undefined;
+      if (kind === "timeline") {
+        const input = (p.timeline ?? previous?.timeline ?? DEFAULT_TIMELINE) as Record<string, unknown>;
+        if (!input || typeof input !== "object" || Array.isArray(input) || !isTimelineZoom(input.zoom))
+          return fail("Invalid timeline settings.");
+        const endColumnId =
+          input.endColumnId === null || input.endColumnId === undefined ? null : id(input.endColumnId);
+        if (endColumnId !== null) {
+          if (endColumnId === columnId) return fail("Choose a different end date property.");
+          if (this.column(endColumnId).type !== "date") return fail("Timelines end at a date property.");
+        }
+        timeline = { endColumnId, zoom: input.zoom };
       }
       const filters = (p.filters === undefined ? (previous?.filters ?? null) : p.filters) as TableFilter | null;
       this.filterSql(filters);
@@ -1806,6 +1835,7 @@ export class TableAuthority extends DurableObject<Env> {
         visibleColumnIds,
         calculations,
         ...(kind === "gallery" ? { gallery: gallery as NonNullable<TableView["gallery"]> } : {}),
+        ...(timeline ? { timeline } : {}),
       };
       this.ctx.storage.sql.exec("INSERT OR REPLACE INTO views VALUES(?,?)", view.id, JSON.stringify(view));
       result = { view };
@@ -1926,6 +1956,7 @@ export class TableAuthority extends DurableObject<Env> {
         const view = JSON.parse(row.value) as TableView;
         if (
           view.columnId === column.id ||
+          view.timeline?.endColumnId === column.id ||
           view.sorts.some((sort) => sort.columnId === column.id) ||
           JSON.stringify(view.filters).includes(column.id) ||
           Object.hasOwn(view.calculations ?? {}, column.id)
@@ -1999,6 +2030,7 @@ export class TableAuthority extends DurableObject<Env> {
         const view = JSON.parse(stored.value) as TableView;
         const references = [
           view.columnId,
+          view.timeline?.endColumnId,
           ...view.sorts.map((sort) => sort.columnId),
           ...Object.keys(view.calculations ?? {}),
         ];
@@ -2637,9 +2669,30 @@ export class TableAuthority extends DurableObject<Env> {
       }
       calendar = { month, zone, columnId: view.columnId };
     }
+    let timeline: { start: number; end: number; zone: string; columnId: string; endColumnId: string | null } | null =
+      null;
+    if (url.searchParams.has("anchor") && view?.kind === "timeline" && view.columnId && !invalidView) {
+      const anchor = url.searchParams.get("anchor"),
+        settings = view.timeline ?? DEFAULT_TIMELINE;
+      if (!parseTimelineDay(anchor)) return fail("Invalid timeline day.");
+      let zone: string;
+      try {
+        zone = validateCalendarZone(url.searchParams.get("timeZone") ?? "UTC");
+      } catch {
+        return fail("Choose a valid timeline display timezone.");
+      }
+      const range = timelineWindow(anchor!, settings.zoom);
+      timeline = {
+        start: range.start,
+        end: range.end,
+        zone,
+        columnId: view.columnId,
+        endColumnId: settings.endColumnId,
+      };
+    }
     const limit = Math.min(TABLE_PAGE_MAX, Math.max(1, Number(url.searchParams.get("limit") ?? 100)));
     if (!Number.isSafeInteger(limit)) return fail("Invalid page size.");
-    return { meta, columns, views, viewId, view, invalidView, filter, calendar, limit };
+    return { meta, columns, views, viewId, view, invalidView, filter, calendar, timeline, limit };
   }
   private queryCoverage(url: URL, actor: TableActor): TableQueryCoverage {
     const { meta, columns, views, view, invalidView } = this.queryInputs(url, actor);
@@ -2656,7 +2709,10 @@ export class TableAuthority extends DurableObject<Env> {
     };
   }
   private query(url: URL, actor: TableActor, publicTaskIds: string[] | null = null): TableQueryResult {
-    const { meta, columns, views, viewId, view, invalidView, filter, calendar, limit } = this.queryInputs(url, actor);
+    const { meta, columns, views, viewId, view, invalidView, filter, calendar, timeline, limit } = this.queryInputs(
+      url,
+      actor,
+    );
     if (publicTaskIds !== null) {
       filter.sql += " AND r.id IN (SELECT value FROM json_each(?))";
       filter.binds.push(JSON.stringify(publicTaskIds));
@@ -2683,6 +2739,22 @@ export class TableAuthority extends DurableObject<Env> {
         (row) => {
           const day = calendarDay(this.rowValue(row).cells[calendar.columnId], calendar.zone);
           return day ? day.startsWith(calendar.month) : url.searchParams.get("includeUnscheduled") === "true";
+        },
+      );
+      filter.sql += " AND r.id IN (SELECT value FROM json_each(?))";
+      filter.binds.push(JSON.stringify(matching.map((row) => row.id)));
+    }
+    if (timeline) {
+      // Bars that touch the loaded days, plus rows without a start so they can be scheduled.
+      const matching = this.rows<StoredRow>(`SELECT r.* FROM rows r WHERE ${filter.sql}`, ...filter.binds).filter(
+        (row) => {
+          const cells = this.rowValue(row).cells;
+          const bar = timelineBar(
+            cells[timeline.columnId],
+            timeline.endColumnId ? cells[timeline.endColumnId] : null,
+            timeline.zone,
+          );
+          return bar ? overlapsWindow(bar, timeline) : url.searchParams.get("includeUnscheduled") === "true";
         },
       );
       filter.sql += " AND r.id IN (SELECT value FROM json_each(?))";

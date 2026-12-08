@@ -110,6 +110,133 @@
 .table-calendar h3 {
   margin: 0.2rem 0;
 }
+.table-timeline-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin-bottom: 0.5rem;
+}
+.table-timeline-scroll {
+  overflow: auto;
+  max-height: 70vh;
+  border: 1px solid var(--border-color, #aaa);
+  border-radius: 6px;
+}
+.table-timeline-grid {
+  width: max-content;
+}
+.table-timeline-header,
+.table-timeline-row {
+  display: grid;
+  grid-template-columns: var(--timeline-columns);
+}
+.table-timeline-header {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--mantine-color-body, Canvas);
+  border-bottom: 1px solid var(--border-color, #aaa);
+}
+.table-timeline-corner,
+.table-timeline-label {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  padding: 0 0.5rem;
+  background: var(--mantine-color-body, Canvas);
+  border-right: 1px solid var(--border-color, #aaa);
+}
+.table-timeline-label button {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.table-timeline-axis,
+.table-timeline-track {
+  position: relative;
+  overflow: hidden;
+}
+.table-timeline-axis {
+  height: 2rem;
+}
+.table-timeline-axis span {
+  position: absolute;
+  top: 0.4rem;
+  padding-left: 0.25rem;
+  border-left: 1px solid var(--border-color, #aaa);
+  font-size: 0.75rem;
+  white-space: nowrap;
+}
+.table-timeline-today {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: var(--mantine-primary-color-filled, #5b5bd6);
+}
+.table-timeline-track {
+  height: 2.25rem;
+  border-bottom: 1px solid rgba(128, 128, 128, 0.18);
+}
+.table-timeline-bar {
+  position: absolute;
+  top: 0.35rem;
+  bottom: 0.35rem;
+  display: flex;
+  align-items: stretch;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--mantine-primary-color-filled, #5b5bd6) 22%, transparent);
+  border: 1px solid var(--mantine-primary-color-filled, #5b5bd6);
+  touch-action: none;
+  cursor: grab;
+}
+.table-timeline-bar.is-moving {
+  opacity: 0.7;
+  cursor: grabbing;
+}
+.table-timeline-bar.has-invalid-end {
+  border-style: dashed;
+}
+.table-timeline-bar button {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  border: 0;
+  padding: 0 0.4rem;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-size: 0.8rem;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: inherit;
+}
+.table-timeline-handle {
+  flex: none;
+  width: 6px;
+  cursor: ew-resize;
+}
+.table-timeline-unscheduled {
+  position: absolute;
+  top: 0.35rem;
+  bottom: 0.35rem;
+  border: 1px dashed var(--border-color, #aaa);
+  border-radius: 6px;
+  background: none;
+  color: inherit;
+  font-size: 0.75rem;
+  white-space: nowrap;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .table-timeline-bar {
+    transition: opacity 120ms ease;
+  }
+}
 .table-live-embedded {
   padding: 0.5rem;
   border: 1px solid var(--border-color, #ccc);

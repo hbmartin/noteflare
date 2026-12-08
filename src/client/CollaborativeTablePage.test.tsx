@@ -1036,6 +1036,44 @@ describe("collaborative table UI", () => {
       }),
     );
   });
+  it("loads timelines around an anchor day and moves both dates with their revisions", async () => {
+    data.columns.push(column("Ends", "date"));
+    data.views.push({
+      ...grid,
+      id: "timeline",
+      name: "Timeline",
+      kind: "timeline",
+      columnId: "Due",
+      timeline: { endColumnId: "Ends", zoom: "week" },
+    });
+    Object.assign(data.rows[0]!.cells, { Due: "2026-10-13", Ends: "2026-10-15" });
+    Object.assign(data.rows[0]!.cellRevisions, { Due: 7, Ends: 3 });
+    show("timeline", {
+      ...member,
+      features: { expandedEmbeds: false, tableBoard: true, tableCalendar: true, tableTimeline: true },
+    });
+    const bar = await screen.findByRole("button", { name: /^Alpha:/ });
+    const reads = vi.mocked(api).mock.calls.map(([path]) => new URL(path, "https://test").searchParams);
+    expect(
+      reads.some(
+        (params) => params.get("viewId") === "timeline" && /^\d{4}-\d{2}-\d{2}$/.test(params.get("anchor") ?? ""),
+      ),
+    ).toBe(true);
+    fireEvent.keyDown(bar, { key: "ArrowRight" });
+    await waitFor(() =>
+      expect(writes[0]).toMatchObject({
+        kind: "update_cells",
+        payload: {
+          rowId: "row",
+          values: { Due: "2026-10-14", Ends: "2026-10-16" },
+          expectedCellRevisions: { Due: 7, Ends: 3 },
+        },
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Views" }));
+    expect(within(screen.getByLabelText("Layout")).getByRole("option", { name: "timeline" })).toBeInTheDocument();
+    expect(screen.getByLabelText("End date property")).toHaveValue("Ends");
+  });
   it("retries a lost response with the identical operation ID and lets viewers read without editing", async () => {
     failure = new ApiClientError(503, "busy", "Retry shortly.");
     show();
