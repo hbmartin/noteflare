@@ -27,6 +27,10 @@ After an uncertain save, preserve the editor's recovery state and retry the same
 
 Copying text does not grant access to another page. Markdown HTML is displayed as escaped source, image previews are placeholders, and external links open after a click. Only page identity and explicitly selected text enter model context; the remaining editor draft stays in the active UI and can be lost when the host closes it.
 
+## Catch up on notifications
+
+When the connection is granted the notification permissions, ask ChatGPT what needs your attention. It can list your NoteFlare inbox (mentions, replies, resolved threads, page edits, reminders and task assignments, with comment excerpts) and mark items read or archived. It sees only notifications on pages you can still read. Connections made before these permissions existed must reconnect and approve them.
+
 ## Permissions and connection recovery
 
 Read-only members can browse permitted sources but cannot save edits. OAuth scopes, current membership, source permissions, version/epoch guards, and the installation's Markdown-write control all apply. Revoking the connection or disabling workspace MCP stops further access. Reconnect after an owner re-enables it.

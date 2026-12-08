@@ -46,7 +46,8 @@ session. Consent does not create an integration bot principal or expand a member
   [2026-07-28 MCP authorization specification](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization).
 
 Use scopes `pages:read`, `pages:write`, and `comments:write`; search/fetch require read,
-create/update require write, and comment requires read plus comment write. Store grant identity as
+create/update require write, and comment requires read plus comment write. The inbox tools use
+separate `notifications:read` and `notifications:write` scopes, so existing grants never gain them. Store grant identity as
 `user_id + workspace_id + client_id + scopes + token family`, not a workspace-wide bot. Every
 tool call validates token signature/hash, audience, expiry, revocation, scopes, current membership,
 page grant, archive state, and destination role. Extract existing page search/mutation/comment
