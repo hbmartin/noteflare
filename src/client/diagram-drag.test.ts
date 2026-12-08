@@ -58,7 +58,7 @@ describe("flowEdge", () => {
       targetHandle: "left",
       path: "step",
       label: "",
-      color: "gray",
+      color: "slate",
       arrow: true,
     };
     expect(flowEdge(edge).type).toBe("step");
