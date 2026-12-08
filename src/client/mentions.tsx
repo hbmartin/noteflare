@@ -183,12 +183,14 @@ export function MentionChip({
   const [menuOpen, setMenuOpen] = useState(false);
   const menuTimer = useRef<number | undefined>(undefined);
   const menuKeyboard = useRef(false);
+  const wrapper = useRef<HTMLElement | null>(null);
   const card = entityType === "page" && display === "card";
   const viewport = useNearViewport();
   const viewportRef = viewport.ref;
   const ref = useCallback(
     (element: HTMLElement | null) => {
       contentRef(element);
+      wrapper.current = element;
       if (card) viewportRef(element);
     },
     [card, contentRef, viewportRef],
@@ -206,7 +208,8 @@ export function MentionChip({
 
   const cancelMenuClose = () => window.clearTimeout(menuTimer.current);
   const changeMenuOpen = (open: boolean) => {
-    if (!open && !menuKeyboard.current) setHovered(false);
+    // The portalled menu counts as inside the chip, so returning to the chip fires no mouseenter.
+    if (!open && !menuKeyboard.current && !wrapper.current?.matches(":hover")) setHovered(false);
     setMenuOpen(open);
   };
   const delayMenuClose = () => {
@@ -284,7 +287,7 @@ export function MentionChip({
   }
 
   return (
-    <span ref={contentRef} className="mention-wrap" onMouseEnter={enter} onMouseLeave={leave}>
+    <span ref={ref} className="mention-wrap" onMouseEnter={enter} onMouseLeave={leave}>
       <button
         type="button"
         className="mention-chip mention-page"

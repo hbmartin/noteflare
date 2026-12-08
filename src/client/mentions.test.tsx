@@ -337,6 +337,32 @@ describe("MentionChip", () => {
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
   });
 
+  it("keeps the hover preview only when the display menu closes over the chip", async () => {
+    apiMock.mockResolvedValue(result("Hover excerpt"));
+    renderMenu();
+    const wrap = screen.getByRole("button", { name: "@Plan" }).parentElement!;
+    const matches = wrap.matches.bind(wrap);
+    let pointerOnChip = true;
+    vi.spyOn(wrap, "matches").mockImplementation((selector) =>
+      selector === ":hover" ? pointerOnChip : matches(selector),
+    );
+    await act(async () => fireEvent.mouseEnter(wrap));
+    expect(screen.getByRole("tooltip")).toHaveTextContent("Hover excerpt");
+
+    const trigger = screen.getByRole("button", { name: "Display options for Plan" });
+    fireEvent.click(trigger, { detail: 1 });
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+    fireEvent.click(trigger, { detail: 1 });
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(screen.getByRole("tooltip")).toHaveTextContent("Hover excerpt");
+
+    fireEvent.click(trigger, { detail: 1 });
+    pointerOnChip = false;
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "Display as card" }));
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+  });
+
   it("keeps user mentions as plain chips", () => {
     render(
       <MentionChip entityType="user" entityId="user-2" label="Ada" contentRef={() => {}} onDisplayChange={vi.fn()} />,
