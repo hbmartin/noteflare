@@ -122,7 +122,7 @@ describe("MentionChip", () => {
     expect(screen.queryByText("First target")).not.toBeInTheDocument();
     expect(await screen.findByText("Preview unavailable.")).toBeVisible();
     expect(screen.getByText("Saved title")).toBeVisible();
-    fireEvent.mouseEnter(screen.getByRole("button", { name: /Saved title/ }));
+    fireEvent.pointerEnter(screen.getByRole("button", { name: /Saved title/ }), { pointerType: "mouse" });
     expect(await screen.findByText("Retried preview")).toBeVisible();
   });
 
@@ -157,15 +157,15 @@ describe("MentionChip", () => {
     apiMock.mockResolvedValue(result("Cached excerpt"));
     render(<MentionChip entityType="page" entityId={page.id} label="Plan" contentRef={contentRef} />);
     const chip = screen.getByRole("button", { name: "@Plan" }).parentElement!;
-    await act(async () => fireEvent.mouseEnter(chip));
+    await act(async () => fireEvent.pointerEnter(chip, { pointerType: "mouse" }));
     expect(screen.getByText("Cached excerpt")).toBeVisible();
-    fireEvent.mouseLeave(chip);
-    await act(async () => fireEvent.mouseEnter(chip));
+    fireEvent.pointerLeave(chip, { pointerType: "mouse" });
+    await act(async () => fireEvent.pointerEnter(chip, { pointerType: "mouse" }));
     expect(screen.getByText("Cached excerpt")).toBeVisible();
     expect(apiMock).toHaveBeenCalledOnce();
-    fireEvent.mouseLeave(chip);
+    fireEvent.pointerLeave(chip, { pointerType: "mouse" });
     vi.setSystemTime(new Date("2026-12-08T10:00:31Z"));
-    await act(async () => fireEvent.mouseEnter(chip));
+    await act(async () => fireEvent.pointerEnter(chip, { pointerType: "mouse" }));
     expect(apiMock).toHaveBeenCalledTimes(2);
   });
 
@@ -188,7 +188,7 @@ describe("MentionChip", () => {
       </>,
     );
     expect(apiMock).toHaveBeenCalledTimes(4);
-    fireEvent.mouseEnter(screen.getByRole("button", { name: "@Plan" }).parentElement!);
+    fireEvent.pointerEnter(screen.getByRole("button", { name: "@Plan" }).parentElement!, { pointerType: "mouse" });
     await act(async () => pending.resolve(result("Loaded")));
     expect(apiMock.mock.calls[4]?.[0]).toBe("/api/pages/page-2/preview");
   });
@@ -321,16 +321,16 @@ describe("MentionChip", () => {
     renderMenu();
     const wrap = screen.getByRole("button", { name: "@Plan" }).parentElement!;
     fireEvent.click(screen.getByRole("button", { name: "Display options for Plan" }), { detail: 1 });
-    fireEvent.mouseLeave(wrap);
+    fireEvent.pointerLeave(wrap, { pointerType: "mouse" });
     act(() => {
       vi.advanceTimersByTime(100);
     });
-    fireEvent.mouseEnter(wrap);
+    fireEvent.pointerEnter(wrap, { pointerType: "mouse" });
     act(() => {
       vi.advanceTimersByTime(200);
     });
     expect(screen.getByRole("menu")).toBeInTheDocument();
-    fireEvent.mouseLeave(wrap);
+    fireEvent.pointerLeave(wrap, { pointerType: "mouse" });
     act(() => {
       vi.advanceTimersByTime(150);
     });
@@ -346,7 +346,7 @@ describe("MentionChip", () => {
     vi.spyOn(wrap, "matches").mockImplementation((selector) =>
       selector === ":hover" ? pointerOnChip : matches(selector),
     );
-    await act(async () => fireEvent.mouseEnter(wrap));
+    await act(async () => fireEvent.pointerEnter(wrap, { pointerType: "mouse" }));
     expect(screen.getByRole("tooltip")).toHaveTextContent("Hover excerpt");
 
     const trigger = screen.getByRole("button", { name: "Display options for Plan" });

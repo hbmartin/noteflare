@@ -13,6 +13,11 @@ async function documentPage(page: Page, title: string) {
   await expect(page.locator(".bn-editor")).toHaveAttribute("contenteditable", "true");
   return created;
 }
+async function insertPageMention(page: Page, title: string) {
+  await page.locator(".bn-editor").click();
+  await page.keyboard.type(`@${title}`);
+  await page.locator(".bn-suggestion-menu").getByText(title, { exact: true }).click();
+}
 async function features(page: Page) {
   await page.context().route("**/api/me", async (route) => {
     const response = await route.fetch();
@@ -598,9 +603,7 @@ test("mention display menu stays in view and restores keyboard focus", async ({ 
       .catch(() => {});
   });
   await documentPage(page, "Mention menu");
-  await page.locator(".bn-editor").click();
-  await page.keyboard.type("@" + target.title);
-  await page.locator(".bn-suggestion-menu").getByText(target.title, { exact: true }).click();
+  await insertPageMention(page, target.title);
   await page.setViewportSize({ width: 390, height: 844 });
 
   const mention = page.getByRole("button", { name: "@" + target.title, exact: true });
@@ -630,6 +633,15 @@ test("mention display menu stays in view and restores keyboard focus", async ({ 
   await expect(menu).toBeHidden();
   await expect(mention).toBeFocused();
 
+  const tooltip = page.locator(".mention-preview");
+  await mention.hover();
+  await trigger.click();
+  await expect(menu).toBeVisible();
+  await inline.hover();
+  await mention.hover();
+  await expect(menu).toBeHidden();
+  await expect(tooltip).toBeVisible();
+
   await mention.hover();
   await trigger.click();
   await inline.click();
@@ -649,6 +661,22 @@ test("mention display menu stays in view and restores keyboard focus", async ({ 
   await page.getByRole("button", { name: "Read mode", exact: true }).click();
   await expect(page.locator("button.mention-card")).toBeVisible();
   await expect(trigger).toBeHidden();
+});
+
+test("touch dismissal of the mention display menu keeps the preview closed", async ({ page }, testInfo) => {
+  test.skip(!testInfo.project.use.hasTouch, "Requires touch input");
+  await signInOwner(page);
+  const target = await documentPage(page, "Touch mention target");
+  await documentPage(page, "Touch mention menu");
+  await insertPageMention(page, target.title);
+
+  const trigger = page.getByRole("button", { name: `Display options for ${target.title}` });
+  const menu = page.getByRole("menu");
+  await trigger.tap();
+  await expect(menu).toBeVisible();
+  await trigger.tap();
+  await expect(menu).toBeHidden();
+  await expect(page.locator(".mention-preview")).toHaveCount(0);
 });
 
 test("diagram drags switch between grid and angle snap before the drop", async ({ page }, testInfo) => {

@@ -1351,12 +1351,14 @@ export function CollaborativeTablePage({
   /** The day the drawn window is built around; the server resolves "today" when it answers. */
   const shownTimelineAnchor =
     data.timelineAnchor ??
-    (timelineAnchor === "today"
-      ? calendarDay(new Date(timelineOpenedAt).toISOString(), view?.timeline?.timeZone ?? "UTC")!
+    (view?.kind === "timeline" && timelineAnchor === "today"
+      ? calendarDay(new Date(timelineOpenedAt).toISOString(), view.timeline?.timeZone ?? "UTC")!
       : timelineAnchor);
+  const timelineNavigationDisabled = view?.id !== viewId;
   const navigateTimeline = (step: number | "today") => {
-    const today = calendarDay(new Date().toISOString(), view?.timeline?.timeZone ?? "UTC")!;
+    if (timelineNavigationDisabled) return;
     if (step === "today") {
+      const today = calendarDay(new Date().toISOString(), view?.timeline?.timeZone ?? "UTC")!;
       if (timelineAnchor === today) void refresh();
       else setTimelineAnchor(today);
       return;
@@ -1697,6 +1699,7 @@ export function CollaborativeTablePage({
               anchor={shownTimelineAnchor}
               timeZone={view.timeline?.timeZone ?? "UTC"}
               editable={editable && !busy}
+              navigationDisabled={timelineNavigationDisabled}
               label={rowLabel}
               onAnchorChange={navigateTimeline}
               onOpen={openRow}

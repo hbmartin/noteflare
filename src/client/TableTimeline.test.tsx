@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import type { ComponentProps } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CollaborativeColumn, CollaborativeRow } from "../shared/table-protocol";
 import { TableTimeline, type TimelineDependencies } from "./TableTimeline";
@@ -45,19 +46,19 @@ function setup({
     onError: vi.fn(),
     onAnchorChange: vi.fn(),
   };
-  const timeline = (interactionKey?: string, canEdit = editable) => (
+  const timeline = (overrides?: Partial<ComponentProps<typeof TableTimeline>>) => (
     <TableTimeline
-      interactionKey={interactionKey}
       rows={rows}
       startColumn={column("start")}
       endColumn={column("end")}
       settings={{ endColumnId: "end", zoom: "week" }}
       anchor="2026-11-10"
       timeZone="UTC"
-      editable={canEdit}
+      editable={editable}
       label={(item) => String(item.cells.name)}
       dependencies={dependencies}
       {...props}
+      {...overrides}
     />
   );
   const view = render(timeline());
@@ -66,8 +67,8 @@ function setup({
     ...props,
     ...view,
     bar,
-    changeView: (key: string) => view.rerender(timeline(key)),
-    setEditable: (canEdit: boolean) => view.rerender(timeline(undefined, canEdit)),
+    update: (overrides: Partial<ComponentProps<typeof TableTimeline>>) => view.rerender(timeline(overrides)),
+    changeView: (key: string) => view.rerender(timeline({ interactionKey: key })),
   };
 }
 
@@ -273,14 +274,14 @@ describe("TableTimeline", () => {
 
     it("returns focus from a picker that closes on its own, but only when the picker held it", () => {
       const { dependencies } = linked();
-      const { changeView, setEditable } = setup({ rows: [...rows, row("Ship", "2026-11-18", null)], dependencies });
+      const { changeView, update } = setup({ rows: [...rows, row("Ship", "2026-11-18", null)], dependencies });
       const trigger = connectorOf("Build");
       fireEvent.click(trigger);
       expect(screen.getByLabelText("Waiting row")).toHaveFocus();
-      setEditable(false);
+      update({ editable: false });
       expect(screen.queryByLabelText("Waiting row")).not.toBeInTheDocument();
       expect(trigger).toHaveFocus();
-      setEditable(true);
+      update({ editable: true });
 
       fireEvent.click(trigger);
       expect(screen.getByLabelText("Waiting row")).toHaveFocus();
@@ -294,6 +295,31 @@ describe("TableTimeline", () => {
       changeView("later-view-revision");
       expect(screen.queryByLabelText("Waiting row")).not.toBeInTheDocument();
       expect(elsewhere).toHaveFocus();
+    });
+
+    it("returns focus to the current connector when paging moves it to the row label", () => {
+      const { update } = setup({ rows, dependencies: linked().dependencies });
+      const trigger = connectorOf("Build");
+      fireEvent.click(trigger);
+      update({ anchor: "2026-10-05" });
+      const replacement = connectorOf("Build");
+      expect(trigger).not.toBeInTheDocument();
+      expect(replacement).toHaveFocus();
+      expect(screen.queryByLabelText("Waiting row")).not.toBeInTheDocument();
+    });
+
+    it("focuses the row label or navigation when the picker loses its opener", () => {
+      const { update } = setup({ rows, dependencies: linked().dependencies });
+      fireEvent.click(connectorOf("Build"));
+      update({ editable: false, dependencies: linked(false).dependencies });
+      expect(screen.queryByLabelText("Waiting row")).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Build" })).toHaveFocus();
+
+      update({});
+      fireEvent.click(connectorOf("Build"));
+      update({ rows: rows.slice(0, 1), dependencies: null });
+      expect(screen.queryByLabelText("Waiting row")).not.toBeInTheDocument();
+      expect(screen.getByRole("region", { name: "Timeline navigation" })).toHaveFocus();
     });
 
     it("shows links read-only without connectors or removal", () => {
