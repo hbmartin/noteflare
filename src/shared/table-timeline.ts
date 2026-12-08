@@ -1,9 +1,7 @@
-import { moveCalendarDate, validateCalendarZone } from "./table-calendar";
+import { resolveLocalDateTime } from "./date-mentions";
 
 /**
- * Timeline geometry and rescheduling. Positions are measured in days on the viewer's wall clock, so a
- * date-only value covers its whole calendar day wherever the viewer is, and a timestamp sits at the
- * local time the viewer sees.
+ * Timeline geometry and rescheduling. Each calendar day in the shared timezone has equal width, with timed values ordered by instant.
  */
 export const TIMELINE_ZOOMS = ["day", "week", "month", "quarter", "year"] as const;
 export type TimelineZoom = (typeof TIMELINE_ZOOMS)[number];
@@ -16,6 +14,7 @@ export type DependencyShift = (typeof DEPENDENCY_SHIFTS)[number];
 export type TimelineSettings = {
   endColumnId: string | null;
   zoom: TimelineZoom;
+  timeZone?: string;
   /** A relation from the table to itself: each row lists the rows it is blocked by. */
   dependencyRelationId?: string | null;
   dependencyShift?: DependencyShift;
@@ -29,6 +28,7 @@ export const DEFAULT_TIMELINE: TimelineSettings = {
 
 const DAY_MS = 86_400_000;
 const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
+const TIMESTAMP = /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2})(?::(\d{2})(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?$/i;
 
 /** Pixels per day, the days shown before the anchor, and the total days loaded for each zoom. */
 export const TIMELINE_SCALE: Record<TimelineZoom, { dayWidth: number; before: number; days: number }> = {
@@ -87,42 +87,125 @@ function wallFormatter(timeZone: string) {
 
 /** The wall clock of an instant in a zone, as milliseconds on a UTC scale. */
 function wallMs(instant: number, timeZone: string): number {
+  if (timeZone === "UTC") return Math.floor(instant / 1000) * 1000;
   const parts = wallFormatter(timeZone).formatToParts(new Date(instant));
-  const part = (type: Intl.DateTimeFormatPartTypes) => Number(parts.find((item) => item.type === type)!.value);
-  return Date.UTC(part("year"), part("month") - 1, part("day"), part("hour"), part("minute"), part("second"));
+  const part = (type: Intl.DateTimeFormatPartTypes) => parts.find((item) => item.type === type)!.value;
+  return Date.parse(
+    `${part("year").padStart(4, "0")}-${part("month")}-${part("day")}T${part("hour")}:${part("minute")}:${part("second")}Z`,
+  );
 }
 
-/** Where a date value sits, in days on the viewer's wall clock; null when the value isn't a date. */
-export function timelinePosition(value: unknown, timeZone: string): number | null {
-  if (typeof value !== "string" || !value) return null;
-  if (DATE_ONLY.test(value)) return parseTimelineDay(value) === null ? null : dayNumber(value);
-  const instant = Date.parse(value);
-  if (!Number.isFinite(instant) || !/^\d{4}-\d{2}-\d{2}T/.test(value)) return null;
-  return (wallMs(instant, timeZone) + (instant % 1000)) / DAY_MS;
+const dayStarts = new Map<string, number>();
+function dayStart(day: string, zone: string): number {
+  if (zone === "UTC") return dayNumber(day) * DAY_MS;
+  const key = `${zone}/${day}`;
+  const cached = dayStarts.get(key);
+  if (cached !== undefined) return cached;
+  const instant = resolveLocalDateTime(day, zone, 0, 0) ?? NaN;
+  if (dayStarts.size >= 1024) dayStarts.delete(dayStarts.keys().next().value!);
+  dayStarts.set(key, instant);
+  return instant;
+}
+
+/** A stored date-time has a stable instant even when the original value omitted its offset. */
+export function timelineTimestamp(value: unknown, propertyZone = "UTC"): number | null {
+  if (typeof value !== "string") return null;
+  const parts = TIMESTAMP.exec(value);
+  if (!parts || !parseTimelineDay(parts[1])) return null;
+  const [, day, hour, minute, second = "00", fraction = "", offset] = parts;
+  const ms = Number(second) * 1000 + Math.floor(Number(fraction || 0) * 1000);
+  const midnight = hour === "24" && minute === "00" && ms === 0;
+  if ((!midnight && Number(hour) > 23) || Number(minute) > 59 || Number(second) > 59) return null;
+  const localDay = midnight ? addDays(day!, 1) : day!;
+  const localHour = midnight ? "00" : hour;
+  const timestamp = `${localDay}T${localHour}:${minute}:${second}${fraction}`;
+  if (offset || propertyZone === "UTC") {
+    const instant = Date.parse(timestamp + (offset ?? "Z"));
+    return Number.isFinite(instant) ? instant : null;
+  }
+  const resolved = resolveLocalDateTime(localDay, propertyZone, Number(localHour), Number(minute));
+  if (resolved === null) return null;
+  const exactMinute = new Date(wallMs(resolved, propertyZone)).toISOString().slice(0, 16) === timestamp.slice(0, 16);
+  return exactMinute ? resolved + ms : resolved;
+}
+
+function instantPosition(instant: number, zone: string): number {
+  if (zone === "UTC") return instant / DAY_MS;
+  const day = new Date(wallMs(instant, zone)).toISOString().slice(0, 10);
+  const start = dayStart(day, zone);
+  const end = dayStart(addDays(day, 1), zone);
+  // Give each date the same visual width while keeping both occurrences of a repeated hour in order.
+  return dayNumber(day) + (instant - start) / (end - start);
+}
+
+export function timelinePosition(value: unknown, timeZone: string, propertyZone?: string): number | null {
+  if (typeof value === "string" && isDateOnly(value)) return parseTimelineDay(value) ? dayNumber(value) : null;
+  const instant = timelineTimestamp(value, propertyZone);
+  return instant === null ? null : instantPosition(instant, timeZone);
 }
 
 export type TimelineBar = {
   start: number;
   end: number;
-  /** Whole-day bars move in whole days. */
   dateOnly: boolean;
-  /** The end is earlier than the start or unreadable, so the bar shows only its start. */
   invalidEnd: boolean;
 };
 
-/** A bar from a start and an optional end. A date-only end includes its whole day. */
-export function timelineBar(start: unknown, end: unknown, timeZone: string): TimelineBar | null {
-  const from = timelinePosition(start, timeZone);
-  if (from === null) return null;
-  const dateOnly = isDateOnly(start);
-  const fallback = from + (dateOnly ? 1 : 1 / 24);
-  if (end === null || end === undefined || end === "")
-    return { start: from, end: fallback, dateOnly, invalidEnd: false };
-  const until = timelinePosition(end, timeZone);
-  if (until === null) return { start: from, end: fallback, dateOnly, invalidEnd: true };
-  const inclusive = isDateOnly(end) ? until + 1 : until;
-  if (inclusive < from) return { start: from, end: fallback, dateOnly, invalidEnd: true };
-  return { start: from, end: inclusive === from ? fallback : inclusive, dateOnly, invalidEnd: false };
+export type TimelineZones = { start?: string; end?: string };
+
+export function timelineDateZones(
+  start: { config?: Record<string, unknown> | undefined } | null | undefined,
+  end?: { config?: Record<string, unknown> | undefined } | null,
+): TimelineZones {
+  return {
+    ...(typeof start?.config?.timeZone === "string" ? { start: start.config.timeZone } : {}),
+    ...(typeof end?.config?.timeZone === "string" ? { end: end.config.timeZone } : {}),
+  };
+}
+
+export function timelineInterval(
+  start: unknown,
+  end: unknown,
+  timeZone: string,
+  zones: TimelineZones = {},
+): TimelineBar | null {
+  const startDay = parseTimelineDay(start);
+  const from = startDay ? dayStart(startDay, timeZone) : timelineTimestamp(start, zones.start);
+  if (from === null || !Number.isFinite(from)) return null;
+  const fallback = startDay ? dayStart(addDays(startDay, 1), timeZone) : from + 3_600_000;
+  const endDay = parseTimelineDay(end);
+  const until = endDay ? dayStart(addDays(endDay, 1), timeZone) : timelineTimestamp(end, zones.end);
+  const missing = end === null || end === undefined || end === "";
+  const invalidEnd =
+    !missing && (until === null || !Number.isFinite(until) || until < from || (endDay !== null && until === from));
+  return {
+    start: from,
+    end: invalidEnd || until === null || until === from ? fallback : until,
+    dateOnly: startDay !== null,
+    invalidEnd,
+  };
+}
+
+export function validateTimelineRange(start: unknown, end: unknown, timeZone: string, zones: TimelineZones = {}) {
+  if (start === null || start === undefined || start === "") return;
+  const interval = timelineInterval(start, end, timeZone, zones);
+  if (!interval || interval.invalidEnd) throw new Error("The end can't be before the start.");
+}
+
+export function timelineBar(
+  start: unknown,
+  end: unknown,
+  timeZone: string,
+  zones: TimelineZones = {},
+): TimelineBar | null {
+  const interval = timelineInterval(start, end, timeZone, zones);
+  return (
+    interval && {
+      ...interval,
+      start: instantPosition(interval.start, timeZone),
+      end: instantPosition(interval.end, timeZone),
+    }
+  );
 }
 
 export type TimelineWindow = { from: string; to: string; start: number; end: number; days: number };
@@ -138,6 +221,10 @@ export function timelineWindow(anchor: string, zoom: TimelineZoom): TimelineWind
     end: dayNumber(from) + scale.days,
     days: scale.days,
   };
+}
+
+export function timelineInstantWindow(window: TimelineWindow, zone: string) {
+  return { start: dayStart(window.from, zone), end: dayStart(addDays(window.to, 1), zone) };
 }
 
 export function overlapsWindow(bar: TimelineBar, window: Pick<TimelineWindow, "start" | "end">): boolean {
@@ -163,33 +250,38 @@ function zonedTimestamp(instant: number, timeZone: string, fraction: string): st
   return `${new Date(wall).toISOString().slice(0, 19)}${fraction}${sign}${String(Math.floor(magnitude / 60)).padStart(2, "0")}:${String(magnitude % 60).padStart(2, "0")}`;
 }
 
-/**
- * Moves a date value by whole minutes. Date-only values move by whole days. Whole-day moves of a
- * timestamp keep its wall-clock time (in the property's zone when it has one); shorter moves shift the
- * instant and keep the value's own offset.
- */
-export function shiftTimelineValue(value: string, minutes: number, propertyZone?: string): string {
+/** Timeline edits use calendar days; a dependency shift may instead require elapsed time. */
+export function shiftTimelineValue(
+  value: string,
+  minutes: number,
+  propertyZone?: string,
+  elapsed = false,
+  calendarZone?: string,
+): string {
   if (isDateOnly(value)) {
-    if (minutes % 1_440) throw new Error("Dates move in whole days.");
-    return addDays(value, minutes / 1_440);
+    if (minutes % 1440) throw new Error("Dates move in whole days.");
+    return addDays(value, minutes / 1440);
   }
-  const instant = Date.parse(value);
-  if (!Number.isFinite(instant)) throw new Error("The existing date is invalid.");
-  if (propertyZone) validateCalendarZone(propertyZone);
-  if (minutes % 1_440 === 0) {
-    const day = propertyZone ? new Date(wallMs(instant, propertyZone)).toISOString().slice(0, 10) : value.slice(0, 10);
-    // A non-null target always yields a value.
-    return moveCalendarDate(value, addDays(day, minutes / 1_440), propertyZone)!;
+  const instant = timelineTimestamp(value, propertyZone);
+  if (instant === null) throw new Error("The existing date is invalid.");
+  const [, day, hour, minute, second = "00", fraction = "", offset] = TIMESTAMP.exec(value)!;
+  const zone = propertyZone ?? calendarZone;
+  if (!elapsed && minutes % 1440 === 0) {
+    if (!zone) return `${addDays(day!, minutes / 1440)}${value.slice(10)}${offset ? "" : "Z"}`;
+    const wall = new Date(wallMs(instant, zone)).toISOString();
+    const targetDay = addDays(wall.slice(0, 10), minutes / 1440);
+    const target = resolveLocalDateTime(targetDay, zone, Number(wall.slice(11, 13)), Number(wall.slice(14, 16)));
+    if (target === null) throw new Error("Choose a valid local time.");
+    const shifted = target + Number(wall.slice(17, 19)) * 1000;
+    return zone === "UTC" && offset === "Z"
+      ? `${new Date(shifted).toISOString().slice(0, 19)}${fraction}Z`
+      : zonedTimestamp(shifted, zone, fraction);
   }
-  const fraction = /T\d{2}:\d{2}:\d{2}(\.\d+)/.exec(value)?.[1] ?? "";
   const moved = instant + minutes * 60_000;
-  if (propertyZone) return zonedTimestamp(moved, propertyZone, fraction);
-  const parsed = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)(Z|[+-]\d{2}:?\d{2})?$/i.exec(value);
-  if (!parsed) return new Date(moved).toISOString();
-  // A fixed offset shifts its wall clock by exactly the same minutes as the instant.
-  const wall = new Date(Date.parse(`${parsed[1]}Z`) + minutes * 60_000).toISOString();
-  const precision = parsed[1]!.length === 16 ? 16 : 19;
-  return `${wall.slice(0, precision)}${precision === 19 ? fraction : ""}${parsed[2] ?? ""}`;
+  if (propertyZone && !(propertyZone === "UTC" && offset === "Z")) return zonedTimestamp(moved, propertyZone, fraction);
+  const wall = new Date(Date.parse(`${day}T${hour}:${minute}:${second}Z`) + minutes * 60_000).toISOString();
+  const precision = value.slice(0, offset ? -offset.length : undefined).length === 16 ? 16 : 19;
+  return `${wall.slice(0, precision)}${precision === 19 ? fraction : ""}${offset ?? "Z"}`;
 }
 
 export type TimelineEdit = "move" | "start" | "end";
@@ -203,31 +295,25 @@ export function planTimelineEdit(
   start: unknown,
   end: unknown,
   minutes: number,
-  zones: { start?: string; end?: string } = {},
+  zones: TimelineZones = {},
+  timeZone?: string,
 ): { start?: string; end?: string } {
-  if (typeof start !== "string" || timelinePosition(start, "UTC") === null)
+  if (typeof start !== "string" || timelinePosition(start, timeZone ?? "UTC", zones.start) === null)
     throw new Error("Set a start date before moving this row.");
   const hasEnd = typeof end === "string" && end !== "";
   const wholeDays = isDateOnly(start) || (hasEnd && isDateOnly(end));
   const delta = wholeDays ? snapMinutes(minutes, 1_440) : minutes;
   if (!delta) return {};
   const changes: { start?: string; end?: string } = {};
-  if (edit === "move" || edit === "start") changes.start = shiftTimelineValue(start, delta, zones.start);
-  if (edit === "move" && hasEnd) changes.end = shiftTimelineValue(end, delta, zones.end);
+  if (edit === "move" || edit === "start")
+    changes.start = shiftTimelineValue(start, delta, zones.start, false, timeZone);
+  if (edit === "move" && hasEnd) changes.end = shiftTimelineValue(end, delta, zones.end, false, timeZone);
   if (edit === "end")
     changes.end = hasEnd
-      ? shiftTimelineValue(end, delta, zones.end)
+      ? shiftTimelineValue(end, delta, zones.end, false, timeZone)
       : // A new end starts where the bar ends now: the same day, or one hour after a timestamp.
-        shiftTimelineValue(start, delta + (isDateOnly(start) ? 0 : 60), zones.start);
-  const nextStart = changes.start ?? start,
-    nextEnd = changes.end ?? (hasEnd ? end : undefined);
-  if (nextEnd !== undefined) {
-    const from = timelinePosition(nextStart, "UTC")!,
-      until = timelinePosition(nextEnd, "UTC");
-    const ends = until === null ? null : isDateOnly(nextEnd) ? until + 1 : until;
-    // Compare in UTC so the check doesn't depend on where the viewer is.
-    if (ends === null || ends <= from) throw new Error("The end can't be before the start.");
-  }
+        shiftTimelineValue(start, delta + (isDateOnly(start) ? 0 : 60), zones.start, false, timeZone);
+  validateTimelineRange(changes.start ?? start, changes.end ?? end, timeZone ?? "UTC", zones);
   return changes;
 }
 
@@ -249,12 +335,17 @@ export class DependencyLoopError extends Error {
  * Every row that waits on `movedId`, directly or through other rows, ordered so each row comes after
  * all of its blockers that are also moving. A loop anywhere in that chain is an error.
  */
-export function waitingOrder(movedId: string, blockedBy: ReadonlyMap<string, readonly string[]>): string[] {
+export function waitingOrder(movedId: string | undefined, blockedBy: ReadonlyMap<string, readonly string[]>): string[] {
   const waitingOn = new Map<string, string[]>();
-  for (const [waiting, blockers] of blockedBy)
-    for (const blocker of new Set(blockers)) waitingOn.set(blocker, [...(waitingOn.get(blocker) ?? []), waiting]);
-  const reached = new Set([movedId]);
-  const queue = [movedId];
+  for (const [waiting, blockers] of blockedBy) {
+    for (const blocker of new Set(blockers)) {
+      const bucket = waitingOn.get(blocker);
+      if (bucket) bucket.push(waiting);
+      else waitingOn.set(blocker, [waiting]);
+    }
+  }
+  const reached = new Set(movedId === undefined ? [...blockedBy.keys(), ...waitingOn.keys()] : [movedId]);
+  const queue = [...reached];
   for (let index = 0; index < queue.length; index++)
     for (const next of waitingOn.get(queue[index]!) ?? [])
       if (!reached.has(next)) {
@@ -281,66 +372,93 @@ export function waitingOrder(movedId: string, blockedBy: ReadonlyMap<string, rea
 
 export type TaskDates = { start: unknown; end: unknown };
 
-/** Whole seconds, as minutes, so day arithmetic in floating point doesn't add a stray minute. */
-function minutesBetween(fromDay: number, toDay: number) {
-  return Math.round((toDay - fromDay) * 86_400) / 60;
+/** True when a proposed blocker already waits on the row, directly or indirectly. */
+export function closesDependencyLoop(
+  rowId: string,
+  blockers: readonly string[],
+  blockedBy: ReadonlyMap<string, readonly string[]>,
+): boolean {
+  const queued = new Set(blockers);
+  for (const blocker of queued) {
+    if (blocker === rowId) return true;
+    for (const parent of blockedBy.get(blocker) ?? []) queued.add(parent);
+  }
+  return false;
 }
 
-/**
- * The new dates for rows waiting on a moved row. `tasks` holds every row's current dates, with the
- * moved row's new dates; `before` is the moved row's dates before the change. Rows only move later in
- * "overlap" mode; in "keepGap" mode they follow the moved row's end in either direction. Date-only rows
- * move by whole days, rounded up so a gap never shrinks.
- */
+/** Plan absolute changes for all affected waiting rows before writing any of them. */
 export function planDependencyShift(input: {
   movedId: string;
   before: TaskDates;
   tasks: ReadonlyMap<string, TaskDates>;
   blockedBy: ReadonlyMap<string, readonly string[]>;
   mode: DependencyShift;
-  zones?: { start?: string; end?: string };
+  zones?: TimelineZones;
+  timeZone?: string;
+  order?: readonly string[];
   limit?: number;
 }): Map<string, { start: string; end?: string }> {
   const changes = new Map<string, { start: string; end?: string }>();
   if (input.mode === "none") return changes;
-  const order = waitingOrder(input.movedId, input.blockedBy);
+  const order = input.order ?? waitingOrder(input.movedId, input.blockedBy);
+  const moving = new Set([input.movedId, ...order]);
   const limit = input.limit ?? DEPENDENCY_SHIFT_LIMIT;
-  if (order.length > limit) throw new Error(`At most ${limit} waiting rows can move at once.`);
   const zones = input.zones ?? {};
-  const current = new Map(input.tasks);
-  // Compare in UTC so the plan doesn't depend on where the person moving the row is.
-  const barOf = (dates: TaskDates | undefined) => (dates ? timelineBar(dates.start, dates.end, "UTC") : null);
-  const shift = (id: string, minutes: number) => {
-    const dates = current.get(id);
-    if (!dates || typeof dates.start !== "string" || !barOf(dates)) return;
-    const end = typeof dates.end === "string" && dates.end ? dates.end : null;
-    const wholeDays = isDateOnly(dates.start) || (end !== null && isDateOnly(end));
-    const delta = wholeDays ? Math.ceil(minutes / 1_440) * 1_440 : Math.ceil(minutes);
-    if (!delta) return;
-    const next = {
-      start: shiftTimelineValue(dates.start, delta, zones.start),
-      ...(end === null ? {} : { end: shiftTimelineValue(end, delta, zones.end) }),
-    };
-    current.set(id, { start: next.start, end: next.end ?? dates.end });
-    changes.set(id, next);
-  };
-  if (input.mode === "keepGap") {
-    const before = barOf(input.before),
-      after = barOf(current.get(input.movedId));
-    if (!before || !after) return changes;
-    const minutes = minutesBetween(before.end, after.end);
-    if (minutes) for (const id of order) shift(id, minutes);
-    return changes;
-  }
+  const zone = input.timeZone ?? "UTC";
+  const interval = (dates: TaskDates | undefined) =>
+    dates ? timelineInterval(dates.start, dates.end, zone, zones) : null;
+  const before = new Map([...input.tasks].map(([id, dates]) => [id, interval(dates)]));
+  const current = new Map(before);
+  before.set(input.movedId, interval(input.before));
+  if (input.mode === "keepGap" && (!before.get(input.movedId) || !current.get(input.movedId))) return changes;
+
   for (const id of order) {
-    const bar = barOf(current.get(id));
-    if (!bar) continue;
+    const bar = before.get(id);
+    const dates = input.tasks.get(id);
+    if (!bar || typeof dates?.start !== "string") continue;
     let required = -Infinity;
+    let hasMovingBlocker = false;
     for (const blocker of input.blockedBy.get(id) ?? []) {
-      const blocking = barOf(current.get(blocker));
-      if (blocking) required = Math.max(required, blocking.end);
+      const next = current.get(blocker);
+      if (!next) continue;
+      if (input.mode === "overlap") {
+        required = Math.max(required, next.end);
+      } else if (moving.has(blocker) && before.get(blocker)) {
+        hasMovingBlocker = true;
+        required = Math.max(required, bar.start + next.end - before.get(blocker)!.end);
+      } else {
+        required = Math.max(required, Math.min(bar.start, next.end));
+      }
     }
-    if (required > bar.start) shift(id, minutesBetween(bar.start, required));
+    if (input.mode === "keepGap" ? !hasMovingBlocker || required === bar.start : required <= bar.start) continue;
+    if (bar.invalidEnd) throw new Error("Repair the waiting row's dates before rescheduling.");
+    const end = typeof dates.end === "string" && dates.end ? dates.end : undefined;
+    const minuteShift = Math.ceil((required - bar.start) / 60_000);
+    const wholeDays = bar.dateOnly || isDateOnly(end);
+    let delta = minuteShift;
+    if (wholeDays) {
+      delta =
+        (dayNumber(dayString(instantPosition(required, zone))) -
+          dayNumber(dayString(instantPosition(bar.start, zone)))) *
+        1440;
+      while (delta) {
+        const shifted = shiftTimelineValue(dates.start, delta, zones.start, false, zone);
+        if (interval({ start: shifted, end: null })!.start >= required) break;
+        delta += 1440;
+      }
+      if (!delta && required > bar.start) delta = 1440;
+    }
+    if (!delta) continue;
+    const next = {
+      start: shiftTimelineValue(dates.start, delta, zones.start, !wholeDays, zone),
+      ...(end ? { end: shiftTimelineValue(end, delta, zones.end, !wholeDays, zone) } : {}),
+    };
+    const shifted = interval({ start: next.start, end: next.end ?? dates.end });
+    if (!shifted || shifted.invalidEnd || shifted.start < required)
+      throw new Error("These dates can't preserve the dependency gap.");
+    current.set(id, shifted);
+    changes.set(id, next);
+    if (changes.size > limit) throw new Error(`At most ${limit} waiting rows can move at once.`);
   }
   return changes;
 }
