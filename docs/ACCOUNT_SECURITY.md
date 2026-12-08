@@ -67,6 +67,21 @@ Authentication limits use monotonic, deliberately fail-closed fixed windows. Pas
 
 Deploy migrations `0029_security_lifecycle.sql`, `0030_security_review_followups.sql`, and `0031_rate_limit_retention.sql` before the updated Worker/client, in the same maintenance window. Migration `0029` adds invitation claims and binds passkey persistence to the session and security generation that verified registration. Migration `0030` adds expiring claim leases and staged recovery-code storage, cleans up legacy invitation reservations, indexes rate-limit expiry, hardens membership creation validation, and makes account-security initialization safe when restored rows are loaded before users. Migration `0031` bounds stale rate-limit growth as new distinct buckets arrive. These additive migrations remain compatible with the Worker released alongside `0029` during the migration window.
 
+## Security audit events
+
+When auditing is enabled (`AUDIT_ENABLED=true`), sign-in and account-protection activity is written to the workspace audit log alongside data changes. Each event targets the account it concerns. A failed attempt is attributed to an anonymous actor because the requester is not authenticated; a successful one is attributed to the account.
+
+| Action                                     | Recorded when                                                                                                                             | Details                                                                              |
+| ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| `auth.password`                            | A password sign-in succeeds or fails, a password confirmation for a protected change fails, or the password rate limit rejects an attempt | `reason`: `reauthentication`, `rate_limited`                                         |
+| `auth.second_factor`                       | An authenticator code or passkey sign-in succeeds or fails                                                                                | `method`: `totp`, `passkey`; `reason`: `locked`, `code_reused`, `unknown_credential` |
+| `auth.recovery`                            | A recovery code or owner reset link succeeds or fails                                                                                     | `method`: `recovery_code`, `operator_reset`                                          |
+| `auth.factor_added`, `auth.factor_removed` | An authenticator or passkey is added or removed; both sign out the account's other sessions                                               | `method`                                                                             |
+| `auth.sign_out`                            | A signed-in session signs out                                                                                                             | —                                                                                    |
+| `oauth_grant.revoke`                       | The server revokes an MCP or plugin connection because a used refresh token was replayed outside its grace window                         | `reason`: `refresh_reuse`                                                            |
+
+Emails, passwords, codes and IP addresses never enter the journal. An attempt that names an unknown email is recorded with no target, and only when the installation has a single workspace. Recording never changes an authentication response: a failed audit write is logged and the request continues. Owners can show only these events, or only failed attempts, from **Workspace settings → Cloudflare platform → Audit log**; `GET /api/audit` accepts `category=security`, `outcome=success|failure` and `target=<user id>`.
+
 ## Command-line clients
 
 The Notion importer requires an enrolled authenticator and a fresh `NOTES_IMPORT_TOTP_CODE` alongside `NOTES_IMPORT_PASSWORD`. Neither credential is read from command-line arguments. Passkey users can add an authenticator in Security settings to use this client.
