@@ -322,6 +322,19 @@ describe("TableTimeline", () => {
       expect(screen.getByRole("region", { name: "Timeline navigation" })).toHaveFocus();
     });
 
+    it("keeps another row's date drag when the picker's row disappears", () => {
+      const { container, onChange, update } = setup({ rows, dependencies: linked().dependencies });
+      fireEvent.click(connectorOf("Design"));
+      const target = screen.getByRole("button", { name: /^Build:/ }).parentElement!;
+      fireEvent.pointerDown(target, { button: 0, pointerId: 1, clientX: 100 });
+      fireEvent.pointerMove(target, { pointerId: 1, clientX: 170 });
+      update({ rows: rows.slice(1) });
+      expect(screen.queryByLabelText("Waiting row")).not.toBeInTheDocument();
+      expect(container.querySelector(".table-timeline-bar.is-moving")).not.toBeNull();
+      fireEvent.pointerUp(target, { pointerId: 1, clientX: 170 });
+      expect(onChange).toHaveBeenCalledWith(expect.objectContaining({ id: "Build" }), expect.any(Object));
+    });
+
     it("shows links read-only without connectors or removal", () => {
       const { dependencies } = linked(false);
       const { container } = setup({ rows, dependencies });

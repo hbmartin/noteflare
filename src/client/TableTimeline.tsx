@@ -206,10 +206,14 @@ export function TableTimeline({
   const activeInteraction = useRef(interaction);
   const pickerSourceExists = !linkSource || rows.some((row) => row.id === linkSource);
   useLayoutEffect(() => {
-    if (activeInteraction.current === interaction && pickerSourceExists) return;
+    const changed = activeInteraction.current !== interaction;
+    if (!changed && pickerSourceExists) return;
     activeInteraction.current = interaction;
-    clearDateDrag();
-    clearLinkDrag();
+    // A vanished picker row closes the picker. Drags on other rows continue.
+    if (changed) {
+      clearDateDrag();
+      clearLinkDrag();
+    }
     // Return focus only when the picker held it; otherwise leave it where the user put it.
     if (linkSource) closePicker(pickerForm.current?.contains(document.activeElement) ?? false);
   }, [interaction, pickerSourceExists, linkSource, clearDateDrag, clearLinkDrag, closePicker]);
