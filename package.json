@@ -8,7 +8,7 @@
     "node": "^22.22.2 || ^24.15.0 || >=26.0.0"
   },
   "scripts": {
-    "dev": "pnpm build:plugin-ui && vite",
+    "dev": "pnpm build:plugin-ui && pnpm build:export-assets && vite",
     "dev:e2e": "pnpm build:plugin-ui && node scripts/e2e-server.mjs",
     "build": "node scripts/deploy.mjs build",
     "build:worker": "wrangler deploy --env production --dry-run --outdir .wrangler/dry-run",
@@ -56,9 +56,10 @@
     "observability:report": "node scripts/observability.mjs report",
     "observability:check": "node scripts/observability.mjs check",
     "build:plugin-ui": "node scripts/build-plugin-ui.mjs",
+    "build:export-assets": "node scripts/build-export-assets.mjs",
     "plugin:link": "node scripts/link-plugin.mjs",
     "plugin:eval": "node scripts/evaluate-plugin.mjs",
-    "build:app": "pnpm build:plugin-ui && pnpm typecheck && vite build && node scripts/build-offline-worker.mjs",
+    "build:app": "pnpm build:plugin-ui && pnpm build:export-assets && pnpm typecheck && vite build && node scripts/build-offline-worker.mjs",
     "deploy:one-click": "node scripts/deploy.mjs deploy --one-click",
     "deploy:production": "node scripts/deploy.mjs deploy --production",
     "check:docs": "node scripts/check-docs.mjs",
@@ -116,6 +117,7 @@
     "@cloudflare/vite-plugin": "1.63.0",
     "@cloudflare/vitest-plugin": "1.4.0",
     "@cloudflare/workers-types": "5.20261007.1",
+    "@fontsource/stix-two-math": "5.3.0",
     "@notionhq/client": "5.27.0",
     "@playwright/test": "1.64.0",
     "@stryker-mutator/core": "10.1.1",

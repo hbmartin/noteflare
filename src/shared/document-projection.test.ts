@@ -337,6 +337,36 @@ describe("structured document projection", () => {
     expect(serialized.markdown).toContain("@Plan and @Notes");
   });
 
+  it("renders math as MathML and keeps the source when KaTeX rejects it", () => {
+    const serialized = serializeDocument(
+      document(
+        {
+          type: "paragraph",
+          content: [
+            { type: "text", text: "Energy " },
+            { type: "inlineMath", attrs: { formula: "E = mc^2" } },
+          ],
+        },
+        { type: "math", attrs: { formula: "\\frac{a}{b} < \\sqrt{x}" } },
+        { type: "math", attrs: { formula: "\\frac{<b>" } },
+        { type: "math", attrs: { formula: "\\href{javascript:alert(1)}{x}" } },
+      ),
+    );
+    expect(serialized.html).toContain('<span class="math" data-formula="E = mc^2"><span class="katex"><math');
+    expect(serialized.html).toContain('<annotation encoding="application/x-tex">E = mc^2</annotation>');
+    expect(serialized.html).toMatch(
+      /<div class="math" data-formula="\\frac\{a\}\{b\} &lt; \\sqrt\{x\}"><span class="katex"><math[^>]* display="block"><semantics><mrow><mfrac>/,
+    );
+    expect(serialized.html).toContain(
+      '<div class="math" data-formula="\\frac{&lt;b&gt;"><pre>\\frac{&lt;b&gt;</pre></div>',
+    );
+    // Untrusted commands render as inert text; only the escaped source keeps the URL.
+    expect(serialized.html).toContain("<mtext>\\href</mtext>");
+    expect(serialized.html).not.toContain('href="javascript');
+    expect(serialized.markdown).toContain("Energy $E = mc^2$");
+    expect(serialized.markdown).toContain("$$\n\\frac{a}{b} < \\sqrt{x}\n$$");
+  });
+
   it("keeps embedded fences and untrusted language text inside code blocks", () => {
     const serialized = serializeDocument(
       document(
