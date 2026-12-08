@@ -1,4 +1,5 @@
-import { test, expect, type Page } from "@playwright/test";
+import { test, expect, type Locator, type Page } from "@playwright/test";
+import type { DiagramContentEnvelope } from "../../src/shared/types";
 import { signInOwner } from "./security-helpers";
 
 test.setTimeout(60000);
@@ -573,4 +574,158 @@ test("diagram page cards resolve titles, preserve aliases, and discard denied pr
   await expect(preview).toContainText("Linked page unavailable.");
   await expect(preview).not.toContainText("Source preview text");
   await expect(preview).not.toContainText(source.title);
+});
+
+test("mention display menu stays in view and restores keyboard focus", async ({ page }) => {
+  await signInOwner(page);
+  const target = await documentPage(page, "Mention target");
+  const previewResponse = await page.request.get("/api/pages/" + target.id + "/preview");
+  expect(previewResponse.ok()).toBeTruthy();
+  expect(previewResponse.headers()["cache-control"]).toBe("private, no-store");
+  await documentPage(page, "Mention menu");
+  await page.locator(".bn-editor").click();
+  await page.keyboard.type("@" + target.title);
+  await page.locator(".bn-suggestion-menu").getByText(target.title, { exact: true }).click();
+  await page.setViewportSize({ width: 390, height: 844 });
+
+  const mention = page.getByRole("button", { name: "@" + target.title, exact: true });
+  const trigger = page.getByRole("button", { name: "Display options for " + target.title });
+  const menu = page.getByRole("menu");
+  const inline = menu.getByRole("menuitemradio", { name: "Display as mention" });
+  const card = menu.getByRole("menuitemradio", { name: "Display as card" });
+  await mention.focus();
+  await page.keyboard.press("Tab");
+  await expect(trigger).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(inline).toBeFocused();
+  await expect
+    .poll(async () => {
+      const bounds = await menu.boundingBox();
+      return !!bounds && bounds.x >= 0 && bounds.x + bounds.width <= 390;
+    })
+    .toBe(true);
+  await page.keyboard.press("ArrowDown");
+  await expect(card).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(menu).toBeHidden();
+  await expect(trigger).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await expect(inline).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(menu).toBeHidden();
+  await expect(mention).toBeFocused();
+
+  await mention.hover();
+  await trigger.click();
+  await card.hover();
+  await expect(card).toBeVisible();
+  await card.click();
+  await expect(page.locator("button.mention-card")).toContainText(target.title);
+  await page.setViewportSize({ width: 1280, height: 740 });
+  await page.getByRole("button", { name: "Read mode", exact: true }).click();
+  await expect(page.locator("button.mention-card")).toBeVisible();
+  await expect(trigger).toBeHidden();
+});
+
+test("diagram drags switch between grid and angle snap before the drop", async ({ page }) => {
+  await signInOwner(page);
+  const result = await page.request.post("/api/pages", { data: { kind: "diagram", title: "Constrained drag" } });
+  expect(result.ok()).toBeTruthy();
+  const { page: diagram } = await result.json();
+  await page.goto("/?page=" + diagram.id);
+  const stencils = page.getByRole("navigation", { name: "Diagram stencils" });
+  await stencils.getByRole("button", { name: /Process/ }).click();
+  const node = page.locator(".react-flow__node").filter({ has: page.locator(".diagram-node-process") });
+  await expect(node).toBeVisible();
+  const position = (locator: Locator = node) =>
+    locator.evaluate((element) => {
+      const { m41, m42 } = new DOMMatrixReadOnly(getComputedStyle(element).transform);
+      return { x: m41, y: m42 };
+    });
+  const zoomLevel = () =>
+    page
+      .locator(".react-flow__viewport")
+      .evaluate((element) => new DOMMatrixReadOnly(getComputedStyle(element).transform).a);
+  const zoom = await zoomLevel();
+  const bounds = (await node.boundingBox())!;
+  const initial = await position();
+  const start = { x: bounds.x + 20, y: bounds.y + 20 };
+  await page.mouse.move(start.x, start.y);
+  await page.mouse.down();
+  // The first movement crosses the drag threshold and establishes React Flow's pointer origin.
+  await page.mouse.move(start.x + 8, start.y);
+  await page.mouse.move(start.x + 8 + 96 * zoom, start.y + 12 * zoom);
+  const grid = { x: Math.round((initial.x + 96) / 16) * 16, y: Math.round((initial.y + 12) / 16) * 16 };
+  const angle = { x: Math.round(initial.x + Math.hypot(96, 12)), y: Math.round(initial.y) };
+  await expect.poll(position).toEqual(grid);
+  await page.keyboard.down("Shift");
+  await expect.poll(position).toEqual(angle);
+  await page.keyboard.up("Shift");
+  await expect.poll(position).toEqual(grid);
+  await page.keyboard.down("Shift");
+  await page.mouse.up();
+  await page.keyboard.up("Shift");
+  await expect.poll(position).toEqual(angle);
+  await expect
+    .poll(async () => {
+      const content = await page.request.get("/api/pages/" + diagram.id + "/content");
+      return ((await content.json()) as DiagramContentEnvelope).nodes[0];
+    })
+    .toMatchObject(angle);
+
+  const moved = (await node.boundingBox())!;
+  await page.mouse.move(moved.x + 20, moved.y + 20);
+  await page.mouse.down();
+  await page.mouse.move(moved.x + 28, moved.y + 20);
+  await page.mouse.move(moved.x + 28 + 32 * zoom, moved.y + 20);
+  const last = { x: Math.round((angle.x + 32) / 16) * 16, y: Math.round(angle.y / 16) * 16 };
+  await expect.poll(position).toEqual(last);
+  await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+  await page.mouse.up();
+  await expect.poll(position).toEqual(last);
+
+  await stencils.getByRole("button", { name: /Decision/ }).click();
+  const second = page.locator(".react-flow__node").filter({ has: page.locator(".diagram-node-decision") });
+  await expect(second).toBeVisible();
+  await page.locator(".react-flow__controls-fitview").click();
+  await expect.poll(zoomLevel).toBeLessThan(zoom);
+  const groupZoom = await zoomLevel();
+  const firstBounds = (await node.boundingBox())!;
+  const secondBounds = (await second.boundingBox())!;
+  await page.keyboard.down("Shift");
+  await page.mouse.move(Math.min(firstBounds.x, secondBounds.x) - 20, Math.min(firstBounds.y, secondBounds.y) - 20);
+  await page.mouse.down();
+  await page.mouse.move(
+    Math.max(firstBounds.x + firstBounds.width, secondBounds.x + secondBounds.width) + 20,
+    Math.max(firstBounds.y + firstBounds.height, secondBounds.y + secondBounds.height) + 20,
+    { steps: 8 },
+  );
+  await page.mouse.up();
+  await page.keyboard.up("Shift");
+  await expect(page.locator(".react-flow__node.selected")).toHaveCount(2);
+  const firstStart = await position();
+  const secondStart = await position(second);
+  await page.mouse.move(secondBounds.x + 20, secondBounds.y + 20);
+  await page.mouse.down();
+  await page.mouse.move(secondBounds.x + 28, secondBounds.y + 20);
+  await page.keyboard.down("Shift");
+  await page.mouse.move(secondBounds.x + 28 + 64 * groupZoom, secondBounds.y + 20 + 6 * groupZoom);
+  await page.mouse.up();
+  await page.keyboard.up("Shift");
+  const firstMoved = { x: Math.round(firstStart.x + Math.hypot(64, 6)), y: Math.round(firstStart.y) };
+  const secondMoved = { x: Math.round(secondStart.x + Math.hypot(64, 6)), y: Math.round(secondStart.y) };
+  await expect.poll(position).toEqual(firstMoved);
+  await expect.poll(() => position(second)).toEqual(secondMoved);
+  await expect
+    .poll(async () => {
+      const content = await page.request.get("/api/pages/" + diagram.id + "/content");
+      const { nodes } = (await content.json()) as DiagramContentEnvelope;
+      return nodes.map(({ type, x, y }) => ({ type, x, y }));
+    })
+    .toEqual(
+      expect.arrayContaining([
+        { type: "process", ...firstMoved },
+        { type: "decision", ...secondMoved },
+      ]),
+    );
 });

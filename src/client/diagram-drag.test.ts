@@ -39,9 +39,17 @@ describe("constrainNodeDrag", () => {
     expect(constrained.slice(2)).toEqual(changes.slice(2));
   });
 
-  it("keeps grid-snapped positions without Shift, a drag, or the grabbed node's change", () => {
+  it("applies the grid offset of the first selected node even when grabbing another", () => {
+    const changes = [moved("a", 97, 12), moved("b", 297, 52)];
+    expect(constrainNodeDrag(changes, { ...drag, anchorId: "b" }, false)).toEqual([
+      moved("a", 96, 16),
+      moved("b", 296, 56),
+    ]);
+    expect(constrainNodeDrag(changes, drag, true)).toEqual([moved("a", 98, 0), moved("b", 298, 40)]);
+  });
+
+  it("keeps changes without an active drag or an angle reference", () => {
     const changes = [moved("a", 96, 16), moved("b", 296, 56)];
-    expect(constrainNodeDrag(changes, drag, false)).toBe(changes);
     expect(constrainNodeDrag(changes, null, true)).toBe(changes);
     const others = [moved("b", 296, 56)];
     expect(constrainNodeDrag(others, drag, true)).toBe(others);

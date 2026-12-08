@@ -2040,8 +2040,10 @@ function MountedCollaborativeEditor({
       query,
     );
   const emojiKey = emojiUsageKey(member.workspace.id, member.user.id);
-  const getEmojiItems = async (query: string) =>
-    rankEmojiItems(await getDefaultReactEmojiPickerItems(editor, query), emojiKey);
+  const getEmojiItems = useCallback(
+    async (query: string) => rankEmojiItems(await getDefaultReactEmojiPickerItems(editor, query), emojiKey),
+    [editor, emojiKey],
+  );
 
   const getMentionItems = async (query: string) => {
     const detectedTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";

@@ -6,40 +6,22 @@ import {
   defaultStyleSpecs,
   type Extension,
 } from "@blocknote/core";
+import { Menu } from "@mantine/core";
 import { createReactInlineContentSpec } from "@blocknote/react";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import { mentionInlineConfig } from "../shared/mention-spec";
 import { dateMentionInlineConfig } from "../shared/date-mention-spec";
 import { dateMentionFromProps, dateMentionWireProps, formatDateMention } from "../shared/date-mentions";
-import type { PagePreview } from "../shared/types";
-import { api } from "./api";
 import { coreBlockSpecs, inlineMathSpec } from "./editor-blocks";
 import { DateMentionChip } from "./DateMentionChip";
 import { featureBlockSpecs, featureInlineSpecs } from "./editor-feature-blocks";
 import { PAGE_NAVIGATE_EVENT } from "./page-links";
 import { cancelPagePrefetch, schedulePagePrefetch } from "./page-prefetch";
+import { useMentionPreview } from "./mention-preview";
+import { useNearViewport } from "./near-viewport";
 
 export { PAGE_NAVIGATE_EVENT };
-
-const previewCache = new Map<string, Promise<PagePreview>>();
-
-export function invalidatePagePreview(pageId: string) {
-  previewCache.delete(pageId);
-}
-
-export function invalidateAllPagePreviews() {
-  previewCache.clear();
-}
-
-function loadPreview(pageId: string) {
-  let pending = previewCache.get(pageId);
-  if (!pending) {
-    pending = api<{ preview: PagePreview }>(`/api/pages/${pageId}/preview`).then((data) => data.preview);
-    previewCache.set(pageId, pending);
-    pending.catch(() => previewCache.delete(pageId));
-  }
-  return pending;
-}
+export { invalidateAllPagePreviews, invalidatePagePreview } from "./mention-preview";
 
 type MentionDisplay = "inline" | "card";
 const MENTION_DISPLAYS: { value: MentionDisplay; label: string }[] = [
@@ -54,50 +36,122 @@ function MentionDisplayMenu({
   open,
   setOpen,
   onChange,
+  keyboard,
+  setKeyboard,
+  cancelClose,
+  delayClose,
 }: {
   label: string;
   display: MentionDisplay;
   open: boolean;
   setOpen: (open: boolean) => void;
   onChange: (display: MentionDisplay) => void;
+  keyboard: RefObject<boolean>;
+  setKeyboard: (keyboard: boolean) => void;
+  cancelClose: () => void;
+  delayClose: () => void;
 }) {
+  const trigger = useRef<HTMLButtonElement>(null);
+  const dropdown = useRef<HTMLDivElement>(null);
+  const focusDropdown = useCallback(
+    (element: HTMLDivElement | null) => {
+      dropdown.current = element;
+      if (element && keyboard.current) {
+        element.querySelector<HTMLButtonElement>('[role="menuitemradio"]')?.focus({ preventScroll: true });
+      }
+    },
+    [keyboard],
+  );
+  const returnFocus = () => trigger.current?.focus({ preventScroll: true });
+  const dismiss = () => {
+    returnFocus();
+    setOpen(false);
+  };
   return (
-    <span className="mention-options">
-      <button
-        type="button"
-        className="mention-options-toggle"
-        aria-label={`Display options for ${label}`}
-        aria-haspopup="menu"
-        aria-expanded={open}
-        onClick={() => setOpen(!open)}
+    <span className="mention-options" data-open={open || undefined}>
+      <Menu
+        opened={open}
+        onChange={setOpen}
+        position="bottom-end"
+        offset={4}
+        width={182}
+        middlewares={{ shift: { padding: 8 }, flip: { padding: 8 } }}
+        floatingStrategy="fixed"
+        withinPortal
+        zIndex={31}
+        trapFocus={false}
+        returnFocus={false}
+        closeOnEscape={false}
+        clickOutsideEvents={["mousedown", "touchstart"]}
+        transitionProps={{ duration: 0 }}
+        withInitialFocusPlaceholder={false}
       >
-        …
-      </button>
-      {open && (
-        <span
-          role="menu"
-          tabIndex={-1}
+        <Menu.Target>
+          <button
+            ref={trigger}
+            type="button"
+            className="mention-options-toggle"
+            aria-label={`Display options for ${label}`}
+            onClick={(event) => {
+              cancelClose();
+              setKeyboard(event.detail === 0);
+            }}
+            onKeyDown={(event) => {
+              if (event.key === "Escape" && open) {
+                event.stopPropagation();
+                dismiss();
+              }
+              if (event.key !== "ArrowDown") return;
+              event.preventDefault();
+              event.stopPropagation();
+              setKeyboard(true);
+              cancelClose();
+              if (open) {
+                dropdown.current?.querySelector<HTMLButtonElement>('[role="menuitemradio"]')?.focus();
+              } else setOpen(true);
+            }}
+          >
+            …
+          </button>
+        </Menu.Target>
+        <Menu.Dropdown
+          ref={focusDropdown}
           className="mention-options-menu"
+          onMouseEnter={cancelClose}
+          onMouseLeave={delayClose}
+          onBlur={(event) => {
+            if (
+              event.relatedTarget &&
+              !event.currentTarget.contains(event.relatedTarget) &&
+              event.relatedTarget !== trigger.current
+            )
+              setOpen(false);
+          }}
           onKeyDown={(event) => {
-            if (event.key === "Escape") setOpen(false);
+            setKeyboard(true);
+            cancelClose();
+            if (event.key === "Escape" || event.key === "Tab") {
+              event.stopPropagation();
+              if (event.key === "Escape") event.preventDefault();
+              // Let native Tab navigation resume from the editor's trigger.
+              dismiss();
+            }
           }}
         >
-          {MENTION_DISPLAYS.map((option) => (
-            <button
-              key={option.value}
-              type="button"
-              role="menuitemradio"
-              aria-checked={display === option.value}
-              onClick={() => {
-                setOpen(false);
-                if (option.value !== display) onChange(option.value);
-              }}
-            >
-              {option.label}
-            </button>
-          ))}
-        </span>
-      )}
+          <Menu.RadioGroup
+            value={display}
+            onChange={(value) => {
+              if (value === "inline" || value === "card") onChange(value);
+            }}
+          >
+            {MENTION_DISPLAYS.map((option) => (
+              <Menu.RadioItem key={option.value} value={option.value} closeMenuOnClick onClick={returnFocus}>
+                {option.label}
+              </Menu.RadioItem>
+            ))}
+          </Menu.RadioGroup>
+        </Menu.Dropdown>
+      </Menu>
     </span>
   );
 }
@@ -118,55 +172,50 @@ export function MentionChip({
   /** Present only while the editor is editable. */
   onDisplayChange?: ((display: "inline" | "card") => void) | undefined;
 }) {
-  const [preview, setPreview] = useState<PagePreview | null>(null);
-  const [previewFailed, setPreviewFailed] = useState(false);
-  const [open, setOpen] = useState(false);
+  const [hovered, setHovered] = useState(false);
+  const [focused, setFocused] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
-  const intent = useRef(false);
   const menuTimer = useRef<number | undefined>(undefined);
+  const menuKeyboard = useRef(false);
   const card = entityType === "page" && display === "card";
-
+  const viewport = useNearViewport();
+  const viewportRef = viewport.ref;
+  const ref = useCallback(
+    (element: HTMLElement | null) => {
+      contentRef(element);
+      if (card) viewportRef(element);
+    },
+    [card, contentRef, viewportRef],
+  );
+  const intent = entityType === "page" && (hovered || focused);
+  const eligible = intent || (card && viewport.ready);
+  const { preview, status, retry } = useMentionPreview(entityId, eligible);
+  const kind = preview?.page.kind;
   useEffect(() => {
-    let active = card;
-    if (card)
-      void loadPreview(entityId).then(
-        (loaded) => {
-          if (active) setPreview(loaded);
-        },
-        () => {
-          if (active) setPreviewFailed(true);
-        },
-      );
-    return () => {
-      active = false;
-    };
-  }, [card, entityId]);
+    if (!intent || !kind) return undefined;
+    schedulePagePrefetch(entityId, kind);
+    return cancelPagePrefetch;
+  }, [entityId, intent, kind]);
   useEffect(() => () => window.clearTimeout(menuTimer.current), []);
 
-  const showPreview = () => {
-    window.clearTimeout(menuTimer.current);
-    if (entityType !== "page") return;
-    intent.current = true;
-    if (card) {
-      if (preview) schedulePagePrefetch(entityId, preview.page.kind);
-      return;
-    }
-    setOpen(true);
-    void loadPreview(entityId)
-      .then((loaded) => {
-        setPreview(loaded);
-        // The preview names the page kind, which decides what opening it requests.
-        if (intent.current) schedulePagePrefetch(entityId, loaded.page.kind);
-      })
-      .catch(() => setPreview(null));
-  };
-  const hidePreview = () => {
-    setOpen(false);
-    intent.current = false;
-    cancelPagePrefetch();
-    // A short delay keeps the menu open while the pointer crosses the gap to it.
-    window.clearTimeout(menuTimer.current);
+  const cancelMenuClose = () => window.clearTimeout(menuTimer.current);
+  const delayMenuClose = () => {
+    if (!menuOpen || menuKeyboard.current) return;
+    cancelMenuClose();
     menuTimer.current = window.setTimeout(() => setMenuOpen(false), 150);
+  };
+  const enter = () => {
+    cancelMenuClose();
+    setHovered(true);
+    retry();
+  };
+  const leave = () => {
+    setHovered(false);
+    delayMenuClose();
+  };
+  const focus = () => {
+    setFocused(true);
+    retry();
   };
   const navigate = () => window.dispatchEvent(new CustomEvent(PAGE_NAVIGATE_EVENT, { detail: entityId }));
   const menu = onDisplayChange && (
@@ -176,6 +225,12 @@ export function MentionChip({
       open={menuOpen}
       setOpen={setMenuOpen}
       onChange={onDisplayChange}
+      keyboard={menuKeyboard}
+      setKeyboard={(keyboard) => {
+        menuKeyboard.current = keyboard;
+      }}
+      cancelClose={cancelMenuClose}
+      delayClose={delayMenuClose}
     />
   );
 
@@ -189,25 +244,28 @@ export function MentionChip({
 
   if (card) {
     return (
-      <span
-        ref={contentRef}
-        className="mention-wrap mention-card-wrap"
-        onMouseEnter={showPreview}
-        onMouseLeave={hidePreview}
-      >
-        <button type="button" className="mention-card" onClick={navigate}>
+      <span ref={ref} className="mention-wrap mention-card-wrap" onMouseEnter={enter} onMouseLeave={leave}>
+        <button
+          type="button"
+          className="mention-card"
+          onFocus={focus}
+          onBlur={() => setFocused(false)}
+          onClick={navigate}
+        >
           <span className="mention-card-icon" aria-hidden="true">
             {preview?.page.icon ?? "□"}
           </span>
           <span className="mention-card-body">
             <strong>{preview?.page.title || label}</strong>
-            <span>
-              {preview
-                ? preview.excerpt || "No preview yet."
-                : previewFailed
-                  ? "Preview unavailable."
-                  : "Loading preview…"}
-            </span>
+            {eligible && (
+              <span>
+                {preview
+                  ? preview.excerpt || "No preview yet."
+                  : status === "loading"
+                    ? "Loading preview…"
+                    : "Preview unavailable."}
+              </span>
+            )}
           </span>
         </button>
         {menu}
@@ -216,18 +274,18 @@ export function MentionChip({
   }
 
   return (
-    <span ref={contentRef} className="mention-wrap" onMouseEnter={showPreview} onMouseLeave={hidePreview}>
+    <span ref={contentRef} className="mention-wrap" onMouseEnter={enter} onMouseLeave={leave}>
       <button
         type="button"
         className="mention-chip mention-page"
-        onFocus={showPreview}
-        onBlur={hidePreview}
+        onFocus={focus}
+        onBlur={() => setFocused(false)}
         onClick={navigate}
       >
         @{label}
       </button>
       {menu}
-      {open && (
+      {intent && !menuOpen && (
         <span className="mention-preview" role="tooltip">
           {preview ? (
             <>
@@ -237,7 +295,7 @@ export function MentionChip({
               <span>{preview.excerpt || "No preview yet."}</span>
             </>
           ) : (
-            <span>Loading preview…</span>
+            <span>{status === "loading" ? "Loading preview…" : "Preview unavailable."}</span>
           )}
         </span>
       )}

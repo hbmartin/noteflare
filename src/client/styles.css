@@ -1207,9 +1207,15 @@ button.mention-chip:focus-visible {
   transition: visibility 0s linear 150ms;
 }
 .mention-wrap:hover .mention-options,
-.mention-wrap:focus-within .mention-options {
+.mention-wrap:focus-within .mention-options,
+.mention-options[data-open] {
   visibility: visible;
   transition-delay: 0s;
+}
+@media (hover: none) {
+  .mention-options {
+    visibility: visible;
+  }
 }
 .ProseMirror[contenteditable="false"] .mention-options {
   display: none;
@@ -1226,13 +1232,7 @@ button.mention-chip:focus-visible {
   cursor: pointer;
 }
 .mention-options-menu {
-  position: absolute;
-  z-index: 31;
-  top: calc(100% + 4px);
-  right: 0;
-  display: flex;
-  flex-direction: column;
-  min-width: 170px;
+  max-width: calc(100vw - 16px);
   border: 1px solid var(--line);
   border-radius: 8px;
   background: var(--surface-elevated);
@@ -1242,7 +1242,6 @@ button.mention-chip:focus-visible {
 .mention-options-menu button {
   border: 0;
   border-radius: 6px;
-  background: transparent;
   color: var(--ink);
   padding: 6px 8px;
   font: inherit;
@@ -1253,9 +1252,6 @@ button.mention-chip:focus-visible {
 .mention-options-menu button:hover,
 .mention-options-menu button:focus-visible {
   background: var(--surface-hover);
-}
-.mention-options-menu button[aria-checked="true"]::after {
-  content: " ✓";
 }
 .mention-wrap.mention-card-wrap {
   display: inline-block;

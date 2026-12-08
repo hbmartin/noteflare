@@ -5156,6 +5156,7 @@ app.get("/api/mentions/suggestions", async (c) => {
 app.get("/api/pages/:id/preview", async (c) => {
   const member = await requireMember(c.req.raw, c.env);
   const row = await pageForMember(c.env, member, c.req.param("id"));
+  c.header("Cache-Control", "private, no-store");
   return c.json({ preview: { page: pageJson(row), excerpt: (row.plain_text ?? "").slice(0, 280) } });
 });
 

@@ -3058,6 +3058,7 @@ function Workspace({
         return;
       }
       if (event.type === "organization-invalidated") {
+        invalidateAllPagePreviews();
         void loadOrganization();
         return;
       }
