@@ -4,6 +4,8 @@ User-visible and operator-relevant changes. The dated summaries below are retros
 
 ## Unreleased
 
+- Documents can insert live **Recently updated** and **Pages by tag** lists (behind `EDITOR_BLOCKS_V2_ENABLED`). Lists query `POST /api/page-lists/query` with each reader's access, refresh as pages change, and store only their settings. Exports, shares and search see only the heading. Older editors open documents with page lists read-only (`page-lists-v1`). No migration is required.
+
 - Page mentions can be shown as preview cards from a **…** menu on hover. Documents with mention cards open read-only in older editors (`mention-cards-v1`). The `:` emoji picker lists each member's frequently used matches first. Shift-dragging a diagram node moves it in 15° steps, and orthogonal edges now draw as right-angle steps on the canvas, matching exports. No migration is required.
 
 - HTML and PDF exports draw Mermaid diagrams when the browser service is configured, and math renders as MathML in exports, shares and publications. PDFs embed a bundled STIX Two Math font. Diagrams that can't be drawn keep their source and add a job warning. Builds now copy Mermaid and the font into `public/export-assets/` (`pnpm build:export-assets`). No migration is required.

@@ -44,6 +44,12 @@ argument/condition validation, non-finite errors, scalar-only inputs, the select
 footnote identity and presentation helpers adapt portable AGPL core editor code
 from the same commit. Commercial `/ee` code is excluded.
 
+Live page lists adapt AGPL-3.0 core code at commit
+`9974682ab98b9bf1f7eb4f7f62fc475e07738c4a`: the strict, query-only block
+configuration from `packages/editor-ext/src/lib/{items-by-label,recently-updated}.ts`
+(an unreadable setting matches nothing), and the access and tag-matching query shape
+from `apps/server/src/database/repos/{label/label.repo.ts,page/recently-updated-filter.ts}`.
+
 Find/replace matching and replacement adapt
 `packages/editor-ext/src/lib/search-and-replace/search-and-replace.ts` at that
 commit under its explicit MIT license, copyright (c) 2023–2024 Jeet Mandaliya.

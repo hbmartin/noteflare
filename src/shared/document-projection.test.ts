@@ -321,6 +321,21 @@ describe("structured document projection", () => {
     expect(serialized.html).toContain("&lt;still readable&gt;");
   });
 
+  it("exports only a page list's heading and keeps it out of search text", () => {
+    const serialized = serializeDocument(
+      document(
+        { type: "pageList", attrs: { mode: "tags", heading: "Specs <draft>", tagIds: "[]" } },
+        { type: "pageList", attrs: { mode: "recent" } },
+      ),
+    );
+    expect(serialized.html).toContain('<p class="page-list"><strong>Specs &lt;draft&gt;</strong></p>');
+    expect(serialized.html).toContain('<p class="page-list"><strong>Recently updated</strong></p>');
+    expect(serialized.markdown).toContain("**Specs \\<draft\\>**");
+    expect(serialized.markdown).toContain("**Recently updated**");
+    expect(serialized.plainText).not.toContain("Specs");
+    expect(serialized.plainText).not.toContain("Recently updated");
+  });
+
   it("marks page mentions displayed as cards in HTML only", () => {
     const serialized = serializeDocument(
       document({

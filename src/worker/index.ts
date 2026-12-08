@@ -1,4 +1,5 @@
 import { canonicalOrigin, canonicalRedirect, invalidCanonicalOrigin } from "./canonical-redirect";
+import { queryPageList } from "./page-lists";
 import { backgroundUsage, withUsage, addUsage } from "./usage";
 import { publicReadFailure } from "./public-utils";
 import {
@@ -1992,6 +1993,11 @@ app.delete("/api/spaces/:id/pins/:pageId", async (c) => {
     .run();
   sendWorkspaceEvent(c, member.workspace.id, { type: "organization-invalidated" });
   return c.json({ ok: true });
+});
+
+app.post("/api/page-lists/query", async (c) => {
+  const member = await requireMember(c.req.raw, c.env);
+  return c.json({ items: await queryPageList(c.env, member, await jsonBody(c.req.raw)) });
 });
 
 app.get("/api/tags", async (c) => {
