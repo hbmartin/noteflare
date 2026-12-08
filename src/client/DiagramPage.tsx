@@ -3,7 +3,7 @@ import { DiagramRestoreOwner } from "./diagram-restore-owner";
 import { createDocumentCloseReconciler } from "./document-connection";
 import { useOnlineStatus } from "./online-status";
 import { nodeTypes, flowEdge, type FlowNode, type FlowEdge } from "./diagram-rendering";
-import { constrainNodeDrag, type NodeDrag } from "./diagram-drag";
+import { constrainNodeDrag, diagramGrid, type NodeDrag } from "./diagram-drag";
 import type { ReactNode } from "react";
 import { ActionMenu, PageTools } from "./WorkspaceUI";
 import {
@@ -16,9 +16,11 @@ import {
   ViewportPortal,
   applyEdgeChanges,
   applyNodeChanges,
+  useStoreApi,
   type Connection,
   type EdgeChange,
   type NodeChange,
+  type NodePositionChange,
   type OnSelectionChangeParams,
   type ReactFlowInstance,
 } from "@xyflow/react";
@@ -869,35 +871,42 @@ function DiagramCanvas({
     [bundle.doc, editable, roots.edges, synced, transactionOrigin],
   );
 
-  const nodeDrag = useRef<NodeDrag | null>(null);
-  const shiftHeld = useRef(false);
-  const onNodesChange = useCallback(
-    (incoming: NodeChange<FlowNode>[]) => {
-      const changes = constrainNodeDrag(incoming, nodeDrag.current, shiftHeld.current);
-      // An aborted drag skips onNodeDragStop, so its final position change ends the drag too.
-      if (incoming.some((change) => change.type === "position" && change.dragging === false)) nodeDrag.current = null;
+  const flowStore = useStoreApi<FlowNode, FlowEdge>();
+  const nodeDrag = useRef<
+    | (NodeDrag & {
+        shift: boolean;
+        cancelled: boolean;
+        latest: NodePositionChange[];
+      })
+    | null
+  >(null);
+  const applyChanges = useCallback(
+    (changes: NodeChange<FlowNode>[]) => {
       const accepted = editable && synced ? changes : changes.filter((change) => change.type === "select");
       setNodes((current) => applyNodeChanges(accepted, current));
       bundle.doc.transact(() => {
-        for (const change of changes) {
+        const positioned = new Set(
+          accepted.flatMap((change) => (change.type === "position" && change.position ? [change.id] : [])),
+        );
+        for (const change of accepted) {
           if (change.type === "add" || change.type === "replace") continue;
           if (change.type === "select") {
             if (change.selected) selectedNodes.current.add(change.id);
             else selectedNodes.current.delete(change.id);
           }
-          if (!editable || !synced) continue;
           const map = roots.nodes.get(change.id);
           if (!map) continue;
           if (change.type === "position" && change.position) {
             const previousX = Number(map.get("x") ?? 0);
             const previousY = Number(map.get("y") ?? 0);
+            if (previousX === change.position.x && previousY === change.position.y) continue;
             map.set("x", change.position.x);
             map.set("y", change.position.y);
             if (map.get("type") === "frame") {
               const dx = change.position.x - previousX;
               const dy = change.position.y - previousY;
-              for (const child of roots.nodes.values()) {
-                if (child.get("parentId") === change.id) {
+              for (const [id, child] of roots.nodes.entries()) {
+                if (!positioned.has(id) && child.get("parentId") === change.id) {
                   child.set("x", Number(child.get("x") ?? 0) + dx);
                   child.set("y", Number(child.get("y") ?? 0) + dy);
                 }
@@ -918,6 +927,73 @@ function DiagramCanvas({
       }, transactionOrigin);
     },
     [bundle.doc, editable, roots.edges, roots.nodes, setNodes, synced, transactionOrigin],
+  );
+
+  const endNodeDrag = useCallback(() => {
+    if (!nodeDrag.current) return;
+    nodeDrag.current = null;
+    flowStore.setState({ snapToGrid: true });
+  }, [flowStore]);
+
+  const cancelNodeDrag = useCallback(() => {
+    const drag = nodeDrag.current;
+    if (!drag) return;
+    drag.cancelled = true;
+    flowStore.setState({ snapToGrid: true });
+    const stopped: NodePositionChange[] = drag.latest.map(({ id }) => ({ type: "position", id, dragging: false }));
+    setNodes((current) => applyNodeChanges(stopped, current));
+  }, [flowStore]);
+
+  useLayoutEffect(() => {
+    // D3 installs its window listeners on mouse-down. Capture the modifier before its drag callback.
+    const readMouse = (event: MouseEvent) => {
+      if (nodeDrag.current) nodeDrag.current.shift = event.shiftKey;
+    };
+    const readShift = (event: KeyboardEvent) => {
+      const drag = nodeDrag.current;
+      if (!drag || drag.cancelled || event.key !== "Shift" || drag.shift === event.shiftKey) return;
+      drag.shift = event.shiftKey;
+      if (drag.latest.length) applyChanges(constrainNodeDrag(drag.latest, drag, drag.shift));
+    };
+    window.addEventListener("mousemove", readMouse, true);
+    window.addEventListener("mouseup", readMouse, true);
+    window.addEventListener("keydown", readShift, true);
+    window.addEventListener("keyup", readShift, true);
+    window.addEventListener("blur", cancelNodeDrag);
+    return () => {
+      window.removeEventListener("mousemove", readMouse, true);
+      window.removeEventListener("mouseup", readMouse, true);
+      window.removeEventListener("keydown", readShift, true);
+      window.removeEventListener("keyup", readShift, true);
+      window.removeEventListener("blur", cancelNodeDrag);
+    };
+  }, [applyChanges, cancelNodeDrag]);
+
+  useLayoutEffect(() => {
+    if (!editable || !synced) cancelNodeDrag();
+  }, [cancelNodeDrag, editable, synced]);
+  useLayoutEffect(() => endNodeDrag, [endNodeDrag]);
+
+  const onNodesChange = useCallback(
+    (changes: NodeChange<FlowNode>[]) => {
+      const drag = nodeDrag.current;
+      if (!drag) return applyChanges(changes);
+      const positions = changes.filter(
+        (change): change is NodePositionChange =>
+          change.type === "position" && change.dragging !== undefined && drag.origins.has(change.id),
+      );
+      if (!positions.length) return applyChanges(changes);
+      if (drag.cancelled) {
+        const cancelled = new Set<NodeChange<FlowNode>>(positions);
+        applyChanges(changes.filter((change) => !cancelled.has(change)));
+      } else {
+        drag.latest = positions;
+        applyChanges(constrainNodeDrag(changes, drag, drag.shift));
+      }
+      // Aborted drags can emit this batch without calling onNodeDragStop.
+      if (positions.some((position) => position.dragging === false)) endNodeDrag();
+    },
+    [applyChanges, endNodeDrag],
   );
 
   const onEdgesChange = useCallback(
@@ -1021,18 +1097,16 @@ function DiagramCanvas({
           onInit={setInstance}
           onNodesChange={onNodesChange}
           onNodeDragStart={(event, node, dragged) => {
-            shiftHeld.current = event.shiftKey;
             nodeDrag.current = {
               anchorId: node.id,
               origins: new Map(dragged.map((candidate) => [candidate.id, { ...candidate.position }])),
+              shift: event.shiftKey,
+              cancelled: false,
+              latest: [],
             };
+            flowStore.setState({ snapToGrid: false });
           }}
-          onNodeDrag={(event) => {
-            shiftHeld.current = event.shiftKey;
-          }}
-          onNodeDragStop={() => {
-            nodeDrag.current = null;
-          }}
+          onNodeDragStop={endNodeDrag}
           onEdgesChange={onEdgesChange}
           onConnect={onConnect}
           onSelectionChange={selection}
@@ -1047,7 +1121,7 @@ function DiagramCanvas({
           elementsSelectable
           deleteKeyCode={editable ? ["Backspace", "Delete"] : null}
           snapToGrid
-          snapGrid={[16, 16]}
+          snapGrid={diagramGrid}
           fitView
           minZoom={0.1}
           maxZoom={4}

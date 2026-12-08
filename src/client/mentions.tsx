@@ -6,8 +6,9 @@ import {
   defaultStyleSpecs,
   type Extension,
 } from "@blocknote/core";
+import { Menu } from "@mantine/core";
 import { createReactInlineContentSpec } from "@blocknote/react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import { mentionInlineConfig } from "../shared/mention-spec";
 import { dateMentionInlineConfig } from "../shared/date-mention-spec";
 import { dateMentionFromProps, dateMentionWireProps, formatDateMention } from "../shared/date-mentions";
@@ -35,50 +36,122 @@ function MentionDisplayMenu({
   open,
   setOpen,
   onChange,
+  keyboard,
+  setKeyboard,
+  cancelClose,
+  delayClose,
 }: {
   label: string;
   display: MentionDisplay;
   open: boolean;
   setOpen: (open: boolean) => void;
   onChange: (display: MentionDisplay) => void;
+  keyboard: RefObject<boolean>;
+  setKeyboard: (keyboard: boolean) => void;
+  cancelClose: () => void;
+  delayClose: () => void;
 }) {
+  const trigger = useRef<HTMLButtonElement>(null);
+  const dropdown = useRef<HTMLDivElement>(null);
+  const focusDropdown = useCallback(
+    (element: HTMLDivElement | null) => {
+      dropdown.current = element;
+      if (element && keyboard.current) {
+        element.querySelector<HTMLButtonElement>('[role="menuitemradio"]')?.focus({ preventScroll: true });
+      }
+    },
+    [keyboard],
+  );
+  const returnFocus = () => trigger.current?.focus({ preventScroll: true });
+  const dismiss = () => {
+    returnFocus();
+    setOpen(false);
+  };
   return (
-    <span className="mention-options">
-      <button
-        type="button"
-        className="mention-options-toggle"
-        aria-label={`Display options for ${label}`}
-        aria-haspopup="menu"
-        aria-expanded={open}
-        onClick={() => setOpen(!open)}
+    <span className="mention-options" data-open={open || undefined}>
+      <Menu
+        opened={open}
+        onChange={setOpen}
+        position="bottom-end"
+        offset={4}
+        width={182}
+        middlewares={{ shift: { padding: 8 }, flip: { padding: 8 } }}
+        floatingStrategy="fixed"
+        withinPortal
+        zIndex={31}
+        trapFocus={false}
+        returnFocus={false}
+        closeOnEscape={false}
+        clickOutsideEvents={["mousedown", "touchstart"]}
+        transitionProps={{ duration: 0 }}
+        withInitialFocusPlaceholder={false}
       >
-        …
-      </button>
-      {open && (
-        <span
-          role="menu"
-          tabIndex={-1}
+        <Menu.Target>
+          <button
+            ref={trigger}
+            type="button"
+            className="mention-options-toggle"
+            aria-label={`Display options for ${label}`}
+            onClick={(event) => {
+              cancelClose();
+              setKeyboard(event.detail === 0);
+            }}
+            onKeyDown={(event) => {
+              if (event.key === "Escape" && open) {
+                event.stopPropagation();
+                dismiss();
+              }
+              if (event.key !== "ArrowDown") return;
+              event.preventDefault();
+              event.stopPropagation();
+              setKeyboard(true);
+              cancelClose();
+              if (open) {
+                dropdown.current?.querySelector<HTMLButtonElement>('[role="menuitemradio"]')?.focus();
+              } else setOpen(true);
+            }}
+          >
+            …
+          </button>
+        </Menu.Target>
+        <Menu.Dropdown
+          ref={focusDropdown}
           className="mention-options-menu"
+          onMouseEnter={cancelClose}
+          onMouseLeave={delayClose}
+          onBlur={(event) => {
+            if (
+              event.relatedTarget &&
+              !event.currentTarget.contains(event.relatedTarget) &&
+              event.relatedTarget !== trigger.current
+            )
+              setOpen(false);
+          }}
           onKeyDown={(event) => {
-            if (event.key === "Escape") setOpen(false);
+            setKeyboard(true);
+            cancelClose();
+            if (event.key === "Escape" || event.key === "Tab") {
+              event.stopPropagation();
+              if (event.key === "Escape") event.preventDefault();
+              // Let native Tab navigation resume from the editor's trigger.
+              dismiss();
+            }
           }}
         >
-          {MENTION_DISPLAYS.map((option) => (
-            <button
-              key={option.value}
-              type="button"
-              role="menuitemradio"
-              aria-checked={display === option.value}
-              onClick={() => {
-                setOpen(false);
-                if (option.value !== display) onChange(option.value);
-              }}
-            >
-              {option.label}
-            </button>
-          ))}
-        </span>
-      )}
+          <Menu.RadioGroup
+            value={display}
+            onChange={(value) => {
+              if (value === "inline" || value === "card") onChange(value);
+            }}
+          >
+            {MENTION_DISPLAYS.map((option) => (
+              <Menu.RadioItem key={option.value} value={option.value} closeMenuOnClick onClick={returnFocus}>
+                {option.label}
+              </Menu.RadioItem>
+            ))}
+          </Menu.RadioGroup>
+        </Menu.Dropdown>
+      </Menu>
     </span>
   );
 }
@@ -103,6 +176,7 @@ export function MentionChip({
   const [focused, setFocused] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const menuTimer = useRef<number | undefined>(undefined);
+  const menuKeyboard = useRef(false);
   const card = entityType === "page" && display === "card";
   const viewport = useNearViewport();
   const viewportRef = viewport.ref;
@@ -124,16 +198,20 @@ export function MentionChip({
   }, [entityId, intent, kind]);
   useEffect(() => () => window.clearTimeout(menuTimer.current), []);
 
+  const cancelMenuClose = () => window.clearTimeout(menuTimer.current);
+  const delayMenuClose = () => {
+    if (!menuOpen || menuKeyboard.current) return;
+    cancelMenuClose();
+    menuTimer.current = window.setTimeout(() => setMenuOpen(false), 150);
+  };
   const enter = () => {
-    window.clearTimeout(menuTimer.current);
+    cancelMenuClose();
     setHovered(true);
     retry();
   };
   const leave = () => {
     setHovered(false);
-    // A short delay keeps the menu open while the pointer crosses the gap to it.
-    window.clearTimeout(menuTimer.current);
-    menuTimer.current = window.setTimeout(() => setMenuOpen(false), 150);
+    delayMenuClose();
   };
   const focus = () => {
     setFocused(true);
@@ -147,6 +225,12 @@ export function MentionChip({
       open={menuOpen}
       setOpen={setMenuOpen}
       onChange={onDisplayChange}
+      keyboard={menuKeyboard}
+      setKeyboard={(keyboard) => {
+        menuKeyboard.current = keyboard;
+      }}
+      cancelClose={cancelMenuClose}
+      delayClose={delayMenuClose}
     />
   );
 

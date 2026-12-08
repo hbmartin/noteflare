@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { useMemo } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Page } from "../shared/types";
 import type { ClientMemberContext } from "../shared/types";
@@ -151,14 +152,15 @@ vi.mock("@blocknote/react", () => ({
   FormattingToolbarController: () => null,
   FormattingToolbar: () => null,
   getFormattingToolbarItems: () => [],
-  useCreateBlockNote: () => {
-    mocks.editorCreated();
-    return {
-      document: [{ id: "paragraph", type: "paragraph", content: "Snapshot document" }],
-      insertInlineContent: vi.fn(),
-      prosemirrorState: { doc: {}, selection: { from: 0, to: 0 } },
-    };
-  },
+  useCreateBlockNote: (_options: unknown, [bundle, pageId]: [unknown, string]) =>
+    useMemo(() => {
+      mocks.editorCreated(bundle, pageId);
+      return {
+        document: [{ id: "paragraph", type: "paragraph", content: "Snapshot document" }],
+        insertInlineContent: vi.fn(),
+        prosemirrorState: { doc: {}, selection: { from: 0, to: 0 } },
+      };
+    }, [bundle, pageId]),
 }));
 
 vi.mock("./writing-target", async (original) => ({
@@ -866,18 +868,19 @@ describe("EditorPage close reconciliation", () => {
     vi.useRealTimers();
     const key = "notes:ui:workspace-1:user-1:emoji-frequency";
     localStorage.setItem(key, JSON.stringify([{ emoji: "😁", count: 2 }]));
-    render(
-      <EditorPage
-        page={page}
-        member={member}
-        onPageChanged={vi.fn()}
-        onPageUnavailable={vi.fn()}
-        onAccessDenied={vi.fn()}
-        onSelectPage={vi.fn()}
-        backlinksRevision={0}
-      />,
-    );
+    const props = {
+      page,
+      member,
+      onPageChanged: vi.fn(),
+      onPageUnavailable: vi.fn(),
+      onAccessDenied: vi.fn(),
+      onSelectPage: vi.fn(),
+    };
+    const view = render(<EditorPage {...props} backlinksRevision={0} />);
     await waitFor(() => expect(mocks.emojiItems).toBeTypeOf("function"));
+    const loadItems = mocks.emojiItems;
+    view.rerender(<EditorPage {...props} backlinksRevision={1} />);
+    expect(mocks.emojiItems).toBe(loadItems);
     const items = await mocks.emojiItems!("sm");
     expect(items.map((item) => item.id)).toEqual(["😁", "😀", "😄"]);
     act(() => items[2]!.onItemClick());

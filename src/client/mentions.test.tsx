@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { MantineProvider } from "@mantine/core";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Page, PagePreview } from "../shared/types";
@@ -40,8 +41,16 @@ const contentRef = () => {};
 const card = (id = page.id) => (
   <MentionChip entityType="page" entityId={id} label="Saved title" display="card" contentRef={contentRef} />
 );
+const renderMenu = (change = vi.fn()) =>
+  render(
+    <MantineProvider env="test">
+      <MentionChip entityType="page" entityId="page-2" label="Plan" contentRef={contentRef} onDisplayChange={change} />
+    </MantineProvider>,
+  );
+
 beforeEach(() => {
   setRealtimeAccessAccount("member\0workspace-1");
+  vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
 });
 afterEach(() => {
   cleanup();
@@ -202,25 +211,21 @@ describe("MentionChip", () => {
 
   it("switches between mention and card from the display menu", () => {
     const change = vi.fn();
-    render(
-      <MentionChip
-        entityType="page"
-        entityId="page-2"
-        label="Plan"
-        display="inline"
-        contentRef={() => {}}
-        onDisplayChange={change}
-      />,
-    );
+    renderMenu(change);
     fireEvent.click(screen.getByRole("button", { name: "Display options for Plan" }));
     expect(screen.getByRole("menuitemradio", { name: "Display as mention" })).toHaveAttribute("aria-checked", "true");
     fireEvent.click(screen.getByRole("menuitemradio", { name: "Display as mention" }));
     expect(change).not.toHaveBeenCalled();
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "Display options for Plan" }));
-    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+    const trigger = screen.getByRole("button", { name: "Display options for Plan" });
+    fireEvent.keyDown(trigger, { key: "ArrowDown" });
+    expect(screen.getByRole("menuitemradio", { name: "Display as mention" })).toHaveFocus();
+    fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
+    expect(screen.getByRole("menuitemradio", { name: "Display as card" })).toHaveFocus();
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
 
     fireEvent.click(screen.getByRole("button", { name: "Display options for Plan" }));
     fireEvent.click(screen.getByRole("menuitemradio", { name: "Display as card" }));
@@ -229,12 +234,10 @@ describe("MentionChip", () => {
 
   it("closes the display menu shortly after the pointer leaves", () => {
     vi.useFakeTimers();
-    vi.mocked(api).mockResolvedValue(result("Text"));
-    render(
-      <MentionChip entityType="page" entityId="page-2" label="Plan" contentRef={() => {}} onDisplayChange={vi.fn()} />,
-    );
+    apiMock.mockResolvedValue(result("Text"));
+    renderMenu();
     const wrap = screen.getByRole("button", { name: "@Plan" }).parentElement!;
-    fireEvent.click(screen.getByRole("button", { name: "Display options for Plan" }));
+    fireEvent.click(screen.getByRole("button", { name: "Display options for Plan" }), { detail: 1 });
     fireEvent.mouseLeave(wrap);
     act(() => {
       vi.advanceTimersByTime(100);
