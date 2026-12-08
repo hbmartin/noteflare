@@ -165,11 +165,13 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: pnpm exec playwright install --with-deps chromium
+      - id: install_chromium
+        run: pnpm exec playwright install --with-deps chromium
       - run: pnpm test:e2e
       - name: Mobile sidebar regression
         run: pnpm test:e2e:mobile-sidebar
       - name: Mobile Timeline touch regression
+        if: ${{ !cancelled() && steps.install_chromium.outcome == 'success' }}
         run: pnpm exec playwright test --project=mobile-chromium tests/e2e/table-authority.spec.ts --grep 'Timeline touch'
       - name: Built app production policy
         run: pnpm test:e2e:production
