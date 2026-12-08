@@ -64,7 +64,9 @@ let failure: Error | null;
 let deniedRead: boolean;
 let writes: TableCommand[];
 let commandDelay: Promise<void> | null;
+let commandResults: Partial<Record<TableCommand["kind"], Record<string, unknown>>>;
 beforeEach(() => {
+  commandResults = {};
   purgeCellDrafts("owner\0workspace");
   AuthorizedTableSocket.instances = [];
   AuthorizedTableSocket.autoReady = true;
@@ -205,7 +207,12 @@ beforeEach(() => {
         if (command.kind === "delete_view")
           data.views = data.views.filter((view) => view.id !== command.payload.viewId);
         data = { ...data, revision: data.revision + 1 };
-        return { generation: data.generation, revision: data.revision, result: {}, projectionPending: false };
+        return {
+          generation: data.generation,
+          revision: data.revision,
+          result: commandResults[command.kind] ?? {},
+          projectionPending: false,
+        };
       }
       if (deniedRead) throw new ApiClientError(403, "forbidden", "Table access was removed.");
       const selected = new URL(path, "https://test").searchParams.get("viewId");
@@ -1035,6 +1042,110 @@ describe("collaborative table UI", () => {
         },
       }),
     );
+  });
+  it("loads timelines around an anchor day and moves both dates with their revisions", async () => {
+    data.columns.push(column("Ends", "date"));
+    data.views.push({
+      ...grid,
+      id: "timeline",
+      name: "Timeline",
+      kind: "timeline",
+      columnId: "Due",
+      timeline: { endColumnId: "Ends", zoom: "week" },
+    });
+    Object.assign(data.rows[0]!.cells, { Due: "2026-10-13", Ends: "2026-10-15" });
+    Object.assign(data.rows[0]!.cellRevisions, { Due: 7, Ends: 3 });
+    show("timeline", {
+      ...member,
+      features: { expandedEmbeds: false, tableBoard: true, tableCalendar: true, tableTimeline: true },
+    });
+    const bar = await screen.findByRole("button", { name: /^Alpha:/ });
+    const reads = vi.mocked(api).mock.calls.map(([path]) => new URL(path, "https://test").searchParams);
+    expect(
+      reads.some(
+        (params) => params.get("viewId") === "timeline" && /^\d{4}-\d{2}-\d{2}$/.test(params.get("anchor") ?? ""),
+      ),
+    ).toBe(true);
+    fireEvent.keyDown(bar, { key: "ArrowRight" });
+    await waitFor(() =>
+      expect(writes[0]).toMatchObject({
+        kind: "update_cells",
+        payload: {
+          rowId: "row",
+          values: { Due: "2026-10-14", Ends: "2026-10-16" },
+          expectedCellRevisions: { Due: 7, Ends: 3 },
+        },
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Views" }));
+    expect(within(screen.getByLabelText("Layout")).getByRole("option", { name: "timeline" })).toBeInTheDocument();
+    expect(screen.getByLabelText("End date property")).toHaveValue("Ends");
+  });
+  it("reschedules waiting rows through the dependency relation and undoes the move", async () => {
+    data.columns.push(column("Ends", "date"));
+    data.views.push({
+      ...grid,
+      id: "timeline",
+      name: "Timeline",
+      kind: "timeline",
+      columnId: "Due",
+      timeline: { endColumnId: "Ends", zoom: "week", dependencyRelationId: "blocked", dependencyShift: "keepGap" },
+    });
+    data.relations = {
+      definitions: [
+        { version: 1, id: "blocked", name: "Blocked by", targetPageId: "table", multiple: true, revision: 1 },
+      ],
+      cells: [],
+    };
+    Object.assign(data.rows[0]!.cells, { Due: "2026-10-13", Ends: "2026-10-15" });
+    Object.assign(data.rows[0]!.cellRevisions, { Due: 7, Ends: 3 });
+    commandResults.reschedule_rows = {
+      rowId: "row",
+      revision: 9,
+      changes: [
+        { rowId: "row", before: { Due: "2026-10-13", Ends: "2026-10-15" } },
+        { rowId: "next", before: { Due: "2026-10-20" } },
+      ],
+    };
+    show("timeline", {
+      ...member,
+      features: { expandedEmbeds: false, tableTimeline: true, tableRelations: true },
+    });
+    fireEvent.keyDown(await screen.findByRole("button", { name: /^Alpha:/ }), { key: "ArrowRight" });
+    await waitFor(() =>
+      expect(writes[0]).toMatchObject({
+        kind: "reschedule_rows",
+        payload: {
+          viewId: "timeline",
+          rowId: "row",
+          values: { Due: "2026-10-14", Ends: "2026-10-16" },
+          expectedCellRevisions: { Due: 7, Ends: 3 },
+        },
+      }),
+    );
+    expect(await screen.findByText("Moved 1 waiting row too.")).toBeInTheDocument();
+    commandResults.reschedule_rows = { restored: 1, skipped: 1 };
+    fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+    await waitFor(() =>
+      expect(writes[1]).toMatchObject({
+        kind: "reschedule_rows",
+        payload: {
+          viewId: "timeline",
+          undo: [
+            {
+              rowId: "row",
+              values: { Due: "2026-10-13", Ends: "2026-10-15" },
+              expectedCellRevisions: { Due: 9, Ends: 9 },
+            },
+            { rowId: "next", values: { Due: "2026-10-20" }, expectedCellRevisions: { Due: 9 } },
+          ],
+        },
+      }),
+    );
+    expect(await screen.findByText("Put back 1 row. 1 changed since and kept its new dates.")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Views" }));
+    expect(screen.getByLabelText("Dependencies")).toHaveValue("blocked");
+    expect(screen.getByLabelText("When a row moves")).toHaveValue("keepGap");
   });
   it("retries a lost response with the identical operation ID and lets viewers read without editing", async () => {
     failure = new ApiClientError(503, "busy", "Retry shortly.");

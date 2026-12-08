@@ -81,6 +81,7 @@ export type ClientMemberContext = Omit<MemberContext, "session"> & {
     tableBoard?: boolean;
     tableCalendar?: boolean;
     tableGallery?: boolean;
+    tableTimeline?: boolean;
     tableRelations?: boolean;
     diffDigests?: boolean;
   };

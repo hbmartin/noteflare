@@ -4,6 +4,10 @@ User-visible and operator-relevant changes. The dated summaries below are retros
 
 ## Unreleased
 
+- Timeline views can follow a relation from the table to itself as dependencies. Arrows link each blocking row's end to the waiting row's start, and links are added by dragging between bars. A new `reschedule_rows` table command moves a row and, depending on the view, shifts every row waiting on it by the same amount or only as far as needed to avoid overlaps, all in one change; a dependency loop rejects it with `dependency_loop`. Its `undo` form restores the earlier dates and skips rows changed since. Deleting the relation turns dependency shifting off for the view. No migration is required.
+
+- Tables can save **Timeline** views (behind `TABLE_TIMELINE_ENABLED`). Rows draw as bars from a start date property to an optional end date property, at day, week, month, quarter or year zoom. Editors move bars and their edges by dragging or with the arrow keys; both dates save together with `update_cells` and each cell's expected revision, and a failed save snaps the bar back. Table queries accept `anchor` (a day) for Timeline views and return the rows whose bars touch the loaded days, plus undated rows with `includeUnscheduled=true`. Shares and publications show Timeline views as grids. No migration is required.
+
 - Documents can insert live **Recently updated** and **Pages by tag** lists (behind `EDITOR_BLOCKS_V2_ENABLED`). Lists query `POST /api/page-lists/query` with each reader's access, refresh as pages change, and store only their settings. Exports, shares and search see only the heading. Older editors open documents with page lists read-only (`page-lists-v1`). No migration is required.
 
 - Page mentions can be shown as preview cards from a **…** menu on hover. Documents with mention cards open read-only in older editors (`mention-cards-v1`). The `:` emoji picker lists each member's frequently used matches first. Shift-dragging a diagram node moves it in 15° steps, and orthogonal edges now draw as right-angle steps on the canvas, matching exports. No migration is required.

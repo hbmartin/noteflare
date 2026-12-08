@@ -3444,6 +3444,199 @@ describe("per-table authority", () => {
     });
     expect((await queryTable(env, member, pageId)).rows[0]!.cells.timestamp).toBe("2026-04-01T01:00:00.125+00:00");
   });
+  it("saves timeline views and loads the rows whose bars touch the visible days", async () => {
+    const { pageId, member } = await fixture();
+    await enableTableAuthority(env, member, pageId);
+    for (const [id, type] of [
+      ["name", "text"],
+      ["start", "date"],
+      ["end", "date"],
+    ] as const)
+      await write(pageId, member, "create_column", { id, name: id, type });
+    const timeline = (settings: Record<string, unknown>, columnId = "start") =>
+      write(pageId, member, "save_view", { id: "plan", name: "Plan", kind: "timeline", columnId, timeline: settings });
+    for (const [settings, columnId] of [
+      [{ endColumnId: null, zoom: "week" }, "name"],
+      [{ endColumnId: "start", zoom: "week" }, "start"],
+      [{ endColumnId: "name", zoom: "week" }, "start"],
+      [{ endColumnId: null, zoom: "decade" }, "start"],
+    ] as const)
+      await expect(timeline(settings, columnId)).rejects.toMatchObject({ status: 422 });
+    await timeline({ endColumnId: "end", zoom: "week" });
+    for (const [name, start, end] of [
+      ["Inside", "2026-11-10", null],
+      ["Spanning", "2026-10-01", "2026-11-01"],
+      ["Before", "2026-10-01", "2026-10-20"],
+      ["After", "2027-01-05", null],
+      ["Unscheduled", null, null],
+      // 23:30 in Los Angeles on the window's last day is already the next day in UTC.
+      ["Late", "2026-12-21T23:30:00-08:00", null],
+    ])
+      await write(pageId, member, "create_row", { values: { name, start, end } });
+    const names = async (query: string) =>
+      (await queryTable(env, member, pageId, query)).rows
+        .map((row) => String(row.cells.name))
+        .sort((a, b) => a.localeCompare(b));
+    // The week zoom loads 14 days before the anchor and 56 days in all: 2026-10-27 to 2026-12-21.
+    expect(await names("viewId=plan&anchor=2026-11-10&timeZone=UTC&includeUnscheduled=true")).toEqual([
+      "Inside",
+      "Spanning",
+      "Unscheduled",
+    ]);
+    expect(await names("viewId=plan&anchor=2026-11-10&timeZone=America%2FLos_Angeles")).toEqual([
+      "Inside",
+      "Late",
+      "Spanning",
+    ]);
+    // Other views ignore the anchor, and a bad anchor or zone is rejected.
+    expect((await queryTable(env, member, pageId, "anchor=2026-11-10")).rowCount).toBe(6);
+    await expect(queryTable(env, member, pageId, "viewId=plan&anchor=2026-11-31")).rejects.toMatchObject({
+      status: 422,
+    });
+    await expect(
+      queryTable(env, member, pageId, "viewId=plan&anchor=2026-11-10&timeZone=Mars%2FOlympus"),
+    ).rejects.toMatchObject({ status: 422 });
+    const saved = (await queryTable(env, member, pageId, "viewId=plan")).view!;
+    expect(saved).toMatchObject({
+      kind: "timeline",
+      columnId: "start",
+      timeline: { endColumnId: "end", zoom: "week" },
+    });
+    // Removing the end property sends the view to repair, like any other referenced property.
+    await write(pageId, member, "delete_column", { columnId: "end" });
+    expect((await queryTable(env, member, pageId, "viewId=plan")).invalidView).toBe(true);
+  });
+  it("reschedules rows waiting on a moved row in one change and undoes it", async () => {
+    const { pageId, member } = await fixture();
+    await enableTableAuthority(env, member, pageId);
+    await write(pageId, member, "create_column", { id: "start", name: "Start", type: "date" });
+    await write(pageId, member, "create_column", { id: "end", name: "End", type: "date" });
+    for (const [id, start, end] of [
+      ["a", "2026-11-02", "2026-11-04"],
+      ["b", "2026-11-06", "2026-11-07"],
+      ["c", "2026-11-08", null],
+      ["d", "2026-11-20", null],
+    ] as const)
+      await write(pageId, member, "create_row", { id, values: { start, end } });
+    const relation = async (kind: "define_relation" | "set_relation" | "delete_relation", payload: object) =>
+      tableCommand(env, member, pageId, {
+        operationId: crypto.randomUUID(),
+        expectedRevision: (await queryTable(env, member, pageId)).revision,
+        kind,
+        payload: payload as Record<string, unknown>,
+      });
+    await relation("define_relation", {
+      definition: { version: 1, id: "blocked", name: "Blocked by", targetPageId: pageId, multiple: true },
+    });
+    // b waits on a, c waits on b, and d waits on both a and c.
+    for (const [rowId, rowIds] of [
+      ["b", ["a"]],
+      ["c", ["b"]],
+      ["d", ["a", "c"]],
+    ] as const)
+      await relation("set_relation", { rowId, relationId: "blocked", rowIds, revision: 0 });
+    const timeline = (settings: Record<string, unknown>) =>
+      write(pageId, member, "save_view", {
+        id: "plan",
+        name: "Plan",
+        kind: "timeline",
+        columnId: "start",
+        timeline: { endColumnId: "end", zoom: "week", dependencyRelationId: "blocked", ...settings },
+      });
+    await expect(timeline({ dependencyRelationId: "missing" })).rejects.toMatchObject({ status: 422 });
+    await expect(timeline({ dependencyShift: "sideways" })).rejects.toMatchObject({ status: 422 });
+    await timeline({ dependencyShift: "overlap" });
+    const dates = async () =>
+      Object.fromEntries(
+        (await queryTable(env, member, pageId)).rows.map((row) => [row.id, [row.cells.start, row.cells.end]]),
+      );
+    const revisionsOf = async (rowId: string) =>
+      (await queryTable(env, member, pageId)).rows.find((row) => row.id === rowId)!.cellRevisions;
+    const reschedule = async (values: Record<string, string>) =>
+      write(pageId, member, "reschedule_rows", {
+        viewId: "plan",
+        rowId: "a",
+        values,
+        expectedCellRevisions: await revisionsOf("a"),
+      });
+    const moved = await reschedule({ start: "2026-11-04", end: "2026-11-06" });
+    const changes = moved.result.changes as Array<{ rowId: string; before: Record<string, string | null> }>;
+    expect(changes.map((change) => change.rowId)).toEqual(["a", "b", "c"]);
+    expect(await dates()).toEqual({
+      a: ["2026-11-04", "2026-11-06"],
+      b: ["2026-11-07", "2026-11-08"],
+      c: ["2026-11-09", null],
+      d: ["2026-11-20", null],
+    });
+    // Someone moves c before the undo arrives, so the undo leaves c alone.
+    await write(pageId, member, "update_cells", { rowId: "c", values: { start: "2026-11-15" } });
+    const undone = await write(pageId, member, "reschedule_rows", {
+      viewId: "plan",
+      undo: changes.map((change) => ({
+        rowId: change.rowId,
+        values: change.before,
+        expectedCellRevisions: Object.fromEntries(
+          Object.keys(change.before).map((columnId) => [columnId, moved.result.revision]),
+        ),
+      })),
+    });
+    expect(undone.result).toEqual({ restored: 2, skipped: 1 });
+    expect(await dates()).toMatchObject({ a: ["2026-11-02", "2026-11-04"], b: ["2026-11-06", "2026-11-07"] });
+    expect((await dates()).c).toEqual(["2026-11-15", null]);
+    // A stale revision and a dependency loop each reject the whole change.
+    await expect(
+      write(pageId, member, "reschedule_rows", {
+        viewId: "plan",
+        rowId: "a",
+        values: { start: "2026-11-03" },
+        expectedCellRevisions: { start: 1 },
+      }),
+    ).rejects.toMatchObject({ status: 409 });
+    await relation("set_relation", { rowId: "a", relationId: "blocked", rowIds: ["c"], revision: 0 });
+    await expect(reschedule({ start: "2026-11-05", end: "2026-11-07" })).rejects.toMatchObject({
+      status: 422,
+      code: "dependency_loop",
+    });
+    expect((await dates()).a).toEqual(["2026-11-02", "2026-11-04"]);
+    await expect(
+      write(pageId, member, "reschedule_rows", {
+        viewId: "plan",
+        rowId: "a",
+        values: { other: "x" },
+        expectedCellRevisions: {},
+      }),
+    ).rejects.toMatchObject({ status: 422 });
+    // Deleting the relation turns dependency shifting off instead of breaking the view.
+    const definition = (await queryTable(env, member, pageId)).relations!.definitions.find(
+      (item) => item.id === "blocked",
+    )!;
+    await relation("delete_relation", { relationId: "blocked", revision: definition.revision });
+    const cleared = (await queryTable(env, member, pageId, "viewId=plan")).view!;
+    expect(cleared.invalid).toBeFalsy();
+    expect(cleared.timeline).toMatchObject({ dependencyRelationId: null, dependencyShift: "none" });
+    await reschedule({ start: "2026-11-05", end: "2026-11-07" });
+    expect((await dates()).b).toEqual(["2026-11-06", "2026-11-07"]);
+  });
+  it("creates timeline views only while the timeline flag is on", async () => {
+    const { pageId, member } = await fixture();
+    await enableTableAuthority(env, member, pageId);
+    await write(pageId, member, "create_column", { id: "start", name: "Start", type: "date" });
+    const off = { ...env, TABLE_TIMELINE_ENABLED: "false" } as Env;
+    const save = (target: Env, payload: Record<string, unknown>) =>
+      tableCommand(target, member, pageId, { operationId: crypto.randomUUID(), kind: "save_view", payload });
+    await expect(save(off, { id: "plan", name: "Plan", kind: "timeline", columnId: "start" })).rejects.toMatchObject({
+      status: 503,
+      code: "table_view_creation_disabled",
+    });
+    const created = await save(env, { id: "plan", name: "Plan", kind: "timeline", columnId: "start" });
+    expect(created.result.view).toMatchObject({ timeline: { endColumnId: null, zoom: "week" } });
+    // An existing timeline stays editable after the flag is turned off.
+    await save(off, { id: "plan", name: "Renamed", revision: (created.result.view as { revision: number }).revision });
+    expect((await queryTable(env, member, pageId, "viewId=plan")).view).toMatchObject({
+      name: "Renamed",
+      kind: "timeline",
+    });
+  });
   it("projects a bounded 2,000-cell bulk atomically and rejects cross-table identity claims", async () => {
     const { pageId, member } = await fixture();
     await enableTableAuthority(env, member, pageId);

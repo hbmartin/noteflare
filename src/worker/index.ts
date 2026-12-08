@@ -1655,6 +1655,7 @@ app.get("/api/me", async (c) => {
       tableCalendar: c.env.TABLE_CALENDAR_ENABLED === "true",
       tableRelations: c.env.TABLE_RELATIONS_ENABLED === "true",
       tableGallery: c.env.TABLE_GALLERY_ENABLED === "true",
+      tableTimeline: c.env.TABLE_TIMELINE_ENABLED === "true",
       diffDigests: c.env.DIFF_DIGESTS_ENABLED === "true",
       workspaceActivity: c.env.WORKSPACE_ACTIVITY_ENABLED === "true",
     },
