@@ -31,7 +31,47 @@ type AuditEvent = {
   action: string;
   targetId: string | null;
   outcome: string;
+  metadata?: Record<string, unknown>;
 };
+type AuditView = "all" | "security" | "failures";
+
+const AUDIT_ACTION_LABELS: Record<string, string> = {
+  "auth.password": "Password check",
+  "auth.second_factor": "Second-factor check",
+  "auth.recovery": "Account recovery",
+  "auth.factor_added": "Authenticator or passkey added",
+  "auth.factor_removed": "Authenticator or passkey removed",
+  "auth.sign_out": "Signed out",
+  "oauth_grant.revoke": "Connection revoked",
+  "page.lock": "Page locked",
+  "page.unlock": "Page unlocked",
+};
+const AUDIT_DETAIL_LABELS: Record<string, string> = {
+  totp: "Authenticator code",
+  passkey: "Passkey",
+  recovery_code: "Recovery code",
+  operator_reset: "Owner reset link",
+  reauthentication: "Confirming identity",
+  rate_limited: "Too many attempts",
+  locked: "Account temporarily locked",
+  unknown_credential: "Unrecognized passkey",
+  code_reused: "Code already used",
+  refresh_reuse: "Reused refresh token",
+};
+
+export function auditActionLabel(action: string) {
+  return AUDIT_ACTION_LABELS[action] ?? action;
+}
+export function auditActorLabel(event: { actorId: string | null; actorType: string }) {
+  return event.actorId ?? (event.actorType === "anonymous" ? "Unknown" : event.actorType);
+}
+export function auditDetails(metadata: Record<string, unknown> = {}) {
+  return ["method", "reason"]
+    .map((key) => metadata[key])
+    .filter((value): value is string => typeof value === "string")
+    .map((value) => AUDIT_DETAIL_LABELS[value] ?? value)
+    .join(" · ");
+}
 type AuditPage = { events: AuditEvent[]; next: { before: number; beforeId: string } | null };
 export function PlatformSettings() {
   const [status, setStatus] = useState<Status | null>(null),
@@ -39,7 +79,8 @@ export function PlatformSettings() {
     [busy, setBusy] = useState(false);
   const [audit, setAudit] = useState<AuditPage | null>(null),
     [actor, setActor] = useState(""),
-    [action, setAction] = useState("");
+    [action, setAction] = useState(""),
+    [view, setView] = useState<AuditView>("all");
   const load = useCallback(async () => {
     setStatus(await api<Status>("/api/platform"));
   }, []);
@@ -57,7 +98,13 @@ export function PlatformSettings() {
     };
   }, []);
 
-  const filters = () => new URLSearchParams({ ...(actor ? { actor } : {}), ...(action ? { action } : {}) });
+  const filters = () =>
+    new URLSearchParams({
+      ...(actor ? { actor } : {}),
+      ...(action ? { action } : {}),
+      ...(view === "all" ? {} : { category: "security" }),
+      ...(view === "failures" ? { outcome: "failure" } : {}),
+    });
   async function browseAudit(next = false) {
     setError("");
     setBusy(true);
@@ -194,6 +241,14 @@ export function PlatformSettings() {
           </label>
           <h3>Audit log</h3>
           <label>
+            Events
+            <select value={view} onChange={(event) => setView(event.target.value as AuditView)}>
+              <option value="all">All events</option>
+              <option value="security">Sign-in and security</option>
+              <option value="failures">Failed sign-in and security attempts</option>
+            </select>
+          </label>
+          <label>
             Actor ID
             <input value={actor} onChange={(event) => setActor(event.target.value)} />
           </label>
@@ -217,16 +272,18 @@ export function PlatformSettings() {
                     <th>Action</th>
                     <th>Target</th>
                     <th>Outcome</th>
+                    <th>Details</th>
                   </tr>
                 </thead>
                 <tbody>
                   {audit.events.map((event) => (
                     <tr key={event.id}>
                       <td>{new Date(event.committedAt).toLocaleString()}</td>
-                      <td>{event.actorId ?? event.actorType}</td>
-                      <td>{event.action}</td>
+                      <td>{auditActorLabel(event)}</td>
+                      <td title={event.action}>{auditActionLabel(event.action)}</td>
                       <td>{event.targetId}</td>
                       <td>{event.outcome}</td>
+                      <td>{auditDetails(event.metadata)}</td>
                     </tr>
                   ))}
                 </tbody>

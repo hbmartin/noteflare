@@ -41,9 +41,11 @@ import {
   PLUGIN_UI_URI,
   TABLE_COLUMNS_TOOL,
   isModelTool,
+  notificationsResultSchema,
   pluginFileInputSchema,
   pluginToolContracts,
 } from "../shared/plugin-contracts";
+import { listNotifications, markNotifications } from "./notifications";
 import { DIAGRAM_PREVIEW_EXTENSION } from "../shared/export-format";
 import { ID_PATTERN } from "../shared/validation";
 import { fetchTableSource, fetchDiagramSource, listTableSourceColumns, readRoomContent } from "./ai-sources";
@@ -67,7 +69,10 @@ const TOOL_SCOPES: Record<string, readonly McpScope[]> = {
   list_pages: ["pages:read"],
   open_noteflare: ["pages:read"],
   preview_noteflare_diagram_file: ["pages:read"],
+  list_notifications: ["notifications:read"],
+  update_notifications: ["notifications:write"],
 };
+const NOTIFICATION_EXCERPT_LENGTH = 280;
 
 function citation(env: Env, pageId: string) {
   const url = new URL(`/?page=${encodeURIComponent(pageId)}`, env.BETTER_AUTH_URL).href;
@@ -619,6 +624,78 @@ function receiptStatement(
       (grant_id,operation_id,tool_name,input_hash,result_json,created_at,expires_at)
      VALUES (?,?,?,?,?,?,?)`,
   ).bind(grantId, operationId, toolName, inputHash, JSON.stringify(value), timestamp, timestamp + RECEIPT_TTL_MS);
+}
+
+async function listNotificationsTool(
+  request: Request,
+  env: Env,
+  input: { unread_only?: boolean | undefined; limit?: number | undefined; offset?: number | undefined },
+): Promise<z.infer<typeof notificationsResultSchema>> {
+  const { member } = await currentAccess(request, env, TOOL_SCOPES.list_notifications!);
+  const limit = input.limit ?? 25;
+  const offset = input.offset ?? 0;
+  const inbox = await listNotifications(env, member, { unreadOnly: input.unread_only === true, limit, offset });
+  const commentIds = inbox.notifications.flatMap((notification) =>
+    typeof notification.data.commentId === "string" ? [notification.data.commentId] : [],
+  );
+  // Excerpts come only from live comments on the notification's own page, which the inbox query already authorized.
+  const comments = new Map<string, { pageId: string; text: string }>();
+  if (commentIds.length) {
+    const rows = await env.DB.prepare(
+      `SELECT comment.id,thread.page_id,comment.plain_text FROM comments comment
+         JOIN comment_threads thread ON thread.id=comment.thread_id
+        WHERE comment.id IN (SELECT value FROM json_each(?)) AND comment.deleted_at IS NULL
+          AND thread.workspace_id=?`,
+    )
+      .bind(JSON.stringify(commentIds), member.workspace.id)
+      .all<{ id: string; page_id: string; plain_text: string }>();
+    for (const row of rows.results) comments.set(row.id, { pageId: row.page_id, text: row.plain_text });
+  }
+  return {
+    notifications: inbox.notifications.map((notification) => {
+      const commentId = typeof notification.data.commentId === "string" ? notification.data.commentId : null;
+      const comment = commentId ? comments.get(commentId) : undefined;
+      return {
+        id: notification.id,
+        event: notification.eventType,
+        createdAt: new Date(notification.createdAt).toISOString(),
+        read: notification.readAt !== null,
+        actor: notification.actor ? { id: notification.actor.id, name: notification.actor.name } : null,
+        page: {
+          id: notification.page.id,
+          title: notification.page.title || "Untitled",
+          ...citation(env, notification.page.id),
+        },
+        space: notification.space,
+        threadId: notification.threadId,
+        commentId,
+        excerpt:
+          comment && comment.pageId === notification.page.id
+            ? comment.text.slice(0, NOTIFICATION_EXCERPT_LENGTH)
+            : null,
+      };
+    }),
+    unreadCount: inbox.unreadCount,
+    nextOffset: inbox.hasMore ? offset + limit : null,
+  };
+}
+
+async function updateNotificationsTool(
+  request: Request,
+  env: Env,
+  context: BackgroundContext,
+  input: { ids: string[]; action: "read" | "archive" },
+) {
+  const { member } = await currentAccess(request, env, TOOL_SCOPES.update_notifications!);
+  const ids = [...new Set(input.ids)];
+  await markNotifications(env, member, input.action, ids);
+  backgroundUsage(context, env, "notifications.followup", {}, (bindings) =>
+    broadcastWorkspaceEvent(bindings, member.workspace.id, { type: "notifications-invalidated" }).catch((error) =>
+      logger.warn("mcp.notifications_followup.failed", "mcp", "Notification refresh delivery failed.", {}, error),
+    ),
+  );
+  const { unreadCount } = await listNotifications(env, member, { unreadOnly: true, limit: 1, offset: 0 });
+  return { action: input.action, ids, unreadCount };
 }
 
 async function commentTool(
@@ -1229,6 +1306,26 @@ function serverFor(request: Request, env: Env, context: BackgroundContext, acces
         ...toolMetadata("create_comment", false),
       },
       (input) => wrap(() => commentTool(request, env, context, input)),
+    );
+  if (access.scopes.has("notifications:read"))
+    server.registerTool(
+      "list_notifications",
+      {
+        title: "List notifications",
+        ...pluginToolContracts.list_notifications,
+        ...toolMetadata("list_notifications", true),
+      },
+      (input) => wrap(() => listNotificationsTool(request, env, input)),
+    );
+  if (access.scopes.has("notifications:write"))
+    server.registerTool(
+      "update_notifications",
+      {
+        title: "Update notifications",
+        ...pluginToolContracts.update_notifications,
+        ...toolMetadata("update_notifications", false, true),
+      },
+      (input) => wrap(() => updateNotificationsTool(request, env, context, input)),
     );
   if (access.scopes.has("pages:write")) {
     server.registerTool(

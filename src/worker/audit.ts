@@ -47,6 +47,8 @@ const metadataKeys = new Set([
   "keyId",
   "previousKeyId",
   "enabled",
+  "method",
+  "reason",
 ]);
 function safeMetadata(value: Record<string, unknown> = {}) {
   const output: Record<string, unknown> = {};
@@ -80,6 +82,72 @@ export function auditStatement(database: Pick<D1Database, "prepare">, event: Aud
       event.correlationId ?? null,
       safeMetadata(event.metadata),
     );
+}
+
+export type SecurityAuditInput = {
+  /** The account the event concerns; null when an attempt names no known account. */
+  userId: string | null;
+  /** Set when the event belongs to one known workspace, such as an OAuth grant. */
+  workspaceId?: string;
+  action: string;
+  outcome: "success" | "failure";
+  /** The server acted on its own, such as revoking a reused credential. */
+  actor?: "system";
+  metadata?: Record<string, unknown>;
+};
+
+async function securityAuditWorkspaces(env: Env, input: SecurityAuditInput) {
+  if (input.workspaceId) return [input.workspaceId];
+  if (input.userId)
+    return (
+      await env.DB.prepare("SELECT workspace_id FROM workspace_members WHERE user_id=? ORDER BY workspace_id LIMIT 20")
+        .bind(input.userId)
+        .all<{ workspace_id: string }>()
+    ).results.map((row) => row.workspace_id);
+  // An unknown account has no membership. A single-workspace installation still records the attempt.
+  const workspaces = (await env.DB.prepare("SELECT id FROM workspaces LIMIT 2").all<{ id: string }>()).results;
+  return workspaces.length === 1 ? [workspaces[0]!.id] : [];
+}
+
+/**
+ * Records sign-in and account-protection events, which no data trigger observes. Every event targets the account
+ * it concerns. A failed attempt is attributed to an anonymous actor, because the requester is not authenticated.
+ * Recording never changes the authentication outcome: storage errors are logged and swallowed.
+ */
+export async function recordSecurityAudit(env: Env, input: SecurityAuditInput) {
+  if (env.AUDIT_ENABLED !== "true") return;
+  try {
+    const workspaces = await securityAuditWorkspaces(env, input);
+    if (!workspaces.length) return;
+    const committedAt = Date.now();
+    const correlationId = context.getStore()?.correlationId;
+    const authenticated = input.outcome === "success" && input.userId !== null;
+    await env.DB.batch(
+      workspaces.map((workspaceId) =>
+        auditStatement(env.DB, {
+          id: crypto.randomUUID(),
+          workspaceId,
+          actorType: input.actor ?? (authenticated ? "user" : "anonymous"),
+          actorId: !input.actor && authenticated ? input.userId : null,
+          action: input.action,
+          targetType: "user",
+          targetId: input.userId,
+          outcome: input.outcome,
+          committedAt,
+          ...(correlationId ? { correlationId } : {}),
+          ...(input.metadata ? { metadata: input.metadata } : {}),
+        }),
+      ),
+    );
+  } catch (error) {
+    logger.warn(
+      "audit.security_event_failed",
+      "platform",
+      "A security audit event could not be recorded.",
+      { action: input.action },
+      error,
+    );
+  }
 }
 
 /** Prepared statement wrappers preserve results while installing trigger context in the same transaction. */
@@ -419,12 +487,25 @@ export async function listAudit(env: Env, workspaceId: string, params: URLSearch
   for (const [parameter, column] of [
     ["actor", "actor_id"],
     ["action", "action"],
+    ["target", "target_id"],
   ] as const) {
     const value = params.get(parameter);
     if (value) {
       where.push(`${column}=?`);
       binds.push(value.slice(0, 200));
     }
+  }
+  const outcome = params.get("outcome");
+  if (outcome) {
+    if (outcome !== "success" && outcome !== "failure")
+      throw new HttpError(422, "invalid_outcome", "Choose success or failure.");
+    where.push("outcome=?");
+    binds.push(outcome);
+  }
+  const category = params.get("category");
+  if (category) {
+    if (category !== "security") throw new HttpError(422, "invalid_category", "Choose a valid audit category.");
+    where.push(`(substr(action,1,5)='auth.' OR action='oauth_grant.revoke')`);
   }
   const before = params.get("before"),
     beforeId = params.get("beforeId");

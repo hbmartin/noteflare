@@ -12,6 +12,7 @@ import type { Env } from "./env";
 import { HttpError, sha256 } from "./http";
 import { clearRateLimit, consumeFixedWindow } from "./rate-limit";
 import { logger } from "./observability";
+import { recordSecurityAudit } from "./audit";
 import { SQL_NOW_MS, SQL_NOW_ISO } from "./sql-clock";
 
 const TRUST_MS = 30 * 24 * 60 * 60_000;
@@ -346,7 +347,15 @@ async function primaryFactorAttempt(ctx: GenericEndpointContext, env: Env, id: I
     await primaryFactor(ctx, env, id);
   } catch (error) {
     // Admission limits already ran. Storage/RPC outages are not incorrect proofs.
-    if (isAPIError(error) && error.statusCode === 403) await attempt(env, id.userId, generation);
+    if (isAPIError(error) && error.statusCode === 403) {
+      await recordSecurityAudit(env, {
+        userId: id.userId,
+        action: "auth.password",
+        outcome: "failure",
+        metadata: { reason: "reauthentication" },
+      });
+      await attempt(env, id.userId, generation);
+    }
     throw error;
   }
   // Concurrent requests can hash before this atomic gate; a losing request cannot mutate credentials.
@@ -421,7 +430,31 @@ type PolicyContext = {
   notesSecurity?: { userId: string; generation: number };
   notesPasswordRateLimitKey?: string;
   notesPasskeyPermit?: PasskeyPermit;
+  notesSignOutUserId?: string;
 };
+function policyContext(ctx: GenericEndpointContext) {
+  return ctx.context as typeof ctx.context & PolicyContext;
+}
+
+/** Endpoint failures reach the after hook as returned errors; record the sign-in attempts among them. */
+async function recordFailedSignIn(ctx: GenericEndpointContext, env: Env) {
+  if (ctx.path === "/sign-in/email")
+    return recordSecurityAudit(env, {
+      userId: await accountForEmail(env, ctx.body?.email),
+      action: "auth.password",
+      outcome: "failure",
+    });
+  if (ctx.path === "/two-factor/verify-totp" || ctx.path === "/passkey/verify-authentication") {
+    const capture = policyContext(ctx).notesSecurity;
+    if (!capture) return;
+    return recordSecurityAudit(env, {
+      userId: capture.userId,
+      action: "auth.second_factor",
+      outcome: "failure",
+      metadata: { method: ctx.path === "/two-factor/verify-totp" ? "totp" : "passkey" },
+    });
+  }
+}
 function captureSecurity(ctx: GenericEndpointContext, userId: string, generation: number) {
   (ctx.context as typeof ctx.context & PolicyContext).notesSecurity = { userId, generation };
 }
@@ -612,6 +645,15 @@ function passwordSource(headers: Headers | undefined) {
   }
 }
 
+async function accountForEmail(env: Env, email: unknown) {
+  if (typeof email !== "string") return null;
+  const normalized = email.trim().toLowerCase();
+  if (!normalized || normalized.length > 320) return null;
+  return (
+    (await env.DB.prepare("SELECT id FROM user WHERE email=?").bind(normalized).first<{ id: string }>())?.id ?? null
+  );
+}
+
 async function passwordRateLimitKey(email: string, headers: Headers | undefined) {
   return `password-account-v2:${await sha256(JSON.stringify([email, passwordSource(headers)]))}`;
 }
@@ -767,6 +809,12 @@ export function mandatorySecurity(env: Env): BetterAuthPlugin {
         ]);
         if (!result[0]!.results.length) throw deny("Security settings changed or setup expired. Sign in again.");
         await issueSession(ctx, env, id, "totp", account.generation);
+        await recordSecurityAudit(env, {
+          userId: id.userId,
+          action: "auth.factor_added",
+          outcome: "success",
+          metadata: { method: "totp" },
+        });
         return ctx.json({ success: true });
       }),
       removeFactor: post("/security/remove-factor", async (ctx) => {
@@ -793,6 +841,12 @@ export function mandatorySecurity(env: Env): BetterAuthPlugin {
           env.DB.prepare("DELETE FROM trusted_browsers WHERE user_id = ?").bind(id.userId),
           env.DB.prepare("DELETE FROM session WHERE userId = ? AND id != ?").bind(id.userId, id.sessionId),
         ]);
+        await recordSecurityAudit(env, {
+          userId: id.userId,
+          action: "auth.factor_removed",
+          outcome: "success",
+          metadata: { method: kind === "totp" ? "totp" : "passkey" },
+        });
         return ctx.json({ success: true });
       }),
       generateRecovery: post("/security/recovery-codes", async (ctx) => {
@@ -1227,8 +1281,16 @@ export function mandatorySecurity(env: Env): BetterAuthPlugin {
           ),
         ]);
         const recovered = result[0]!.results[0] as { generation: number } | undefined;
-        if (!recovered)
+        const recoveryMethod = reset ? "operator_reset" : "recovery_code";
+        if (!recovered) {
+          await recordSecurityAudit(env, {
+            userId: id.userId,
+            action: "auth.recovery",
+            outcome: "failure",
+            metadata: { method: recoveryMethod },
+          });
           throw deny("The recovery credential or sign-in expired, was already used, or was revoked. Sign in again.");
+        }
         const originSessionId = await issueSession(
           ctx,
           env,
@@ -1247,6 +1309,12 @@ export function mandatorySecurity(env: Env): BetterAuthPlugin {
         expireCookie(ctx, trustCookie(ctx));
         logger.warn("account_security.recovery.completed", "account-security", "Account recovery completed.", {
           operatorInitiated: reset,
+        });
+        await recordSecurityAudit(env, {
+          userId: id.userId,
+          action: "auth.recovery",
+          outcome: "success",
+          metadata: { method: recoveryMethod },
         });
         ctx.responseHeaders.set("Cache-Control", "no-store");
         return ctx.json({ success: true, resumeKey });
@@ -1280,7 +1348,15 @@ export function mandatorySecurity(env: Env): BetterAuthPlugin {
                       .bind(credentialId)
                       .first<{ userId: string }>()
                   : null;
-              if (!key) throw deny("The passkey is not recognized.");
+              if (!key) {
+                await recordSecurityAudit(env, {
+                  userId: null,
+                  action: "auth.second_factor",
+                  outcome: "failure",
+                  metadata: { method: "passkey", reason: "unknown_credential" },
+                });
+                throw deny("The passkey is not recognized.");
+              }
               const account = await securityAccount(env, key.userId);
               // Unverified credential IDs must not consume another account's budget.
               // Public passkey traffic is limited per source by Better Auth.
@@ -1290,6 +1366,8 @@ export function mandatorySecurity(env: Env): BetterAuthPlugin {
               return;
             }
             if (ctx.path === "/sign-out") {
+              const current = await getSessionFromCtx(ctx);
+              if (current) policyContext(ctx).notesSignOutUserId = current.user.id;
               const cookie = ctx.context.createAuthCookie("two_factor");
               const challenge = await ctx.getSignedCookie(cookie.name, ctx.context.secret);
               if (challenge)
@@ -1303,11 +1381,18 @@ export function mandatorySecurity(env: Env): BetterAuthPlugin {
               if (email) {
                 const key = await passwordRateLimitKey(email, ctx.headers);
                 const limit = await consumeFixedWindow(env, key, PASSWORD_ATTEMPT_RULE);
-                if (!limit.allowed)
+                if (!limit.allowed) {
+                  await recordSecurityAudit(env, {
+                    userId: await accountForEmail(env, email),
+                    action: "auth.password",
+                    outcome: "failure",
+                    metadata: { reason: "rate_limited" },
+                  });
                   throw new APIError("TOO_MANY_REQUESTS", {
                     code: "PASSWORD_RATE_LIMITED",
                     message: "Too many password attempts. Try again in 15 minutes.",
                   });
+                }
                 (ctx.context as typeof ctx.context & PolicyContext).notesPasswordRateLimitKey = key;
               }
               return;
@@ -1340,7 +1425,17 @@ export function mandatorySecurity(env: Env): BetterAuthPlugin {
               const id = await requireIdentity(ctx);
               const account = await securityAccount(env, id.userId);
               captureSecurity(ctx, id.userId, account.generation);
-              await attempt(env, id.userId);
+              try {
+                await attempt(env, id.userId);
+              } catch (error) {
+                await recordSecurityAudit(env, {
+                  userId: id.userId,
+                  action: "auth.second_factor",
+                  outcome: "failure",
+                  metadata: { method: "totp", reason: "locked" },
+                });
+                throw error;
+              }
               return;
             }
             if (ctx.path === "/passkey/generate-register-options" || ctx.path === "/passkey/verify-registration") {
@@ -1360,6 +1455,7 @@ export function mandatorySecurity(env: Env): BetterAuthPlugin {
             const policy = ctx.context as typeof ctx.context & PolicyContext;
             const permit = policy.notesPasskeyPermit;
             if (ctx.context.returned instanceof APIError) {
+              await recordFailedSignIn(ctx, env);
               if (permit) {
                 const { revoked } = await cleanupFailedPasskeyRegistration(env, permit);
                 delete policy.notesPasskeyPermit;
@@ -1381,14 +1477,21 @@ export function mandatorySecurity(env: Env): BetterAuthPlugin {
               const id = next ? { userId: next.user.id, sessionId: next.session.id } : await identity(ctx);
               const capture = (ctx.context as typeof ctx.context & PolicyContext).notesSecurity;
               if (!id?.sessionId || !capture || capture.userId !== id.userId) throw deny();
-              if (ctx.path === "/two-factor/verify-totp") await consumeTotp(env, id.userId, field(ctx, "code"));
-              await stamp(
-                env,
-                id.userId,
-                id.sessionId,
-                ctx.path === "/two-factor/verify-totp" ? "totp" : "passkey",
-                capture.generation,
-              );
+              const method = ctx.path === "/two-factor/verify-totp" ? "totp" : "passkey";
+              if (ctx.path === "/two-factor/verify-totp") {
+                try {
+                  await consumeTotp(env, id.userId, field(ctx, "code"));
+                } catch (error) {
+                  await recordSecurityAudit(env, {
+                    userId: id.userId,
+                    action: "auth.second_factor",
+                    outcome: "failure",
+                    metadata: { method, reason: "code_reused" },
+                  });
+                  throw error;
+                }
+              }
+              await stamp(env, id.userId, id.sessionId, method, capture.generation);
               await env.DB.prepare(
                 `UPDATE account_security SET recovery_required=0,recovery_started_at=NULL,
                   recovery_resume_key_hash=NULL,recovery_resume_claim_session_id=NULL,
@@ -1398,11 +1501,28 @@ export function mandatorySecurity(env: Env): BetterAuthPlugin {
               )
                 .bind(id.userId, capture.generation)
                 .run();
+              await recordSecurityAudit(env, {
+                userId: id.userId,
+                action: ctx.path === "/passkey/verify-registration" ? "auth.factor_added" : "auth.second_factor",
+                outcome: "success",
+                metadata: { method },
+              });
+            }
+            if (ctx.path === "/sign-out") {
+              const userId = policy.notesSignOutUserId;
+              delete policy.notesSignOutUserId;
+              if (userId) await recordSecurityAudit(env, { userId, action: "auth.sign_out", outcome: "success" });
             }
             if (ctx.path === "/sign-in/email" || ctx.path === "/sign-up/email") {
               const rateLimitKey = policy.notesPasswordRateLimitKey;
               if (rateLimitKey) await clearRateLimit(env, rateLimitKey);
               delete policy.notesPasswordRateLimitKey;
+              if (ctx.path === "/sign-in/email")
+                await recordSecurityAudit(env, {
+                  userId: ctx.context.newSession?.user.id ?? (await accountForEmail(env, ctx.body?.email)),
+                  action: "auth.password",
+                  outcome: "success",
+                });
               logger.info(
                 "account_security.password_authenticated",
                 "account-security",

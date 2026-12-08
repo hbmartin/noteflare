@@ -117,7 +117,7 @@ async function exhaustRate(key: string, count: number) {
     .run();
 }
 
-async function connect(cookie: string) {
+async function connect(cookie: string, scopes = "pages:read pages:write comments:write") {
   const clientId = await register();
   const me = await (
     await SELF.fetch(`${ORIGIN}/api/me`, { headers: { cookie, origin: ORIGIN } })
@@ -131,7 +131,7 @@ async function connect(cookie: string) {
       clientId,
       me.user.id,
       me.workspace.id,
-      "pages:read pages:write comments:write",
+      scopes,
       Date.now(),
       me.user.id,
     ),
@@ -531,9 +531,38 @@ describe("OAuth MCP foundation", () => {
           .first(),
       ).toEqual({ successor_hash: await sha256(successor.refresh_token), successor_sealed: null });
 
-      const reuse = await refreshWith(clientId, tokens.refresh_token);
+      const reuse = await oauthToken(
+        new Request(`${ORIGIN}/oauth/token`, {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: form({
+            grant_type: "refresh_token",
+            client_id: clientId,
+            refresh_token: tokens.refresh_token,
+            resource: RESOURCE,
+          }),
+        }),
+        { ...env, AUDIT_ENABLED: "true" },
+      );
       expect(reuse.status).toBe(400);
       expect(await liveGrants()).toBe(0);
+      expect(
+        await env.DB.prepare(
+          "SELECT actor_type,actor_id,action,target_type,target_id,outcome,metadata_json FROM audit_events",
+        ).all(),
+      ).toMatchObject({
+        results: [
+          {
+            actor_type: "system",
+            actor_id: null,
+            action: "oauth_grant.revoke",
+            target_type: "user",
+            target_id: (await env.DB.prepare("SELECT user_id FROM oauth_grants").first<{ user_id: string }>())!.user_id,
+            outcome: "failure",
+            metadata_json: JSON.stringify({ reason: "refresh_reuse" }),
+          },
+        ],
+      });
       expect(
         await mcpAccess(new Request(RESOURCE, { headers: { authorization: `Bearer ${successor.access_token}` } }), env),
       ).toBeNull();
@@ -3325,5 +3354,129 @@ describe("MCP and locked pages", () => {
       command,
     });
     expect(edited.result.isError).not.toBe(true);
+  });
+});
+
+describe("MCP notification tools", () => {
+  async function seedInbox(connection: Awaited<ReturnType<typeof connect>>) {
+    const now = Date.now();
+    const { user, workspace, page } = connection;
+    const notification = (
+      id: string,
+      userId: string,
+      eventType: string,
+      createdAt: number,
+      extra: { readAt?: number; archivedAt?: number; data?: Record<string, unknown> } = {},
+    ) =>
+      env.DB.prepare(
+        `INSERT INTO notifications(id,workspace_id,user_id,event_type,actor_id,space_id,page_id,thread_id,data_json,dedupe_key,read_at,archived_at,created_at)
+         VALUES(?,?,?,?,'actor',?,?,?,?,?,?,?,?)`,
+      ).bind(
+        id,
+        workspace.id,
+        userId,
+        eventType,
+        page.spaceId,
+        page.id,
+        extra.data ? "thread" : null,
+        JSON.stringify(extra.data ?? {}),
+        id,
+        extra.readAt ?? null,
+        extra.archivedAt ?? null,
+        createdAt,
+      );
+    await env.DB.batch([
+      env.DB.prepare(
+        "INSERT INTO user(id,name,email,createdAt,updatedAt) VALUES('actor','Avery','avery@example.test',1,1),('other','Other','other@example.test',1,1)",
+      ),
+      env.DB.prepare(
+        "INSERT INTO comment_threads(id,workspace_id,space_id,page_id,created_by,created_at,updated_at) VALUES('thread',?,?,?,'actor',?,?)",
+      ).bind(workspace.id, page.spaceId, page.id, now, now),
+      env.DB.prepare(
+        "INSERT INTO comments(id,thread_id,user_id,body_json,plain_text,created_at,updated_at) VALUES('comment','thread','actor','[]',?,?,?)",
+      ).bind(`Look here ${"x".repeat(400)}`, now, now),
+      notification("mention", user.id, "mention", now - 3000, { data: { commentId: "comment" } }),
+      notification("reply", user.id, "reply", now - 2000, { readAt: now }),
+      notification("edit", user.id, "page_edit", now - 1000),
+      notification("archived", user.id, "reminder", now, { archivedAt: now }),
+      notification("foreign", "other", "mention", now),
+    ]);
+  }
+  type Inbox = {
+    notifications: Array<{ id: string; event: string; read: boolean; excerpt: string | null; actor: unknown }>;
+    unreadCount: number;
+    nextOffset: number | null;
+  };
+  const structured = (response: Awaited<ReturnType<typeof toolCall>>) => {
+    expect(response.result.isError).toBeFalsy();
+    return response.result.structuredContent as unknown;
+  };
+
+  it("registers the tools only for connections granted notification scopes", async () => {
+    const cookie = await bootstrap();
+    const plain = await connect(cookie);
+    const plainTools = (await discoveryCall(plain.token, "tools/list")).result.tools!.map((tool) => tool.name);
+    expect(plainTools).not.toContain("list_notifications");
+    expect(plainTools).not.toContain("update_notifications");
+
+    const granted = await connect(cookie, "notifications:read notifications:write");
+    const tools = (await discoveryCall(granted.token, "tools/list")).result.tools!;
+    expect(tools.map((tool) => tool.name).sort()).toEqual(["list_notifications", "update_notifications"]);
+    expect(tools.find((tool) => tool.name === "list_notifications")).toMatchObject({
+      annotations: { readOnlyHint: true, destructiveHint: false },
+      _meta: { securitySchemes: [{ type: "oauth2", scopes: ["notifications:read"] }] },
+    });
+    expect(tools.find((tool) => tool.name === "update_notifications")).toMatchObject({
+      annotations: { readOnlyHint: false, destructiveHint: true },
+      _meta: { securitySchemes: [{ type: "oauth2", scopes: ["notifications:write"] }] },
+    });
+  });
+
+  it("lists the member's live inbox with comment excerpts and pages through it", async () => {
+    const connection = await connect(await bootstrap(), "notifications:read");
+    await seedInbox(connection);
+    const first = <Inbox>structured(await toolCall(connection.token, "list_notifications", { limit: 2 }));
+    expect(first.notifications.map((item) => [item.id, item.read])).toEqual([
+      ["edit", false],
+      ["reply", true],
+    ]);
+    expect(first).toMatchObject({ unreadCount: 2, nextOffset: 2 });
+    const rest = <Inbox>structured(await toolCall(connection.token, "list_notifications", { limit: 2, offset: 2 }));
+    expect(rest.nextOffset).toBeNull();
+    expect(rest.notifications).toEqual([
+      expect.objectContaining({
+        id: "mention",
+        event: "mention",
+        read: false,
+        actor: { id: "actor", name: "Avery" },
+        threadId: "thread",
+        commentId: "comment",
+        excerpt: `Look here ${"x".repeat(270)}`,
+        page: expect.objectContaining({ id: connection.page.id, url: expect.stringContaining(connection.page.id) }),
+      }),
+    ]);
+    const unread = <Inbox>structured(await toolCall(connection.token, "list_notifications", { unread_only: true }));
+    expect(unread.notifications.map((item) => item.id)).toEqual(["edit", "mention"]);
+  });
+
+  it("marks and archives only the member's own notifications", async () => {
+    const connection = await connect(await bootstrap(), "notifications:read notifications:write");
+    await seedInbox(connection);
+    const marked = <{ action: string; ids: string[]; unreadCount: number }>structured(
+      await toolCall(connection.token, "update_notifications", {
+        ids: ["mention", "foreign", "mention"],
+        action: "read",
+      }),
+    );
+    expect(marked).toEqual({ action: "read", ids: ["mention", "foreign"], unreadCount: 1 });
+    expect(
+      await env.DB.prepare("SELECT read_at FROM notifications WHERE id='foreign'").first<{ read_at: number | null }>(),
+    ).toEqual({ read_at: null });
+    const archived = <{ unreadCount: number }>(
+      structured(await toolCall(connection.token, "update_notifications", { ids: ["edit"], action: "archive" }))
+    );
+    expect(archived.unreadCount).toBe(0);
+    const inbox = <Inbox>structured(await toolCall(connection.token, "list_notifications", {}));
+    expect(inbox.notifications.map((item) => item.id)).toEqual(["reply", "mention"]);
   });
 });

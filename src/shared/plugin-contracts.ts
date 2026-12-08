@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { ID_PATTERN, PAGE_TITLE_MAX } from "./validation.ts";
 import { TABLE_COLUMN_TYPES } from "./table-column-types.ts";
+import type { NotificationEventType } from "./types.ts";
 
 export const PLUGIN_UI_URI = "ui://noteflare/v1/editor.html";
 export const PLUGIN_DIAGRAM_UI_URI = "ui://noteflare/v1/diagram.html";
@@ -171,6 +172,33 @@ const snapshotIdentity = {
   complete: z.boolean(),
   nextCursor: z.string().nullable(),
 };
+const notificationEvent = z.enum([
+  "mention",
+  "reply",
+  "thread_resolved",
+  "thread_reopened",
+  "page_edit",
+  "reminder",
+  "task_assigned",
+] as const satisfies readonly NotificationEventType[]);
+export const notificationsResultSchema = z.object({
+  notifications: z.array(
+    z.object({
+      id: z.string(),
+      event: notificationEvent,
+      createdAt: z.iso.datetime(),
+      read: z.boolean(),
+      actor: z.object({ id: z.string(), name: z.string() }).nullable(),
+      page: z.object(pageIdentity),
+      space: z.object({ id: z.string(), name: z.string() }),
+      threadId: z.string().nullable(),
+      commentId: z.string().nullable(),
+      excerpt: z.string().nullable(),
+    }),
+  ),
+  unreadCount: z.number().int().nonnegative(),
+  nextOffset: z.number().int().nonnegative().nullable(),
+});
 export const pluginToolContracts = {
   [MENTION_SEARCH_TOOL]: {
     description: "Find accessible NoteFlare pages by title for the chat composer.",
@@ -296,6 +324,29 @@ export const pluginToolContracts = {
       operation_id: z.string().regex(OPERATION_ID),
     }),
     outputSchema: pageMutationResultSchema,
+  },
+  list_notifications: {
+    description:
+      "List the connected member's NoteFlare inbox, newest first: mentions, replies, resolved threads, page edits, reminders and task assignments on pages they can still read. Archived notifications are excluded. Follow nextOffset for more.",
+    inputSchema: z.object({
+      unread_only: z.boolean().optional(),
+      limit: z.number().int().min(1).max(100).optional(),
+      offset: z.number().int().nonnegative().max(10_000).optional(),
+    }),
+    outputSchema: notificationsResultSchema,
+  },
+  update_notifications: {
+    description:
+      "Mark notifications from list_notifications as read, or archive them. Only the connected member's notifications on pages they can still read change; other IDs are ignored.",
+    inputSchema: z.object({
+      ids: z.array(z.string().regex(ID_PATTERN)).min(1).max(100),
+      action: z.enum(["read", "archive"]),
+    }),
+    outputSchema: z.object({
+      action: z.enum(["read", "archive"]),
+      ids: z.array(z.string()),
+      unreadCount: z.number().int().nonnegative(),
+    }),
   },
   update_page: {
     description:
