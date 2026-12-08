@@ -25,7 +25,7 @@ import { seal, unseal } from "./ai-auth";
 import { readAiSource } from "./ai-sources";
 import { automaticAiSources, readableAiSourceIds } from "./ai-retrieval";
 import type { AiRetrievalStatus } from "../shared/ai";
-import { pageForMember } from "./page-access";
+import { pageForMember, requirePageUnlocked } from "./page-access";
 import { conversationLockSql, pollAiGenerationAccess, type AiGenerationAccessRequest } from "./ai-generation-access";
 import { providerModels, invalidateProviderModels } from "./ai-models";
 import { readRoomContent } from "./ai-sources";
@@ -335,6 +335,7 @@ export async function checkAiApply(request: Request, env: Env, id: string) {
   const page = await pageForMember(env, member, message.page_id);
   if (page.effective_role === "viewer")
     throw new HttpError(403, "read_only", "Your role in this space is read-only. You can copy the result.");
+  requirePageUnlocked(page);
   const envelope = await readRoomContent<DocumentContentEnvelope>(env, member, page);
   return json({
     contentEpoch: page.content_epoch,

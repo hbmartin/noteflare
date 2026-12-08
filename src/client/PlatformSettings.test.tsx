@@ -85,6 +85,7 @@ it("labels security events and filters the audit log to failed attempts", async 
 it("keeps unknown actions and actors readable", () => {
   expect(auditActionLabel("page.update")).toBe("page.update");
   expect(auditActionLabel("oauth_grant.revoke")).toBe("Connection revoked");
+  expect(auditActionLabel("page.lock")).toBe("Page locked");
   expect(auditActorLabel({ actorId: null, actorType: "system" })).toBe("system");
   expect(auditActorLabel({ actorId: "user-1", actorType: "user" })).toBe("user-1");
   expect(auditDetails({ reason: "refresh_reuse", other: "ignored" })).toBe("Reused refresh token");

@@ -4,7 +4,14 @@ import { readTableCoverage } from "../shared/table-coverage";
 import type { Env, MemberContext } from "./env";
 import { HttpError } from "./http";
 import { decodeTableResponse, tableReadPages } from "./table-transport";
-import { pageForMember, requirePageEditor, pageReadableSql, spaceVisibleSql, type PageRow } from "./page-access";
+import {
+  pageForMember,
+  requirePageEditor,
+  requirePageUnlocked,
+  pageReadableSql,
+  spaceVisibleSql,
+  type PageRow,
+} from "./page-access";
 import { canonicalJson, sha256Hex } from "../shared/import-integrity";
 import {
   normalizedColumnName,
@@ -100,7 +107,10 @@ async function fetchResolvedTable(
 ) {
   // Request-local construction inputs never replace the authority's live authorization.
   const write = method !== "GET" && !(method === "POST" && path === "/draft-rows");
-  if (write) requirePageEditor(page);
+  if (write) {
+    requirePageEditor(page);
+    requirePageUnlocked(page);
+  }
   if (!registry || !readableAuthorityState(registry.state))
     throw new HttpError(409, "table_authority_required", "Enable collaboration for this table first.");
   if (write && registry.state === "repairing")

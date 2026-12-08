@@ -19,6 +19,7 @@ import {
   effectiveSpaceRole,
   pageForMember,
   requirePageEditor,
+  requirePageUnlocked,
   sidebarHiddenPageIds,
   spaceForMember,
   spacesForMember,
@@ -500,6 +501,7 @@ async function updatePageTool(
   let access = await currentAccess(request, env, ["pages:write"]);
   let page = await pageForMember(env, access.member, input.page_id);
   requirePageEditor(page);
+  requirePageUnlocked(page);
   if (page.kind !== "document") throw new HttpError(422, "document_required", "This page is not a document.");
   const inputHash = await sha256(JSON.stringify(input));
   const cached = await receiptFor(env, access.grantId, input.operation_id, "update_page", inputHash);
@@ -562,6 +564,7 @@ async function updatePageTool(
   access = await currentAccess(request, env, ["pages:write"]);
   page = await pageForMember(env, access.member, input.page_id);
   requirePageEditor(page);
+  requirePageUnlocked(page);
   if (page.content_epoch !== envelope.contentEpoch)
     throw new HttpError(409, "page_changed", "The page content version changed.");
   const response = await env.DOCUMENT.getByName(`${page.id}~${page.content_epoch}`).fetch(

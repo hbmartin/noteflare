@@ -98,6 +98,8 @@ export type Page = {
   fullWidth?: boolean;
   cover?: { attachmentId: string; x: number; y: number } | null;
   taskList?: boolean;
+  /** Present when the page's content is locked against editing. */
+  lock?: { at: number; by: string | null } | null;
   revision: number;
   contentEpoch: number;
   isTemplate: boolean;

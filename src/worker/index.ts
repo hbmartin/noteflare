@@ -53,6 +53,7 @@ import {
   effectiveSpaceRole,
   sidebarHiddenPageIds,
   requirePageEditor,
+  requirePageUnlocked,
   spaceForMember,
   editableSpaceForMember,
   spacesForMember,
@@ -416,13 +417,13 @@ const PAGE_MOVE_RECEIPT_PAGE_COLUMNS = {
   archivedAt: "archived_at",
   createdAt: "created_at",
   updatedAt: "updated_at",
-} as const satisfies { [Field in Exclude<keyof Page, "cover">]-?: keyof PageJsonRow };
+} as const satisfies { [Field in Exclude<keyof Page, "cover" | "lock">]-?: keyof PageJsonRow };
 
 const PAGE_MOVE_RECEIPT_PAGE_JSON_SQL = `json_object(${Object.entries(PAGE_MOVE_RECEIPT_PAGE_COLUMNS)
   .map(([field, column]) => `'${field}', ${column}`)
   .join(
     ", ",
-  )}, 'cover', CASE WHEN cover_attachment_id IS NULL THEN NULL ELSE json_object('attachmentId',cover_attachment_id,'x',cover_x,'y',cover_y) END)`;
+  )}, 'cover', CASE WHEN cover_attachment_id IS NULL THEN NULL ELSE json_object('attachmentId',cover_attachment_id,'x',cover_x,'y',cover_y) END, 'lock', CASE WHEN locked_at IS NULL THEN NULL ELSE json_object('at',locked_at,'by',locked_by) END)`;
 const PAGE_MOVE_RECEIPT_INVALID_LOG_MESSAGE = "Page move receipt was invalid.";
 const PAGE_MOVE_RECEIPT_UNREADABLE_LOG_MESSAGE = "Page move receipt could not be read.";
 const PAGE_MOVE_BATCH_RESULT_INVALID_LOG_MESSAGE = "Page move batch result was invalid or inconsistent.";
@@ -500,6 +501,11 @@ function pageMoveReceiptSnapshotV1(value: unknown): Page {
     isTemplate: page.isTemplate === true || page.isTemplate === 1,
     fullWidth: page.fullWidth === true || page.fullWidth === 1,
     taskList: page.taskList === true || page.taskList === 1,
+    // Receipts written before page locks carry no lock; they decode as unlocked.
+    lock:
+      page.lock && typeof page.lock === "object" && "at" in page.lock && typeof page.lock.at === "number"
+        ? { at: page.lock.at, by: "by" in page.lock && typeof page.lock.by === "string" ? page.lock.by : null }
+        : null,
     archivedAt: page.archivedAt,
     createdAt: page.createdAt,
     updatedAt: page.updatedAt,
@@ -1116,6 +1122,7 @@ async function activeTablePage<T = unknown>(
   };
   if (edit) {
     requirePageEditor(accessible);
+    requirePageUnlocked(accessible);
     if (await collaborativeTable(env, pageId))
       throw new HttpError(
         409,
@@ -4297,6 +4304,7 @@ app.patch("/api/pages/:id", async (c) => {
     );
   const titleValue = body.title === undefined ? page.title : text(body.title, "title", PAGE_TITLE_MAX);
   const iconValue = body.icon === undefined ? page.icon : body.icon === null ? null : text(body.icon, "icon", 20);
+  if (titleValue !== page.title || iconValue !== page.icon) requirePageUnlocked(page);
   if (body.fullWidth !== undefined && typeof body.fullWidth !== "boolean")
     throw new HttpError(422, "invalid_input", "fullWidth must be a boolean.");
   const fullWidth = body.fullWidth === undefined ? (page.full_width ?? 0) : Number(body.fullWidth);
@@ -4312,6 +4320,31 @@ app.patch("/api/pages/:id", async (c) => {
   ]);
   if (!result?.meta.changes)
     throw new HttpError(409, "stale_revision", "The page metadata changed. Reload and try again.");
+  const updated = pageJson(await pageForMember(c.env, member, page.id));
+  sendMutationEvent(c, member.workspace.id, { type: "pages-upserted", pages: [updated] });
+  return c.json({ page: updated });
+});
+
+/** Locking changes no one's role: any editor can lock or unlock, and connected editors reconnect read-only. */
+app.post("/api/pages/:id/lock", async (c) => {
+  const member = await requireMember(c.req.raw, c.env);
+  await trackRealtimeWorkspace(c.env, member.workspace.id);
+  requireEditor(member);
+  const page = await pageForMember(c.env, member, c.req.param("id"));
+  requirePageEditor(page);
+  const body = await jsonBody(c.req.raw);
+  if (typeof body.locked !== "boolean") throw new HttpError(422, "invalid_input", "locked must be a boolean.");
+  if (Boolean(page.locked_at) !== body.locked) {
+    const revision = Number(body.revision);
+    if (!Number.isSafeInteger(revision)) throw new HttpError(422, "invalid_input", "revision is required.");
+    const result = await c.env.DB.prepare(
+      `UPDATE pages SET locked_at = ?, locked_by = ?, revision = revision + 1
+        WHERE id = ? AND workspace_id = ? AND revision = ? AND archived_at IS NULL`,
+    )
+      .bind(body.locked ? now() : null, body.locked ? member.user.id : null, page.id, member.workspace.id, revision)
+      .run();
+    if (!result.meta.changes) throw new HttpError(409, "stale_revision", "The page changed. Reload and try again.");
+  }
   const updated = pageJson(await pageForMember(c.env, member, page.id));
   sendMutationEvent(c, member.workspace.id, { type: "pages-upserted", pages: [updated] });
   return c.json({ page: updated });
@@ -6138,6 +6171,7 @@ app.post("/api/pages/:id/restore-version", async (c) => {
   if (page.kind === "table") {
     throw new HttpError(422, "collaborative_page_required", "Only collaborative pages can be restored.");
   }
+  requirePageUnlocked(page);
   const body = await jsonBody(c.req.raw);
   const versionId = text(body.versionId, "versionId", 100);
   const hint = locationHint(member.workspace.locationHint ?? undefined);
@@ -7393,7 +7427,7 @@ async function handlePartyRequest(request: Request, env: Env) {
         throw new HttpError(409, "stale_epoch", "Reload this page to connect to its current document version.");
       }
       connectionRole =
-        page.kind === "diagram" && url.searchParams.get("mode") === "read"
+        (page.kind === "diagram" && url.searchParams.get("mode") === "read") || page.locked_at
           ? "viewer"
           : (page.effective_role ?? member.role);
     } else {
@@ -7415,7 +7449,7 @@ async function handlePartyRequest(request: Request, env: Env) {
       if (currentPage.content_epoch !== ids.epoch)
         throw new HttpError(409, "stale_epoch", "Reload this document version.");
       connectionRole =
-        currentPage.kind === "diagram" && url.searchParams.get("mode") === "read"
+        (currentPage.kind === "diagram" && url.searchParams.get("mode") === "read") || currentPage.locked_at
           ? "viewer"
           : (currentPage.effective_role ?? currentMember.role);
     } else connectionRole = currentMember.role;

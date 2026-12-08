@@ -64,6 +64,8 @@ export type IntegrationPage = {
   updated_by: string | null;
   created_at: number;
   updated_at: number;
+  locked_at?: number | null;
+  locked_by?: string | null;
 };
 
 export class IntegrationAuthError extends Error {

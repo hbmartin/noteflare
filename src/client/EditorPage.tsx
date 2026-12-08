@@ -412,7 +412,9 @@ export function EditorPage({
   const writeRecovery = recovery.some(
     (entry) => entry.key === currentStorageKey && (entry.storageFailed || entry.reason === "storage"),
   );
-  const editable =
+  // Reading mode is a personal, per-visit view: it resets when the page is reopened.
+  const [readingMode, setReadingMode] = useState(false);
+  const writable =
     online &&
     status === "connected" &&
     connectionSynced &&
@@ -424,6 +426,7 @@ export function EditorPage({
     !writeRecovery &&
     !storageWriteFailed &&
     !accessQuarantine;
+  const editable = writable && !readingMode;
   const commentsVisible = commentsOpen;
   const [panelTarget, setPanelTarget] = useState<HTMLDivElement | null>(null);
   const [writingOpen, setWritingOpen] = useState(false);
@@ -990,6 +993,16 @@ export function EditorPage({
   return (
     <main data-document-page-id={page.id} className={`page-canvas ${page.fullWidth ? "full-width" : ""}`}>
       <PageTools>
+        {(writable || readingMode) && member.role !== "viewer" && (
+          <button
+            className="quiet-button reading-toggle"
+            aria-pressed={readingMode}
+            title={readingMode ? "Return to editing" : "Read without editing"}
+            onClick={() => setReadingMode((current) => !current)}
+          >
+            {readingMode ? "Reading" : "Read mode"}
+          </button>
+        )}
         <PageInfoPopover pageId={page.id} />
         {(!online || status !== "connected" || !connectionSynced) && (
           <output className={`sync-state sync-${status}`}>

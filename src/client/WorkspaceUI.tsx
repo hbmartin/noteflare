@@ -24,6 +24,7 @@ const paths = {
   history: "M3 11a9 9 0 1 1 2 7 M3 4v7h7 M12 7v5l3 2",
   comment: "M3 3h18v14H8l-5 4Z",
   download: "M12 3v12 m-5-5 5 5 5-5 M3 16v5h18v-5",
+  lock: "M5 11h14v10H5Z M8 11V7a4 4 0 0 1 8 0v4",
 } as const;
 
 export function Icon({ name }: { name: keyof typeof paths }) {

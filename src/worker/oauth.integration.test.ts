@@ -3332,6 +3332,31 @@ describe("ChatGPT plugin contracts", () => {
   });
 });
 
+describe("MCP and locked pages", () => {
+  it("refuses document edits while the page is locked and allows them after unlocking", async () => {
+    const connection = await connect(await bootstrap());
+    await env.DB.prepare("UPDATE pages SET locked_at=1, locked_by=? WHERE id=?")
+      .bind(connection.user.id, connection.page.id)
+      .run();
+    const command = { type: "replace_content", replace_content: { new_str: "Locked", allow_deleting_content: true } };
+    const refused = await toolCall(connection.token, "update_page", {
+      page_id: connection.page.id,
+      operation_id: "locked-edit",
+      command,
+    });
+    expect(refused.result.isError).toBe(true);
+    expect(refused.result.structuredContent?.error).toMatchObject({ code: "page_locked", retryable: false });
+
+    await env.DB.prepare("UPDATE pages SET locked_at=NULL, locked_by=NULL WHERE id=?").bind(connection.page.id).run();
+    const edited = await toolCall(connection.token, "update_page", {
+      page_id: connection.page.id,
+      operation_id: "unlocked-edit",
+      command,
+    });
+    expect(edited.result.isError).not.toBe(true);
+  });
+});
+
 describe("MCP notification tools", () => {
   async function seedInbox(connection: Awaited<ReturnType<typeof connect>>) {
     const now = Date.now();

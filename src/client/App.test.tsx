@@ -7,7 +7,7 @@ import type { ClientMemberContext, Job, Page, Space, Tag, WorkspaceConnectKind, 
 import type { Task } from "../shared/tasks";
 import type { EditorPageProps } from "./EditorPage";
 import { ApiClientError, api, EmptyApiResponseError, InvalidApiResponseError, UnreadableApiResponseError } from "./api";
-import { App, fallbackPageId, useCommittedRef } from "./App";
+import { App, PageLockNotice, fallbackPageId, useCommittedRef } from "./App";
 import { PAGE_NAVIGATE_EVENT } from "./mentions";
 import { PageLoadEventBuffer } from "./page-state";
 import { sha256Hex } from "../shared/import-integrity";
@@ -247,6 +247,23 @@ function mockWorkspaceApi(treeReloadFailure?: ApiClientError, archiveFailure?: A
     throw new Error(`Unexpected API request: ${path}`);
   });
 }
+
+describe("PageLockNotice", () => {
+  it("names who locked the page and offers unlocking only to editors", () => {
+    const onUnlock = vi.fn();
+    const lock = { at: Date.UTC(2026, 11, 7), by: "user-1" };
+    const { rerender } = render(
+      <PageLockNotice lock={lock} userId="user-1" canUnlock busy={false} onUnlock={onUnlock} />,
+    );
+    expect(screen.getByRole("status")).toHaveTextContent(/You locked this page on .+ comments stay open/);
+    fireEvent.click(screen.getByRole("button", { name: "Unlock" }));
+    expect(onUnlock).toHaveBeenCalledOnce();
+
+    rerender(<PageLockNotice lock={lock} userId="user-2" canUnlock={false} busy={false} onUnlock={onUnlock} />);
+    expect(screen.getByRole("status")).toHaveTextContent(/This page was locked on/);
+    expect(screen.queryByRole("button", { name: "Unlock" })).not.toBeInTheDocument();
+  });
+});
 
 describe("App error handling", () => {
   beforeEach(() => {

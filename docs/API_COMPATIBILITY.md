@@ -35,6 +35,7 @@ Source and integration rate limits apply before and after authentication. Consul
 
 - One workspace per installation; no Notion-style multi-workspace OAuth installation model.
 - No `/v1/databases`, `/v1/data_sources`, saved Views, relation/rollup/formula engine, template catalog, or file-upload API. NoteFlare tables and diagrams are readable through dedicated MCP tools, not full Notion database endpoints.
+- `PATCH /pages/:id` accepts `is_locked`, and page objects report it. While a page is locked, block, Markdown, title, icon and cover writes return `409 conflict_error`; trashing, moving and comments still work. Unlocking and renaming in one request is allowed. `POST /pages` still rejects `is_locked`.
 - Supported BlockNote mappings are finite; rich/custom document structures may block a destructive write. This API does not reproduce every Notion block or user-interface behavior.
 - Date/reminder and task semantics belong to NoteFlare. Compatibility does not imply every Notion automation or notification behavior.
 - Signed integration webhooks use NoteFlare subscriptions and queued delivery. They are not a claim of complete Notion webhook event coverage.
