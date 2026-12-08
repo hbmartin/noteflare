@@ -1,5 +1,5 @@
 import { seal, unseal } from "./ai-auth";
-import { setAuditActor } from "./audit";
+import { recordSecurityAudit, setAuditActor } from "./audit";
 import { escapeHtml } from "./html";
 import type { Env, MemberContext } from "./env";
 import { requireMember, requireOwner } from "./auth";
@@ -755,6 +755,8 @@ async function exchangeCode(params: URLSearchParams, env: Env) {
 
 type RefreshRow = {
   grant_id: string;
+  user_id: string;
+  workspace_id: string;
   family_id: string;
   expires_at: number;
   consumed_at: number | null;
@@ -775,10 +777,19 @@ function successorContext(tokenHash: string, grantId: string) {
   return `oauth-refresh-successor:${grantId}:${tokenHash}`;
 }
 
-async function revokeReusedGrant(env: Env, grantId: string, description: string) {
-  await env.DB.prepare("UPDATE oauth_grants SET revoked_at=? WHERE id=? AND revoked_at IS NULL")
-    .bind(Date.now(), grantId)
+async function revokeReusedGrant(env: Env, row: RefreshRow, description: string) {
+  const revoked = await env.DB.prepare("UPDATE oauth_grants SET revoked_at=? WHERE id=? AND revoked_at IS NULL")
+    .bind(Date.now(), row.grant_id)
     .run();
+  if (revoked.meta.changes)
+    await recordSecurityAudit(env, {
+      userId: row.user_id,
+      workspaceId: row.workspace_id,
+      action: "oauth_grant.revoke",
+      outcome: "failure",
+      actor: "system",
+      metadata: { reason: "refresh_reuse" },
+    });
   return oauthError("invalid_grant", description);
 }
 
@@ -843,7 +854,7 @@ async function refreshGrant(params: URLSearchParams, env: Env) {
   if (resource !== mcpResource(env)) return oauthError("invalid_target", "The MCP resource must match this host.");
   const row = await env.DB.prepare(
     `SELECT refresh.grant_id,refresh.family_id,refresh.expires_at,refresh.consumed_at,
-            grant.client_id,grant.scopes,grant.revoked_at,grant.security_generation,
+            grant.user_id,grant.workspace_id,grant.client_id,grant.scopes,grant.revoked_at,grant.security_generation,
             workspace.mcp_enabled,member.role member_role,
             security.generation current_security_generation,security.recovery_required,security.codes_saved
        FROM oauth_refresh_tokens refresh JOIN oauth_grants grant ON grant.id=refresh.grant_id
@@ -869,7 +880,7 @@ async function refreshGrant(params: URLSearchParams, env: Env) {
   if (row.consumed_at !== null)
     return (
       (await replayRotation(env, tokenHash, row.grant_id, row.scopes, resource)) ??
-      revokeReusedGrant(env, row.grant_id, "The refresh token was already used.")
+      revokeReusedGrant(env, row, "The refresh token was already used.")
     );
   const rotatedAt = Date.now();
   const rotationId = crypto.randomUUID();
@@ -907,7 +918,7 @@ async function refreshGrant(params: URLSearchParams, env: Env) {
     // A concurrent request may have rotated the same token first; its pair is replayable.
     return (
       (issued[0]?.meta.changes === 0 && (await replayRotation(env, tokenHash, row.grant_id, row.scopes, resource))) ||
-      revokeReusedGrant(env, row.grant_id, "The refresh token is no longer valid.")
+      revokeReusedGrant(env, row, "The refresh token is no longer valid.")
     );
   return json({
     access_token: accessToken,

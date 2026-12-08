@@ -531,9 +531,38 @@ describe("OAuth MCP foundation", () => {
           .first(),
       ).toEqual({ successor_hash: await sha256(successor.refresh_token), successor_sealed: null });
 
-      const reuse = await refreshWith(clientId, tokens.refresh_token);
+      const reuse = await oauthToken(
+        new Request(`${ORIGIN}/oauth/token`, {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: form({
+            grant_type: "refresh_token",
+            client_id: clientId,
+            refresh_token: tokens.refresh_token,
+            resource: RESOURCE,
+          }),
+        }),
+        { ...env, AUDIT_ENABLED: "true" },
+      );
       expect(reuse.status).toBe(400);
       expect(await liveGrants()).toBe(0);
+      expect(
+        await env.DB.prepare(
+          "SELECT actor_type,actor_id,action,target_type,target_id,outcome,metadata_json FROM audit_events",
+        ).all(),
+      ).toMatchObject({
+        results: [
+          {
+            actor_type: "system",
+            actor_id: null,
+            action: "oauth_grant.revoke",
+            target_type: "user",
+            target_id: (await env.DB.prepare("SELECT user_id FROM oauth_grants").first<{ user_id: string }>())!.user_id,
+            outcome: "failure",
+            metadata_json: JSON.stringify({ reason: "refresh_reuse" }),
+          },
+        ],
+      });
       expect(
         await mcpAccess(new Request(RESOURCE, { headers: { authorization: `Bearer ${successor.access_token}` } }), env),
       ).toBeNull();

@@ -102,7 +102,9 @@ Auditing is an explicit installation option. D1 audit triggers run in the mutati
 table authorities first journal locally in their SQLite transaction and then forward stable events idempotently.
 Audit rows have no page/user deletion cascades. The journal excludes bodies, credentials and raw IP addresses.
 Owners can browse, paginate and export audit records. CSV exports are paginated and neutralize spreadsheet formula
-prefixes; the next page cursor is returned in `x-next-cursor`.
+prefixes; the next page cursor is returned in `x-next-cursor`. Sign-in and account-protection events are written
+directly by the authentication code rather than by triggers; see
+[security audit events](../ACCOUNT_SECURITY.md#security-audit-events).
 
 Default retention is 30 days searchable in D1 and 365 days in private R2. NDJSON bytes and a digest manifest are read
 back and verified before hot rows can be pruned. Basin export acknowledgement is not archive proof. Preserve the
