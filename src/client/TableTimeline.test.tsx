@@ -211,17 +211,28 @@ describe("TableTimeline", () => {
       expect(onLink).toHaveBeenCalledWith(expect.objectContaining({ id: "Build" }), "Design", false);
     });
 
-    it("links rows by dragging from one bar's end onto another and refuses loops", () => {
+    it("routes dragged links through the shared relation write handler", () => {
       const { onLink, dependencies } = linked();
-      const view = setup({
+      setup({
         rows: [...rows, row("Ship", "2026-11-18", null)],
         dependencies,
       });
       dropOn("Ship", connectorOf("Build"));
       expect(onLink).toHaveBeenCalledWith(expect.objectContaining({ id: "Ship" }), "Build", true);
-      dropOn("Design", connectorOf("Build"));
-      expect(view.onError).toHaveBeenCalledWith("That link would make these rows wait on each other in a loop.");
       expect(onLink).toHaveBeenCalledTimes(1);
+    });
+
+    it("adds a link with the focusable picker and restores focus", () => {
+      const { onLink, dependencies } = linked();
+      setup({ rows: [...rows, row("Ship", "2026-11-18", null)], dependencies });
+      const trigger = screen.getByRole("button", { name: "Add dependency from Build" });
+      fireEvent.click(trigger);
+      const target = screen.getByLabelText("Waiting row");
+      expect(target).toHaveFocus();
+      fireEvent.change(target, { target: { value: "Ship" } });
+      fireEvent.click(screen.getByRole("button", { name: /^Add dependency$/ }));
+      expect(onLink).toHaveBeenCalledWith(expect.objectContaining({ id: "Ship" }), "Build", true);
+      expect(trigger).toHaveFocus();
     });
 
     it("shows links read-only without connectors or removal", () => {

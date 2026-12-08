@@ -1061,16 +1061,14 @@ describe("collaborative table UI", () => {
     });
     const bar = await screen.findByRole("button", { name: /^Alpha:/ });
     const reads = vi.mocked(api).mock.calls.map(([path]) => new URL(path, "https://test").searchParams);
-    expect(
-      reads.some(
-        (params) => params.get("viewId") === "timeline" && /^\d{4}-\d{2}-\d{2}$/.test(params.get("anchor") ?? ""),
-      ),
-    ).toBe(true);
+    expect(reads.some((params) => params.get("viewId") === "timeline" && params.get("anchor") === "today")).toBe(true);
     fireEvent.keyDown(bar, { key: "ArrowRight" });
     await waitFor(() =>
       expect(writes[0]).toMatchObject({
-        kind: "update_cells",
+        kind: "reschedule_rows",
         payload: {
+          viewId: "timeline",
+          expectedViewRevision: grid.revision,
           rowId: "row",
           values: { Due: "2026-10-14", Ends: "2026-10-16" },
           expectedCellRevisions: { Due: 7, Ends: 3 },
@@ -1103,8 +1101,8 @@ describe("collaborative table UI", () => {
       rowId: "row",
       revision: 9,
       changes: [
-        { rowId: "row", before: { Due: "2026-10-13", Ends: "2026-10-15" } },
-        { rowId: "next", before: { Due: "2026-10-20" } },
+        { rowId: "row", before: { Due: "2026-10-13", Ends: "2026-10-15" }, expectedCellRevisions: { Due: 9, Ends: 9 } },
+        { rowId: "next", before: { Due: "2026-10-20" }, expectedCellRevisions: { Due: 9, Ends: 0 } },
       ],
     };
     show("timeline", {
@@ -1117,6 +1115,7 @@ describe("collaborative table UI", () => {
         kind: "reschedule_rows",
         payload: {
           viewId: "timeline",
+          expectedViewRevision: grid.revision,
           rowId: "row",
           values: { Due: "2026-10-14", Ends: "2026-10-16" },
           expectedCellRevisions: { Due: 7, Ends: 3 },
@@ -1131,13 +1130,14 @@ describe("collaborative table UI", () => {
         kind: "reschedule_rows",
         payload: {
           viewId: "timeline",
+          expectedViewRevision: grid.revision,
           undo: [
             {
               rowId: "row",
               values: { Due: "2026-10-13", Ends: "2026-10-15" },
               expectedCellRevisions: { Due: 9, Ends: 9 },
             },
-            { rowId: "next", values: { Due: "2026-10-20" }, expectedCellRevisions: { Due: 9 } },
+            { rowId: "next", values: { Due: "2026-10-20" }, expectedCellRevisions: { Due: 9, Ends: 0 } },
           ],
         },
       }),
