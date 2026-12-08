@@ -6,13 +6,22 @@ export const diagramGrid: SnapGrid = [16, 16];
 
 /**
  * Constrain raw drag positions with one offset. Angle snap uses the grabbed node.
- * Grid snap uses the first node in the selection, matching React Flow.
+ * Grid snap uses the first live node in the selection, matching React Flow.
  */
-export function constrainNodeDrag<T extends NodeChange>(changes: T[], drag: NodeDrag | null, shift: boolean): T[] {
+export function constrainNodeDrag<T extends NodeChange>(
+  changes: T[],
+  drag: NodeDrag | null,
+  shift: boolean,
+  liveNodes: { has(id: string): boolean },
+): T[] {
   if (!drag) return changes;
-  const anchorId = shift ? drag.anchorId : drag.origins.keys().next().value;
-  const anchor = changes.find((change) => change.type === "position" && change.id === anchorId);
-  if (anchor?.type !== "position" || !anchor.position) return changes;
+  const live = changes.filter((change) => change.type !== "position" || liveNodes.has(change.id));
+  const positions = new Map(
+    live.flatMap((change) => (change.type === "position" && change.position ? [[change.id, change] as const] : [])),
+  );
+  const anchorId = shift ? drag.anchorId : [...drag.origins.keys()].find((id) => positions.has(id));
+  const anchor = anchorId === undefined ? undefined : positions.get(anchorId);
+  if (anchor?.type !== "position" || !anchor.position) return live.length === changes.length ? changes : live;
   const origin = drag.origins.get(anchor.id)!;
   const base = shift ? origin : anchor.position;
   const snapped = shift
@@ -23,7 +32,7 @@ export function constrainNodeDrag<T extends NodeChange>(changes: T[], drag: Node
       };
   const dx = snapped.x - base.x;
   const dy = snapped.y - base.y;
-  return changes.map((change) => {
+  return live.map((change) => {
     if (change.type !== "position" || !change.position) return change;
     const start = drag.origins.get(change.id);
     if (!start) return change;

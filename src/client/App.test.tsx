@@ -48,6 +48,7 @@ vi.mock("./api", async (importOriginal) => {
 vi.mock("./collaboration", () => ({ createWorkspaceEvents: mocks.createWorkspaceEvents }));
 vi.mock("./mentions", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./mentions")>()),
+  clearPagePreview: mocks.invalidatePagePreview,
   invalidateAllPagePreviews: mocks.invalidateAllPagePreviews,
   invalidatePagePreview: mocks.invalidatePagePreview,
 }));

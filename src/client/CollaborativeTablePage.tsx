@@ -38,6 +38,7 @@ import { taskColumns } from "../shared/tasks";
 import { tableWorkspaceChange } from "./table-workspace-change";
 import { calendarDay } from "../shared/table-calendar";
 import {
+  addDays,
   DEFAULT_TIMELINE,
   timelineDateZones,
   validateTimelineRange,
@@ -263,6 +264,17 @@ export function CollaborativeTablePage({
   const [connectionReady, setConnectionReady] = useState(false);
   const [authorizedGeneration, setAuthorizedGeneration] = useState<number | null>(null);
   const [data, setData] = useState<TableQueryResult | null>(null);
+  /** After a reschedule moves waiting rows, offers to put them all back. */
+  const [timelineNotice, setTimelineNotice] = useState<{
+    viewId: string;
+    generation: number;
+    message: string;
+    undo?: {
+      operationId: string;
+      dateColumns: { start: string; end: string | null };
+      rows: Array<{ rowId: string; values: Record<string, TableValue>; expectedCellRevisions: Record<string, number> }>;
+    };
+  } | null>(null);
   const [panel, setPanel] = useTableViewState<"view" | "properties" | null>("panel", null, viewState);
   const [savedRetry, setRetry] = useState<SavedRetry | null>(null);
   const linkedWindow = useRef<TableReadWindow | null>(null);
@@ -288,6 +300,7 @@ export function CollaborativeTablePage({
   const advanceGeneration = useCallback((coverage?: TableCoverage) => {
     if (!coverage || coverage.generation <= ownership.current.minimumGeneration) return false;
     ownership.current.minimumGeneration = coverage.generation;
+    setTimelineNotice((notice) => (notice && notice.generation < coverage.generation ? null : notice));
     return coverage.generation !== ownership.current.generation;
   }, []);
   const retireVerification = useCallback(
@@ -304,6 +317,7 @@ export function CollaborativeTablePage({
         if (mode === "denied") {
           ownership.current.canEdit = false;
           setData(null);
+          setTimelineNotice(null);
           setRetry(null);
         }
       } else {
@@ -324,6 +338,7 @@ export function CollaborativeTablePage({
     setCommitNeedsCoverage(false);
     setMutationNotice((value) => (value === null ? value : null));
     setSaveExplanation(null);
+    setTimelineNotice(null);
     setSaveRefreshStatus("");
     setFreshnessStatus("");
     setBlocked("");
@@ -378,15 +393,6 @@ export function CollaborativeTablePage({
   const [month, setMonth] = useTableViewState("month", () => new Date().toISOString().slice(0, 7), viewState);
   const [timelineOpenedAt] = useState(Date.now);
   const [timelineAnchor, setTimelineAnchor] = useTableViewState("timelineAnchor", "today", viewState);
-  /** After a reschedule moves waiting rows, offers to put them all back. */
-  const [timelineNotice, setTimelineNotice] = useState<{
-    viewId: string;
-    message: string;
-    undo?: {
-      dateColumns: { start: string; end: string | null };
-      rows: Array<{ rowId: string; values: Record<string, TableValue>; expectedCellRevisions: Record<string, number> }>;
-    };
-  } | null>(null);
   const searchContext = useMemo(
     () => ({ base, viewId, month, timelineAnchor, owner: currentOwner }),
     [base, viewId, month, timelineAnchor, currentOwner],
@@ -508,7 +514,7 @@ export function CollaborativeTablePage({
       params.set("month", month);
       params.set("anchor", timelineAnchor);
       params.set("includeUnscheduled", "true");
-      params.set("timeZone", Intl.DateTimeFormat().resolvedOptions().timeZone);
+      params.set("timeZone", viewerTimeZone());
       try {
         const readPage = (nextCursor?: string, limit = 100) => {
           const pageParams = new URLSearchParams(params);
@@ -1280,10 +1286,12 @@ export function CollaborativeTablePage({
             changes.length > 1
               ? {
                   viewId: timelineViewId,
+                  generation: data.generation,
                   message: `Moved ${changes.length - 1} waiting ${changes.length === 2 ? "row" : "rows"} too.`,
                   ...(changes.every((change) => change.expectedCellRevisions)
                     ? {
                         undo: {
+                          operationId: crypto.randomUUID(),
                           dateColumns: { start: startId, end: endId },
                           rows: changes.map((change) => ({
                             rowId: change.rowId,
@@ -1300,13 +1308,19 @@ export function CollaborativeTablePage({
       },
     );
   };
+  const visibleTimelineNotice =
+    timelineNotice && timelineNotice.viewId === view?.id && timelineNotice.generation === data.generation
+      ? timelineNotice
+      : null;
+  const undoColumns = visibleTimelineNotice?.undo?.dateColumns;
+  const undoAxisChanged =
+    undoColumns && (undoColumns.start !== groupColumn?.id || undoColumns.end !== (view?.timeline?.endColumnId ?? null));
   const undoReschedule = () => {
-    const pendingUndo = timelineNotice;
-    if (!pendingUndo?.undo || !canCommit()) return;
-    setTimelineNotice(null);
+    const pendingUndo = visibleTimelineNotice;
+    if (!pendingUndo?.undo || undoAxisChanged || !canCommit()) return;
     void send(
       {
-        operationId: crypto.randomUUID(),
+        operationId: pendingUndo.undo.operationId,
         kind: "reschedule_rows",
         payload: {
           viewId: pendingUndo.viewId,
@@ -1319,15 +1333,29 @@ export function CollaborativeTablePage({
         onResult: (result) => {
           const restored = Number(result.restored),
             skipped = Number(result.skipped);
-          setTimelineNotice({
-            viewId: pendingUndo.viewId,
-            message: skipped
-              ? `Put back ${restored} ${restored === 1 ? "row" : "rows"}. Skipped ${skipped} ${skipped === 1 ? "row" : "rows"} that changed or could not be restored.`
-              : `Put back ${restored} ${restored === 1 ? "row" : "rows"}.`,
-          });
+          setTimelineNotice((current) =>
+            current === pendingUndo
+              ? {
+                  viewId: pendingUndo.viewId,
+                  generation: pendingUndo.generation,
+                  message: skipped
+                    ? `Put back ${restored} ${restored === 1 ? "row" : "rows"}. Skipped ${skipped} ${skipped === 1 ? "row" : "rows"} that changed or could not be restored.`
+                    : `Put back ${restored} ${restored === 1 ? "row" : "rows"}.`,
+                }
+              : current,
+          );
         },
       },
     );
+  };
+  const navigateTimeline = (step: number | "today") => {
+    const today = calendarDay(new Date().toISOString(), view?.timeline?.timeZone ?? "UTC")!;
+    if (step === "today") {
+      if (timelineAnchor === today) void refresh();
+      else setTimelineAnchor(today);
+      return;
+    }
+    setTimelineAnchor((requested) => addDays(requested === "today" ? today : requested, step));
   };
   /** Adds or removes one "waits on" link in the view's dependency relation. */
   const link = (relationId: string) => (waiting: CollaborativeRow, blockerId: string, linked: boolean) => {
@@ -1636,11 +1664,12 @@ export function CollaborativeTablePage({
           </div>
         ) : view?.kind === "timeline" && groupColumn ? (
           <>
-            {timelineNotice?.viewId === view.id && (
+            {visibleTimelineNotice && (
               <output className="table-timeline-notice">
-                {timelineNotice.message}
-                {timelineNotice.undo && (
-                  <button type="button" disabled={busy || !editable} onClick={undoReschedule}>
+                {visibleTimelineNotice.message}
+                {undoAxisChanged && " The timeline uses different date properties now."}
+                {visibleTimelineNotice.undo && (
+                  <button type="button" disabled={busy || !editable || undoAxisChanged} onClick={undoReschedule}>
                     Undo
                   </button>
                 )}
@@ -1667,7 +1696,7 @@ export function CollaborativeTablePage({
               timeZone={view.timeline?.timeZone ?? "UTC"}
               editable={editable && !busy}
               label={rowLabel}
-              onAnchorChange={setTimelineAnchor}
+              onAnchorChange={navigateTimeline}
               onOpen={openRow}
               onChange={reschedule}
               onError={setError}

@@ -59,7 +59,7 @@ import {
 import { createWorkspaceEvents } from "./collaboration";
 import { clearLiveRecoveryCopies, EditorPage } from "./EditorPage";
 import { errorMessageKey } from "./error-messages";
-import { invalidateAllPagePreviews, invalidatePagePreview, PAGE_NAVIGATE_EVENT } from "./mentions";
+import { clearPagePreview, invalidateAllPagePreviews, invalidatePagePreview, PAGE_NAVIGATE_EVENT } from "./mentions";
 import {
   configurePagePrefetch,
   invalidatePrefetchedForEvent,
@@ -2629,7 +2629,7 @@ function Workspace({
           if (rearchivedPageIds.length) {
             archiveRemovalTombstones.pin(rearchivedPageIds, pageLoadGeneration.current);
             recordPageRemovals(rearchivedPageIds);
-            for (const pageId of rearchivedPageIds) invalidatePagePreview(pageId);
+            for (const pageId of rearchivedPageIds) clearPagePreview(pageId);
             dispatchPageAction({ type: "remove", pageIds: new Set(rearchivedPageIds) });
             trashTreeRefreshOwed.current = true;
           }
@@ -3133,7 +3133,7 @@ function Workspace({
         clearConfirmedRestores(event.pageIds);
         archiveRemovalTombstones.pin(event.pageIds, pageLoadGeneration.current, event.operationId);
         recordPageRemovals(event.pageIds);
-        for (const pageId of event.pageIds) invalidatePagePreview(pageId);
+        for (const pageId of event.pageIds) clearPagePreview(pageId);
         const removedIds = new Set(event.pageIds);
         dispatchPageAction({ type: "remove", pageIds: removedIds });
         refreshTrash();
@@ -3708,7 +3708,7 @@ function Workspace({
             : null;
       const previewIds = removedIds ?? (result.kind === "uncertain" ? knownPageIds : null);
       if (previewIds) {
-        for (const pageId of previewIds) invalidatePagePreview(pageId);
+        for (const pageId of previewIds) clearPagePreview(pageId);
       }
       if (signal.aborted) return;
       if (result.kind === "committed" && result.value?.cleanupPending) {
@@ -3953,7 +3953,7 @@ function Workspace({
       archiveRemovalTombstones.pin([pageId], pageLoadGeneration.current);
       const signal = workspaceAbortController.current.signal;
       const reconciliation = loadFreshPages(signal);
-      invalidatePagePreview(pageId);
+      clearPagePreview(pageId);
       dispatchPageAction({ type: "remove", pageIds: new Set([pageId]) });
       void reconciliation.catch((error) => {
         if (signal.aborted) return;
@@ -4097,7 +4097,7 @@ function Workspace({
         result.kind === "committed" && !completedReplay ? new Set(result.value?.pageIds ?? knownPageIds) : null;
       const previewIds = deletedIds ?? (result.kind === "uncertain" ? knownPageIds : null);
       if (previewIds) {
-        for (const pageId of previewIds) invalidatePagePreview(pageId);
+        for (const pageId of previewIds) clearPagePreview(pageId);
       }
       if (signal.aborted) return;
       if (completedReplay) {

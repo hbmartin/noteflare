@@ -3487,6 +3487,7 @@ describe("per-table authority", () => {
     ]);
     const la = "viewId=plan&anchor=2026-11-10&timeZone=America%2FLos_Angeles";
     expect(await names(la)).toEqual(["Inside", "Spanning"]);
+    expect(await names("viewId=plan&anchor=2026-11-10&timeZone=unrecognized")).toEqual(["Inside", "Spanning"]);
     await write(pageId, member, "save_view", {
       id: "plan",
       revision: 1,
@@ -3505,14 +3506,12 @@ describe("per-table authority", () => {
     expect(filtered.calculations?.name).toMatchObject({ value: 1 });
     const today = await queryTable(env, member, pageId, "viewId=plan&anchor=today&limit=1");
     expect(today.timelineAnchor).toMatch(/^\d{4}-\d{2}-\d{2}$/);
-    // Other views ignore the anchor, and a bad anchor or zone is rejected.
+    // Other views ignore the anchor. Timeline ignores the viewer zone and rejects invalid days.
     expect((await queryTable(env, member, pageId, "anchor=2026-11-10")).rowCount).toBe(6);
     await expect(queryTable(env, member, pageId, "viewId=plan&anchor=2026-11-31")).rejects.toMatchObject({
       status: 422,
     });
-    await expect(
-      queryTable(env, member, pageId, "viewId=plan&anchor=2026-11-10&timeZone=Mars%2FOlympus"),
-    ).rejects.toMatchObject({ status: 422 });
+    expect(await names("viewId=plan&anchor=2026-11-10&timeZone=Mars%2FOlympus")).toEqual(["Late", "Spanning"]);
     const saved = (await queryTable(env, member, pageId, "viewId=plan")).view!;
     expect(saved).toMatchObject({
       kind: "timeline",
@@ -3797,6 +3796,74 @@ describe("per-table authority", () => {
     });
     expect((await readRelation()).rowIds).toEqual(["d"]);
     expect(await count()).toBe(1);
+    expect((await verifyTableProjection(env, pageId)).projectionMatches).toBe(true);
+  });
+
+  it("cleans bulk-deleted links atomically across rollback, ID reuse, and receipt replay", async () => {
+    const { pageId, member } = await fixture();
+    await enableTableAuthority(env, member, pageId);
+    await write(pageId, member, "create_column", { id: "start", name: "Start", type: "date" });
+    await writeRows(
+      pageId,
+      member,
+      ["a", "b", "c", "d"].map((id) => ({ kind: "create_row", payload: { id } })),
+    );
+    const relation = async (kind: "define_relation" | "set_relation", payload: Record<string, unknown>) =>
+      tableCommand(env, member, pageId, {
+        operationId: crypto.randomUUID(),
+        expectedRevision: (await queryTable(env, member, pageId)).revision,
+        kind,
+        payload,
+      });
+    for (const id of ["blocked", "generic"])
+      await relation("define_relation", {
+        definition: { version: 1, id, name: id, targetPageId: pageId, multiple: true },
+      });
+    await relation("set_relation", { relationId: "blocked", rowId: "b", rowIds: ["a", "c", "d"], revision: 0 });
+    await relation("set_relation", { relationId: "blocked", rowId: "a", rowIds: ["d"], revision: 0 });
+    await relation("set_relation", { relationId: "generic", rowId: "b", rowIds: ["c"], revision: 0 });
+    await write(pageId, member, "save_view", {
+      id: "plan",
+      name: "Plan",
+      kind: "timeline",
+      columnId: "start",
+      timeline: { endColumnId: null, zoom: "week", dependencyRelationId: "blocked", dependencyShift: "none" },
+    });
+    const readRelations = async () => (await queryTable(env, member, pageId)).relations!.cells;
+    const count = () =>
+      runInDurableObject(
+        env.TABLE.getByName(pageId),
+        (_instance, state) =>
+          state.storage.sql.exec<{ reference_count: number }>("SELECT reference_count FROM relation_stats").one()
+            .reference_count,
+      );
+    const before = await readRelations();
+    const commands = ["a", "c"].map((rowId) => ({ kind: "delete_row", payload: { rowId } }));
+    await expect(
+      write(pageId, member, "bulk", {
+        commands: [...commands, { kind: "delete_row", payload: { rowId: "missing" } }],
+      }),
+    ).rejects.toMatchObject({ status: 404 });
+    expect(await readRelations()).toEqual(before);
+    expect(await count()).toBe(5);
+    const bulk = { commands: [...commands, { kind: "create_row", payload: { id: "a" } }] };
+    const committed = await write(pageId, member, "bulk", bulk, "bulk-cleanup");
+    expect(await readRelations()).toEqual([
+      { rowId: "b", relationId: "blocked", rowIds: ["d"], revision: committed.revision },
+      before.find((cell) => cell.relationId === "generic"),
+    ]);
+    expect(await count()).toBe(2);
+    expect((await write(pageId, member, "bulk", bulk, "bulk-cleanup")).replayed).toBe(true);
+    expect(await count()).toBe(2);
+    const generic = before.find((cell) => cell.relationId === "generic")!;
+    await relation("set_relation", {
+      relationId: "generic",
+      rowId: "b",
+      rowIds: ["c", "d"],
+      revision: generic.revision,
+    });
+    expect((await readRelations()).find((cell) => cell.relationId === "generic")?.rowIds).toEqual(["d"]);
+    expect(await count()).toBe(2);
     expect((await verifyTableProjection(env, pageId)).projectionMatches).toBe(true);
   });
 

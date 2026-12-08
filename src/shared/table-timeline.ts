@@ -176,11 +176,10 @@ export function timelineInterval(
   const endDay = parseTimelineDay(end);
   const until = endDay ? dayStart(addDays(endDay, 1), timeZone) : timelineTimestamp(end, zones.end);
   const missing = end === null || end === undefined || end === "";
-  const invalidEnd =
-    !missing && (until === null || !Number.isFinite(until) || until < from || (endDay !== null && until === from));
+  const invalidEnd = !missing && (until === null || !Number.isFinite(until) || until <= from);
   return {
     start: from,
-    end: invalidEnd || until === null || until === from ? fallback : until,
+    end: invalidEnd || until === null ? fallback : until,
     dateOnly: startDay !== null,
     invalidEnd,
   };
@@ -189,7 +188,11 @@ export function timelineInterval(
 export function validateTimelineRange(start: unknown, end: unknown, timeZone: string, zones: TimelineZones = {}) {
   if (start === null || start === undefined || start === "") return;
   const interval = timelineInterval(start, end, timeZone, zones);
-  if (!interval || interval.invalidEnd) throw new Error("The end can't be before the start.");
+  if (!interval || interval.invalidEnd) {
+    if (interval && timelineTimestamp(end, zones.end) === interval.start)
+      throw new Error("The end must be after the start.");
+    throw new Error("The end can't be before the start.");
+  }
 }
 
 export function timelineBar(
@@ -355,7 +358,7 @@ export function waitingOrder(
       if (!reached.has(next)) {
         reached.add(next);
         if (limit !== undefined && reached.size - 1 > limit)
-          throw new Error(`At most ${limit} waiting rows can move at once.`);
+          throw new Error(`At most ${limit} waiting rows can be checked in one reschedule.`);
         queue.push(next);
       }
   const blockersLeft = new Map([...reached].map((id) => [id, 0]));
@@ -392,6 +395,31 @@ export function closesDependencyLoop(
   return false;
 }
 
+function wholeDayEnd(dates: TaskDates, bar: TimelineBar): string | null {
+  const start = parseTimelineDay(dates.start);
+  if (!start) return null;
+  const end = parseTimelineDay(dates.end);
+  if (!end && dates.end) return null;
+  return addDays(bar.invalidEnd ? start : (end ?? start), 1);
+}
+
+/** Keep candidate shifts in both units so undated branches can serve either kind of row. */
+type DependencyDisplacement = { elapsed: number; calendarDays: number; elapsedOnly: number };
+
+function endDisplacement(
+  before: TaskDates,
+  previous: TimelineBar,
+  after: TaskDates,
+  next: TimelineBar,
+): DependencyDisplacement {
+  const previousDay = wholeDayEnd(before, previous);
+  const nextDay = wholeDayEnd(after, next);
+  const elapsed = next.end - previous.end;
+  return previousDay && nextDay
+    ? { elapsed, calendarDays: dayNumber(nextDay) - dayNumber(previousDay), elapsedOnly: -Infinity }
+    : { elapsed, calendarDays: -Infinity, elapsedOnly: elapsed };
+}
+
 /** Plan absolute changes for all affected waiting rows before writing any of them. */
 export function planDependencyShift(input: {
   movedId: string;
@@ -406,47 +434,60 @@ export function planDependencyShift(input: {
 }): Map<string, { start: string; end?: string }> {
   const changes = new Map<string, { start: string; end?: string }>();
   if (input.mode === "none") return changes;
-  const limit = input.limit ?? DEPENDENCY_SHIFT_LIMIT;
-  const order = input.order ?? waitingOrder(input.movedId, input.blockedBy, limit);
   const zones = input.zones ?? {};
   const zone = input.timeZone ?? "UTC";
   const interval = (dates: TaskDates | undefined) =>
     dates ? timelineInterval(dates.start, dates.end, zone, zones) : null;
-  const before = new Map([...input.tasks].map(([id, dates]) => [id, interval(dates)]));
-  const current = new Map(before);
-  const displacement = new Map<string, number>();
+  const displacement = new Map<string, DependencyDisplacement>();
   if (input.mode === "keepGap") {
     const rootBefore = interval(input.before);
-    const rootAfter = current.get(input.movedId);
-    if (!rootBefore || !rootAfter) return changes;
-    displacement.set(input.movedId, rootAfter.end - rootBefore.end);
+    const rootDates = input.tasks.get(input.movedId);
+    const rootAfter = interval(rootDates);
+    if (!rootBefore || !rootDates || !rootAfter || rootBefore.end === rootAfter.end) return changes;
+    displacement.set(input.movedId, endDisplacement(input.before, rootBefore, rootDates, rootAfter));
   }
+  const limit = input.limit ?? DEPENDENCY_SHIFT_LIMIT;
+  const order = input.order ?? waitingOrder(input.movedId, input.blockedBy, limit);
+  const before = new Map([...input.tasks].map(([id, dates]) => [id, interval(dates)]));
+  const current = new Map(before);
 
   for (const id of order) {
     const bar = before.get(id);
     const dates = input.tasks.get(id);
-    let blockerShift = -Infinity;
+    let blockerShift: DependencyDisplacement | undefined;
     let required = -Infinity;
     for (const blocker of input.blockedBy.get(id) ?? []) {
       const next = current.get(blocker);
       const shift = displacement.get(blocker);
       if (input.mode === "overlap") {
         if (next) required = Math.max(required, next.end);
-      } else if (shift !== undefined) {
-        blockerShift = Math.max(blockerShift, shift);
+      } else if (shift) {
+        blockerShift = blockerShift
+          ? {
+              elapsed: Math.max(blockerShift.elapsed, shift.elapsed),
+              calendarDays: Math.max(blockerShift.calendarDays, shift.calendarDays),
+              elapsedOnly: Math.max(blockerShift.elapsedOnly, shift.elapsedOnly),
+            }
+          : shift;
       } else if (bar && next) {
         required = Math.max(required, Math.min(bar.start, next.end));
       }
     }
-    if (input.mode === "keepGap") {
-      if (!Number.isFinite(blockerShift)) continue;
-      if (!bar && dates) displacement.set(id, blockerShift);
-      if (bar) required = Math.max(required, bar.start + blockerShift);
+    if (input.mode === "keepGap" && !blockerShift) continue;
+    if (!bar || typeof dates?.start !== "string") {
+      if (blockerShift && dates) displacement.set(id, blockerShift);
+      continue;
     }
-    if (!bar || typeof dates?.start !== "string") continue;
+    if (blockerShift) {
+      if (wholeDayEnd(dates, bar) !== null) {
+        if (Number.isFinite(blockerShift.calendarDays))
+          required = Math.max(required, dayStart(addDays(dates.start, blockerShift.calendarDays), zone));
+        required = Math.max(required, bar.start + blockerShift.elapsedOnly);
+      } else required = Math.max(required, bar.start + blockerShift.elapsed);
+    }
     if (input.mode === "overlap" && required <= bar.start) continue;
     if (input.mode === "keepGap" && required === bar.start) {
-      displacement.set(id, 0);
+      displacement.set(id, endDisplacement(dates, bar, dates, bar));
       continue;
     }
     if (bar.invalidEnd) throw new Error("Repair the waiting row's dates before rescheduling.");
@@ -475,10 +516,11 @@ export function planDependencyShift(input: {
         ? { end: endDay ? addDays(endDay, days) : shiftTimelineValue(end, elapsedMinutes, zones.end, true) }
         : {}),
     };
-    const shifted = interval({ start, end: next.end ?? dates.end });
+    const shiftedDates = { start, end: next.end ?? dates.end };
+    const shifted = interval(shiftedDates);
     if (!shifted || shifted.invalidEnd || shifted.start < required)
       throw new Error("These dates can't preserve the dependency gap.");
-    if (input.mode === "keepGap") displacement.set(id, shifted.end - bar.end);
+    if (input.mode === "keepGap") displacement.set(id, endDisplacement(dates, bar, shiftedDates, shifted));
     if (!elapsedMinutes && !days) continue;
     current.set(id, shifted);
     changes.set(id, next);
