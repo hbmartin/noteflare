@@ -84,6 +84,7 @@ import { NotificationsPanel } from "./NotificationsPanel";
 import { WatchControl } from "./WatchControl";
 import { SearchView } from "./SearchView";
 import { ExportDialog } from "./ExportDialog";
+import { DuplicateDialog } from "./DuplicateDialog";
 import { ImportDialog } from "./ImportDialog";
 import { ThemeCommand, ThemeControl } from "./ThemeControl";
 import { ShareControl } from "./ShareControl";
@@ -1825,6 +1826,7 @@ function Workspace({
   );
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
+  const [duplicateTarget, setDuplicateTarget] = useState<Page | null>(null);
   const [importOpen, setImportOpen] = useState(false);
   const [notificationsRevision, setNotificationsRevision] = useState(0);
   const [taskRefresh, setTaskRefresh] = useState<{
@@ -4236,8 +4238,10 @@ function Workspace({
         className={`workspace-sidebar ${sidebarOpen ? "open" : ""}`}
         aria-label="Workspace navigation"
         tabIndex={-1}
-        inert={activitiesOpen || notificationsOpen || exportOpen || importOpen ? true : undefined}
-        aria-hidden={activitiesOpen || notificationsOpen || exportOpen || importOpen || undefined}
+        inert={activitiesOpen || notificationsOpen || exportOpen || importOpen || duplicateTarget ? true : undefined}
+        aria-hidden={
+          activitiesOpen || notificationsOpen || exportOpen || importOpen || Boolean(duplicateTarget) || undefined
+        }
       >
         <header className="workspace-header">
           <span className="workspace-avatar">{member.workspace.name.slice(0, 1).toUpperCase()}</span>
@@ -4393,6 +4397,7 @@ function Workspace({
               onVisiblePagesChanged={visiblePagesChanged}
               onCreate={(parentId, kind) => void createPage(kind, parentId)}
               onArchive={(page) => void archive(page)}
+              onDuplicate={setDuplicateTarget}
               onMove={(id, parentId, beforeId, afterId) => void move(id, parentId, beforeId, afterId)}
             />
           </div>
@@ -4475,8 +4480,10 @@ function Workspace({
 
       <section
         className="workspace-content"
-        inert={activitiesOpen || notificationsOpen || exportOpen || importOpen ? true : undefined}
-        aria-hidden={activitiesOpen || notificationsOpen || exportOpen || importOpen || undefined}
+        inert={activitiesOpen || notificationsOpen || exportOpen || importOpen || duplicateTarget ? true : undefined}
+        aria-hidden={
+          activitiesOpen || notificationsOpen || exportOpen || importOpen || Boolean(duplicateTarget) || undefined
+        }
       >
         <CommentPublicationNotice account={workspaceAccountKey} />
         {workspaceError && (
@@ -4705,6 +4712,11 @@ function Workspace({
                               ? "Unpin from space"
                               : "Pin in this space"}
                           </button>
+                          {!activeSelected.taskList && !sidebarHiddenPageIds.has(activeSelected.id) && (
+                            <button data-close-menu onClick={() => setDuplicateTarget(activeSelected)}>
+                              Duplicate…
+                            </button>
+                          )}
                           <button
                             disabled={pendingTemplateId === `save:${activeSelected.id}`}
                             onClick={() =>
@@ -4975,6 +4987,17 @@ function Workspace({
           onQueued={(job) => {
             setJobs((current) => [job, ...current.filter((candidate) => candidate.id !== job.id)]);
             setExportOpen(false);
+            setActivitiesOpen(true);
+          }}
+        />
+      )}
+      {duplicateTarget && (
+        <DuplicateDialog
+          page={duplicateTarget}
+          onClose={() => setDuplicateTarget(null)}
+          onQueued={(job) => {
+            setJobs((current) => [job, ...current.filter((candidate) => candidate.id !== job.id)]);
+            setDuplicateTarget(null);
             setActivitiesOpen(true);
           }}
         />

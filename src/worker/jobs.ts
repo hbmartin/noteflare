@@ -175,6 +175,7 @@ function jsonRecord(value: string) {
 export function jobJson(row: JobRow): Job {
   const result = jsonRecord(row.result_json);
   const options = row.type === "import" ? jsonRecord(row.options_json) : {};
+  const duplicate = row.type === "template_clone" && typeof jsonRecord(row.options_json).placeAfter === "string";
   const warnings = Array.isArray(result.warnings)
     ? result.warnings.filter((warning): warning is string => typeof warning === "string").slice(0, 50)
     : [];
@@ -186,6 +187,7 @@ export function jobJson(row: JobRow): Job {
       ? { importParentId: options.parentId }
       : {}),
     type: row.type,
+    ...(duplicate ? { duplicate: true } : {}),
     status: row.status,
     progress: {
       current: row.progress_current,
@@ -218,6 +220,10 @@ type TemplateCloneOptions = {
   parentId: string | null;
   title: string;
   isTemplate: boolean;
+  /** Duplicates sit directly after this sibling instead of at the end. */
+  placeAfter?: string;
+  /** Duplicates of documents and diagrams may carry their comment threads. */
+  includeComments?: boolean;
 };
 
 type TemplateSourceRow = PageJsonRow & {
@@ -245,7 +251,109 @@ function templateCloneOptions(row: JobRow): TemplateCloneOptions {
     throw new Error("Template clone parent is invalid.");
   }
   if (typeof options.isTemplate !== "boolean") throw new Error("Template clone kind is invalid.");
+  if (options.placeAfter !== undefined && typeof options.placeAfter !== "string")
+    throw new Error("Template clone placement is invalid.");
+  if (options.includeComments !== undefined && typeof options.includeComments !== "boolean")
+    throw new Error("Template clone comment option is invalid.");
   return options as TemplateCloneOptions;
+}
+
+const cloneThreadId = (jobId: string, threadId: string) => sha256Hex(`${jobId}:thread:${threadId}`);
+const cloneCommentId = (jobId: string, commentId: string) => sha256Hex(`${jobId}:comment:${commentId}`);
+
+async function clonedThreadIds(env: Env, job: JobRow, options: TemplateCloneOptions) {
+  const ids = new Map<string, string>();
+  if (!options.includeComments) return ids;
+  const threads = await env.DB.prepare("SELECT id FROM comment_threads WHERE page_id=? AND workspace_id=?")
+    .bind(options.sourcePageId, job.workspace_id)
+    .all<{ id: string }>();
+  for (const thread of threads.results) ids.set(thread.id, await cloneThreadId(job.id, thread.id));
+  return ids;
+}
+
+function isCommentMark(name: string) {
+  return name === "comment" || name.startsWith("comment--");
+}
+
+/**
+ * A copy never points at another page's threads. Without comments every comment mark is removed; with them each
+ * mark follows its thread to the copied thread ID, using the name the comment service derives from that ID.
+ * Notion API receipts belong to the source page and are dropped.
+ */
+async function rewriteSnapshotComments(document: Y.Doc, threadIds: ReadonlyMap<string, string>) {
+  const markNames = new Map<string, string>();
+  for (const target of threadIds.values()) markNames.set(target, `comment--${(await sha256Hex(target)).slice(0, 8)}`);
+  const texts: Y.XmlText[] = [];
+  const visit = (parent: Y.XmlFragment | Y.XmlElement) => {
+    for (const child of parent.toArray()) {
+      if (child instanceof Y.XmlText) texts.push(child);
+      else if (child instanceof Y.XmlElement) visit(child);
+    }
+  };
+  visit(document.getXmlFragment("document-store"));
+  document.transact(() => {
+    for (const text of texts) {
+      let offset = 0;
+      for (const delta of text.toDelta() as Array<{ insert: unknown; attributes?: Record<string, unknown> }>) {
+        const length = typeof delta.insert === "string" ? delta.insert.length : 1;
+        const changes: Record<string, unknown> = {};
+        for (const [name, value] of Object.entries(delta.attributes ?? {})) {
+          if (!isCommentMark(name)) continue;
+          changes[name] = null;
+          const source = value && typeof value === "object" ? (value as Record<string, unknown>).threadId : undefined;
+          const target = typeof source === "string" ? threadIds.get(source) : undefined;
+          if (target) changes[markNames.get(target)!] = { ...(value as Record<string, unknown>), threadId: target };
+        }
+        if (Object.keys(changes).length) text.format(offset, length, changes);
+        offset += length;
+      }
+    }
+    for (const key of [...document.getMap("comments").keys()]) document.getMap("comments").delete(key);
+    const receipts = document.getMap("api-operation-receipts");
+    for (const key of [...receipts.keys()]) receipts.delete(key);
+  });
+}
+
+/** Copies a duplicate's threads and comments with the same deterministic IDs its marks were rewritten to. */
+async function cloneCommentStatements(env: Env, job: JobRow, options: TemplateCloneOptions) {
+  if (!options.includeComments) return [];
+  const threadIds = await clonedThreadIds(env, job, options);
+  if (!threadIds.size) return [];
+  const comments = await env.DB.prepare(
+    `SELECT c.id FROM comments c JOIN comment_threads t ON t.id=c.thread_id WHERE t.page_id=? AND t.workspace_id=?`,
+  )
+    .bind(options.sourcePageId, job.workspace_id)
+    .all<{ id: string }>();
+  const commentIds = await Promise.all(
+    comments.results.map(async ({ id }) => [id, await cloneCommentId(job.id, id)] as const),
+  );
+  const threads = JSON.stringify([...threadIds]);
+  const replies = JSON.stringify(commentIds);
+  const active = "EXISTS (SELECT 1 FROM jobs WHERE id = ? AND attempt = ? AND status = 'running')";
+  // Slack links, operation receipts and notification history stay with the source page.
+  return [
+    env.DB.prepare(
+      `INSERT OR IGNORE INTO comment_threads
+         (id,workspace_id,space_id,page_id,created_by,resolved_at,resolved_by,anchor_json,block_id,legacy_migrated,created_at,updated_at)
+       SELECT json_extract(map.value,'$[1]'),t.workspace_id,?,?,t.created_by,t.resolved_at,t.resolved_by,t.anchor_json,
+              t.block_id,t.legacy_migrated,t.created_at,t.updated_at
+         FROM json_each(?) map JOIN comment_threads t ON t.id=json_extract(map.value,'$[0]')
+        WHERE t.page_id=? AND ${active}`,
+    ).bind(options.targetSpaceId, options.targetPageId, threads, options.sourcePageId, job.id, job.attempt),
+    env.DB.prepare(
+      `INSERT OR IGNORE INTO comments
+         (id,thread_id,parent_id,user_id,body_json,plain_text,deleted_at,created_at,updated_at)
+       SELECT json_extract(comment_map.value,'$[1]'),json_extract(thread_map.value,'$[1]'),
+              (SELECT json_extract(parent_map.value,'$[1]') FROM json_each(?2) parent_map
+                WHERE json_extract(parent_map.value,'$[0]')=c.parent_id),
+              c.user_id,c.body_json,c.plain_text,c.deleted_at,c.created_at,c.updated_at
+         FROM comments c
+         JOIN json_each(?1) thread_map ON json_extract(thread_map.value,'$[0]')=c.thread_id
+         JOIN json_each(?2) comment_map ON json_extract(comment_map.value,'$[0]')=c.id
+        WHERE EXISTS (SELECT 1 FROM jobs WHERE id = ?3 AND attempt = ?4 AND status = 'running')
+        ORDER BY c.parent_id IS NOT NULL, c.created_at, c.id`,
+    ).bind(threads, replies, job.id, job.attempt),
+  ];
 }
 
 export function requireCloneableTemplate(isTaskList: boolean | number | null | undefined) {
@@ -604,12 +712,25 @@ async function stageTemplateClone(env: Env, job: JobRow, options: TemplateCloneO
   if (options.parentId && !parent)
     throw new HttpError(409, "job_failed", "The template destination is no longer available.");
   if (source.kind === "table") await captureTemplateTable(env, job, options);
-  const last = await env.DB.prepare(
-    `SELECT position FROM pages WHERE space_id = ? AND parent_id IS ? AND archived_at IS NULL
-      AND import_job_id IS NULL AND is_template = ? ORDER BY position DESC, id DESC LIMIT 1`,
-  )
-    .bind(options.targetSpaceId, options.parentId, options.isTemplate ? 1 : 0)
-    .first<{ position: string }>();
+  const siblings = `space_id = ? AND parent_id IS ? AND archived_at IS NULL AND import_job_id IS NULL AND is_template = ?`;
+  const anchor = options.placeAfter
+    ? await env.DB.prepare(`SELECT position FROM pages WHERE id = ? AND ${siblings}`)
+        .bind(options.placeAfter, options.targetSpaceId, options.parentId, options.isTemplate ? 1 : 0)
+        .first<{ position: string }>()
+    : null;
+  // A duplicate whose source moved away since the request falls back to the end of the destination.
+  const next = anchor
+    ? await env.DB.prepare(
+        `SELECT position FROM pages WHERE ${siblings} AND position > ? ORDER BY position, id LIMIT 1`,
+      )
+        .bind(options.targetSpaceId, options.parentId, options.isTemplate ? 1 : 0, anchor.position)
+        .first<{ position: string }>()
+    : null;
+  const last = anchor
+    ? null
+    : await env.DB.prepare(`SELECT position FROM pages WHERE ${siblings} ORDER BY position DESC, id DESC LIMIT 1`)
+        .bind(options.targetSpaceId, options.parentId, options.isTemplate ? 1 : 0)
+        .first<{ position: string }>();
   const timestamp = Date.now();
   await env.DB.batch([
     env.DB.prepare(
@@ -623,7 +744,9 @@ async function stageTemplateClone(env: Env, job: JobRow, options: TemplateCloneO
       options.targetSpaceId,
       options.parentId,
       source.kind,
-      generateJitteredKeyBetween(last?.position ?? null, null),
+      anchor
+        ? generateJitteredKeyBetween(anchor.position, next?.position ?? null)
+        : generateJitteredKeyBetween(last?.position ?? null, null),
       options.title,
       source.icon,
       options.isTemplate ? 1 : 0,
@@ -774,7 +897,13 @@ async function initializeTemplateDocument(
   const prefix = page.kind === "diagram" ? "diagrams" : "documents";
   const snapshot = await env.BUCKET.get(`${prefix}/${options.sourcePageId}/epochs/${source.content_epoch}/current.bin`);
   const sourceUpdate = snapshot ? new Uint8Array(await snapshot.arrayBuffer()) : Y.encodeStateAsUpdate(new Y.Doc());
-  const update = rewriteSnapshotAttachments(sourceUpdate, ids, page.kind);
+  let update = rewriteSnapshotAttachments(sourceUpdate, ids, page.kind);
+  if (page.kind === "document") {
+    const document = new Y.Doc();
+    Y.applyUpdate(document, update);
+    await rewriteSnapshotComments(document, await clonedThreadIds(env, job, options));
+    update = Y.encodeStateAsUpdate(document);
+  }
   const inputKey = `jobs/${job.id}/attempts/${job.attempt}/template-content.bin`;
   await env.BUCKET.put(inputKey, update, {
     httpMetadata: { contentType: "application/octet-stream" },
@@ -807,6 +936,7 @@ async function publishTemplateClone(env: Env, job: JobRow, options: TemplateClon
         AND content_epoch = ?
         AND EXISTS (SELECT 1 FROM jobs WHERE id = ? AND attempt = ? AND status = 'running')`,
     ).bind(timestamp, options.targetPageId, job.id, job.attempt, job.id, job.attempt),
+    ...(await cloneCommentStatements(env, job, options)),
     ...refreshPageSearchV2Statements(env.DB, options.targetPageId),
     env.DB.prepare(
       `UPDATE jobs SET status = 'succeeded', progress_current = 4, progress_total = 4,

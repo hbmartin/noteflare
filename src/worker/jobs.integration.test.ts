@@ -2979,6 +2979,162 @@ describe("job execution", () => {
     expect(JSON.stringify(envelope.document)).not.toContain(`/api/attachments/${sourceAttachmentId}`);
   });
 
+  it.each([true, false])("duplicates a document after its source with includeComments=%s", async (includeComments) => {
+    const installed = await bootstrap();
+    const sibling = await worker.fetch(
+      request(installed.cookie, "/api/pages", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ kind: "document", parentId: null }),
+      }),
+      env,
+      createExecutionContext(),
+    );
+    const siblingPage = (await sibling.json<{ page: Page }>()).page;
+    const now = Date.now();
+    await env.DB.batch([
+      env.DB.prepare(
+        "INSERT INTO comment_threads(id,workspace_id,space_id,page_id,created_by,resolved_at,resolved_by,created_at,updated_at) SELECT 'anchored',workspace_id,space_id,id,?,NULL,NULL,?,? FROM pages WHERE id=?",
+      ).bind(installed.userId, now, now, installed.pageId),
+      env.DB.prepare(
+        "INSERT INTO comment_threads(id,workspace_id,space_id,page_id,created_by,resolved_at,resolved_by,created_at,updated_at) SELECT 'resolved',workspace_id,space_id,id,?,?,?,?,? FROM pages WHERE id=?",
+      ).bind(installed.userId, now, installed.userId, now, now, installed.pageId),
+      env.DB.prepare(
+        "INSERT INTO comments(id,thread_id,user_id,body_json,plain_text,created_at,updated_at) VALUES('root','anchored',?,'[]','Root note',?,?),('done','resolved',?,'[]','Done',?,?)",
+      ).bind(installed.userId, now, now, installed.userId, now, now),
+      env.DB.prepare(
+        "INSERT INTO comments(id,thread_id,parent_id,user_id,body_json,plain_text,created_at,updated_at) VALUES('reply','anchored','root',?,'[]','Reply note',?,?)",
+      ).bind(installed.userId, now + 1, now + 1),
+    ]);
+    const source = new Y.Doc();
+    const text = new Y.XmlText();
+    text.insert(0, "Hello", {
+      [`comment--${(await sha256Hex("anchored")).slice(0, 8)}`]: { threadId: "anchored", orphan: false },
+    });
+    text.insert(5, " world", { "comment--deadbeef": { threadId: "missing-thread", orphan: false } });
+    const paragraph = new Y.XmlElement("paragraph");
+    paragraph.insert(0, [text]);
+    const block = new Y.XmlElement("blockContainer");
+    block.setAttribute("id", "duplicate-block");
+    block.insert(0, [paragraph]);
+    const group = new Y.XmlElement("blockGroup");
+    group.insert(0, [block]);
+    source.getXmlFragment("document-store").insert(0, [group]);
+    source.getMap("api-operation-receipts").set("source-operation", "{}");
+    await env.BUCKET.put(`documents/${installed.pageId}/epochs/1/current.bin`, Y.encodeStateAsUpdate(source));
+    await evictDurableObject(env.DOCUMENT.getByName(`${installed.pageId}~1`));
+
+    const bindings = bindingsWith({ NOTES_WORKFLOW: { create: vi.fn(async ({ id }: { id?: string }) => ({ id })) } });
+    const context = createExecutionContext();
+    const queued = await worker.fetch(
+      request(installed.cookie, `/api/pages/${installed.pageId}/duplicate`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ includeComments }),
+      }),
+      bindings,
+      context,
+    );
+    expect(queued.status).toBe(202);
+    const queuedJob = (await queued.json<{ job: Job }>()).job;
+    expect(queuedJob).toMatchObject({ type: "template_clone", duplicate: true, status: "queued" });
+    await waitOnExecutionContext(context);
+    await env.DB.prepare("UPDATE jobs SET status = 'running' WHERE id = ?").bind(queuedJob.id).run();
+    const row = (await env.DB.prepare("SELECT * FROM jobs WHERE id = ?").bind(queuedJob.id).first<JobRow>())!;
+    const step = { do: <T>(_name: string, callback: () => Promise<T>) => callback() };
+    await runTemplateClone(env, row, step as Parameters<typeof runTemplateClone>[2]);
+
+    const job = (
+      await (
+        await worker.fetch(request(installed.cookie, `/api/jobs/${queuedJob.id}`), env, createExecutionContext())
+      ).json<{
+        job: Job;
+      }>()
+    ).job;
+    expect(job).toMatchObject({ status: "succeeded", duplicate: true, result: { pageId: expect.any(String) } });
+    const copyId = job.result!.pageId!;
+    const positions = await env.DB.prepare("SELECT id,title,position,parent_id FROM pages WHERE id IN (?,?,?)")
+      .bind(installed.pageId, copyId, siblingPage.id)
+      .all<{ id: string; title: string; position: string; parent_id: string | null }>();
+    const byId = new Map(positions.results.map((page) => [page.id, page]));
+    const sourceRow = byId.get(installed.pageId)!;
+    const copy = byId.get(copyId)!;
+    expect(copy).toMatchObject({ title: `${sourceRow.title || "Untitled"} (copy)`, parent_id: sourceRow.parent_id });
+    expect(sourceRow.position < copy.position && copy.position < byId.get(siblingPage.id)!.position).toBe(true);
+
+    const threads = await env.DB.prepare(
+      "SELECT id,resolved_at IS NOT NULL resolved FROM comment_threads WHERE page_id=? ORDER BY resolved",
+    )
+      .bind(copyId)
+      .all<{ id: string; resolved: number }>();
+    const anchored = await sha256Hex(`${queuedJob.id}:thread:anchored`);
+    const comments = await env.DB.prepare(
+      "SELECT c.id,c.parent_id,c.plain_text FROM comments c JOIN comment_threads t ON t.id=c.thread_id WHERE t.page_id=? ORDER BY c.created_at,c.plain_text",
+    )
+      .bind(copyId)
+      .all<{ id: string; parent_id: string | null; plain_text: string }>();
+    const notifications = await env.DB.prepare("SELECT count(*) count FROM notifications WHERE page_id=?")
+      .bind(copyId)
+      .first<{ count: number }>();
+    expect(notifications?.count).toBe(0);
+    const content = await worker.fetch(
+      request(installed.cookie, `/api/pages/${copyId}/content`),
+      env,
+      createExecutionContext(),
+    );
+    const document = JSON.stringify((await content.json<{ document: unknown }>()).document);
+    expect(document).toContain("Hello");
+    expect(document).not.toContain("missing-thread");
+    expect(document).not.toContain('"threadId":"anchored"');
+    const root = await sha256Hex(`${queuedJob.id}:comment:root`);
+    expect(threads.results).toEqual(
+      includeComments
+        ? [
+            { id: anchored, resolved: 0 },
+            { id: await sha256Hex(`${queuedJob.id}:thread:resolved`), resolved: 1 },
+          ]
+        : [],
+    );
+    expect(comments.results).toEqual(
+      includeComments
+        ? [
+            { id: await sha256Hex(`${queuedJob.id}:comment:done`), parent_id: null, plain_text: "Done" },
+            { id: root, parent_id: null, plain_text: "Root note" },
+            { id: await sha256Hex(`${queuedJob.id}:comment:reply`), parent_id: root, plain_text: "Reply note" },
+          ]
+        : [],
+    );
+    // Only the copied thread's mark survives, under the copy's thread ID.
+    expect(document.includes(`"type":"comment","attrs":{"threadId":"${anchored}"`)).toBe(includeComments);
+    expect(document.split('"type":"comment"').length - 1).toBe(includeComments ? 1 : 0);
+    expect(
+      await env.DB.prepare("SELECT count(*) count FROM comment_threads WHERE page_id=?")
+        .bind(installed.pageId)
+        .first<{ count: number }>(),
+    ).toEqual({ count: 2 });
+  });
+
+  it("rejects duplicates of templates, row details and invalid options", async () => {
+    const installed = await bootstrap();
+    const duplicate = (pageId: string, body: unknown) =>
+      worker.fetch(
+        request(installed.cookie, `/api/pages/${pageId}/duplicate`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        }),
+        env,
+        createExecutionContext(),
+      );
+    const invalid = await duplicate(installed.pageId, { includeComments: "yes" });
+    expect(invalid.status).toBe(422);
+    await env.DB.prepare("UPDATE pages SET is_template=1 WHERE id=?").bind(installed.pageId).run();
+    const template = await duplicate(installed.pageId, {});
+    expect(template.status).toBe(409);
+    expect(await template.json()).toMatchObject({ error: { code: "template_duplicate" } });
+    expect(await env.DB.prepare("SELECT count(*) count FROM jobs").first<{ count: number }>()).toEqual({ count: 0 });
+  });
+
   it("publishes a diagram template and rewrites image node attachments", async () => {
     const installed = await bootstrap();
     const created = await worker.fetch(

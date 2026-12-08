@@ -19,6 +19,7 @@ function defaultGroupSpace(group: ImportGroup, spaces: Space[], jobSpaceId: stri
 }
 
 function jobTitle(job: Job) {
+  if (job.duplicate) return "Duplicate";
   return {
     import: "Import",
     export: "Export",
