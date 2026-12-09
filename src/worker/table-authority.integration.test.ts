@@ -12,6 +12,7 @@ import {
   enableTableAuthority,
   queryTable,
   repairTableProjection as requestRepairTableProjection,
+  tableRegistry,
   tableRepairStatus,
   tableCommand,
   tableFetch,
@@ -904,7 +905,7 @@ describe("per-table authority", () => {
           const meta = JSON.parse(state.storage.sql.exec<{ value: string }>("SELECT value FROM meta").one().value);
           expect(meta).toMatchObject({
             projectedRevision: pending.revision - 1,
-            repairIntent: { mode: "pure", phase: "publish", revision: later.revision },
+            repairIntent: { version: 4, pureFrom: pending.revision, phase: "publish", revision: later.revision },
           });
           expect(
             state.storage.sql
@@ -1629,7 +1630,7 @@ describe("per-table authority", () => {
         ).repairIntent;
         expect(intent).toMatchObject({
           phase: "blocked",
-          mode: "pure",
+          pureFrom: expect.any(Number),
           generation: 1,
           blocked: { resumePhase: "rows" },
         });
@@ -1722,21 +1723,12 @@ describe("per-table authority", () => {
       await env.DB.prepare("DROP TRIGGER IF EXISTS hold_pure_row_delete").run();
     }
   });
-  it.each([
-    ["new", null],
-    ...(["bookkeeping", "rows", "verify", "blocked"] as const).flatMap((checkpoint) =>
-      (["rows", "entities"] as const).map((replayed) => [checkpoint, replayed] as const),
-    ),
-    // Intents from the build that wrote version 3 already replayed entities, and say so.
-    ["bookkeeping", "version 3"],
-    ["rows", "version 3"],
-  ] as const)(
-    "replays reused column and option deletes (repair checkpoint: %s, earlier build replayed: %s)",
-    async (checkpoint, replayed) => {
+  it.each(["new", "bookkeeping", "rows", "verify", "blocked"] as const)(
+    "replays reused column and option deletes exactly once (repair checkpoint: %s)",
+    async (checkpoint) => {
       const { pageId, member } = await fixture();
       const stub = env.TABLE.getByName(pageId);
       const foreign = checkpoint === "blocked" ? await fixture() : null;
-      const repeated = replayed === "entities" && checkpoint !== "bookkeeping";
       await enableTableAuthority(env, member, pageId);
       await write(pageId, member, "create_column", { id: "status", name: "Status", type: "text" });
       await write(pageId, member, "create_column", { id: "stage", name: "Stage", type: "select" });
@@ -1789,46 +1781,29 @@ describe("per-table authority", () => {
           "CREATE TRIGGER count_repair_option_delete AFTER DELETE ON table_select_options WHEN OLD.id='todo' BEGIN INSERT INTO pure_repair_effects VALUES('option'); END",
         ),
       ]);
-      const checkpointLegacyRepair = () =>
+      const checkpointRepair = () =>
         runInDurableObject(stub, async (instance, state) => {
-          const internal = instance as unknown as {
-            resumeRepair(): Promise<unknown>;
-            shouldReplayEntityDeletion(entity: { kind: string; id: string }): boolean;
-          };
-          const shouldReplay = internal.shouldReplayEntityDeletion;
-          // Reproduce an older build's checkpoint: an unmarked version 2 one that replayed rows only, or also
-          // entities, where a reused column replayed only while the stored table had it; or a version 3 one.
-          internal.shouldReplayEntityDeletion = (entity) =>
-            replayed === "rows"
-              ? entity.kind === "row" && shouldReplay.call(internal, entity)
-              : replayed === "entities" && entity.kind === "column"
-                ? state.storage.sql.exec("SELECT id FROM properties WHERE id=?", entity.id).toArray().length > 0
-                : shouldReplay.call(internal, entity);
-          try {
-            expect(await internal.resumeRepair()).toEqual({ pending: true });
-            const blocked = "table_projection_blocked";
-            const secondTurn =
-              foreign || checkpoint === "verify"
-                ? await internal.resumeRepair().catch((error: { code: string }) => error.code)
-                : undefined;
-            const expectedSecondTurn = checkpoint === "verify" ? { pending: true } : undefined;
-            expect(secondTurn).toEqual(foreign ? blocked : expectedSecondTurn);
-          } finally {
-            internal.shouldReplayEntityDeletion = shouldReplay;
-          }
+          const internal = instance as unknown as { resumeRepair(): Promise<unknown> };
+          expect(await internal.resumeRepair()).toEqual({ pending: true });
+          const secondTurn =
+            foreign || checkpoint === "verify"
+              ? await internal.resumeRepair().catch((error: { code: string }) => error.code)
+              : undefined;
+          const expectedSecondTurn = checkpoint === "verify" ? { pending: true } : undefined;
+          expect(secondTurn).toEqual(foreign ? "table_projection_blocked" : expectedSecondTurn);
           const meta = JSON.parse(
             state.storage.sql.exec<{ value: string }>("SELECT value FROM meta WHERE id=1").one().value,
           );
-          // The previous build reads any version 2 intent, so a rollback keeps this repair going.
-          expect(meta.repairIntent).toMatchObject({ phase: checkpoint, mode: "pure", version: 2, replayFormat: 2 });
-          expect(meta.repairIntent.bookkeeping).toBeDefined();
-          delete meta.repairIntent.replayFormat;
-          if (replayed === "version 3") meta.repairIntent.version = 3;
-          state.storage.sql.exec("UPDATE meta SET value=? WHERE id=1", JSON.stringify(meta));
+          expect(meta.repairIntent).toMatchObject({
+            version: 4,
+            phase: checkpoint,
+            pureFrom: expect.any(Number),
+            bookkeeping: expect.any(Object),
+          });
         });
       try {
         if (checkpoint !== "new") {
-          await checkpointLegacyRepair();
+          await checkpointRepair();
           await evictDurableObject(stub);
         }
         const alarmAdvanced = foreign ? await advanceTableAlarm(stub) : false;
@@ -1862,10 +1837,8 @@ describe("per-table authority", () => {
           ).results,
         ).toEqual([
           { kind: "bookkeeping", count: 6 },
-          // Unmarked checkpoints can't say whether entities were replayed. Once the headers came back, those deletes
-          // run again; before that, a repeat finds nothing to delete.
-          { kind: "column", count: repeated ? 2 : 1 },
-          { kind: "option", count: repeated ? 2 : 1 },
+          { kind: "column", count: 1 },
+          { kind: "option", count: 1 },
         ]);
       } finally {
         await env.DB.batch([
@@ -1877,7 +1850,7 @@ describe("per-table authority", () => {
       }
     },
   );
-  it("skips the deletion catch-up when an unmarked repair's publish already committed", async () => {
+  it("acknowledges a committed repair without re-fencing or changing newly published forms", async () => {
     const { pageId, member } = await fixture();
     const stub = env.TABLE.getByName(pageId);
     await enableTableAuthority(env, member, pageId);
@@ -1925,30 +1898,87 @@ describe("per-table authority", () => {
         } finally {
           internal.env = original;
         }
-        // Make it look like the build before replay formats left this repair mid-publish.
         const meta = JSON.parse(
           state.storage.sql.exec<{ value: string }>("SELECT value FROM meta WHERE id=1").one().value,
         );
-        expect(meta.repairIntent).toMatchObject({ phase: "publish", mode: "pure", version: 2, replayFormat: 2 });
-        delete meta.repairIntent.replayFormat;
-        state.storage.sql.exec("UPDATE meta SET value=? WHERE id=1", JSON.stringify(meta));
+        expect(meta.repairIntent).toMatchObject({ phase: "publish", version: 4, pureFrom: expect.any(Number) });
       });
       // The committed publish lifted the fence, so a form can use the recreated column before the repair resumes.
       expect(await registryState()).toBe("do");
       await repairForm(pageId, "late-form", [{ columnId: "status" }]).run();
+      await env.DB.prepare(
+        "CREATE TRIGGER count_repair_registry_write AFTER UPDATE OF state ON table_authority BEGIN INSERT INTO pure_repair_effects VALUES('registry'); END",
+      ).run();
+      const published = (await tableRegistry(env, pageId))!;
+      for (const offset of [-1, 1]) {
+        await env.DB.prepare("UPDATE table_authority SET projected_revision=? WHERE page_id=?")
+          .bind(published.projected_revision + offset, pageId)
+          .run();
+        await expect(requestRepairTableProjection(env, member, pageId)).rejects.toMatchObject({
+          status: 409,
+          code: "table_revision_conflict",
+        });
+        expect(await registryState()).toBe("do");
+      }
+      await env.DB.prepare("UPDATE table_authority SET projected_revision=? WHERE page_id=?")
+        .bind(published.projected_revision, pageId)
+        .run();
       await evictDurableObject(stub);
       await finishAlarmRepair(pageId);
       expect((await tableRepairStatus(env, pageId)).state).toBe("complete");
       expect((await verifyTableProjection(env, pageId)).projectionMatches).toBe(true);
       expect(await registryState()).toBe("do");
       expect(await env.DB.prepare("SELECT active FROM public_forms WHERE id='late-form'").first("active")).toBe(1);
-      expect(await env.DB.prepare("SELECT count(*) count FROM pure_repair_effects").first("count")).toBe(1);
+      expect((await env.DB.prepare("SELECT kind FROM pure_repair_effects").all()).results).toEqual([
+        { kind: "column" },
+      ]);
+      await runInDurableObject(stub, async (_instance, state) => {
+        const meta = JSON.parse(
+          state.storage.sql.exec<{ value: string }>("SELECT value FROM meta WHERE id=1").one().value,
+        );
+        expect(meta.projectedRevision).toBe(published.projected_revision);
+        expect(meta.repairIntent).toBeUndefined();
+        expect(state.storage.sql.exec("SELECT count(*) count FROM projection_steps").one()).toEqual({ count: 0 });
+        expect(await state.storage.getAlarm()).toBeNull();
+      });
     } finally {
       await env.DB.batch([
         env.DB.prepare("DROP TRIGGER IF EXISTS count_repair_column_delete"),
+        env.DB.prepare("DROP TRIGGER IF EXISTS count_repair_registry_write"),
         env.DB.prepare("DROP TABLE IF EXISTS pure_repair_effects"),
       ]);
     }
+  });
+  it("parks an unsupported checkpoint without changing it or lifting the fence", async () => {
+    const { pageId, member } = await fixture();
+    const stub = env.TABLE.getByName(pageId);
+    await enableTableAuthority(env, member, pageId);
+    await requestRepairTableProjection(env, member, pageId);
+    const checkpoint = await runInDurableObject(stub, (_instance, state) => {
+      const meta = JSON.parse(
+        state.storage.sql.exec<{ value: string }>("SELECT value FROM meta WHERE id=1").one().value,
+      );
+      meta.repairIntent.version = 3;
+      const stored = JSON.stringify(meta);
+      state.storage.sql.exec("UPDATE meta SET value=? WHERE id=1", stored);
+      return stored;
+    });
+    await evictDurableObject(stub);
+    expect(await tableRepairStatus(env, pageId)).toMatchObject({
+      state: "blocked",
+      phase: "blocked",
+      reason: "This repair checkpoint uses an unsupported format.",
+    });
+    await expect(requestRepairTableProjection(env, member, pageId)).rejects.toMatchObject({
+      status: 409,
+      code: "table_repair_format_unsupported",
+    });
+    expect(await advanceTableAlarm(stub)).toBe(true);
+    expect(await advanceTableAlarm(stub)).toBe(false);
+    expect(await tableRegistryForTest(pageId)).toMatchObject({ state: "repairing" });
+    await runInDurableObject(stub, (_instance, state) => {
+      expect(state.storage.sql.exec("SELECT value FROM meta WHERE id=1").one()).toEqual({ value: checkpoint });
+    });
   });
   it.each(["delete_option", "delete_column"] as const)(
     "repairs an option reused under a different property after %s",
@@ -2993,7 +3023,7 @@ describe("per-table authority", () => {
         );
         expect(meta).toMatchObject({
           projectedRevision: 1,
-          repairIntent: { phase: "headers", headerFormat: 2, headerStep: 1 },
+          repairIntent: { phase: "headers", version: 4, headerStep: 1 },
         });
         return prepared;
       } finally {
@@ -3030,13 +3060,6 @@ describe("per-table authority", () => {
     await changeProjection(pageId, [
       { sql: "UPDATE table_columns SET page_id=? WHERE id='late-header'", binds: [pageId] },
     ]);
-    await runInDurableObject(env.TABLE.getByName(pageId), (_instance, state) => {
-      const meta = JSON.parse(
-        state.storage.sql.exec<{ value: string }>("SELECT value FROM meta WHERE id=1").one().value,
-      );
-      meta.repairIntent.headerFormat = 1;
-      state.storage.sql.exec("UPDATE meta SET value=? WHERE id=1", JSON.stringify(meta));
-    });
     await evictDurableObject(env.TABLE.getByName(pageId));
     await requestRepairTableProjection(env, member, pageId);
     await finishAlarmRepair(pageId);
@@ -3107,7 +3130,8 @@ describe("per-table authority", () => {
           expect(meta).toMatchObject({
             projectedRevision: pending.revision - 1,
             repairIntent: {
-              mode: "pure",
+              version: 4,
+              pureFrom: pending.revision,
               phase: "bookkeeping",
               bookkeeping: { revision: pending.revision, position: 0, statement: 99 },
             },
