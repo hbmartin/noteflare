@@ -337,15 +337,18 @@ The production workflow stops when `0011_page_move_receipt_envelopes.sql` or a g
 
 Table repairs save their progress in a checkpoint format that earlier releases did not write. A repair that an earlier
 release left unfinished is parked after the upgrade: its [repair status](OPERATIONS.md#table-projection-repair)
-reports `blocked`, its table stays fenced, and writes to it return 503. A table owner restarts it with
+reports `blocked` and its Durable Object rejects writes with 503. A table owner resumes it with
 `POST /api/tables/:pageId/repair`.
 
-To avoid parked repairs, deploy when no repair is running. In D1,
-`SELECT page_id FROM table_authority WHERE state = 'repairing';` lists the tables still fenced for repair. Tables in
-`seeding` are migrating, not repairing. A repair that starts while the deploy is in progress is parked, and an owner can
-restart it.
+Use `SELECT page_id FROM table_authority WHERE state = 'repairing';` to inventory D1 repair fences. For each table
+that may have been repairing, including tables in `do`, have an owner check
+`GET /api/tables/:pageId/authority/verification` for unfinished checkpoints. A repair remains unfinished until the
+endpoint reports `repair.state = 'complete'` with `verification.projectionMatches = true`. D1 can return to `do`
+before the Durable Object acknowledges publication. Tables in `seeding` are still migrating.
 
-Rolling back needs no extra step: earlier releases restart a repair whose checkpoint they don't recognize.
+Before rolling back to a release that predates the repair fixes, pause new repair requests and complete and verify
+active repairs on the running release, including any parked legacy checkpoints. If a repair cannot finish, deploy a
+compatible forward fix. Releases that predate version 4 can discard pending deletion replay when resuming a v4 checkpoint.
 
 ## Rollback
 
@@ -369,4 +372,5 @@ To roll back a release that included a migration:
    reconnect; page metadata does not. Verify page tree, membership, and version listings before
    reopening access.
 
-If the release contained no migration, `pnpm wrangler rollback` alone is sufficient.
+For a code-only rollback, follow the repair checkpoint guidance above and select the previous compatible Worker version
+in the dashboard or with `pnpm wrangler rollback` for the target environment.

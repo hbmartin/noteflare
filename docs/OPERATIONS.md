@@ -280,12 +280,17 @@ returns pending and schedules one rebuild; polling does not consume another atte
 mismatch parks repair. Resolve the reported ownership or content issue before explicitly
 retrying POST. Accepted permanent deletion has its own stop intent and does not start repair.
 
-After an upgrade, a repair that an earlier release left unfinished is parked. Its status reports `blocked`
-with a reason that names the earlier release, and its table stays fenced, so writes return 503
-`table_projection_repairing`. Retrying POST restarts the repair behind the fence. If D1 had already
-committed the earlier release's publish, the retry only acknowledges it. If D1 lifts the fence before a
-repair publishes, for example after a restore, the repair fences the table again and verifies its content
-before publishing.
+After an upgrade, a repair left by an earlier release reports `blocked` until an owner retries POST.
+The Durable Object rejects writes with `table_projection_repairing` even when D1 reports `do`.
+An owner retry preserves recorded deletion progress. For older checkpoints that omitted this progress,
+the retry can catch up missed property, option, and view deletes while the original fence is still in place.
+An ambiguous delete can invalidate a publication again.
+
+When a publish checkpoint remains after D1 returns to `do`, repair checks the current projection before
+acknowledging it. If the projection is stale, repair acquires a fence and verifies the rebuilt content before
+publishing. If D1 is ahead of the Durable Object, repair returns `409 table_revision_conflict` and keeps
+the checkpoint and journal. Resolve the revision mismatch before retrying. If the fence lifted while a legacy
+repair still had ambiguous deletion work, recover from a consistent backup or deploy a compatible forward fix.
 
 ## Document size and the sticky read-only flag
 
