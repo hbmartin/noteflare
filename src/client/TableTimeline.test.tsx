@@ -335,33 +335,91 @@ describe("TableTimeline", () => {
       expect(onChange).toHaveBeenCalledWith(expect.objectContaining({ id: "Build" }), expect.any(Object));
     });
 
-    it.each([false, true])("requires fresh movement after the picker row disappears (moves: %s)", (moves) => {
-      const { onLink, dependencies } = linked();
+    describe("when rows move under a still pointer", () => {
       const visibleRows = [...rows, row("Ship", "2026-11-18", null), row("Release", "2026-11-19", null)];
-      const { container, update } = setup({ rows: visibleRows, dependencies });
-      fireEvent.click(connectorOf("Design"));
-      const connector = connectorOf("Build");
       const point = { clientX: 40, clientY: 50, pointerId: 2 };
-      fireEvent.pointerDown(connector, { button: 0, clientX: 10, clientY: 10, pointerId: point.pointerId });
-      fireEvent.pointerMove(connector, point);
-      expect(container.querySelector(".table-timeline-link.is-drawing")).not.toBeNull();
+      const drawing = (container: HTMLElement) => container.querySelectorAll(".table-timeline-link.is-drawing").length;
+      /** Starts a link drag from Build, aimed at Ship. Hit-testing then answers with whichever row `under.id` names. */
+      const aimAtShip = (container: HTMLElement) => {
+        const under = { id: "Ship" };
+        document.elementFromPoint = vi.fn(() => container.querySelector(`[data-timeline-row="${under.id}"]`));
+        const connector = connectorOf("Build");
+        fireEvent.pointerDown(connector, { button: 0, clientX: 10, clientY: 10, pointerId: point.pointerId });
+        fireEvent.pointerMove(connector, point);
+        expect(drawing(container)).toBe(1);
+        return { connector, under };
+      };
+      const shipLink = [expect.objectContaining({ id: "Ship" }), "Build", true];
+      const releaseLink = [expect.objectContaining({ id: "Release" }), "Build", true];
 
-      update({ rows: visibleRows.slice(1) });
-      expect(screen.queryByLabelText("Waiting row")).not.toBeInTheDocument();
-      fireEvent.pointerMove(connector, point);
-      expect(container.querySelector(".table-timeline-link.is-drawing")).toBeNull();
+      it.each([false, true])("requires fresh movement after the picker row disappears (moves: %s)", (moves) => {
+        const { onLink, dependencies } = linked();
+        const { container, update } = setup({ rows: visibleRows, dependencies });
+        fireEvent.click(connectorOf("Design"));
+        const { connector, under } = aimAtShip(container);
 
-      document.elementFromPoint = vi.fn(() =>
-        container.querySelector(moves ? '[data-timeline-row="Ship"]' : '[data-timeline-row="Release"]'),
+        under.id = "Release";
+        update({ rows: visibleRows.slice(1) });
+        expect(screen.queryByLabelText("Waiting row")).not.toBeInTheDocument();
+        expect(drawing(container)).toBe(0);
+        // Browsers repeat the last position after a layout change.
+        fireEvent.pointerMove(connector, point);
+        expect(drawing(container)).toBe(0);
+
+        const release = moves ? { ...point, clientY: 51 } : point;
+        if (moves) {
+          under.id = "Ship";
+          fireEvent.pointerMove(connector, release);
+        }
+        expect(drawing(container)).toBe(Number(moves));
+        fireEvent.pointerUp(connector, release);
+        fireEvent.click(connector, { detail: 1 });
+        expect(screen.queryByLabelText("Waiting row")).not.toBeInTheDocument();
+        expect(onLink.mock.calls).toEqual(moves ? [shipLink] : []);
+      });
+
+      it("keeps the drop when the picker closes without moving the row under the pointer", () => {
+        const { onLink, dependencies } = linked();
+        const { container } = setup({ rows: visibleRows, dependencies });
+        fireEvent.click(connectorOf("Design"));
+        const { connector } = aimAtShip(container);
+        fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+        expect(screen.queryByLabelText("Waiting row")).not.toBeInTheDocument();
+        expect(drawing(container)).toBe(1);
+        fireEvent.pointerUp(connector, point);
+        expect(onLink.mock.calls).toEqual([shipLink]);
+      });
+
+      it("ignores a still drop after keyboard activation opens the picker mid-drag", () => {
+        const { onLink, dependencies } = linked();
+        const { container } = setup({ rows: visibleRows, dependencies });
+        const { connector, under } = aimAtShip(container);
+        under.id = "Release";
+        fireEvent.click(connector, { detail: 0 });
+        expect(screen.getByLabelText("Waiting row")).toBeInTheDocument();
+        expect(drawing(container)).toBe(0);
+        fireEvent.pointerUp(connector, point);
+        expect(onLink).not.toHaveBeenCalled();
+      });
+
+      it.each(["stays", "moves", "releases elsewhere"] as const)(
+        "drops only where it last aimed after remote edits reorder rows (pointer %s)",
+        (pointer) => {
+          const { onLink, dependencies } = linked();
+          const { container, update } = setup({ rows: visibleRows, dependencies });
+          const { connector, under } = aimAtShip(container);
+          under.id = "Release";
+          update({ rows: [visibleRows[0]!, visibleRows[1]!, visibleRows[3]!, visibleRows[2]!] });
+          expect(drawing(container)).toBe(0);
+          fireEvent.pointerMove(connector, point);
+          expect(drawing(container)).toBe(0);
+          const release = pointer === "stays" ? point : { ...point, clientY: 52 };
+          if (pointer === "moves") fireEvent.pointerMove(connector, release);
+          expect(drawing(container)).toBe(Number(pointer === "moves"));
+          fireEvent.pointerUp(connector, release);
+          expect(onLink.mock.calls).toEqual(pointer === "stays" ? [] : [releaseLink]);
+        },
       );
-      const release = moves ? { ...point, clientY: 51 } : point;
-      if (moves) fireEvent.pointerMove(connector, release);
-      expect(container.querySelectorAll(".table-timeline-link.is-drawing")).toHaveLength(Number(moves));
-      fireEvent.pointerUp(connector, release);
-      fireEvent.click(connector, { detail: 1 });
-      expect(screen.queryByLabelText("Waiting row")).not.toBeInTheDocument();
-      const expectedLink = [expect.objectContaining({ id: "Ship" }), "Build", true];
-      expect(onLink.mock.calls).toEqual(moves ? [expectedLink] : []);
     });
 
     it("shows links read-only without connectors or removal", () => {

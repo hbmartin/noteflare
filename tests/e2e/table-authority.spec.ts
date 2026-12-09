@@ -235,89 +235,94 @@ test("Timeline pointer activation, linked dependency picker, paging and Undo", a
   }
 });
 
-test("Timeline ignores a stationary dependency drop when the picker row is deleted", async ({ page }, testInfo) => {
-  test.skip(testInfo.project.use.hasTouch === true, "Requires desktop mouse input");
-  const f = await migratedTable(page);
-  const start = `${f.table.id}-start`;
-  const viewId = "timeline-drop";
-  const relationId = "blocked";
-  const today = new Date().toISOString().slice(0, 10);
-  await f.command("create_column", { id: start, name: "Starts", type: "date" });
-  await f.command("bulk", {
-    commands: ["Picker", "Source", "Target", "Later 1", "Later 2", "Later 3"].map((name, index) => ({
-      kind: "create_row",
-      payload: { id: `${f.table.id}-row-${index}`, values: { [f.title]: name, [start]: today } },
-    })),
-  });
-  const revision = await page.request.get(`/api/tables/${f.table.id}/query`).then((response) => response.json());
-  await f.command(
-    "define_relation",
-    { definition: { version: 1, id: relationId, name: "Blocked by", targetPageId: f.table.id, multiple: true } },
-    revision.revision,
-  );
-  await f.command("save_view", {
-    id: viewId,
-    name: "Timeline drop",
-    kind: "timeline",
-    columnId: start,
-    timeline: {
-      endColumnId: null,
-      zoom: "week",
-      timeZone: "UTC",
-      dependencyRelationId: relationId,
-      dependencyShift: "overlap",
-    },
-  });
-  await page.goto(`/?page=${f.table.id}`);
-  await page.getByLabel("Saved table view").selectOption(viewId);
-  await page.getByRole("button", { name: "Add dependency from Picker" }).press("Enter");
-  const picker = page.getByLabel("Waiting row");
-  const connector = page.getByRole("button", { name: "Add dependency from Source" });
-  const target = page.getByRole("button", { name: /^Target:/ });
-  const draw = page.locator(".table-timeline-link.is-drawing");
-  await expect(picker).toBeVisible();
-  const relationWrites: string[] = [];
-  page.on("request", (request) => {
-    if (
-      request.method() === "POST" &&
-      new URL(request.url()).pathname === `/api/tables/${f.table.id}/commands` &&
-      request.postDataJSON()?.kind === "set_relation"
-    )
-      relationWrites.push(request.postDataJSON().payload.rowId);
-  });
-  const dragToTarget = async () => {
-    await connector.scrollIntoViewIfNeeded();
-    const from = (await connector.boundingBox())!;
-    const to = (await target.boundingBox())!;
-    const point = { x: to.x + to.width / 2, y: to.y + to.height / 2 };
-    await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
-    await page.mouse.down();
-    await page.mouse.move(point.x, point.y, { steps: 6 });
-    await expect(draw).toHaveCount(1);
-    return point;
-  };
-
-  const point = await dragToTarget();
-  try {
-    await f.command("delete_row", { rowId: `${f.table.id}-row-0` });
-    await expect(picker).toHaveCount(0);
-    const shiftedRow = await page.evaluate(
-      ({ x, y }) => document.elementFromPoint(x, y)?.closest("[data-timeline-row]")?.getAttribute("data-timeline-row"),
-      point,
+for (const withPicker of [true, false])
+  test(`Timeline ignores a stationary dependency drop when ${withPicker ? "the picker row" : "a row above"} is deleted`, async ({
+    page,
+  }, testInfo) => {
+    test.skip(testInfo.project.use.hasTouch === true, "Requires desktop mouse input");
+    const f = await migratedTable(page);
+    const start = `${f.table.id}-start`;
+    const viewId = "timeline-drop";
+    const relationId = "blocked";
+    const today = new Date().toISOString().slice(0, 10);
+    await f.command("create_column", { id: start, name: "Starts", type: "date" });
+    await f.command("bulk", {
+      commands: ["Picker", "Source", "Target", "Later 1", "Later 2", "Later 3"].map((name, index) => ({
+        kind: "create_row",
+        payload: { id: `${f.table.id}-row-${index}`, values: { [f.title]: name, [start]: today } },
+      })),
+    });
+    const revision = await page.request.get(`/api/tables/${f.table.id}/query`).then((response) => response.json());
+    await f.command(
+      "define_relation",
+      { definition: { version: 1, id: relationId, name: "Blocked by", targetPageId: f.table.id, multiple: true } },
+      revision.revision,
     );
-    expect(shiftedRow).toBeTruthy();
-    expect(shiftedRow).not.toBe(`${f.table.id}-row-2`);
-    await expect(draw).toHaveCount(0);
-  } finally {
-    await page.mouse.up();
-  }
-  await expect(picker).toHaveCount(0);
+    await f.command("save_view", {
+      id: viewId,
+      name: "Timeline drop",
+      kind: "timeline",
+      columnId: start,
+      timeline: {
+        endColumnId: null,
+        zoom: "week",
+        timeZone: "UTC",
+        dependencyRelationId: relationId,
+        dependencyShift: "overlap",
+      },
+    });
+    await page.goto(`/?page=${f.table.id}`);
+    await page.getByLabel("Saved table view").selectOption(viewId);
+    if (withPicker) await page.getByRole("button", { name: "Add dependency from Picker" }).press("Enter");
+    const picker = page.getByLabel("Waiting row");
+    const connector = page.getByRole("button", { name: "Add dependency from Source" });
+    const target = page.getByRole("button", { name: /^Target:/ });
+    const draw = page.locator(".table-timeline-link.is-drawing");
+    await expect(picker).toHaveCount(Number(withPicker));
+    const relationWrites: string[] = [];
+    page.on("request", (request) => {
+      if (
+        request.method() === "POST" &&
+        new URL(request.url()).pathname === `/api/tables/${f.table.id}/commands` &&
+        request.postDataJSON()?.kind === "set_relation"
+      )
+        relationWrites.push(request.postDataJSON().payload.rowId);
+    });
+    const dragToTarget = async () => {
+      await connector.scrollIntoViewIfNeeded();
+      const from = (await connector.boundingBox())!;
+      const to = (await target.boundingBox())!;
+      const point = { x: to.x + to.width / 2, y: to.y + to.height / 2 };
+      await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
+      await page.mouse.down();
+      await page.mouse.move(point.x, point.y, { steps: 6 });
+      await expect(draw).toHaveCount(1);
+      return point;
+    };
 
-  await dragToTarget();
-  await page.mouse.up();
-  await expect(page.getByRole("button", { name: "Target waits on Source" })).toBeVisible();
-  expect(relationWrites).toEqual([`${f.table.id}-row-2`]);
-});
+    const point = await dragToTarget();
+    try {
+      await f.command("delete_row", { rowId: `${f.table.id}-row-0` });
+      await expect(page.getByRole("button", { name: /^Picker:/ })).toHaveCount(0);
+      await expect(picker).toHaveCount(0);
+      const shiftedRow = await page.evaluate(
+        ({ x, y }) =>
+          document.elementFromPoint(x, y)?.closest("[data-timeline-row]")?.getAttribute("data-timeline-row"),
+        point,
+      );
+      expect(shiftedRow).toBeTruthy();
+      expect(shiftedRow).not.toBe(`${f.table.id}-row-2`);
+      await expect(draw).toHaveCount(0);
+    } finally {
+      await page.mouse.up();
+    }
+    await expect(picker).toHaveCount(0);
+
+    await dragToTarget();
+    await page.mouse.up();
+    await expect(page.getByRole("button", { name: "Target waits on Source" })).toBeVisible();
+    expect(relationWrites).toEqual([`${f.table.id}-row-2`]);
+  });
 
 test("Timeline keeps compact drags and date navigation usable", async ({ page }, testInfo) => {
   test.skip(testInfo.project.use.hasTouch === true, "Requires desktop mouse input");
