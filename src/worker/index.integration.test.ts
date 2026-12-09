@@ -9559,7 +9559,7 @@ describe("collaborative table repair responses", () => {
         state.storage.sql.exec<{ value: string }>("SELECT value FROM meta WHERE id=1").one().value,
       );
       meta.repairIntent = {
-        version: 2,
+        version: 4,
         generation: meta.generation,
         revision: meta.revision,
         phase: "blocked",

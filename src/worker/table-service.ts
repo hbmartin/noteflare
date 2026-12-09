@@ -114,7 +114,11 @@ async function fetchResolvedTable(
   if (!registry || !readableAuthorityState(registry.state))
     throw new HttpError(409, "table_authority_required", "Enable collaboration for this table first.");
   if (write && registry.state === "repairing")
-    throw new HttpError(503, "table_projection_repairing", "Table projection repair is running. Retry shortly.");
+    throw new HttpError(
+      503,
+      "table_projection_repairing",
+      "Table projection repair is in progress. If it stays blocked, a table owner can retry it.",
+    );
   const socketExpiresAt = Math.min(member.session.expiresAt.getTime(), Date.now() + REALTIME_GRANT_MS);
   const expiresAt = path.startsWith("/socket") ? Math.min(socketExpiresAt, Date.now() + 60_000) : Date.now() + 60_000;
   const authGeneration = path.startsWith("/socket")

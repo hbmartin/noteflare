@@ -280,6 +280,13 @@ returns pending and schedules one rebuild; polling does not consume another atte
 mismatch parks repair. Resolve the reported ownership or content issue before explicitly
 retrying POST. Accepted permanent deletion has its own stop intent and does not start repair.
 
+After an upgrade, a repair that an earlier release left unfinished is parked. Its status reports `blocked`
+with a reason that names the earlier release, and its table stays fenced, so writes return 503
+`table_projection_repairing`. Retrying POST restarts the repair behind the fence. If D1 had already
+committed the earlier release's publish, the retry only acknowledges it. If D1 lifts the fence before a
+repair publishes, for example after a restore, the repair fences the table again and verifies its content
+before publishing.
+
 ## Document size and the sticky read-only flag
 
 Documents warn at 16 MiB and are forced read-only by the server at 24 MiB.

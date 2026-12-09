@@ -1705,7 +1705,7 @@ describe("publication recovery scheduling regressions", () => {
       const meta = JSON.parse(
         state.storage.sql.exec<{ value: string }>("SELECT value FROM meta WHERE id=1").one().value,
       );
-      meta.repairIntent = { generation: meta.generation, version: 2, phase: "blocked" };
+      meta.repairIntent = { generation: meta.generation, version: 4, phase: "blocked" };
       state.storage.sql.exec("UPDATE meta SET value=? WHERE id=1", JSON.stringify(meta));
     });
     await expect(validatePublicationTableViews(configured(), config, scope)).resolves.toBeUndefined();
@@ -2029,7 +2029,7 @@ it("keeps table-readiness failures at their checkpoint through unrelated edits",
   await processPublicationBuildJob(configured(), { publicationId: "site", generation });
   await runInDurableObject(stub, (_instance, state) => {
     const meta = JSON.parse(state.storage.sql.exec<{ value: string }>("SELECT value FROM meta WHERE id=1").one().value);
-    meta.repairIntent = { generation: meta.generation, version: 2, phase: "blocked" };
+    meta.repairIntent = { generation: meta.generation, version: 4, phase: "blocked" };
     state.storage.sql.exec("UPDATE meta SET value=? WHERE id=1", JSON.stringify(meta));
   });
   const { enqueuePendingPublications } = await import("./publications");

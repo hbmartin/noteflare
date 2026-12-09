@@ -335,17 +335,17 @@ The production workflow stops when `0011_page_move_receipt_envelopes.sql` or a g
 
 ## Table projection repair checkpoints
 
-The version-4 repair checkpoint format requires a drained upgrade. Complete blocked repairs on the live Worker first.
-Before merging a change that triggers automatic deployment, pause new `POST /api/tables/:pageId/repair` and
-`POST /api/tables/:pageId/authority` requests on every application entry point, including the custom domain and
-`workers.dev`. Wait for requests already admitted to finish and leave repair alarms running.
+Table repairs save their progress in a checkpoint format that earlier releases did not write. A repair that an earlier
+release left unfinished is parked after the upgrade: its [repair status](OPERATIONS.md#table-projection-repair)
+reports `blocked`, its table stays fenced, and writes to it return 503. A table owner restarts it with
+`POST /api/tables/:pageId/repair`.
 
-List tables in D1 with `SELECT page_id, state FROM table_authority WHERE state <> 'd1';`. Wait until every
-listed table is in `do` and its [repair status](OPERATIONS.md#table-projection-repair) is `complete`.
-Check both sources because D1 can return to `do` before the Durable Object clears its publish checkpoint.
-If a repair is blocked, resolve it on the live Worker and repeat the drain before deploying. Reopen the endpoints
-after confirming the new Worker is healthy. Once it starts writing version-4 checkpoints, deploy a forward fix
-if recovery is needed.
+To avoid parked repairs, deploy when no repair is running. In D1,
+`SELECT page_id FROM table_authority WHERE state = 'repairing';` lists the tables still fenced for repair. Tables in
+`seeding` are migrating, not repairing. A repair that starts while the deploy is in progress is parked, and an owner can
+restart it.
+
+Rolling back needs no extra step: earlier releases restart a repair whose checkpoint they don't recognize.
 
 ## Rollback
 
@@ -369,4 +369,4 @@ To roll back a release that included a migration:
    reconnect; page metadata does not. Verify page tree, membership, and version listings before
    reopening access.
 
-For a release with no migration or checkpoint format change, use `pnpm wrangler rollback`.
+If the release contained no migration, `pnpm wrangler rollback` alone is sufficient.

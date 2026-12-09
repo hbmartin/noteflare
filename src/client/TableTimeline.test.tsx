@@ -418,6 +418,31 @@ describe("TableTimeline", () => {
         expect(onLink.mock.calls).toEqual([shipLink]);
       });
 
+      it("follows a layout shift that fires no event before a still release", () => {
+        vi.useFakeTimers({ toFake: ["requestAnimationFrame", "cancelAnimationFrame"] });
+        try {
+          const { onLink, dependencies } = linked();
+          const { container } = setup({ rows: visibleRows, dependencies });
+          const { connector, under } = aimAtShip(container);
+          // Content above the timeline moves Release under the pointer, without a scroll, resize or render.
+          under.id = "Release";
+          act(() => {
+            vi.advanceTimersToNextFrame();
+          });
+          expect(drawing(container)).toBe(0);
+          under.id = "Ship";
+          act(() => {
+            vi.advanceTimersToNextFrame();
+          });
+          expect(drawing(container)).toBe(1);
+          fireEvent.pointerUp(connector, point);
+          expect(onLink.mock.calls).toEqual([shipLink]);
+          expect(vi.getTimerCount()).toBe(0);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
       it("uses movement reported only on release once the drag threshold is met", () => {
         const { onLink, dependencies } = linked();
         const { container } = setup({ rows: visibleRows, dependencies });
