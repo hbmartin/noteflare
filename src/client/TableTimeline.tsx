@@ -67,7 +67,15 @@ type Drag = Preview & {
   step: number;
   moved: boolean;
 };
-type LinkDrag = { from: string; pointerId: number; capture: HTMLElement; x: number; y: number; moved: boolean };
+type LinkDrag = {
+  from: string;
+  pointerId: number;
+  capture: HTMLElement;
+  clientX: number;
+  clientY: number;
+  moved: boolean;
+  needsMovement: boolean;
+};
 
 const dayFormat = new Intl.DateTimeFormat(undefined, { timeZone: "UTC", month: "short", day: "numeric" });
 const weekdayFormat = new Intl.DateTimeFormat(undefined, { timeZone: "UTC", weekday: "short", day: "numeric" });
@@ -188,6 +196,11 @@ export function TableTimeline({
   }, []);
   const closePicker = useCallback(
     (restoreFocus: boolean) => {
+      if (linkSource && linkDrag.current) {
+        // Removing the picker shifts the canvas under the captured pointer.
+        linkDrag.current.needsMovement = true;
+        setLinkPointer(null);
+      }
       if (restoreFocus && linkSource) {
         const row = rowElements.current.get(linkSource);
         const target =
@@ -358,9 +371,10 @@ export function TableTimeline({
       from: row.id,
       pointerId: event.pointerId,
       capture: event.currentTarget,
-      x: event.clientX,
-      y: event.clientY,
+      clientX: event.clientX,
+      clientY: event.clientY,
       moved: false,
+      needsMovement: false,
     };
     event.currentTarget.setPointerCapture?.(event.pointerId);
   };
@@ -371,8 +385,14 @@ export function TableTimeline({
   const moveLink = (event: PointerEvent<HTMLElement>) => {
     const current = linkDragFor(event);
     if (!current) return;
-    if (!current.moved && Math.hypot(event.clientX - current.x, event.clientY - current.y) < DRAG_THRESHOLD) return;
+    const dx = event.clientX - current.clientX;
+    const dy = event.clientY - current.clientY;
+    if (current.needsMovement && dx === 0 && dy === 0) return;
+    if (!current.moved && Math.hypot(dx, dy) < DRAG_THRESHOLD) return;
+    current.clientX = event.clientX;
+    current.clientY = event.clientY;
     current.moved = true;
+    current.needsMovement = false;
     setLinkPointer({ from: current.from, ...point(event) });
   };
   const cancelLink = (event: PointerEvent<HTMLElement>) => {
@@ -382,15 +402,13 @@ export function TableTimeline({
     event.stopPropagation();
     const current = linkDragFor(event);
     if (!current) return;
+    clearLinkDrag();
+    if (!current.moved || current.needsMovement) return;
     const target = document
       .elementFromPoint?.(event.clientX, event.clientY)
       ?.closest("[data-timeline-row]")
       ?.getAttribute("data-timeline-row");
-    clearLinkDrag();
-    if (target && current.moved) {
-      suppressLinkClick.current = true;
-      addLink(current.from, target);
-    }
+    if (target) addLink(current.from, target);
   };
 
   const placed = new Map(

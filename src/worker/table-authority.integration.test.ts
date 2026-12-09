@@ -123,6 +123,36 @@ async function changeProjection(pageId: string, statements: ProjectionStatement[
     env.DB.prepare("DELETE FROM table_projection_context WHERE page_id=?").bind(pageId),
   ]);
 }
+async function queuePureRepairSuffix(pageId: string, member: MemberContext, queue: () => Promise<void>) {
+  await write(pageId, member, "create_column", { id: "repair-blocker", name: "Repair blocker", type: "text" });
+  await write(pageId, member, "create_row", { id: "repair-anchor", values: { "repair-blocker": "Before" } });
+  await env.DB.prepare(
+    "CREATE TRIGGER hold_pure_repair_suffix BEFORE INSERT ON table_cells BEGIN SELECT RAISE(ABORT,'temporary_failure'); END",
+  ).run();
+  try {
+    const pending = await write(pageId, member, "update_cells", {
+      rowId: "repair-anchor",
+      values: { "repair-blocker": "After" },
+    });
+    expect(pending.projectionPending).toBe(true);
+    await queue();
+    await runInDurableObject(env.TABLE.getByName(pageId), (_instance, state) => {
+      state.storage.sql.exec("DELETE FROM projection_steps WHERE revision=? AND position<0", pending.revision);
+      state.storage.sql.exec("UPDATE events SET value='[]' WHERE revision=?", pending.revision);
+    });
+    await changeProjection(pageId, [
+      { sql: "DELETE FROM table_columns WHERE id='repair-blocker' AND page_id=?", binds: [pageId] },
+    ]);
+  } finally {
+    await env.DB.prepare("DROP TRIGGER IF EXISTS hold_pure_repair_suffix").run();
+  }
+}
+function repairForm(pageId: string, id: string, fields: { columnId: string; options?: { id: string }[] }[]) {
+  return env.DB.prepare(
+    `INSERT INTO public_forms(id,workspace_id,page_id,url_key,title,fields_json,active,created_by,created_at,updated_at)
+    SELECT ?,workspace_id,id,?,'Form',?,1,created_by,1,1 FROM pages WHERE id=?`,
+  ).bind(id, id, JSON.stringify(fields), pageId);
+}
 async function addEffect(pageId: string, revision: number) {
   await runInDurableObject(env.TABLE.getByName(pageId), (_instance, state) => {
     const step = state.storage.sql
@@ -1692,51 +1722,242 @@ describe("per-table authority", () => {
       await env.DB.prepare("DROP TRIGGER IF EXISTS hold_pure_row_delete").run();
     }
   });
-  it("replays pending deletions of reused column and option IDs so their forms close", async () => {
-    const { pageId, member } = await fixture();
-    await enableTableAuthority(env, member, pageId);
-    await write(pageId, member, "create_column", { id: "old", name: "Old", type: "text" });
-    await write(pageId, member, "create_column", { id: "status", name: "Status", type: "text" });
-    await write(pageId, member, "create_column", { id: "stage", name: "Stage", type: "select" });
-    await write(pageId, member, "add_option", { columnId: "stage", id: "todo", label: "Todo" });
-    await write(pageId, member, "create_row", { id: "row-a", values: { old: "Before" } });
-    await env.DB.prepare(
-      "CREATE TRIGGER hold_pure_entity_delete BEFORE INSERT ON table_cells BEGIN SELECT RAISE(ABORT,'temporary_failure'); END",
-    ).run();
-    try {
-      const pending = await write(pageId, member, "update_cells", { rowId: "row-a", values: { old: "After" } });
-      await write(pageId, member, "delete_column", { columnId: "status" });
+  it.each(["new", "bookkeeping", "rows", "verify", "blocked"])(
+    "replays reused column and option deletes exactly once (repair checkpoint: %s)",
+    async (checkpoint) => {
+      const { pageId, member } = await fixture();
+      const stub = env.TABLE.getByName(pageId);
+      const foreign = checkpoint === "blocked" ? await fixture() : null;
+      await enableTableAuthority(env, member, pageId);
       await write(pageId, member, "create_column", { id: "status", name: "Status", type: "text" });
-      await write(pageId, member, "delete_option", { columnId: "stage", optionId: "todo" });
+      await write(pageId, member, "create_column", { id: "stage", name: "Stage", type: "select" });
       await write(pageId, member, "add_option", { columnId: "stage", id: "todo", label: "Todo" });
-      await runInDurableObject(env.TABLE.getByName(pageId), (_instance, state) => {
-        state.storage.sql.exec("DELETE FROM projection_steps WHERE revision=? AND position<0", pending.revision);
-        state.storage.sql.exec("UPDATE events SET value='[]' WHERE revision=?", pending.revision);
+      await queuePureRepairSuffix(pageId, member, async () => {
+        await write(pageId, member, "delete_column", { columnId: "status" });
+        const recreated = await write(pageId, member, "create_column", { id: "status", name: "Status", type: "text" });
+        if (checkpoint === "bookkeeping")
+          await runInDurableObject(stub, (_instance, state) => {
+            // Put the bounded turn between the two reused deletes.
+            const step = state.storage.sql
+              .exec<{ position: number; value: string }>(
+                "SELECT position,value FROM projection_steps WHERE revision=? AND position>=0 ORDER BY position DESC LIMIT 1",
+                recreated.revision,
+              )
+              .one();
+            const skipped = Array.from({ length: 110 }, () => ({
+              sql: "DELETE FROM table_computed_cells WHERE row_id=?",
+              binds: ["repair-anchor"],
+            }));
+            state.storage.sql.exec(
+              "UPDATE projection_steps SET value=? WHERE revision=? AND position=?",
+              JSON.stringify([...(JSON.parse(step.value) as ProjectionStatement[]), ...skipped]),
+              recreated.revision,
+              step.position,
+            );
+          });
+        await write(pageId, member, "delete_option", { columnId: "stage", optionId: "todo" });
+        await write(pageId, member, "add_option", { columnId: "stage", id: "todo", label: "Todo" });
+        await write(pageId, member, "update_cells", { rowId: "repair-anchor", values: { status: "Rebuilt" } });
       });
-      await changeProjection(pageId, [
-        { sql: "DELETE FROM table_columns WHERE id='old' AND page_id=?", binds: [pageId] },
-      ]);
-      await env.DB.prepare("DROP TRIGGER hold_pure_entity_delete").run();
-      const form = (id: string, fields: unknown) =>
-        env.DB.prepare(
-          `INSERT INTO public_forms(id,workspace_id,page_id,url_key,title,fields_json,active,created_by,created_at,updated_at)
-          SELECT ?,workspace_id,id,?,'Form',?,1,created_by,1,1 FROM pages WHERE id=?`,
-        ).bind(id, id, JSON.stringify(fields), pageId);
+      if (foreign)
+        await changeProjection(pageId, [
+          {
+            sql: "UPDATE table_rows SET page_id=? WHERE id='repair-anchor' AND page_id=?",
+            binds: [foreign.pageId, pageId],
+          },
+        ]);
       await env.DB.batch([
-        form("column-form", [{ columnId: "status" }]),
-        form("option-form", [{ columnId: "stage", options: [{ id: "todo" }] }]),
+        repairForm(pageId, "column-form", [{ columnId: "status" }]),
+        repairForm(pageId, "option-form", [{ columnId: "stage", options: [{ id: "todo" }] }]),
+        env.DB.prepare("CREATE TABLE pure_repair_effects(kind TEXT)"),
+        env.DB.prepare(
+          "CREATE TRIGGER count_repair_bookkeeping AFTER UPDATE OF updated_at ON pages BEGIN INSERT INTO pure_repair_effects VALUES('bookkeeping'); END",
+        ),
+        env.DB.prepare(
+          "CREATE TRIGGER count_repair_column_delete AFTER DELETE ON table_columns WHEN OLD.id='status' BEGIN INSERT INTO pure_repair_effects VALUES('column'); END",
+        ),
+        env.DB.prepare(
+          "CREATE TRIGGER count_repair_option_delete AFTER DELETE ON table_select_options WHEN OLD.id='todo' BEGIN INSERT INTO pure_repair_effects VALUES('option'); END",
+        ),
       ]);
+      const checkpointLegacyRepair = () =>
+        runInDurableObject(stub, async (instance, state) => {
+          const internal = instance as unknown as {
+            resumeRepair(): Promise<unknown>;
+            shouldReplayEntityDeletion(entity: { kind: string; id: string }): boolean;
+          };
+          const shouldReplay = internal.shouldReplayEntityDeletion;
+          // Run the original row-only replay to produce a version 2 checkpoint.
+          internal.shouldReplayEntityDeletion = (entity) =>
+            entity.kind === "row" && shouldReplay.call(internal, entity);
+          try {
+            expect(await internal.resumeRepair()).toEqual({ pending: true });
+            const blocked = "table_projection_blocked";
+            const secondTurn =
+              foreign || checkpoint === "verify"
+                ? await internal.resumeRepair().catch((error: { code: string }) => error.code)
+                : undefined;
+            const expectedSecondTurn = checkpoint === "verify" ? { pending: true } : undefined;
+            expect(secondTurn).toEqual(foreign ? blocked : expectedSecondTurn);
+          } finally {
+            internal.shouldReplayEntityDeletion = shouldReplay;
+          }
+          const meta = JSON.parse(
+            state.storage.sql.exec<{ value: string }>("SELECT value FROM meta WHERE id=1").one().value,
+          );
+          expect(meta.repairIntent).toMatchObject({ phase: checkpoint, mode: "pure" });
+          expect(meta.repairIntent.bookkeeping).toBeDefined();
+          meta.repairIntent.version = 2;
+          state.storage.sql.exec("UPDATE meta SET value=? WHERE id=1", JSON.stringify(meta));
+        });
+      try {
+        if (checkpoint !== "new") {
+          await checkpointLegacyRepair();
+          await evictDurableObject(stub);
+        }
+        const alarmAdvanced = foreign ? await advanceTableAlarm(stub) : false;
+        expect(alarmAdvanced).toBe(false);
+        const parked = foreign ? await tableRepairStatus(env, pageId) : undefined;
+        expect(parked?.state).toBe(foreign ? "blocked" : undefined);
+        if (foreign) {
+          await env.DB.prepare("DELETE FROM table_rows WHERE id='repair-anchor' AND page_id=?")
+            .bind(foreign.pageId)
+            .run();
+        } else if (checkpoint !== "new") await finishAlarmRepair(pageId);
+        if (checkpoint === "new" || foreign) await repairTableProjection(env, member, pageId);
+        expect((await verifyTableProjection(env, pageId)).projectionMatches).toBe(true);
+        expect(
+          await env.DB.prepare(
+            "SELECT text_value FROM table_cells WHERE row_id='repair-anchor' AND column_id='status'",
+          ).first("text_value"),
+        ).toBe("Rebuilt");
+        expect(
+          (await env.DB.prepare("SELECT id,active FROM public_forms WHERE page_id=? ORDER BY id").bind(pageId).all())
+            .results,
+        ).toEqual([
+          { id: "column-form", active: 0 },
+          { id: "option-form", active: 0 },
+        ]);
+        expect(
+          (
+            await env.DB.prepare(
+              "SELECT kind,count(*) count FROM pure_repair_effects GROUP BY kind ORDER BY kind",
+            ).all()
+          ).results,
+        ).toEqual([
+          { kind: "bookkeeping", count: 6 },
+          { kind: "column", count: 1 },
+          { kind: "option", count: 1 },
+        ]);
+      } finally {
+        await env.DB.batch([
+          env.DB.prepare("DROP TRIGGER IF EXISTS count_repair_bookkeeping"),
+          env.DB.prepare("DROP TRIGGER IF EXISTS count_repair_column_delete"),
+          env.DB.prepare("DROP TRIGGER IF EXISTS count_repair_option_delete"),
+          env.DB.prepare("DROP TABLE IF EXISTS pure_repair_effects"),
+        ]);
+      }
+    },
+  );
+  it.each(["delete_option", "delete_column"] as const)(
+    "repairs an option reused under a different property after %s",
+    async (kind) => {
+      const { pageId, member } = await fixture();
+      await enableTableAuthority(env, member, pageId);
+      await write(pageId, member, "create_column", { id: "source", name: "Source", type: "select" });
+      await write(pageId, member, "create_column", { id: "destination", name: "Destination", type: "select" });
+      await write(pageId, member, "add_option", { columnId: "source", id: "todo", label: "Old Todo" });
+      await write(pageId, member, "create_row", { id: "select-row", values: { source: "todo" } });
+      await queuePureRepairSuffix(pageId, member, async () => {
+        await write(
+          pageId,
+          member,
+          kind,
+          kind === "delete_option" ? { columnId: "source", optionId: "todo" } : { columnId: "source" },
+        );
+        await write(pageId, member, "add_option", { columnId: "destination", id: "todo", label: "New Todo" });
+        await write(pageId, member, "update_cells", { rowId: "select-row", values: { destination: "todo" } });
+      });
+      await repairForm(pageId, "old-form", [{ columnId: "source", options: [{ id: "todo" }] }]).run();
       expect((await repairTableProjection(env, member, pageId)).projectionMatches).toBe(true);
+      expect(await env.DB.prepare("SELECT column_id,label FROM table_select_options WHERE id='todo'").first()).toEqual({
+        column_id: "destination",
+        label: "New Todo",
+      });
       expect(
-        (await env.DB.prepare("SELECT id,active FROM public_forms WHERE page_id=? ORDER BY id").bind(pageId).all())
-          .results,
+        (
+          await env.DB.prepare(
+            "SELECT column_id,select_value FROM table_cells WHERE row_id='select-row' ORDER BY column_id",
+          ).all()
+        ).results,
       ).toEqual([
-        { id: "column-form", active: 0 },
-        { id: "option-form", active: 0 },
+        { column_id: "destination", select_value: "todo" },
+        ...(kind === "delete_option" ? [{ column_id: "source", select_value: null }] : []),
       ]);
-    } finally {
-      await env.DB.prepare("DROP TRIGGER IF EXISTS hold_pure_entity_delete").run();
-    }
+      expect(await env.DB.prepare("SELECT active FROM public_forms WHERE id='old-form'").first("active")).toBe(0);
+    },
+  );
+  it("invalidates a publication for a byte-identical recreated view once across a lost delete response", async () => {
+    const { pageId, member } = await fixture();
+    const stub = env.TABLE.getByName(pageId);
+    const view = { id: "repair-view", name: "Saved view", kind: "grid", visibleColumnIds: [] };
+    await enableTableAuthority(env, member, pageId);
+    await write(pageId, member, "save_view", view);
+    const storedView = () =>
+      env.DB.prepare("SELECT value_json FROM table_views WHERE page_id=? AND id=?")
+        .bind(pageId, view.id)
+        .first<string>("value_json");
+    const before = await storedView();
+    expect(before).not.toBeNull();
+    await queuePureRepairSuffix(pageId, member, async () => {
+      await write(pageId, member, "delete_view", { viewId: view.id });
+      await write(pageId, member, "save_view", view);
+    });
+    await env.DB.batch([
+      env.DB.prepare(`INSERT INTO publications(id,workspace_id,space_id,url_key,config_json,active,active_generation,
+        access_generation,active_access_generation,manifest_key,needs_build,created_by,created_at,updated_at,dependencies_ready)
+        SELECT 'repair-view-site',workspace_id,space_id,'repair-view-site','{}',1,1,1,1,'manifest',0,created_by,1,1,1
+        FROM pages WHERE id=?`).bind(pageId),
+      env.DB.prepare(
+        "INSERT INTO publication_dependencies(publication_id,generation,kind,target_id) VALUES('repair-view-site',1,'view',json_array(?,?))",
+      ).bind(pageId, view.id),
+    ]);
+    const accessGeneration = () =>
+      env.DB.prepare("SELECT access_generation FROM publications WHERE id='repair-view-site'").first<number>(
+        "access_generation",
+      );
+    expect(await accessGeneration()).toBe(1);
+    await runInDurableObject(stub, async (instance) => {
+      const internal = instance as unknown as { env: Env; resumeRepair(): Promise<unknown> };
+      const original = internal.env;
+      internal.env = {
+        ...original,
+        DB: new Proxy(original.DB, {
+          get(target, property) {
+            if (property === "batch")
+              return async (statements: D1PreparedStatement[]) => {
+                const result = await target.batch(statements);
+                if ((await accessGeneration()) === 2) throw new Error("lost_view_delete_response");
+                return result;
+              };
+            const value = Reflect.get(target, property);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        }),
+      };
+      try {
+        await expect(internal.resumeRepair()).rejects.toThrow("lost_view_delete_response");
+      } finally {
+        internal.env = original;
+      }
+    });
+    expect(await storedView()).toBeNull();
+    expect(await accessGeneration()).toBe(2);
+    await evictDurableObject(stub);
+    await finishAlarmRepair(pageId);
+    expect((await verifyTableProjection(env, pageId)).projectionMatches).toBe(true);
+    expect(await storedView()).toBe(before);
+    expect(await accessGeneration()).toBe(2);
   });
   it.each([false, true])(
     "restores task links before the original status activity checkpoint (missing row=%s)",
