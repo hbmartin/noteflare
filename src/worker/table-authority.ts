@@ -158,7 +158,13 @@ type RecoveryCursor = { generation: number; revision: number; position: number; 
 type RepairStatementCursor = { revision: number; position: number; statement: number };
 type RepairIntent = {
   generation: number;
+  /** 3 came from a build that marked its replay format that way; it reads as version 2 with `replayFormat: 2`. */
   version?: 2 | 3;
+  /**
+   * 2: pure-mode bookkeeping replays reused row, column, option and view deletes. Version 2 intents without it
+   * came from a build that replayed only rows or one that also replayed entities; nothing records which.
+   */
+  replayFormat?: 2;
   phase: NonNullable<TableRepairStatus["phase"]>;
   mode?: "pure";
   pureFrom?: number;
@@ -4677,12 +4683,17 @@ export class TableAuthority extends DurableObject<Env> {
         if ((blocked?.resumePhase ?? "drain") === "drain") this.clearRecovery();
         this.putMeta({ ...initial, repairIntent: { ...retry, phase: blocked?.resumePhase ?? "drain" } });
       } else if (!initial.repairIntent)
-        this.putMeta({ ...initial, repairIntent: { generation: initial.generation, version: 3, phase: "fence" } });
+        this.putMeta({
+          ...initial,
+          repairIntent: { generation: initial.generation, version: 2, replayFormat: 2, phase: "fence" },
+        });
       await this.scheduleAlarm(1000, "repair");
       let intent = this.meta().repairIntent!;
-      const registry = await this.env.DB.prepare("SELECT generation,state FROM table_authority WHERE page_id=?")
+      const registry = await this.env.DB.prepare(
+        "SELECT generation,state,projected_revision FROM table_authority WHERE page_id=?",
+      )
         .bind(initial.pageId)
-        .first<{ generation: number; state: string }>();
+        .first<{ generation: number; state: string; projected_revision: number }>();
       if (!registry || registry.generation !== intent.generation || intent.generation !== initial.generation)
         return fail("Repair generation changed.", 409, "table_generation_conflict");
       if (!["do", "repairing"].includes(registry.state))
@@ -4697,25 +4708,33 @@ export class TableAuthority extends DurableObject<Env> {
         intent = next;
         this.putMeta({ ...this.meta(), repairIntent: next });
       };
-      if (intent.version === 2) {
-        if (intent.mode !== "pure" || intent.phase === "drain" || intent.phase === "fence") {
-          setIntent({ ...intent, version: 3 });
+      if (intent.version === 3) {
+        const { version: _version, ...current } = intent;
+        setIntent({ ...current, version: 2, replayFormat: 2 });
+      } else if (intent.version === 2 && intent.replayFormat !== 2) {
+        // The old repair may have replayed only reused rows, so catch up the other reused deletes. If it already
+        // replayed them, the repeat only rebuilds publications again: the write fence has kept forms closed since.
+        // A committed publish lifted the fence, so a form may now use a recreated entity. Leave that repair as it is.
+        const published =
+          intent.phase === "publish" && registry.state === "do" && registry.projected_revision >= intent.revision!;
+        if (published || intent.mode !== "pure" || intent.phase === "drain" || intent.phase === "fence") {
+          setIntent({ ...intent, replayFormat: 2 });
         } else if (intent.phase === "bookkeeping") {
-          // Version 2 covered row deletes and bookkeeping. Catch up the other deletes through its old cursor.
           setIntent({
             ...intent,
-            version: 3,
+            replayFormat: 2,
             ...(intent.bookkeeping ? { deletionCatchup: { through: intent.bookkeeping } } : {}),
           });
         } else {
           // Deleting headers can cascade to cells already rebuilt by the old repair.
           const { rowCursor: _row, reconcileCursor: _reconcile, hashes: _hashes, ...restart } = intent;
-          setIntent({ ...restart, version: 3, phase: "bookkeeping", deletionCatchup: {}, headerStep: 0 });
+          setIntent({ ...restart, replayFormat: 2, phase: "bookkeeping", deletionCatchup: {}, headerStep: 0 });
         }
-      } else if (intent.version !== 3)
+      } else if (intent.version !== 2)
         setIntent({
           generation: intent.generation,
-          version: 3,
+          version: 2,
+          replayFormat: 2,
           phase: ["fence", "drain"].includes(intent.phase) ? "drain" : "headers",
           ...(intent.revision === undefined ? {} : { revision: intent.revision }),
           headerStep: 0,
@@ -4729,7 +4748,9 @@ export class TableAuthority extends DurableObject<Env> {
           if (this.remainingPure() === null) throw error;
           this.normalizeRepairState();
           const pureFrom = this.remainingPure()!;
-          setIntent({ ...intent, mode: "pure", pureFrom, phase: "bookkeeping", revision: this.meta().revision });
+          // An older build may have carried a finished catch-up along with the rest of the intent.
+          const { deletionCatchup: _catchup, ...fresh } = intent;
+          setIntent({ ...fresh, mode: "pure", pureFrom, phase: "bookkeeping", revision: this.meta().revision });
         }
         if (intent.phase === "drain" && this.meta().projectedRevision < this.meta().revision)
           return { pending: true as const };
@@ -5094,7 +5115,10 @@ export class TableAuthority extends DurableObject<Env> {
           registry?.state === "repairing" &&
           registry.generation === current.generation
         )
-          this.putMeta({ ...current, repairIntent: { generation: current.generation, version: 3, phase: "fence" } });
+          this.putMeta({
+            ...current,
+            repairIntent: { generation: current.generation, version: 2, replayFormat: 2, phase: "fence" },
+          });
       }
       if (this.meta().repairIntent?.phase !== "blocked") {
         if (this.meta().repairIntent) await this.resumeRepair();
