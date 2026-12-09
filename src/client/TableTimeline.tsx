@@ -377,23 +377,14 @@ export function TableTimeline({
     void commit(row, event.shiftKey && endColumn ? "end" : "move", step);
   };
 
+  // Scrolling, resizing and content changing around the timeline all move rows under a still pointer, and only
+  // some of them fire events. Check once a frame while a link drag is aimed.
   const trackLinkViewport = () => {
-    let frame: number | null = null;
-    const schedule = () => {
-      if (frame !== null) return;
-      frame = window.requestAnimationFrame(() => {
-        frame = null;
-        refreshLinkPreview();
-      });
-    };
-    // Capture scrolls from the timeline and from any container around it.
-    window.addEventListener("scroll", schedule, { capture: true, passive: true });
-    window.addEventListener("resize", schedule);
-    return () => {
-      window.removeEventListener("scroll", schedule, true);
-      window.removeEventListener("resize", schedule);
-      if (frame !== null) window.cancelAnimationFrame(frame);
-    };
+    let frame = window.requestAnimationFrame(function check() {
+      refreshLinkPreview();
+      frame = window.requestAnimationFrame(check);
+    });
+    return () => window.cancelAnimationFrame(frame);
   };
   const addLink = (from: string, target: string) => {
     const waiting = rows.find((row) => row.id === target);

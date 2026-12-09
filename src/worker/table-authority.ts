@@ -157,7 +157,7 @@ type DeletionIntent = {
 type RecoveryCursor = { generation: number; revision: number; position: number; table: string; key: string };
 type RepairStatementCursor = { revision: number; position: number; statement: number };
 const REPAIR_INTENT_VERSION = 4;
-const UNSUPPORTED_REPAIR_FORMAT = "This repair checkpoint uses an unsupported format.";
+const UNSUPPORTED_REPAIR_FORMAT = "An earlier release started this repair. Retry the repair to restart it.";
 type RepairIntent = {
   generation: number;
   version: typeof REPAIR_INTENT_VERSION;
@@ -4671,16 +4671,17 @@ export class TableAuthority extends DurableObject<Env> {
   }
   private async performRepair(ownerRetry: boolean) {
     const initial = this.meta();
-    if (initial.repairIntent && initial.repairIntent.version !== REPAIR_INTENT_VERSION)
-      return fail(UNSUPPORTED_REPAIR_FORMAT, 409, "table_repair_format_unsupported");
+    const parked = initial.repairIntent !== undefined && initial.repairIntent.version !== REPAIR_INTENT_VERSION;
+    if (parked && !ownerRetry) return fail(UNSUPPORTED_REPAIR_FORMAT, 409, "table_repair_format_unsupported");
     try {
-      if (ownerRetry && initial.repairIntent) {
+      if (ownerRetry && initial.repairIntent && !parked) {
         initial.repairIntent.mismatches = 0;
         this.putMeta(initial);
       }
       if (!initial.seeded)
         return fail("Pending table publications must complete before repair.", 503, "table_projection_pending");
-      if (initial.repairIntent?.phase === "blocked") {
+      // A parked checkpoint is replaced below, once D1 shows whether its publish already committed.
+      if (!parked && initial.repairIntent?.phase === "blocked") {
         if (!ownerRetry) return { pending: true as const };
         const { blocked, ...retry } = initial.repairIntent;
         if ((blocked?.resumePhase ?? "drain") === "drain") this.clearRecovery();
@@ -4701,28 +4702,49 @@ export class TableAuthority extends DurableObject<Env> {
         return fail("Repair generation changed.", 409, "table_generation_conflict");
       if (!["do", "repairing"].includes(registry.state))
         return fail("Table is not ready for repair.", 503, "table_seed_pending");
+      const setIntent = (next: RepairIntent) => {
+        intent = next;
+        this.putMeta({ ...this.meta(), repairIntent: next });
+      };
+      const revision = this.meta().revision;
+      const committed =
+        intent.phase === "publish" &&
+        intent.revision === revision &&
+        registry.state === "do" &&
+        registry.projected_revision === revision;
+      if (parked) {
+        // An earlier release wrote this checkpoint, so its progress can't be trusted. Acknowledge a publish D1 already
+        // committed. Otherwise restart behind the write fence: the rebuild replays every reused delete while forms
+        // stay closed.
+        if (!committed) this.clearRecovery();
+        setIntent(
+          committed
+            ? {
+                generation: intent.generation,
+                version: REPAIR_INTENT_VERSION,
+                phase: "publish",
+                revision,
+                ...(intent.hashes ? { hashes: intent.hashes } : {}),
+              }
+            : { generation: intent.generation, version: REPAIR_INTENT_VERSION, phase: "fence" },
+        );
+      }
       if (intent.phase === "publish") {
-        const revision = this.meta().revision;
-        if (
-          intent.revision !== revision ||
-          registry.projected_revision > revision ||
-          (registry.state === "do" && registry.projected_revision !== revision)
-        )
+        if (intent.revision !== revision || registry.projected_revision > revision)
           return fail("Repair snapshot changed.", 409, "table_revision_conflict");
         // D1 committed the publish before the Durable Object acknowledged it. Leave its write fence open.
-        if (registry.state === "do") return await this.finalizeRepair(intent);
-      } else if (registry.state === "do") {
+        if (committed) return await this.finalizeRepair(intent);
+      }
+      if (registry.state === "do") {
         const fenced = await this.env.DB.prepare(
           "UPDATE table_authority SET state='repairing' WHERE page_id=? AND generation=? AND state='do'",
         )
           .bind(initial.pageId, intent.generation)
           .run();
         if (!fenced.meta.changes) return fail("Repair generation changed.", 409, "table_generation_conflict");
+        // D1 lifted the fence without this publish, for example after a restore. Check its content again first.
+        if (intent.phase === "publish") setIntent({ ...intent, phase: "verify", mismatches: 0 });
       }
-      const setIntent = (next: RepairIntent) => {
-        intent = next;
-        this.putMeta({ ...this.meta(), repairIntent: next });
-      };
       if (intent.phase === "fence") setIntent({ ...intent, phase: "drain" });
       if (intent.phase === "drain") {
         try {
