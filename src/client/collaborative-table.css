@@ -117,6 +117,10 @@
   gap: 0.5rem;
   margin-bottom: 0.5rem;
 }
+.table-timeline-toolbar button[aria-disabled="true"] {
+  opacity: 0.5;
+  cursor: default;
+}
 .table-timeline-scroll {
   overflow: auto;
   max-height: 70vh;

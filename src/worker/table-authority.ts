@@ -4614,6 +4614,13 @@ export class TableAuthority extends DurableObject<Env> {
   private resumeRepair(ownerRetry = false) {
     return this.trackRepair(() => this.performRepair(ownerRetry));
   }
+  private storedEntityExists(entity: ProjectedEntity) {
+    if (entity.kind === "row") return this.rows("SELECT id FROM rows WHERE id=?", entity.id).length > 0;
+    if (entity.kind === "column") return this.rows("SELECT id FROM properties WHERE id=?", entity.id).length > 0;
+    if (entity.kind === "view") return this.rows("SELECT id FROM views WHERE id=?", entity.id).length > 0;
+    // Option IDs are unique across the table, so a reused option may now belong to another column.
+    return this.columns().some((column) => column.options.some((option) => option.id === entity.id));
+  }
   private deleteProjectedRows(rowIds: string[], revision: number) {
     const { pageId, workspaceId } = this.meta();
     const ids = JSON.stringify(rowIds);
@@ -4718,11 +4725,11 @@ export class TableAuthority extends DurableObject<Env> {
                       (step.position === cursor.position && index <= cursor.statement))))
               )
                 continue;
-              const deletedRowId = projectedRowDeletion(statement, initial.pageId);
-              // Reconciliation only deletes absent rows. Reused IDs need the original deletion's publication trigger.
-              const reusedRow = deletedRowId && this.rows("SELECT id FROM rows WHERE id=?", deletedRowId).length;
-              if (reusedRow || bookkeepingProjection(statement)) {
-                if (reusedRow) await this.deleteProjectedRows([deletedRowId], intent.revision!);
+              const deleted = projectedDeletion(statement, initial.pageId);
+              // Repair only deletes absent entities. Reused IDs need the original deletion's triggers.
+              const reused = deleted && this.storedEntityExists(deleted);
+              if (reused || bookkeepingProjection(statement)) {
+                if (reused && deleted.kind === "row") await this.deleteProjectedRows([deleted.id], intent.revision!);
                 else await this.applyProjection([statement], intent.revision!, false);
                 setIntent({
                   ...intent,
@@ -5263,26 +5270,26 @@ function chunkPrerequisites(records: Prerequisite[]): string[] {
   flush();
   return chunks;
 }
-function projectedRowDeletion(statement: ProjectionStatement, pageId: string) {
-  const [rowId, ownerPageId] = statement.binds;
-  if (
-    statement.sql === DELETE_PROJECTED_ROW &&
-    statement.binds.length === 2 &&
-    ownerPageId === pageId &&
-    TABLE_ID_PATTERN.test(pageId) &&
-    typeof rowId === "string" &&
-    TABLE_ID_PATTERN.test(rowId)
-  )
-    return rowId;
-  return undefined;
+type ProjectedEntity = { kind: "row" | "column" | "option" | "view"; id: string };
+/** Entity deletions whose D1 triggers invalidate publications and forms; `id` is the bind holding the entity ID. */
+const ENTITY_DELETIONS: Record<string, { kind: ProjectedEntity["kind"]; id: number }> = {
+  [DELETE_PROJECTED_ROW]: { kind: "row", id: 0 },
+  "DELETE FROM table_columns WHERE id=? AND page_id=?": { kind: "column", id: 0 },
+  "DELETE FROM table_select_options WHERE id=? AND column_id=?": { kind: "option", id: 0 },
+  "DELETE FROM table_views WHERE page_id=? AND id=?": { kind: "view", id: 1 },
+};
+function projectedDeletion(statement: ProjectionStatement, pageId: string): ProjectedEntity | undefined {
+  const entity = ENTITY_DELETIONS[statement.sql];
+  if (!entity || !pureProjection(statement, pageId)) return undefined;
+  return { kind: entity.kind, id: statement.binds[entity.id] as string };
 }
 function pureProjection(statement: ProjectionStatement, pageId: string) {
   if (relationProjectionIsPure(statement, pageId)) return true;
-  if (projectedRowDeletion(statement, pageId)) return true;
   if (insertRecords(statement).length) return true;
   const patterns: Record<string, { count: number; page?: number; json?: number }> = {
     "DELETE FROM table_columns WHERE id=? AND page_id=?": { count: 2, page: 1 },
     "DELETE FROM table_select_options WHERE id=? AND column_id=?": { count: 2 },
+    [DELETE_PROJECTED_ROW]: { count: 2, page: 1 },
     "DELETE FROM table_views WHERE page_id=? AND id=?": { count: 2, page: 0 },
     "DELETE FROM table_computed_cells WHERE row_id=?": { count: 1 },
     "DELETE FROM table_computed_cells WHERE row_id IN (SELECT value FROM json_each(?))": { count: 1, json: 0 },
