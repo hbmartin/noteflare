@@ -282,9 +282,24 @@ retrying POST. Accepted permanent deletion has its own stop intent and does not 
 
 After an upgrade, a repair left by an earlier release reports `blocked` until an owner retries POST.
 The Durable Object rejects writes with `table_projection_repairing` even when D1 reports `do`.
-An owner retry preserves recorded deletion progress. For older checkpoints that omitted this progress,
-the retry can catch up missed property, option, and view deletes while the original fence is still in place.
-An ambiguous delete can invalidate a publication again.
+An owner retry resumes the repair and preserves recorded deletion progress. For older checkpoints that omitted
+this progress, the retry can catch up missed property, option, and view deletes while the original fence is
+still in place. An ambiguous delete can invalidate a publication again. If D1 lifted the fence of a checkpoint
+that was draining, or replaying bookkeeping in a format that records every delete, the retry fences the table
+again and resumes.
+
+Catch-up does not replay reused-row deletes. Builds from 2026-10-13 to 2026-12-08 skipped them during
+bookkeeping, so when such a repair saw a row deleted and recreated with the same ID, D1 never deleted the old
+row. Relation values and detail page links that pointed to the old row then point to the new one. If a repair
+from one of those builds was still running when you upgraded, check rows deleted and recreated with the same ID
+during that repair once it completes.
+
+A checkpoint that this release doesn't recognize, for example after a rollback from a later release, reports
+`blocked` with a reason that says this release can't resume it. Retrying POST returns
+`409 table_repair_format_unsupported` and changes nothing, and writes stay fenced. To clear it, deploy a release
+that supports the checkpoint, normally the one that wrote it. Let the repair finish until the verification
+endpoint reports `repair.state = 'complete'` with `verification.projectionMatches = true`, then deploy this
+release again.
 
 When a publish checkpoint remains after D1 returns to `do`, repair checks the current projection before
 acknowledging it. If the projection is stale, repair acquires a fence and verifies the rebuilt content before

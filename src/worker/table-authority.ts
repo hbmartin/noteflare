@@ -157,7 +157,9 @@ type DeletionIntent = {
 type RecoveryCursor = { generation: number; revision: number; position: number; table: string; key: string };
 type RepairStatementCursor = { revision: number; position: number; statement: number };
 const REPAIR_INTENT_VERSION = 4;
-const UNSUPPORTED_REPAIR_FORMAT = "An earlier release started this repair. Retry the repair to restart it.";
+const LEGACY_REPAIR_FORMAT = "An earlier release started this repair. Retry the repair to resume it.";
+const UNSUPPORTED_REPAIR_FORMAT =
+  "This release can't resume this repair's checkpoint. Deploy a release that supports it to finish the repair.";
 type RepairIntent = {
   generation: number;
   version?: number;
@@ -176,7 +178,9 @@ type RepairIntent = {
   revision?: number;
   headerStep?: number;
   rowCursor?: string;
-  // Historical fields retained only until a legacy repair finishes deletion catch-up.
+  // Historical fields retained only until a legacy repair finishes deletion catch-up. A version 2 checkpoint without
+  // `replayFormat` came from a build whose bookkeeping replayed no deletes (e75ae9e up to 731018d), only reused-row
+  // deletes (731018d), or every delete (09b710b on); nothing records which.
   mode?: "pure";
   replayFormat?: 2;
   deletionCatchup?: { through?: RepairStatementCursor; cursor?: RepairStatementCursor };
@@ -188,6 +192,10 @@ function repairConflict(error: unknown) {
   return ["table_revision_conflict", "table_generation_conflict", "table_repair_fence_changed"].includes(
     (error as { code?: string } | null)?.code ?? "",
   );
+}
+/** Checkpoints an owner retry can resume: versions 2 and 3, and those written before versions were recorded. */
+function supportedLegacyRepair(intent: RepairIntent) {
+  return intent.version === undefined || intent.version === 2 || intent.version === 3;
 }
 function repairRegistryAtRevision(registry: RepairRegistry, revision: number) {
   return registry.projected_revision === revision && registry.table_revision === revision;
@@ -212,13 +220,9 @@ function resumeLegacyRepair(intent: RepairIntent, fenced: boolean): RepairIntent
   if (intent.phase === "fence") return currentRepairIntent(intent, "fence");
   const pure = intent.mode === "pure" || intent.pureFrom !== undefined || intent.phase === "bookkeeping";
   const knowsReplayFormat = intent.version === 3 || intent.replayFormat === 2;
-  if (
-    !fenced &&
-    (intent.phase === "drain" ||
-      intent.phase === "bookkeeping" ||
-      intent.deletionCatchup ||
-      (pure && !knowsReplayFormat))
-  )
+  // Only deletion catch-up and a pure replay of unknown format leave doubt about which deletes D1 kept. Drain and
+  // full-format bookkeeping resume behind a new fence, as version 4 does.
+  if (!fenced && (intent.deletionCatchup || (pure && !knowsReplayFormat)))
     fail("The legacy repair fence lifted before replay could be confirmed.", 503, "table_projection_blocked");
   if (intent.phase === "drain") return currentRepairIntent(intent, "drain");
   if (pure && (!Number.isSafeInteger(intent.pureFrom) || intent.pureFrom! < 1 || intent.pureFrom! > intent.revision!))
@@ -455,7 +459,7 @@ export class TableAuthority extends DurableObject<Env> {
         generation: meta.generation,
         revision: meta.revision,
         phase: "blocked",
-        reason: UNSUPPORTED_REPAIR_FORMAT,
+        reason: supportedLegacyRepair(intent) ? LEGACY_REPAIR_FORMAT : UNSUPPORTED_REPAIR_FORMAT,
       };
     return {
       state: intent?.phase === "blocked" ? "blocked" : intent || this.repairWork ? "pending" : "complete",
@@ -4808,6 +4812,9 @@ export class TableAuthority extends DurableObject<Env> {
     for (const { cursor, statement } of this.repairStatements(intent.pureFrom!, catchUp.cursor)) {
       if (catchUp.through && compareRepairCursors(cursor, catchUp.through) > 0) break;
       const entity = projectedDeletion(statement, this.meta().pageId);
+      // Catch-up assumes the legacy bookkeeping already replayed reused-row deletes, as builds from 731018d on did.
+      // Earlier builds replayed none: D1 never deletes the old row behind a reused ID, so references to it carry over
+      // to the new row. The rebuild restores the row's cells. docs/OPERATIONS.md describes how to check those rows.
       const replay = entity && entity.kind !== "row" && this.shouldReplayEntityDeletion(entity);
       if (replay) await this.replayRepairDeletion(entity, statement, intent.revision!);
       if (++visited === REPAIR_ENTITY_LIMIT || replay)
@@ -4824,16 +4831,19 @@ export class TableAuthority extends DurableObject<Env> {
       phase: "fence",
     };
     const legacy = intent.version !== REPAIR_INTENT_VERSION;
-    if (legacy && !ownerRetry && !intent.legacyRetry)
+    if (legacy && !supportedLegacyRepair(intent))
       fail(UNSUPPORTED_REPAIR_FORMAT, 409, "table_repair_format_unsupported");
-    if (legacy && intent.version !== undefined && intent.version !== 2 && intent.version !== 3)
-      fail("This repair checkpoint format is unsupported.", 409, "table_repair_format_unsupported");
+    if (legacy && !ownerRetry && !intent.legacyRetry)
+      fail(LEGACY_REPAIR_FORMAT, 409, "table_repair_format_unsupported");
     if (intent.phase === "blocked" && !ownerRetry) return { pending: true as const };
     try {
       if (!initial.seeded)
         return fail("Pending table publications must complete before repair.", 503, "table_projection_pending");
       if (intent.generation !== initial.generation)
         fail("Repair generation changed.", 409, "table_generation_conflict");
+      // The alarm handler cleared this turn's deadline. Keep a stored checkpoint's alarm across the D1 reads below, so
+      // an eviction during them still leaves a turn to resume it.
+      if (initial.repairIntent) await this.scheduleAlarm(1000, "repair");
       const revision = initial.revision;
       const registry = await this.readRepairRegistry(initial.pageId, intent.generation, revision);
       this.requireActive();
@@ -4857,8 +4867,10 @@ export class TableAuthority extends DurableObject<Env> {
           }
         }
         // Persist re-verification before D1 can commit a new fence. A fenced publish checkpoint also needs a
-        // fresh comparison because D1 can be restored to an earlier fenced snapshot.
-        if (legacy && registry.state === "do") intent = currentRepairIntent(intent, "verify");
+        // fresh comparison because D1 can be restored to an earlier fenced snapshot. A legacy publish D1 never
+        // committed resumes like the legacy checkpoint's other phases, so its ambiguous deletes stay blocked.
+        if (legacy && registry.state === "do" && repairRegistryAtRevision(registry, revision))
+          intent = currentRepairIntent(intent, "verify");
         else if (!legacy) intent = { ...intent, phase: "verify", mismatches: 0 };
       }
       if (intent.version !== REPAIR_INTENT_VERSION) {

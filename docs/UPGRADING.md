@@ -349,6 +349,11 @@ before the Durable Object acknowledges publication. Tables in `seeding` are stil
 Before rolling back to a release that predates the repair fixes, pause new repair requests and complete and verify
 active repairs on the running release, including any parked legacy checkpoints. If a repair cannot finish, deploy a
 compatible forward fix. Releases that predate version 4 can discard pending deletion replay when resuming a v4 checkpoint.
+A release that doesn't recognize a later release's checkpoint keeps it parked, and a retry returns 409 until a release
+that supports it finishes the repair. See [table projection repair](OPERATIONS.md#table-projection-repair).
+
+If a build from 2026-10-13 to 2026-12-08 left a repair unfinished, read the note on reused row IDs in
+[table projection repair](OPERATIONS.md#table-projection-repair) before resuming it.
 
 ## Rollback
 
