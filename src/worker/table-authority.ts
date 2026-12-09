@@ -155,13 +155,15 @@ type DeletionIntent = {
   purged: boolean;
 };
 type RecoveryCursor = { generation: number; revision: number; position: number; table: string; key: string };
+type RepairStatementCursor = { revision: number; position: number; statement: number };
 type RepairIntent = {
   generation: number;
-  version?: 2;
+  version?: 2 | 3;
   phase: NonNullable<TableRepairStatus["phase"]>;
   mode?: "pure";
   pureFrom?: number;
-  bookkeeping?: { revision: number; position: number; statement: number };
+  bookkeeping?: RepairStatementCursor;
+  deletionCatchup?: { through?: RepairStatementCursor; cursor?: RepairStatementCursor };
   reconcileCursor?: string;
   blocked?: {
     revision: number;
@@ -4614,12 +4616,34 @@ export class TableAuthority extends DurableObject<Env> {
   private resumeRepair(ownerRetry = false) {
     return this.trackRepair(() => this.performRepair(ownerRetry));
   }
-  private storedEntityExists(entity: ProjectedEntity) {
+  private shouldReplayEntityDeletion(entity: ProjectedEntity) {
     if (entity.kind === "row") return this.rows("SELECT id FROM rows WHERE id=?", entity.id).length > 0;
-    if (entity.kind === "column") return this.rows("SELECT id FROM properties WHERE id=?", entity.id).length > 0;
+    // Delete stale columns before validating options, including when an option ID has moved to another column.
+    if (entity.kind === "column") return true;
     if (entity.kind === "view") return this.rows("SELECT id FROM views WHERE id=?", entity.id).length > 0;
     // Option IDs are unique across the table, so a reused option may now belong to another column.
     return this.columns().some((column) => column.options.some((option) => option.id === entity.id));
+  }
+  private *repairStatements(firstRevision: number, after?: RepairStatementCursor) {
+    for (const event of this.rows<PendingEvent>(
+      "SELECT * FROM events WHERE revision>=? ORDER BY revision",
+      Math.max(firstRevision, after?.revision ?? firstRevision),
+    )) {
+      const sameRevision = event.revision === after?.revision;
+      for (const step of this.rows<{ position: number; value: string }>(
+        "SELECT position,value FROM projection_steps WHERE revision=? AND position>=? ORDER BY position",
+        event.revision,
+        Math.max(event.next_step, sameRevision ? after.position : 0),
+      )) {
+        const statements = JSON.parse(step.value) as ProjectionStatement[];
+        const start = sameRevision && step.position === after.position ? after.statement + 1 : 0;
+        for (let index = start; index < statements.length; index++)
+          yield {
+            statement: statements[index]!,
+            cursor: { revision: event.revision, position: step.position, statement: index },
+          };
+      }
+    }
   }
   private deleteProjectedRows(rowIds: string[], revision: number) {
     const { pageId, workspaceId } = this.meta();
@@ -4653,7 +4677,7 @@ export class TableAuthority extends DurableObject<Env> {
         if ((blocked?.resumePhase ?? "drain") === "drain") this.clearRecovery();
         this.putMeta({ ...initial, repairIntent: { ...retry, phase: blocked?.resumePhase ?? "drain" } });
       } else if (!initial.repairIntent)
-        this.putMeta({ ...initial, repairIntent: { generation: initial.generation, version: 2, phase: "fence" } });
+        this.putMeta({ ...initial, repairIntent: { generation: initial.generation, version: 3, phase: "fence" } });
       await this.scheduleAlarm(1000, "repair");
       let intent = this.meta().repairIntent!;
       const registry = await this.env.DB.prepare("SELECT generation,state FROM table_authority WHERE page_id=?")
@@ -4673,10 +4697,25 @@ export class TableAuthority extends DurableObject<Env> {
         intent = next;
         this.putMeta({ ...this.meta(), repairIntent: next });
       };
-      if (intent.version !== 2)
+      if (intent.version === 2) {
+        if (intent.mode !== "pure" || intent.phase === "drain" || intent.phase === "fence") {
+          setIntent({ ...intent, version: 3 });
+        } else if (intent.phase === "bookkeeping") {
+          // Version 2 covered row deletes and bookkeeping. Catch up the other deletes through its old cursor.
+          setIntent({
+            ...intent,
+            version: 3,
+            ...(intent.bookkeeping ? { deletionCatchup: { through: intent.bookkeeping } } : {}),
+          });
+        } else {
+          // Deleting headers can cascade to cells already rebuilt by the old repair.
+          const { rowCursor: _row, reconcileCursor: _reconcile, hashes: _hashes, ...restart } = intent;
+          setIntent({ ...restart, version: 3, phase: "bookkeeping", deletionCatchup: {}, headerStep: 0 });
+        }
+      } else if (intent.version !== 3)
         setIntent({
           generation: intent.generation,
-          version: 2,
+          version: 3,
           phase: ["fence", "drain"].includes(intent.phase) ? "drain" : "headers",
           ...(intent.revision === undefined ? {} : { revision: intent.revision }),
           headerStep: 0,
@@ -4705,47 +4744,36 @@ export class TableAuthority extends DurableObject<Env> {
       if (intent.revision !== this.meta().revision)
         return fail("Repair snapshot changed.", 409, "table_revision_conflict");
       if (intent.phase === "bookkeeping") {
+        const catchup = intent.deletionCatchup;
+        const checkpoint = (cursor: RepairStatementCursor) => {
+          setIntent(
+            catchup ? { ...intent, deletionCatchup: { ...catchup, cursor } } : { ...intent, bookkeeping: cursor },
+          );
+        };
         let visited = 0;
-        for (const event of this.rows<PendingEvent>(
-          "SELECT * FROM events WHERE revision>=? ORDER BY revision",
+        for (const { cursor, statement } of this.repairStatements(
           intent.pureFrom!,
+          catchup ? catchup.cursor : intent.bookkeeping,
         )) {
-          for (const step of this.rows<{ position: number; value: string }>(
-            "SELECT position,value FROM projection_steps WHERE revision=? AND position>=? ORDER BY position",
-            event.revision,
-            event.next_step,
-          )) {
-            for (const [index, statement] of (JSON.parse(step.value) as ProjectionStatement[]).entries()) {
-              const cursor = intent.bookkeeping;
-              if (
-                cursor &&
-                (event.revision < cursor.revision ||
-                  (event.revision === cursor.revision &&
-                    (step.position < cursor.position ||
-                      (step.position === cursor.position && index <= cursor.statement))))
-              )
-                continue;
-              const deleted = projectedDeletion(statement, initial.pageId);
-              // Repair only deletes absent entities. Reused IDs need the original deletion's triggers.
-              const reused = deleted && this.storedEntityExists(deleted);
-              if (reused || bookkeepingProjection(statement)) {
-                if (reused && deleted.kind === "row") await this.deleteProjectedRows([deleted.id], intent.revision!);
-                else await this.applyProjection([statement], intent.revision!, false);
-                setIntent({
-                  ...intent,
-                  bookkeeping: { revision: event.revision, position: step.position, statement: index },
-                });
-              }
-              if (++visited === REPAIR_ENTITY_LIMIT) {
-                setIntent({
-                  ...intent,
-                  bookkeeping: { revision: event.revision, position: step.position, statement: index },
-                });
-                await this.scheduleAlarm(1000, "repair");
-                return { pending: true as const };
-              }
-            }
+          if (catchup?.through && compareRepairStatementCursors(cursor, catchup.through) > 0) break;
+          const deleted = projectedDeletion(statement, initial.pageId);
+          const replay = deleted && (!catchup || deleted.kind !== "row") && this.shouldReplayEntityDeletion(deleted);
+          if (replay || (!catchup && bookkeepingProjection(statement))) {
+            if (replay && deleted.kind === "row") await this.deleteProjectedRows([deleted.id], intent.revision!);
+            else await this.applyProjection([statement], intent.revision!, false);
+            checkpoint(cursor);
           }
+          if (++visited === REPAIR_ENTITY_LIMIT) {
+            checkpoint(cursor);
+            await this.scheduleAlarm(1000, "repair");
+            return { pending: true as const };
+          }
+        }
+        if (catchup) {
+          const { deletionCatchup: _catchup, ...resumed } = intent;
+          setIntent(catchup.through ? resumed : { ...resumed, phase: "headers" });
+          await this.scheduleAlarm(1000, "repair");
+          return { pending: true as const };
         }
         setIntent({ ...intent, phase: "headers", headerStep: 0 });
       }
@@ -5066,7 +5094,7 @@ export class TableAuthority extends DurableObject<Env> {
           registry?.state === "repairing" &&
           registry.generation === current.generation
         )
-          this.putMeta({ ...current, repairIntent: { generation: current.generation, version: 2, phase: "fence" } });
+          this.putMeta({ ...current, repairIntent: { generation: current.generation, version: 3, phase: "fence" } });
       }
       if (this.meta().repairIntent?.phase !== "blocked") {
         if (this.meta().repairIntent) await this.resumeRepair();
@@ -5271,6 +5299,13 @@ function chunkPrerequisites(records: Prerequisite[]): string[] {
   return chunks;
 }
 type ProjectedEntity = { kind: "row" | "column" | "option" | "view"; id: string };
+
+function compareRepairStatementCursors(left: RepairStatementCursor, right: RepairStatementCursor) {
+  if (left.revision !== right.revision) return left.revision - right.revision;
+  if (left.position !== right.position) return left.position - right.position;
+  return left.statement - right.statement;
+}
+
 /** Entity deletions whose D1 triggers invalidate publications and forms; `id` is the bind holding the entity ID. */
 const ENTITY_DELETIONS: Record<string, { kind: ProjectedEntity["kind"]; id: number }> = {
   [DELETE_PROJECTED_ROW]: { kind: "row", id: 0 },

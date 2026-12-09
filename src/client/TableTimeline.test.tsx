@@ -335,6 +335,35 @@ describe("TableTimeline", () => {
       expect(onChange).toHaveBeenCalledWith(expect.objectContaining({ id: "Build" }), expect.any(Object));
     });
 
+    it.each([false, true])("requires fresh movement after the picker row disappears (moves: %s)", (moves) => {
+      const { onLink, dependencies } = linked();
+      const visibleRows = [...rows, row("Ship", "2026-11-18", null), row("Release", "2026-11-19", null)];
+      const { container, update } = setup({ rows: visibleRows, dependencies });
+      fireEvent.click(connectorOf("Design"));
+      const connector = connectorOf("Build");
+      const point = { clientX: 40, clientY: 50, pointerId: 2 };
+      fireEvent.pointerDown(connector, { button: 0, clientX: 10, clientY: 10, pointerId: point.pointerId });
+      fireEvent.pointerMove(connector, point);
+      expect(container.querySelector(".table-timeline-link.is-drawing")).not.toBeNull();
+
+      update({ rows: visibleRows.slice(1) });
+      expect(screen.queryByLabelText("Waiting row")).not.toBeInTheDocument();
+      fireEvent.pointerMove(connector, point);
+      expect(container.querySelector(".table-timeline-link.is-drawing")).toBeNull();
+
+      document.elementFromPoint = vi.fn(() =>
+        container.querySelector(moves ? '[data-timeline-row="Ship"]' : '[data-timeline-row="Release"]'),
+      );
+      const release = moves ? { ...point, clientY: 51 } : point;
+      if (moves) fireEvent.pointerMove(connector, release);
+      expect(container.querySelectorAll(".table-timeline-link.is-drawing")).toHaveLength(Number(moves));
+      fireEvent.pointerUp(connector, release);
+      fireEvent.click(connector, { detail: 1 });
+      expect(screen.queryByLabelText("Waiting row")).not.toBeInTheDocument();
+      const expectedLink = [expect.objectContaining({ id: "Ship" }), "Build", true];
+      expect(onLink.mock.calls).toEqual(moves ? [expectedLink] : []);
+    });
+
     it("shows links read-only without connectors or removal", () => {
       const { dependencies } = linked(false);
       const { container } = setup({ rows, dependencies });
