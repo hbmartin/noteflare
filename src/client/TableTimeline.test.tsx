@@ -402,6 +402,37 @@ describe("TableTimeline", () => {
         expect(onLink).not.toHaveBeenCalled();
       });
 
+      it("restores the preview when closing the picker returns the aimed row before release", () => {
+        const { onLink, dependencies } = linked();
+        const { container } = setup({ rows: visibleRows, dependencies });
+        const { connector, under } = aimAtShip(container);
+        under.id = "Release";
+        fireEvent.click(connector, { detail: 0 });
+        const picker = screen.getByLabelText("Waiting row");
+        expect(drawing(container)).toBe(0);
+        under.id = "Ship";
+        fireEvent.keyDown(picker, { key: "Escape" });
+        expect(picker).not.toBeInTheDocument();
+        expect(drawing(container)).toBe(1);
+        fireEvent.pointerUp(connector, point);
+        expect(onLink.mock.calls).toEqual([shipLink]);
+      });
+
+      it("uses movement reported only on release once the drag threshold is met", () => {
+        const { onLink, dependencies } = linked();
+        const { container } = setup({ rows: visibleRows, dependencies });
+        const connector = connectorOf("Build");
+        document.elementFromPoint = vi.fn(() => container.querySelector('[data-timeline-row="Ship"]'));
+        fireEvent.pointerDown(connector, { button: 0, clientX: 40, clientY: 49, pointerId: point.pointerId });
+        fireEvent.pointerUp(connector, point);
+        expect(onLink).not.toHaveBeenCalled();
+        fireEvent.pointerDown(connector, { button: 0, clientX: 10, clientY: 10, pointerId: point.pointerId });
+        fireEvent.pointerUp(connector, point);
+        fireEvent.click(connector, { detail: 1 });
+        expect(onLink.mock.calls).toEqual([shipLink]);
+        expect(screen.queryByLabelText("Waiting row")).not.toBeInTheDocument();
+      });
+
       it.each(["stays", "moves", "releases elsewhere"] as const)(
         "drops only where it last aimed after remote edits reorder rows (pointer %s)",
         (pointer) => {

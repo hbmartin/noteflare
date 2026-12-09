@@ -333,6 +333,20 @@ during a code rollback.
 
 The production workflow stops when `0011_page_move_receipt_envelopes.sql` or a guarded Slack migration is pending. Complete the relevant quiescence procedure, then use manual workflow dispatch with `confirm_page_move_receipt_migration_safe` or `confirm_slack_review_migration_safe`. A confirmation records maintenance already completed; it does not pause live consumers. Later releases need no confirmation after these migrations are applied.
 
+## Table projection repair checkpoints
+
+The version-4 repair checkpoint format requires a drained upgrade. Complete blocked repairs on the live Worker first.
+Before merging a change that triggers automatic deployment, pause new `POST /api/tables/:pageId/repair` and
+`POST /api/tables/:pageId/authority` requests on every application entry point, including the custom domain and
+`workers.dev`. Wait for requests already admitted to finish and leave repair alarms running.
+
+List tables in D1 with `SELECT page_id, state FROM table_authority WHERE state <> 'd1';`. Wait until every
+listed table is in `do` and its [repair status](OPERATIONS.md#table-projection-repair) is `complete`.
+Check both sources because D1 can return to `do` before the Durable Object clears its publish checkpoint.
+If a repair is blocked, resolve it on the live Worker and repeat the drain before deploying. Reopen the endpoints
+after confirming the new Worker is healthy. Once it starts writing version-4 checkpoints, deploy a forward fix
+if recovery is needed.
+
 ## Rollback
 
 Rollback is asymmetric. Worker code is reversible; data schema is not.
@@ -355,4 +369,4 @@ To roll back a release that included a migration:
    reconnect; page metadata does not. Verify page tree, membership, and version listings before
    reopening access.
 
-If the release contained no migration, `pnpm wrangler rollback` alone is sufficient.
+For a release with no migration or checkpoint format change, use `pnpm wrangler rollback`.

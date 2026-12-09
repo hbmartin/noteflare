@@ -76,6 +76,7 @@ type LinkDrag = {
   moved: boolean;
   /** The row under the pointer when it last moved. */
   over: string | null;
+  stopTracking?: () => void;
 };
 
 const dayFormat = new Intl.DateTimeFormat(undefined, { timeZone: "UTC", month: "short", day: "numeric" });
@@ -197,11 +198,32 @@ export function TableTimeline({
     const current = linkDrag.current;
     if (!current) return;
     linkDrag.current = null;
+    current.stopTracking?.();
     suppressLinkClick.current = current.moved;
     if (current.capture.hasPointerCapture?.(current.pointerId))
       current.capture.releasePointerCapture(current.pointerId);
     setLinkPointer(null);
   }, []);
+  const updateLinkPreview = useCallback((current: LinkDrag, target: string | null) => {
+    if (target !== current.over) {
+      setLinkPointer(null);
+      return;
+    }
+    const rect = links.current?.getBoundingClientRect();
+    if (!rect) {
+      setLinkPointer(null);
+      return;
+    }
+    const x = current.clientX - rect.left;
+    const y = current.clientY - rect.top;
+    setLinkPointer((previous) =>
+      previous?.from === current.from && previous.x === x && previous.y === y ? previous : { from: current.from, x, y },
+    );
+  }, []);
+  const refreshLinkPreview = useCallback(() => {
+    const current = linkDrag.current;
+    if (current?.moved) updateLinkPreview(current, rowAt(current.clientX, current.clientY));
+  }, [updateLinkPreview]);
   const closePicker = useCallback(
     (restoreFocus: boolean) => {
       if (restoreFocus && linkSource) {
@@ -237,22 +259,9 @@ export function TableTimeline({
   useLayoutEffect(() => {
     if (drag.current && !drag.current.capture.isConnected) clearDateDrag();
     if (linkDrag.current && !linkDrag.current.capture.isConnected) clearLinkDrag();
+    refreshLinkPreview();
   });
-  // The picker and remote row edits move rows under a still pointer. Hide the preview until the pointer moves
-  // again, or keep its end under the pointer when the same row is still there.
-  useLayoutEffect(() => {
-    const current = linkDrag.current;
-    if (!current?.moved || !linkPointer) return;
-    if (rowAt(current.clientX, current.clientY) !== current.over) {
-      setLinkPointer(null);
-      return;
-    }
-    const rect = links.current?.getBoundingClientRect();
-    const x = current.clientX - (rect?.left ?? 0),
-      y = current.clientY - (rect?.top ?? 0);
-    if (x !== linkPointer.x || y !== linkPointer.y) setLinkPointer({ from: current.from, x, y });
-    // eslint-disable-next-line react/exhaustive-effect-dependencies -- Opening the picker and row edits move rows.
-  }, [linkPointer, linkSource, rows]);
+  useEffect(() => () => linkDrag.current?.stopTracking?.(), []);
 
   useEffect(() => {
     const cancel = (event: globalThis.KeyboardEvent) => {
@@ -368,9 +377,23 @@ export function TableTimeline({
     void commit(row, event.shiftKey && endColumn ? "end" : "move", step);
   };
 
-  const point = (event: PointerEvent<HTMLElement>) => {
-    const rect = links.current?.getBoundingClientRect();
-    return { x: event.clientX - (rect?.left ?? 0), y: event.clientY - (rect?.top ?? 0) };
+  const trackLinkViewport = () => {
+    let frame: number | null = null;
+    const schedule = () => {
+      if (frame !== null) return;
+      frame = window.requestAnimationFrame(() => {
+        frame = null;
+        refreshLinkPreview();
+      });
+    };
+    // Capture scrolls from the timeline and from any container around it.
+    window.addEventListener("scroll", schedule, { capture: true, passive: true });
+    window.addEventListener("resize", schedule);
+    return () => {
+      window.removeEventListener("scroll", schedule, true);
+      window.removeEventListener("resize", schedule);
+      if (frame !== null) window.cancelAnimationFrame(frame);
+    };
   };
   const addLink = (from: string, target: string) => {
     const waiting = rows.find((row) => row.id === target);
@@ -407,12 +430,15 @@ export function TableTimeline({
     const dy = event.clientY - current.clientY;
     // Browsers repeat the last position when the layout changes under a still pointer. That isn't aiming.
     if (dx === 0 && dy === 0) return;
-    if (!current.moved && Math.hypot(dx, dy) < DRAG_THRESHOLD) return;
+    if (!current.moved) {
+      if (Math.hypot(dx, dy) < DRAG_THRESHOLD) return;
+      current.moved = true;
+      current.stopTracking = trackLinkViewport();
+    }
     current.clientX = event.clientX;
     current.clientY = event.clientY;
-    current.moved = true;
     current.over = rowAt(event.clientX, event.clientY);
-    setLinkPointer({ from: current.from, ...point(event) });
+    updateLinkPreview(current, current.over);
   };
   const cancelLink = (event: PointerEvent<HTMLElement>) => {
     if (linkDragFor(event)) clearLinkDrag();
@@ -421,11 +447,14 @@ export function TableTimeline({
     event.stopPropagation();
     const current = linkDragFor(event);
     if (!current) return;
+    const dx = event.clientX - current.clientX;
+    const dy = event.clientY - current.clientY;
+    const still = dx === 0 && dy === 0;
+    current.moved ||= Math.hypot(dx, dy) >= DRAG_THRESHOLD;
     clearLinkDrag();
     if (!current.moved) return;
     const target = rowAt(event.clientX, event.clientY);
     // A still release lands only where the pointer last aimed, in case rows moved under it since.
-    const still = event.clientX === current.clientX && event.clientY === current.clientY;
     if (target && (!still || target === current.over)) addLink(current.from, target);
   };
 
