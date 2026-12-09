@@ -4,7 +4,7 @@ User-visible and operator-relevant changes. The dated summaries below are retros
 
 ## Unreleased
 
-- A table repair that an earlier release left unfinished is parked after an upgrade until a table owner retries the repair, which restarts it. A repair whose fence D1 lifts before it publishes fences the table again and re-verifies its content. No migration is required.
+- After an upgrade, a table owner can resume a parked repair while preserving recorded deletion progress. Repair verifies current D1 content before acknowledging a publish or reopening writes after a restore. No migration is required.
 - Timeline views use a shared timezone. Date edits, automatic dependency shifts, and Undo check both date revisions and keep formulas current. Editors can add dependencies by touch or keyboard. Row deletion clears inbound dependency links, and Duplicate and templates preserve the end date property.
 - Timeline views can follow a relation from the table to itself as dependencies. Arrows link each blocking row's end to the waiting row's start, and links are added by dragging between bars. A new `reschedule_rows` table command moves a row and, depending on the view, shifts every row waiting on it by the same amount or only as far as needed to avoid overlaps, all in one change; a dependency loop rejects it with `dependency_loop`. Its `undo` form restores the earlier dates and skips rows changed since. Deleting the relation turns dependency shifting off for the view. No migration is required.
 
