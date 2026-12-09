@@ -160,6 +160,9 @@ const REPAIR_INTENT_VERSION = 4;
 const LEGACY_REPAIR_FORMAT = "An earlier release started this repair. Retry the repair to resume it.";
 const UNSUPPORTED_REPAIR_FORMAT =
   "This release can't resume this repair's checkpoint. Deploy a release that supports it to finish the repair.";
+const REPAIR_PROGRESS_UNCONFIRMED =
+  "D1 repair replay progress could not be confirmed. Recover a consistent D1 and Durable Object state before retrying.";
+type WorkAlarm = "repair" | "projection" | "discovery";
 type RepairIntent = {
   generation: number;
   version?: number;
@@ -178,9 +181,9 @@ type RepairIntent = {
   revision?: number;
   headerStep?: number;
   rowCursor?: string;
-  // Historical fields retained only until a legacy repair finishes deletion catch-up. A version 2 checkpoint without
-  // `replayFormat` came from a build whose bookkeeping replayed no deletes (e75ae9e up to 731018d), only reused-row
-  // deletes (731018d), or every delete (09b710b on); nothing records which.
+  // Historical fields retained until a legacy repair finishes deletion catch-up. A version 2 checkpoint without
+  // `replayFormat` can come from builds that skipped reused-entity deletes, replayed only reused-row deletes
+  // (from 731018d), or replayed deletes for every reused entity type (from 09b710b).
   mode?: "pure";
   replayFormat?: 2;
   deletionCatchup?: { through?: RepairStatementCursor; cursor?: RepairStatementCursor };
@@ -193,9 +196,10 @@ function repairConflict(error: unknown) {
     (error as { code?: string } | null)?.code ?? "",
   );
 }
-/** Checkpoints an owner retry can resume: versions 2 and 3, and those written before versions were recorded. */
-function supportedLegacyRepair(intent: RepairIntent) {
-  return intent.version === undefined || intent.version === 2 || intent.version === 3;
+function repairFormat(version: RepairIntent["version"]) {
+  if (version === REPAIR_INTENT_VERSION) return "current";
+  if (version === undefined || version === 2 || version === 3) return "legacy";
+  return "unsupported";
 }
 function repairRegistryAtRevision(registry: RepairRegistry, revision: number) {
   return registry.projected_revision === revision && registry.table_revision === revision;
@@ -220,8 +224,7 @@ function resumeLegacyRepair(intent: RepairIntent, fenced: boolean): RepairIntent
   if (intent.phase === "fence") return currentRepairIntent(intent, "fence");
   const pure = intent.mode === "pure" || intent.pureFrom !== undefined || intent.phase === "bookkeeping";
   const knowsReplayFormat = intent.version === 3 || intent.replayFormat === 2;
-  // Only deletion catch-up and a pure replay of unknown format leave doubt about which deletes D1 kept. Drain and
-  // full-format bookkeeping resume behind a new fence, as version 4 does.
+  // Legacy catch-up and unknown replay formats also need the original fence.
   if (!fenced && (intent.deletionCatchup || (pure && !knowsReplayFormat)))
     fail("The legacy repair fence lifted before replay could be confirmed.", 503, "table_projection_blocked");
   if (intent.phase === "drain") return currentRepairIntent(intent, "drain");
@@ -395,21 +398,24 @@ export class TableAuthority extends DurableObject<Env> {
       version: 1;
       repair: number | null;
       projection: number | null;
+      discovery?: number | null;
     };
   }
   private async armAlarm() {
     const deadlines = this.deadlines();
     const repairing = this.rows<{ value: string }>("SELECT value FROM meta WHERE id=1")[0];
     const intent = repairing ? (JSON.parse(repairing.value) as Meta).repairIntent : undefined;
+    const active = !this.deletionIntent && !this.purged;
     const next = Math.min(
       this.expireSockets(),
-      this.deletionIntent || this.purged ? Infinity : (deadlines.repair ?? Infinity),
-      this.deletionIntent || this.purged || intent ? Infinity : (deadlines.projection ?? Infinity),
+      active ? (deadlines.repair ?? Infinity) : Infinity,
+      active ? (deadlines.discovery ?? Infinity) : Infinity,
+      active && !intent ? (deadlines.projection ?? Infinity) : Infinity,
     );
     if (Number.isFinite(next)) await this.ctx.storage.setAlarm(Math.max(Date.now() + 1, next));
     else await this.ctx.storage.deleteAlarm();
   }
-  private async scheduleAlarm(delay: number, owner: "repair" | "projection" = "projection") {
+  private async scheduleAlarm(delay: number, owner: WorkAlarm = "projection") {
     await this.initializeDeadlines();
     if (this.deletionIntent || this.purged) return;
     const state = this.deadlines();
@@ -418,13 +424,14 @@ export class TableAuthority extends DurableObject<Env> {
     this.ctx.storage.sql.exec("INSERT OR REPLACE INTO alarm_deadlines VALUES(1,?)", JSON.stringify(state));
     await this.armAlarm();
   }
-  private async clearWorkAlarm(owner?: "repair" | "projection") {
+  private async clearWorkAlarm(owner?: WorkAlarm) {
     await this.initializeDeadlines();
     const state = this.deadlines();
     if (owner) state[owner] = null;
     else {
       state.repair = null;
       state.projection = null;
+      state.discovery = null;
     }
     this.ctx.storage.sql.exec("INSERT OR REPLACE INTO alarm_deadlines VALUES(1,?)", JSON.stringify(state));
     await this.armAlarm();
@@ -452,14 +459,15 @@ export class TableAuthority extends DurableObject<Env> {
   }
   private repairStatus(): TableRepairStatus {
     const meta = this.meta(),
-      intent = meta.repairIntent;
-    if (intent && intent.version !== REPAIR_INTENT_VERSION && !intent.legacyRetry)
+      intent = meta.repairIntent,
+      format = intent && repairFormat(intent.version);
+    if (format === "unsupported" || (format === "legacy" && !intent?.legacyRetry))
       return {
         state: "blocked",
         generation: meta.generation,
         revision: meta.revision,
         phase: "blocked",
-        reason: supportedLegacyRepair(intent) ? LEGACY_REPAIR_FORMAT : UNSUPPORTED_REPAIR_FORMAT,
+        reason: format === "unsupported" ? UNSUPPORTED_REPAIR_FORMAT : LEGACY_REPAIR_FORMAT,
       };
     return {
       state: intent?.phase === "blocked" ? "blocked" : intent || this.repairWork ? "pending" : "complete",
@@ -4785,12 +4793,40 @@ export class TableAuthority extends DurableObject<Env> {
       fail("Table is not ready for repair.", 503, "table_seed_pending");
     return registry;
   }
-  private async fenceRepair(pageId: string, generation: number, revision: number) {
-    const fenced = await this.env.DB.prepare(
-      `UPDATE table_authority SET state='repairing' WHERE page_id=? AND generation=? AND state='do' AND projected_revision<=?
-       AND EXISTS(SELECT 1 FROM table_state WHERE page_id=? AND revision<=?)`,
+  private checkRepairReplayProgress(
+    intent: RepairIntent,
+    registry: RepairRegistry,
+    projectedRevision: number,
+  ): number | undefined {
+    if (intent.phase !== "drain" && intent.phase !== "bookkeeping") return undefined;
+    if (
+      registry.projected_revision < projectedRevision ||
+      registry.table_revision === null ||
+      registry.table_revision < projectedRevision
     )
-      .bind(pageId, generation, revision, pageId, revision)
+      fail(REPAIR_PROGRESS_UNCONFIRMED, 503, "table_projection_blocked");
+    if (registry.state !== "do") return undefined;
+    // A new fence does not establish that D1 kept writes made within an earlier fence.
+    if (
+      !repairRegistryAtRevision(registry, projectedRevision) ||
+      intent.bookkeeping ||
+      intent.deletionCatchup ||
+      this.rows(
+        "SELECT 1 FROM events WHERE revision>? AND (next_step>0 OR json_type(value,'$.recovery') IS NOT NULL) LIMIT 1",
+        projectedRevision,
+      ).length
+    )
+      fail(REPAIR_PROGRESS_UNCONFIRMED, 503, "table_projection_blocked");
+    return projectedRevision;
+  }
+  private async fenceRepair(pageId: string, generation: number, revision: number, expectedRevision?: number) {
+    const comparison = expectedRevision === undefined ? "<=" : "=";
+    const fenceRevision = expectedRevision ?? revision;
+    const fenced = await this.env.DB.prepare(
+      `UPDATE table_authority SET state='repairing' WHERE page_id=? AND generation=? AND state='do'
+       AND projected_revision${comparison}? AND EXISTS(SELECT 1 FROM table_state WHERE page_id=? AND revision${comparison}?)`,
+    )
+      .bind(pageId, generation, fenceRevision, pageId, fenceRevision)
       .run();
     if (!fenced.meta.changes) {
       await this.readRepairRegistry(pageId, generation, revision);
@@ -4813,8 +4849,7 @@ export class TableAuthority extends DurableObject<Env> {
       if (catchUp.through && compareRepairCursors(cursor, catchUp.through) > 0) break;
       const entity = projectedDeletion(statement, this.meta().pageId);
       // Catch-up assumes the legacy bookkeeping already replayed reused-row deletes, as builds from 731018d on did.
-      // Earlier builds replayed none: D1 never deletes the old row behind a reused ID, so references to it carry over
-      // to the new row. The rebuild restores the row's cells. docs/OPERATIONS.md describes how to check those rows.
+      // Earlier builds can miss the publication invalidation triggered by a row delete. See docs/OPERATIONS.md.
       const replay = entity && entity.kind !== "row" && this.shouldReplayEntityDeletion(entity);
       if (replay) await this.replayRepairDeletion(entity, statement, intent.revision!);
       if (++visited === REPAIR_ENTITY_LIMIT || replay)
@@ -4830,9 +4865,9 @@ export class TableAuthority extends DurableObject<Env> {
       version: REPAIR_INTENT_VERSION,
       phase: "fence",
     };
-    const legacy = intent.version !== REPAIR_INTENT_VERSION;
-    if (legacy && !supportedLegacyRepair(intent))
-      fail(UNSUPPORTED_REPAIR_FORMAT, 409, "table_repair_format_unsupported");
+    const format = repairFormat(intent.version);
+    const legacy = format === "legacy";
+    if (format === "unsupported") fail(UNSUPPORTED_REPAIR_FORMAT, 409, "table_repair_format_unsupported");
     if (legacy && !ownerRetry && !intent.legacyRetry)
       fail(LEGACY_REPAIR_FORMAT, 409, "table_repair_format_unsupported");
     if (intent.phase === "blocked" && !ownerRetry) return { pending: true as const };
@@ -4856,6 +4891,7 @@ export class TableAuthority extends DurableObject<Env> {
       if (ownerRetry) intent = { ...intent, mismatches: 0 };
       if (intent.phase !== "fence" && intent.phase !== "drain" && intent.revision !== revision)
         fail("Repair snapshot changed.", 409, "table_revision_conflict");
+      const expectedFenceRevision = this.checkRepairReplayProgress(intent, registry, this.meta().projectedRevision);
       if (intent.phase === "publish") {
         if (registry.state === "do" && repairRegistryAtRevision(registry, revision)) {
           const content = await compareTableProjectionContent(this.env, initial.pageId, this.snapshot());
@@ -4888,7 +4924,7 @@ export class TableAuthority extends DurableObject<Env> {
       if (registry.state === "do") {
         await this.ctx.storage.sync();
         this.requireActive();
-        await this.fenceRepair(initial.pageId, intent.generation, revision);
+        await this.fenceRepair(initial.pageId, intent.generation, revision, expectedFenceRevision);
       }
       if (intent.phase === "fence") setIntent({ ...intent, phase: "drain" });
       if (intent.phase === "drain") {
@@ -5245,34 +5281,44 @@ export class TableAuthority extends DurableObject<Env> {
     const deadlines = this.deadlines(),
       now = Date.now();
     const repairDue = deadlines.repair !== null && deadlines.repair <= now;
+    const discoveryDue = (deadlines.discovery ?? Infinity) <= now;
     const projectionDue = deadlines.projection !== null && deadlines.projection <= now;
-    if (!repairDue && (!projectionDue || this.meta().repairIntent)) {
+    if (!repairDue && !discoveryDue && (!projectionDue || this.meta().repairIntent)) {
       await this.armAlarm();
       return;
     }
+    const meta = this.meta();
     if (repairDue) deadlines.repair = null;
+    if (discoveryDue) deadlines.discovery = null;
     if (projectionDue) deadlines.projection = null;
     this.ctx.storage.sql.exec("INSERT OR REPLACE INTO alarm_deadlines VALUES(1,?)", JSON.stringify(deadlines));
     try {
-      const meta = this.meta();
-      if (meta.repairIntent && meta.repairIntent.version !== REPAIR_INTENT_VERSION && !meta.repairIntent.legacyRetry)
-        return;
+      if (meta.repairIntent) {
+        const format = repairFormat(meta.repairIntent.version);
+        if (format === "unsupported" || (format === "legacy" && !meta.repairIntent.legacyRetry)) return;
+      }
       if (!meta.repairIntent && meta.seeded) {
+        // A reset during discovery must leave a wakeup even before there is a local repair checkpoint.
+        await this.scheduleAlarm(10_000, "discovery");
         const registry = await this.env.DB.prepare("SELECT generation,state FROM table_authority WHERE page_id=?")
           .bind(meta.pageId)
-          .first<{ generation: number; state: string }>();
-        if (this.purged || this.deletionIntent) return;
+          .first<{ generation: number; state: string }>()
+          .catch(() => undefined);
+        if (registry === undefined || this.purged || this.deletionIntent) return;
         const current = this.meta();
         if (
           !current.repairIntent &&
           current.seeded &&
           registry?.state === "repairing" &&
           registry.generation === current.generation
-        )
+        ) {
           this.putMeta({
             ...current,
             repairIntent: { generation: current.generation, version: REPAIR_INTENT_VERSION, phase: "fence" },
           });
+          await this.scheduleAlarm(1000, "repair");
+        }
+        await this.clearWorkAlarm("discovery");
       }
       if (this.meta().repairIntent?.phase !== "blocked") {
         if (this.meta().repairIntent) await this.resumeRepair();

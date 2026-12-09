@@ -284,15 +284,19 @@ After an upgrade, a repair left by an earlier release reports `blocked` until an
 The Durable Object rejects writes with `table_projection_repairing` even when D1 reports `do`.
 An owner retry resumes the repair and preserves recorded deletion progress. For older checkpoints that omitted
 this progress, the retry can catch up missed property, option, and view deletes while the original fence is
-still in place. An ambiguous delete can invalidate a publication again. If D1 lifted the fence of a checkpoint
-that was draining, or replaying bookkeeping in a format that records every delete, the retry fences the table
-again and resumes.
+still in place. An ambiguous delete can invalidate a publication again.
 
-Catch-up does not replay reused-row deletes. Builds from 2026-10-13 to 2026-12-08 skipped them during
-bookkeeping, so when such a repair saw a row deleted and recreated with the same ID, D1 never deleted the old
-row. Relation values and detail page links that pointed to the old row then point to the new one. If a repair
-from one of those builds was still running when you upgraded, check rows deleted and recreated with the same ID
-during that repair once it completes.
+If the D1 fence lifted during drain or bookkeeping, repair can fence the table again when both D1 revisions
+match the Durable Object's last projected revision and the remaining journal and bookkeeping have no recorded
+replay progress. Bookkeeping also needs a known replay format. A D1 revision behind the Durable Object's
+projected revision blocks drain and bookkeeping even while D1 reports `repairing`. If repair reports that
+replay progress could not be confirmed, recover a consistent D1 and Durable Object state or deploy a compatible
+forward fix before retrying. The Durable Object keeps rejecting writes while the checkpoint is blocked.
+
+Catch-up skips reused-row deletes. Builds from `e75ae9e` through `f848f4d` skipped them during bookkeeping.
+The fix in `731018d` restored that replay. An unfinished repair from an affected build can have missed the
+publication invalidation triggered by a row delete. If a row was deleted and recreated with the same ID during
+that repair, check publications that include the table for stale content after the repair completes.
 
 A checkpoint that this release doesn't recognize, for example after a rollback from a later release, reports
 `blocked` with a reason that says this release can't resume it. Retrying POST returns
