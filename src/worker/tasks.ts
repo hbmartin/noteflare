@@ -6,6 +6,7 @@ import { effectiveSpaceRole, pageForMember } from "./page-access";
 import { canonicalJson, sha256Hex } from "../shared/import-integrity";
 import { ID_PATTERN, PAGE_TITLE_MAX } from "../shared/validation";
 import {
+  TASK_REPAIR_READ_REVISION,
   TASK_STATUSES,
   TASK_STATUS_LABELS,
   taskColumns,
@@ -66,6 +67,7 @@ const ARCHIVED_TASK_DETAIL_SUBTREE_SQL = `SELECT id FROM pages WHERE id IN (${TA
 
 const TASK_FROM = `FROM table_rows r JOIN pages list ON list.id=r.page_id AND list.is_task_list=1
  JOIN table_state state ON state.page_id=list.id
+ LEFT JOIN table_authority authority ON authority.page_id=list.id
  JOIN table_row_pages link ON link.row_id=r.id JOIN pages detail ON detail.id=link.page_id
  JOIN spaces s ON s.id=list.space_id
  LEFT JOIN space_members sm ON sm.space_id=s.id AND sm.user_id=?
@@ -171,6 +173,7 @@ export async function listTasks(
     title.text_value title,assignee.text_value assignee_id,u.name assignee_name,
     coalesce(status.select_value,list.id||'-todo') status,
     due.date_value due_date,detail.id detail_page_id,state.revision,s.visibility,sm.role space_role,
+    authority.state='repairing' repairing,
     ${bucketSql} sort_bucket,${dueSortSql} sort_due
     ${TASK_FROM}${filter} ORDER BY ${order} LIMIT ?`)
       .bind(...binds, limit + 1)
@@ -188,6 +191,7 @@ export async function listTasks(
         due_date: string | null;
         detail_page_id: string;
         revision: number;
+        repairing: number | null;
         visibility: "workspace" | "private";
         space_role: "editor" | "viewer" | null;
         sort_bucket: number;
@@ -204,10 +208,10 @@ export async function listTasks(
     status: r.status.slice(r.list_id.length + 1) as TaskStatus,
     dueDate: r.due_date,
     detailPageId: r.detail_page_id,
-    revision: r.revision,
+    revision: r.repairing ? TASK_REPAIR_READ_REVISION : r.revision,
     updatedAt: r.updated_at,
     position: r.position,
-    editable: effectiveSpaceRole(member.role, r.visibility, r.space_role) !== "viewer",
+    editable: !r.repairing && effectiveSpaceRole(member.role, r.visibility, r.space_role) !== "viewer",
   }));
   const last = rows.results.length > limit ? rows.results[limit - 1] : undefined;
   return {
@@ -258,6 +262,15 @@ export function validateTaskFields(value: Record<string, unknown>, previous?: Ta
   )
     throw new HttpError(422, "invalid_due_date", "Choose a valid due date.");
   return { title: title.trim(), assigneeId, status: status as TaskStatus, dueDate };
+}
+
+export function requireTaskProjectionReady(repairing: boolean) {
+  if (repairing)
+    throw new HttpError(
+      503,
+      "table_projection_repairing",
+      "Table projection repair is in progress. If it stays blocked, a table owner can retry it.",
+    );
 }
 
 /** An action either owns the existing browser lease or acquires a short, exclusive lease.
@@ -333,6 +346,7 @@ export async function mutateTask(
         .tasks[0]
     : undefined;
   if (requestedRowId && !previous) throw new HttpError(404, "task_not_found", "The task no longer exists.");
+  requireTaskProjectionReady(previous?.revision === TASK_REPAIR_READ_REVISION);
   const taskInput = { ...body };
   if (!previous && typeof body.viewId === "string" && (await collaborativeTable(env, listId))) {
     const snapshot = await queryTable(

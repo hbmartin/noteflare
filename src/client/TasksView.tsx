@@ -1,7 +1,14 @@
 import { TableAuthorityGate } from "./TableAuthorityGate";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import type { ClientMemberContext, Page, TableData, TableLeaseResponse, TableLeaseTiming } from "../shared/types";
-import { TASK_STATUSES, TASK_STATUS_LABELS, type Task, type TaskFields, type TaskResponse } from "../shared/tasks";
+import {
+  TASK_REPAIR_READ_REVISION,
+  TASK_STATUSES,
+  TASK_STATUS_LABELS,
+  type Task,
+  type TaskFields,
+  type TaskResponse,
+} from "../shared/tasks";
 import { PAGE_TITLE_MAX } from "../shared/validation";
 import { api, ApiClientError, apiErrorMessage, json } from "./api";
 import { ActionMenu, Icon, PageTools, readPreference, savePreference } from "./WorkspaceUI";
@@ -417,6 +424,7 @@ function LegacyTasksView({
     if (!listId) return false;
     const startedViewEpoch = viewEpoch.current;
     const current = task ? (dataRef.current.tasks.find((item) => item.id === task.id) ?? task) : null;
+    if (task && (!task.editable || !current?.editable)) return false;
     const readVersion = task ? (taskReadVersion.current.get(task.id) ?? 0) + 1 : 1;
     if (task) taskReadVersion.current.set(task.id, readVersion);
     const expectedRevision = page ? revisionRef.current : current!.revision;
@@ -450,7 +458,9 @@ function LegacyTasksView({
       const revised = {
         ...dataRef.current,
         tasks: dataRef.current.tasks.map((item) =>
-          item.listId === listId ? { ...item, revision: result.revision } : item,
+          item.listId === listId && item.revision !== TASK_REPAIR_READ_REVISION
+            ? { ...item, revision: result.revision }
+            : item,
         ),
       };
       dataRef.current = revised;
@@ -494,7 +504,10 @@ function LegacyTasksView({
           result.revision,
           ...dataRef.current.tasks.filter((item) => item.listId === listId).map((item) => item.revision),
         );
-        const authoritative = found ? { ...found, revision: Math.max(found.revision, currentListRevision) } : null;
+        const authoritative =
+          found && found.revision !== TASK_REPAIR_READ_REVISION
+            ? { ...found, revision: Math.max(found.revision, currentListRevision) }
+            : found;
         const tasks = dataRef.current.tasks.filter((item) => item.id !== rowId);
         if (authoritative && matchesTask(authoritative, filtersRef.current)) tasks.push(authoritative);
         tasks.sort((a, b) => taskOrder(a, b, Boolean(filtersRef.current.pageId)));
@@ -690,6 +703,10 @@ function LegacyTasksView({
           </button>
         </form>
       )}
+      <output className="muted">
+        {data.tasks.some((task) => task.revision === TASK_REPAIR_READ_REVISION) &&
+          "Some tasks are read-only while their lists are being repaired."}
+      </output>
       {mode === "table" ? (
         <div className="data-table-wrap">
           <table className="data-table task-table">

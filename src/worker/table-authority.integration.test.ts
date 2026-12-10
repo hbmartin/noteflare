@@ -26,7 +26,7 @@ import { logger } from "./observability";
 import { HttpError } from "./http";
 import { pageForMember } from "./page-access";
 import { tableActorSignature } from "./table-authority";
-import { taskColumns } from "../shared/tasks";
+import { TASK_REPAIR_READ_REVISION, taskColumns } from "../shared/tasks";
 import { canonicalJson, sha256Hex } from "../shared/import-integrity";
 import type { ProjectionStatement, TableActor } from "./table-authority";
 
@@ -2097,6 +2097,80 @@ describe("per-table authority", () => {
     });
   });
 
+  it.each(["table_authority", "table_state"] as const)(
+    "parks repair when %s rolls back between verification and publish",
+    async (table) => {
+      const { pageId, member } = await fixture();
+      const stub = env.TABLE.getByName(pageId);
+      await enableTableAuthority(env, member, pageId);
+      await queueStatusColumnReplacement(pageId, member);
+      await requestRepairTableProjection(env, member, pageId);
+      await advanceTableAlarm(stub);
+      expect(await tableRepairStatus(env, pageId)).toMatchObject({ phase: "verify" });
+
+      const floor = (await tableRegistry(env, pageId))!.projected_revision;
+      // D1 may have acknowledged more progress than the Durable Object has recorded.
+      await changeProjection(pageId, [
+        { sql: "UPDATE table_authority SET projected_revision=? WHERE page_id=?", binds: [floor + 1, pageId] },
+        { sql: "UPDATE table_state SET revision=? WHERE page_id=?", binds: [floor + 1, pageId] },
+      ]);
+      await runInDurableObject(stub, async (instance, state) => {
+        const internal = instance as unknown as { env: Env; resumeRepair(): Promise<unknown> };
+        const original = internal.env;
+        const journal = () =>
+          state.storage.sql.exec("SELECT * FROM projection_steps ORDER BY revision,position").toArray();
+        const before = journal();
+        expect(before.length).toBeGreaterThan(0);
+        let restored = false;
+        internal.env = {
+          ...original,
+          DB: new Proxy(original.DB, {
+            get(target, property) {
+              if (property === "batch")
+                return async (statements: D1PreparedStatement[]) => {
+                  restored = true;
+                  await changeProjection(pageId, [
+                    {
+                      sql:
+                        table === "table_authority"
+                          ? "UPDATE table_authority SET projected_revision=? WHERE page_id=?"
+                          : "UPDATE table_state SET revision=? WHERE page_id=?",
+                      binds: [floor, pageId],
+                    },
+                  ]);
+                  return target.batch(statements);
+                };
+              const value = Reflect.get(target, property);
+              return typeof value === "function" ? value.bind(target) : value;
+            },
+          }),
+        };
+        try {
+          await expect(internal.resumeRepair()).rejects.toMatchObject({
+            status: 503,
+            code: "table_projection_blocked",
+          });
+        } finally {
+          internal.env = original;
+        }
+        expect(restored).toBe(true);
+        expect(journal()).toEqual(before);
+      });
+      await evictDurableObject(stub);
+      await expect(requestRepairTableProjection(env, member, pageId)).rejects.toMatchObject({
+        status: 503,
+        code: "table_projection_blocked",
+        message: REPAIR_PROGRESS_UNCONFIRMED,
+      });
+      expect(await tableRepairStatus(env, pageId)).toMatchObject({
+        state: "blocked",
+        reason: REPAIR_PROGRESS_UNCONFIRMED,
+      });
+      expect(await registryState(pageId)).toBe("repairing");
+      expect(await advanceTableAlarm(stub)).toBe(false);
+    },
+  );
+
   it.each(["lost fence response", "same-revision legacy restore", "already fenced restore"] as const)(
     "checks actual projection content after %s",
     async (scenario) => {
@@ -2543,6 +2617,7 @@ describe("per-table authority", () => {
       const warning = vi.spyOn(logger, "warn");
       const original = internal.env;
       let alarmAtRead: number | null | undefined;
+      let reads = 0;
       internal.env = {
         ...original,
         DB: new Proxy(original.DB, {
@@ -2553,9 +2628,11 @@ describe("per-table authority", () => {
                 return {
                   bind: () => ({
                     first: async () => {
+                      reads++;
                       alarmAtRead = await state.storage.getAlarm();
                       // A slow read fails 30 seconds after it started.
                       now.mockReturnValue(clock + 30_000);
+                      await internal.scheduleAlarm(1000);
                       throw new Error("registry temporarily unavailable");
                     },
                   }),
@@ -2571,6 +2648,13 @@ describe("per-table authority", () => {
         expect(alarmAtRead).toBe(clock + 10_000);
         // Discovery backs off from the failure, not from the start of the read.
         expect(await state.storage.getAlarm()).toBe(clock + 40_000);
+        now.mockReturnValue(clock + 31_000);
+        await instance.alarm();
+        expect(reads).toBe(1);
+        expect(await state.storage.getAlarm()).toBe(clock + 40_000);
+        expect(
+          JSON.parse(state.storage.sql.exec<{ value: string }>("SELECT value FROM alarm_deadlines").one().value),
+        ).toMatchObject({ projection: clock + 31_000, discovery: clock + 40_000 });
         expect(warning).toHaveBeenCalledWith(
           "table.repair.discovery_failed",
           "table",
@@ -2593,6 +2677,92 @@ describe("per-table authority", () => {
     expect(await tableRepairStatus(env, pageId)).toMatchObject({ state: "complete" });
     expect(await advanceTableAlarm(stub)).toBe(false);
   });
+  it.each(["succeeds after the owner schedules a retry", "fails after the owner completes repair"] as const)(
+    "ignores a discovery read that %s",
+    async (scenario) => {
+      const { pageId, member } = await fixture();
+      const stub = env.TABLE.getByName(pageId);
+      await enableTableAuthority(env, member, pageId);
+      await runInDurableObject(stub, async (instance, state) => {
+        const internal = instance as unknown as {
+          env: Env;
+          scheduleAlarm(delay: number): Promise<void>;
+          resumeRepair(ownerRetry?: boolean): Promise<unknown>;
+        };
+        await internal.scheduleAlarm(1000);
+        const now = vi.spyOn(Date, "now").mockReturnValue((await state.storage.getAlarm())! + 1);
+        let entered!: () => void;
+        const readStarted = new Promise<void>((resolve) => {
+          entered = resolve;
+        });
+        let resolveRead!: (value: { generation: number; state: string }) => void;
+        let rejectRead!: (error: Error) => void;
+        const registryRead = new Promise<{ generation: number; state: string }>((resolve, reject) => {
+          resolveRead = resolve;
+          rejectRead = reject;
+        });
+        const original = internal.env;
+        internal.env = {
+          ...original,
+          DB: new Proxy(original.DB, {
+            get(target, property) {
+              if (property === "prepare")
+                return (sql: string) => {
+                  if (sql !== "SELECT generation,state FROM table_authority WHERE page_id=?")
+                    return target.prepare(sql);
+                  return {
+                    bind: () => ({
+                      first: () => {
+                        entered();
+                        return registryRead;
+                      },
+                    }),
+                  };
+                };
+              const value = Reflect.get(target, property);
+              return typeof value === "function" ? value.bind(target) : value;
+            },
+          }),
+        };
+        const retrying = scenario === "succeeds after the owner schedules a retry";
+        const resume = vi.spyOn(internal, "resumeRepair");
+        const alarm = instance.alarm();
+        try {
+          await readStarted;
+          if (retrying) {
+            await env.DB.prepare(
+              "CREATE TRIGGER fail_owner_fence BEFORE UPDATE OF state ON table_authority WHEN NEW.state='repairing' BEGIN SELECT RAISE(ABORT,'owner retry required'); END",
+            ).run();
+            try {
+              await internal.resumeRepair(true).catch((error: unknown) => {
+                if (!(error instanceof Error) || !error.message.includes("owner retry required")) throw error;
+              });
+            } finally {
+              await env.DB.prepare("DROP TRIGGER fail_owner_fence").run();
+            }
+          } else {
+            for (let turn = 0; turn < 3; turn++) await internal.resumeRepair(true);
+          }
+          const alarmAfterOwner = await state.storage.getAlarm();
+          expect(alarmAfterOwner).toBe(retrying ? Date.now() + 10_000 : null);
+          resume.mockClear();
+          if (retrying) resolveRead({ generation: 1, state: "do" });
+          else rejectRead(new Error("late discovery failure"));
+          await alarm;
+          expect(resume).not.toHaveBeenCalled();
+          expect(await state.storage.getAlarm()).toBe(alarmAfterOwner);
+        } finally {
+          resolveRead({ generation: 1, state: "do" });
+          await alarm;
+          internal.env = original;
+          now.mockRestore();
+          resume.mockRestore();
+        }
+      });
+      await finishAlarmRepair(pageId);
+      expect(await tableRepairStatus(env, pageId)).toMatchObject({ state: "complete" });
+    },
+  );
   it("keeps a leftover discovery deadline from running a scheduled repair early", async () => {
     const { pageId, member } = await fixture();
     const stub = env.TABLE.getByName(pageId);
@@ -2713,7 +2883,8 @@ describe("per-table authority", () => {
     const { pageId, member } = await fixture();
     const stub = env.TABLE.getByName(pageId);
     await enableTableAuthority(env, member, pageId);
-    await queuePureRepairSuffix(pageId, member, async () => {});
+    if (checkpoint.phase === "rows") await queueStatusColumnReplacement(pageId, member);
+    else await queuePureRepairSuffix(pageId, member, async () => {});
     const projectedRevision = await runInDurableObject(stub, (_instance, state) => {
       const sql = state.storage.sql;
       const meta = JSON.parse(sql.exec<{ value: string }>("SELECT value FROM meta WHERE id=1").one().value);
@@ -2767,13 +2938,15 @@ describe("per-table authority", () => {
       });
     const projection = () =>
       env.DB.prepare(
-        `SELECT a.state,a.projected_revision,s.revision,p.updated_at,p.updated_by
+        `SELECT a.state,a.projected_revision,s.revision,p.updated_at,p.updated_by,
+           (SELECT count(*) FROM table_columns WHERE page_id=a.page_id AND id='status') status_columns
          FROM table_authority a JOIN table_state s ON s.page_id=a.page_id JOIN pages p ON p.id=a.page_id
          WHERE a.page_id=?`,
       )
         .bind(pageId)
         .first();
     const before = { journal: await journal(), projection: await projection() };
+    expect(before.projection).toMatchObject({ status_columns: Number(checkpoint.phase === "rows") });
     for (let attempt = 0; attempt < 2; attempt++) {
       await evictDurableObject(stub);
       await expect(requestRepairTableProjection(env, member, pageId)).rejects.toMatchObject({
@@ -5488,6 +5661,44 @@ describe("per-table authority", () => {
         .bind(result.rowId)
         .first<{ count: number }>(),
     ).toEqual({ count: 1 });
+  });
+  it("requires a fresh task read after repairing a restored task list", async () => {
+    const { pageId, member } = await fixture(true);
+    await enableTableAuthority(env, member, pageId);
+    const first = await mutateTask(env, member, pageId, null, {
+      operationId: crypto.randomUUID(),
+      expectedRevision: 1,
+      title: "Old title",
+      assigneeId: member.user.id,
+    });
+    const rename = { operationId: crypto.randomUUID(), expectedRevision: first.revision, title: "New title" };
+    const latest = await mutateTask(env, member, pageId, first.rowId, rename);
+    await changeProjection(pageId, [
+      {
+        sql: "UPDATE table_cells SET text_value='Old title',json_value=json_quote('Old title'),cell_revision=? WHERE row_id=? AND column_id=?",
+        binds: [first.revision, first.rowId, taskColumns(pageId).title],
+      },
+      { sql: "UPDATE table_state SET revision=? WHERE page_id=?", binds: [first.revision, pageId] },
+      { sql: "UPDATE table_authority SET projected_revision=? WHERE page_id=?", binds: [first.revision, pageId] },
+    ]);
+    expect(await requestRepairTableProjection(env, member, pageId)).toMatchObject({ repair: { state: "pending" } });
+    const [stale] = (await listTasks(env, member, { mine: true })).tasks;
+    expect(stale).toMatchObject({ title: "Old title", revision: TASK_REPAIR_READ_REVISION, editable: false });
+    expect(await mutateTask(env, member, pageId, first.rowId, rename)).toMatchObject({ replayed: true });
+    const edit = { operationId: crypto.randomUUID(), title: "Edited title" };
+    await expect(
+      mutateTask(env, member, pageId, first.rowId, { ...edit, expectedRevision: latest.revision }),
+    ).rejects.toMatchObject({ status: 503, code: "table_projection_repairing" });
+    await finishAlarmRepair(pageId);
+    expect(await verifyTableProjection(env, pageId)).toMatchObject({ projectionMatches: true });
+    await expect(
+      mutateTask(env, member, pageId, first.rowId, { ...edit, expectedRevision: stale!.revision }),
+    ).rejects.toMatchObject({ status: 422, code: "invalid_revision" });
+    const [fresh] = (await listTasks(env, member, { mine: true })).tasks;
+    expect(fresh).toMatchObject({ title: "New title", revision: latest.revision, editable: true });
+    expect(
+      await mutateTask(env, member, pageId, first.rowId, { ...edit, expectedRevision: fresh!.revision }),
+    ).toMatchObject({ revision: latest.revision + 1 });
   });
   it("repairs a D1 projection from authority and purges durable state", async () => {
     const { pageId, member } = await fixture();

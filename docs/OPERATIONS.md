@@ -279,6 +279,8 @@ Repair keeps table writes fenced until content parity succeeds. The first verifi
 returns pending and schedules one rebuild; polling does not consume another attempt. A second verification
 mismatch parks repair. Resolve the reported ownership or content issue before explicitly
 retrying POST. Accepted permanent deletion has its own stop intent and does not start repair.
+My Tasks shows affected tasks read-only while D1 reports `repairing`. A fresh read after repair supplies
+the revision needed for editing.
 
 After an upgrade, a repair left by an earlier release reports `blocked` until an owner retries POST.
 The Durable Object rejects writes with `table_projection_repairing` even when D1 reports `do`.
@@ -296,15 +298,19 @@ blocked the same way.
 If the D1 fence lifted during drain or bookkeeping, repair can fence the table again when both D1 revisions
 match the Durable Object's last projected revision and the remaining journal and bookkeeping have no recorded
 replay progress. Bookkeeping also needs a known replay format. After bookkeeping, repair fences the table again
-only when D1 is at the checkpoint revision, which means its publish committed. If repair reports that replay
-progress could not be confirmed, recover a consistent D1 and Durable Object state or deploy a compatible forward
-fix before retrying. If you lifted the fence by hand and D1 still has the repair's writes, set
-`table_authority.state` back to `repairing` and retry instead. The Durable Object keeps rejecting writes while the
-checkpoint is blocked.
+only when both D1 revisions equal the checkpoint revision. They can reach that revision before publish.
+If either counter falls below the checkpoint after the fence lifts, repair stays blocked. If repair reports that
+replay progress could not be confirmed, recover a consistent D1 and Durable Object state or deploy a compatible
+forward fix before retrying. The Durable Object keeps rejecting writes while the checkpoint is blocked.
 
-Repair can't detect a D1 restore to a snapshot taken while the same fence was in place, because the revisions
-match. Avoid restoring D1 while a repair is pending. If you must, check the table's forms and the publications
-that include it for stale state after the repair completes.
+Use a manual state reset only to undo a verified state-only change. Confirm that the generation and both D1
+revisions stayed the same and that D1 retained the repair's writes. Set `table_authority.state` back to `repairing`
+with a conditional update matching the page ID, generation, current `do` state, and both observed revisions.
+Retry only if the update changes one row.
+
+Publish checks that both D1 revisions still match the values read before content verification. A restore to a
+snapshot with the same revisions can still lose repair effects. Finish pending repairs before restoring D1 when
+possible. If a restore must overlap a repair, verify the table projection, forms, and publications afterward.
 
 Catch-up skips reused-row deletes. Builds from `e75ae9e` through `f848f4d` skipped them during bookkeeping.
 The fix in `731018d` restored that replay. An unfinished repair from an affected build can have missed the
@@ -320,8 +326,9 @@ release again.
 
 When a publish checkpoint remains after D1 returns to `do` at the checkpoint revision, repair checks the current
 projection before acknowledging it. If the projection is stale, repair acquires a fence and verifies the rebuilt
-content before publishing. A lower D1 revision blocks the repair as described above. If D1 is ahead of the Durable Object, repair returns `409 table_revision_conflict` and keeps
-the checkpoint and journal. Resolve the revision mismatch before retrying. If the fence lifted while a legacy
+content before publishing. A lower D1 revision blocks the repair as described above. If D1 is ahead of the Durable
+Object, repair returns `409 table_revision_conflict` and keeps the checkpoint and journal. Resolve the revision
+mismatch before retrying. If the fence lifted while a legacy
 repair still had ambiguous deletion work, recover from a consistent backup or deploy a compatible forward fix.
 
 ## Document size and the sticky read-only flag

@@ -2,7 +2,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ClientMemberContext, Page } from "../shared/types";
-import type { Task, TaskResponse } from "../shared/tasks";
+import { TASK_REPAIR_READ_REVISION, type Task, type TaskResponse } from "../shared/tasks";
 import { api, ApiClientError } from "./api";
 import { TasksView } from "./TasksView";
 vi.mock("./api", async (original) => ({ ...(await original<typeof import("./api")>()), api: vi.fn() }));
@@ -81,6 +81,41 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 describe("task views", () => {
+  it("keeps a task read-only when save reconciliation overlaps repair and re-enables it after a fresh read", async () => {
+    const original = vi.mocked(api).getMockImplementation()!;
+    let firstSave = true;
+    vi.mocked(api).mockImplementation(async (path, init) => {
+      if (firstSave && path === "/api/task-lists/list/tasks/task") {
+        firstSave = false;
+        task = { ...task, title: "Restored title", revision: TASK_REPAIR_READ_REVISION, editable: false };
+        revision = 2;
+        return { revision, rowId: task.id, detailPageId: task.detailPageId };
+      }
+      return original(path, init);
+    });
+    const select = vi.fn();
+    const view = render(<TasksView member={member} onSelectPage={select} forceRefreshVersion={0} />);
+    fireEvent.change(await screen.findByLabelText("Status for Ship release"), { target: { value: "doing" } });
+    expect(await screen.findByText("Some tasks are read-only while their lists are being repaired.")).toBeVisible();
+    const readOnlyStatus = screen.getByLabelText("Status for Restored title");
+    expect(readOnlyStatus).toBeDisabled();
+    fireEvent.change(readOnlyStatus, { target: { value: "done" } });
+    expect(vi.mocked(api).mock.calls.filter(([path]) => path.endsWith("/tasks/task"))).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "Restored title" }));
+    expect(select).toHaveBeenCalledWith("details");
+
+    task = { ...task, title: "Repaired title", revision, editable: true };
+    view.rerender(<TasksView member={member} onSelectPage={select} forceRefreshVersion={1} />);
+    const freshStatus = await screen.findByLabelText("Status for Repaired title");
+    expect(freshStatus).toBeEnabled();
+    fireEvent.change(freshStatus, { target: { value: "done" } });
+    await waitFor(() => expect(freshStatus).toHaveValue("done"));
+    const lastSave = vi
+      .mocked(api)
+      .mock.calls.filter(([path]) => path.endsWith("/tasks/task"))
+      .at(-1);
+    expect(JSON.parse(String(lastSave?.[1]?.body))).toMatchObject({ expectedRevision: 2 });
+  });
   it("uses a lease for edits, preserves values on the board, and releases when leaving", async () => {
     const select = vi.fn();
     const view = render(<TasksView page={page} member={member} onSelectPage={select} />);

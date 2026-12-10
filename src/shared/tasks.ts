@@ -1,6 +1,8 @@
 export const TASK_STATUSES = ["todo", "doing", "done"] as const;
 export type TaskStatus = (typeof TASK_STATUSES)[number];
 export const TASK_STATUS_LABELS: Record<TaskStatus, string> = { todo: "To do", doing: "In progress", done: "Done" };
+// Projected rows can be displayed during repair, but their revision cannot authorize a write.
+export const TASK_REPAIR_READ_REVISION = 0;
 export type Task = {
   id: string;
   listId: string;
