@@ -46,7 +46,7 @@ import { CHANNEL_EVENT_TYPES, type ChannelEventType } from "../shared/activity";
 import { channelDirectory, syncRound2Configuration, revalidateMappings } from "./slack-channels";
 import { acceptSlackProductInteraction, openSlackProduct } from "./slack-product";
 import { authorizeSlackCaptureJobRetry } from "./slack-capture";
-import { taskListStatements, listTasks, mutateTask, taskAssignees } from "./tasks";
+import { taskListStatements, listTasks, mutateTask, requireTaskProjectionReady, taskAssignees } from "./tasks";
 import { acceptSlackReply, acceptSlackThreadAction, setSlackMirror } from "./slack-threads";
 import { acceptSlackWorkspaceInteraction, openSlackSearch, purgeExpiredSlackSearchSessions } from "./slack-workspace";
 import {
@@ -4653,10 +4653,13 @@ app.post("/api/pages/:id/move-space", async (c) => {
 
 async function taskDetail(env: Env, pageId: string) {
   return env.DB.prepare(
-    `SELECT r.id row_id,r.page_id list_id,state.revision FROM table_row_pages link JOIN table_rows r ON r.id=link.row_id JOIN pages list ON list.id=r.page_id JOIN table_state state ON state.page_id=list.id WHERE link.page_id=? AND list.is_task_list=1`,
+    `SELECT r.id row_id,r.page_id list_id,state.revision,authority.state='repairing' repairing
+     FROM table_row_pages link JOIN table_rows r ON r.id=link.row_id JOIN pages list ON list.id=r.page_id
+     JOIN table_state state ON state.page_id=list.id LEFT JOIN table_authority authority ON authority.page_id=list.id
+     WHERE link.page_id=? AND list.is_task_list=1`,
   )
     .bind(pageId)
-    .first<{ row_id: string; list_id: string; revision: number }>();
+    .first<{ row_id: string; list_id: string; revision: number; repairing: number | null }>();
 }
 
 type ArchiveDisconnectOwnership = { operationId: string } | { archivedAt: number };
@@ -4753,6 +4756,7 @@ app.delete("/api/pages/:id", async (c) => {
   const operationId = requestedOperationId && ID_PATTERN.test(requestedOperationId) ? requestedOperationId : undefined;
   const task = await taskDetail(c.env, page.id);
   if (task && page.archived_at === null) {
+    requireTaskProjectionReady(Boolean(task.repairing));
     const taskArchiveOperationId = operationId ?? crypto.randomUUID();
     const result = await mutateTask(c.env, member, task.list_id, task.row_id, {
       operationId: taskArchiveOperationId,
@@ -4910,6 +4914,7 @@ app.post("/api/pages/:id/restore", async (c) => {
     if (taskList.archived_at !== null) {
       throw new HttpError(409, "task_list_archived", "Restore the task list before restoring this task.");
     }
+    requireTaskProjectionReady(Boolean(task.repairing));
     await mutateTask(c.env, member, task.list_id, task.row_id, {
       operationId: crypto.randomUUID(),
       expectedRevision: task.revision,
