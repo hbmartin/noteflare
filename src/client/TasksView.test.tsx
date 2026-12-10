@@ -116,6 +116,30 @@ describe("task views", () => {
       .at(-1);
     expect(JSON.parse(String(lastSave?.[1]?.body))).toMatchObject({ expectedRevision: 2 });
   });
+  it("ignores a repair-time reconcile that resolves after a newer forced load", async () => {
+    const original = vi.mocked(api).getMockImplementation()!;
+    let resolveReconcile: ((response: TaskResponse) => void) | undefined;
+    vi.mocked(api).mockImplementation(async (path, init) => {
+      if (path === "/api/tasks?rowId=task")
+        return new Promise<TaskResponse>((resolve) => {
+          resolveReconcile = resolve;
+        });
+      return original(path, init);
+    });
+    const select = vi.fn();
+    const view = render(<TasksView member={member} onSelectPage={select} forceRefreshVersion={0} />);
+    fireEvent.change(await screen.findByLabelText("Status for Ship release"), { target: { value: "doing" } });
+    await waitFor(() => expect(resolveReconcile).toBeDefined());
+    // The reconcile read saw the list mid-repair; the forced load after the repair sees it editable again.
+    const repairing = { ...task, title: "Restored title", revision: TASK_REPAIR_READ_REVISION, editable: false };
+    task = { ...task, title: "Repaired title", editable: true };
+    view.rerender(<TasksView member={member} onSelectPage={select} forceRefreshVersion={1} />);
+    expect(await screen.findByLabelText("Status for Repaired title")).toBeEnabled();
+    await act(async () => resolveReconcile!({ tasks: [repairing], hasMore: false, nextCursor: null }));
+    expect(screen.getByLabelText("Status for Repaired title")).toBeEnabled();
+    expect(screen.queryByLabelText("Status for Restored title")).toBeNull();
+    expect(screen.queryByText("Some tasks are read-only while their lists are being repaired.")).toBeNull();
+  });
   it("uses a lease for edits, preserves values on the board, and releases when leaving", async () => {
     const select = vi.fn();
     const view = render(<TasksView page={page} member={member} onSelectPage={select} />);

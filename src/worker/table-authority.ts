@@ -253,6 +253,8 @@ type Meta = TableActor & {
   seeded: boolean;
   schemaRevision?: number;
   repairIntent?: RepairIntent;
+  // Counts forced task-list refreshes still to be broadcast; a send clears only the count it read.
+  taskRefreshPending?: number;
 };
 export type TableRepairStatus = {
   state: "pending" | "blocked" | "complete";
@@ -4966,8 +4968,9 @@ export class TableAuthority extends DurableObject<Env> {
         // Durable Object's projected revision; later turns then treat a lower D1 revision as lost repair work.
         if (registry.projected_revision < projectedRevision || registry.table_revision < projectedRevision)
           await this.applyProjection([], projectedRevision, true, revision);
-        setIntent({ ...intent, phase: "drain" });
-        this.notifyTaskRepairChange(initial);
+        intent = { ...intent, phase: "drain" };
+        this.putMeta(this.requestTaskRefresh({ ...this.meta(), repairIntent: intent }));
+        this.ctx.waitUntil(this.flushTaskRefresh());
       }
       if (intent.phase === "drain") {
         try {
@@ -5194,36 +5197,45 @@ export class TableAuthority extends DurableObject<Env> {
   }
   private async finalizeRepair(intent: RepairIntent, hashes: RepairHashes) {
     this.requireActive();
-    const finalized = this.ctx.storage.transactionSync(() => {
+    this.ctx.storage.transactionSync(() => {
       const current = this.meta();
       if (current.revision !== intent.revision || current.generation !== intent.generation)
         fail("Repair snapshot changed.", 409, "table_revision_conflict");
       delete current.repairIntent;
-      this.putMeta({ ...current, projectedRevision: current.revision });
+      this.putMeta(this.requestTaskRefresh({ ...current, projectedRevision: current.revision }));
       this.ctx.storage.sql.exec("DELETE FROM projection_steps WHERE revision<=?", current.revision);
-      return current;
     });
     await this.clearWorkAlarm("repair");
-    this.notifyTaskRepairChange(finalized);
+    // Clients that stop auto-refreshing rely on this broadcast to re-enable their tasks, so a failed send is retried.
+    await this.flushTaskRefresh();
     const { canonicalHash, projectionHash } = hashes;
     return { ...(await this.verification()), canonicalHash, projectionHash, consistent: true, projectionMatches: true };
   }
-  private notifyTaskRepairChange({ pageId, workspaceId }: Pick<Meta, "pageId" | "workspaceId">) {
-    this.ctx.waitUntil(
-      broadcastWorkspaceEvent(this.env, workspaceId, {
+  private requestTaskRefresh(meta: Meta): Meta {
+    return { ...meta, taskRefreshPending: (meta.taskRefreshPending ?? 0) + 1 };
+  }
+  private async flushTaskRefresh() {
+    if (this.purged || this.deletionIntent) return;
+    const { pageId, workspaceId, taskRefreshPending: pending } = this.meta();
+    if (!pending) return;
+    try {
+      await broadcastWorkspaceEvent(this.env, workspaceId, {
         type: "task-list-invalidated",
         pageId,
         forceRefresh: true,
-      }).catch((error: unknown) =>
-        logger.warn(
-          "table.repair.task_refresh_failed",
-          "table",
-          "Task list refresh failed.",
-          { tableId: pageId },
-          error,
-        ),
-      ),
-    );
+      });
+    } catch (error) {
+      logger.warn("table.repair.task_refresh_failed", "table", "Task list refresh failed.", { tableId: pageId }, error);
+      // A repair's own alarm turns retry while it runs; afterwards a projection alarm carries the retry.
+      if (!this.purged && !this.deletionIntent && !this.meta().repairIntent)
+        await this.scheduleAlarm(10_000).catch(() => undefined);
+      return;
+    }
+    if (this.purged || this.deletionIntent) return;
+    const current = this.meta();
+    if (current.taskRefreshPending !== pending) return;
+    delete current.taskRefreshPending;
+    this.putMeta(current);
   }
   private async deleteJobRow(request: Request) {
     if (request.method !== "POST") return fail("Use POST.", 405);
@@ -5419,6 +5431,7 @@ export class TableAuthority extends DurableObject<Env> {
     }
     this.putDeadlines(deadlines);
     try {
+      await this.flushTaskRefresh();
       if (meta.repairIntent) {
         const format = repairFormat(meta.repairIntent.version);
         if (format === "unsupported" || (format === "legacy" && !meta.repairIntent.legacyRetry)) return;
