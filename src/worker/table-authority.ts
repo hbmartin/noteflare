@@ -409,7 +409,7 @@ export class TableAuthority extends DurableObject<Env> {
     const next = Math.min(
       this.expireSockets(),
       active ? (deadlines.repair ?? Infinity) : Infinity,
-      active ? (deadlines.discovery ?? Infinity) : Infinity,
+      active && !intent ? (deadlines.discovery ?? Infinity) : Infinity,
       active && !intent ? (deadlines.projection ?? Infinity) : Infinity,
     );
     if (Number.isFinite(next)) await this.ctx.storage.setAlarm(Math.max(Date.now() + 1, next));
@@ -421,6 +421,8 @@ export class TableAuthority extends DurableObject<Env> {
     const state = this.deadlines();
     const requested = Date.now() + delay;
     state[owner] = owner === "projection" ? Math.min(state.projection ?? Infinity, requested) : requested;
+    // A scheduled repair supersedes discovery, so a stale discovery deadline can't fire once the repair finishes.
+    if (owner === "repair") state.discovery = null;
     this.ctx.storage.sql.exec("INSERT OR REPLACE INTO alarm_deadlines VALUES(1,?)", JSON.stringify(state));
     await this.armAlarm();
   }
@@ -4793,12 +4795,17 @@ export class TableAuthority extends DurableObject<Env> {
       fail("Table is not ready for repair.", 503, "table_seed_pending");
     return registry;
   }
+  /**
+   * After its first turn, a repair keeps D1 at or above the Durable Object's projected revision, so D1 below it lost
+   * work the repair recorded. Returns the revision to fence at when D1 lifted the fence.
+   */
   private checkRepairReplayProgress(
     intent: RepairIntent,
     registry: RepairRegistry,
     projectedRevision: number,
+    revision: number,
   ): number | undefined {
-    if (intent.phase !== "drain" && intent.phase !== "bookkeeping") return undefined;
+    if (intent.phase === "fence") return undefined;
     if (
       registry.projected_revision < projectedRevision ||
       registry.table_revision === null ||
@@ -4806,6 +4813,12 @@ export class TableAuthority extends DurableObject<Env> {
     )
       fail(REPAIR_PROGRESS_UNCONFIRMED, 503, "table_projection_blocked");
     if (registry.state !== "do") return undefined;
+    if (intent.phase !== "drain" && intent.phase !== "bookkeeping") {
+      // Past bookkeeping, only a committed publish lifts the fence without losing the repair's recorded effects.
+      if (!repairRegistryAtRevision(registry, revision))
+        fail(REPAIR_PROGRESS_UNCONFIRMED, 503, "table_projection_blocked");
+      return revision;
+    }
     // A new fence does not establish that D1 kept writes made within an earlier fence.
     if (
       !repairRegistryAtRevision(registry, projectedRevision) ||
@@ -4891,7 +4904,6 @@ export class TableAuthority extends DurableObject<Env> {
       if (ownerRetry) intent = { ...intent, mismatches: 0 };
       if (intent.phase !== "fence" && intent.phase !== "drain" && intent.revision !== revision)
         fail("Repair snapshot changed.", 409, "table_revision_conflict");
-      const expectedFenceRevision = this.checkRepairReplayProgress(intent, registry, this.meta().projectedRevision);
       if (intent.phase === "publish") {
         if (registry.state === "do" && repairRegistryAtRevision(registry, revision)) {
           const content = await compareTableProjectionContent(this.env, initial.pageId, this.snapshot());
@@ -4909,14 +4921,15 @@ export class TableAuthority extends DurableObject<Env> {
           intent = currentRepairIntent(intent, "verify");
         else if (!legacy) intent = { ...intent, phase: "verify", mismatches: 0 };
       }
-      if (intent.version !== REPAIR_INTENT_VERSION) {
-        intent = resumeLegacyRepair(intent, registry.state === "repairing");
-        if (intent.deletionCatchup) {
-          setIntent(intent);
-          await this.scheduleAlarm(1000, "repair");
-          if (!(await this.catchUpLegacyDeletes(intent, setIntent))) return { pending: true as const };
-          intent = currentRepairIntent(intent, intent.deletionCatchup.through ? "bookkeeping" : "headers");
-        }
+      if (intent.version !== REPAIR_INTENT_VERSION) intent = resumeLegacyRepair(intent, registry.state === "repairing");
+      // Check the converted checkpoint, so every turn of a legacy repair sees the same phase.
+      const projectedRevision = this.meta().projectedRevision;
+      const expectedFenceRevision = this.checkRepairReplayProgress(intent, registry, projectedRevision, revision);
+      if (intent.deletionCatchup) {
+        setIntent(intent);
+        await this.scheduleAlarm(1000, "repair");
+        if (!(await this.catchUpLegacyDeletes(intent, setIntent))) return { pending: true as const };
+        intent = currentRepairIntent(intent, intent.deletionCatchup.through ? "bookkeeping" : "headers");
       }
       if (blocked && intent.phase === "drain") this.clearRecovery();
       setIntent(intent);
@@ -4926,7 +4939,13 @@ export class TableAuthority extends DurableObject<Env> {
         this.requireActive();
         await this.fenceRepair(initial.pageId, intent.generation, revision, expectedFenceRevision);
       }
-      if (intent.phase === "fence") setIntent({ ...intent, phase: "drain" });
+      if (intent.phase === "fence") {
+        // D1 can trail the Durable Object after a restore. The rebuild restores content, so start the repair from the
+        // Durable Object's projected revision; later turns then treat a lower D1 revision as lost repair work.
+        if (registry.projected_revision < projectedRevision || (registry.table_revision ?? 0) < projectedRevision)
+          await this.applyProjection([], projectedRevision, true, revision);
+        setIntent({ ...intent, phase: "drain" });
+      }
       if (intent.phase === "drain") {
         try {
           await this.project(true, revision);
@@ -5281,7 +5300,8 @@ export class TableAuthority extends DurableObject<Env> {
     const deadlines = this.deadlines(),
       now = Date.now();
     const repairDue = deadlines.repair !== null && deadlines.repair <= now;
-    const discoveryDue = (deadlines.discovery ?? Infinity) <= now;
+    // Discovery only looks for a repair this object doesn't know about yet.
+    const discoveryDue = !this.meta().repairIntent && (deadlines.discovery ?? Infinity) <= now;
     const projectionDue = deadlines.projection !== null && deadlines.projection <= now;
     if (!repairDue && !discoveryDue && (!projectionDue || this.meta().repairIntent)) {
       await this.armAlarm();
@@ -5303,7 +5323,18 @@ export class TableAuthority extends DurableObject<Env> {
         const registry = await this.env.DB.prepare("SELECT generation,state FROM table_authority WHERE page_id=?")
           .bind(meta.pageId)
           .first<{ generation: number; state: string }>()
-          .catch(() => undefined);
+          .catch(async (error: unknown) => {
+            logger.warn(
+              "table.repair.discovery_failed",
+              "table",
+              "Repair discovery could not read the D1 registry.",
+              { tableId: meta.pageId },
+              error,
+            );
+            // Back off from the failure, not from the start of a slow read.
+            await this.scheduleAlarm(10_000, "discovery");
+            return undefined;
+          });
         if (registry === undefined || this.purged || this.deletionIntent) return;
         const current = this.meta();
         if (

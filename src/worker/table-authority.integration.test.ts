@@ -148,6 +148,47 @@ async function queuePureRepairSuffix(pageId: string, member: MemberContext, queu
     await env.DB.prepare("DROP TRIGGER IF EXISTS hold_pure_repair_suffix").run();
   }
 }
+/** Queue an unrecoverable pure suffix with more statements than one bookkeeping turn visits. */
+async function queueLongPureRepair(pageId: string, member: MemberContext) {
+  await write(pageId, member, "create_column", { id: "old", name: "Old", type: "text" });
+  await write(pageId, member, "create_row", { id: "row-a", values: { old: "Before" } });
+  await env.DB.prepare(
+    "CREATE TRIGGER hold_pure_quantum BEFORE INSERT ON table_cells BEGIN SELECT RAISE(ABORT,'temporary_failure'); END",
+  ).run();
+  try {
+    const pending = await write(pageId, member, "update_cells", { rowId: "row-a", values: { old: "After" } });
+    await write(pageId, member, "delete_column", { columnId: "old" });
+    await runInDurableObject(env.TABLE.getByName(pageId), (_instance, state) => {
+      const step = state.storage.sql
+        .exec<{ value: string }>("SELECT value FROM projection_steps WHERE revision=? AND position=0", pending.revision)
+        .one();
+      const statements = JSON.parse(step.value) as ProjectionStatement[];
+      const cell = statements.find((statement) => statement.sql.startsWith("INSERT INTO table_cells("))!;
+      const effects = statements.filter(
+        (statement) =>
+          statement.sql.startsWith("INSERT INTO page_contributors") ||
+          statement.sql.startsWith("UPDATE pages SET updated_by="),
+      );
+      state.storage.sql.exec("DELETE FROM projection_steps WHERE revision=?", pending.revision);
+      state.storage.sql.exec(
+        "INSERT INTO projection_steps VALUES(?,0,?)",
+        pending.revision,
+        JSON.stringify([...Array.from({ length: 110 }, () => cell), ...effects]),
+      );
+      state.storage.sql.exec(
+        "UPDATE events SET value=? WHERE revision=?",
+        JSON.stringify({ projectionFormat: 2 }),
+        pending.revision,
+      );
+    });
+    await changeProjection(pageId, [
+      { sql: "DELETE FROM table_columns WHERE id='old' AND page_id=?", binds: [pageId] },
+    ]);
+    return pending;
+  } finally {
+    await env.DB.prepare("DROP TRIGGER IF EXISTS hold_pure_quantum").run();
+  }
+}
 async function queueStatusColumnReplacement(pageId: string, member: MemberContext) {
   await write(pageId, member, "create_column", { id: "status", name: "Status", type: "text" });
   await queuePureRepairSuffix(pageId, member, async () => {
@@ -2083,9 +2124,11 @@ describe("per-table authority", () => {
           await evictDurableObject(stub);
           await repairTableProjection(env, member, pageId);
         } else {
-          await env.DB.prepare("UPDATE table_authority SET projected_revision=?,state=? WHERE page_id=?")
-            .bind(published.projected_revision - 1, scenario === "already fenced restore" ? "repairing" : "do", pageId)
-            .run();
+          // A fence lifted below the publish is blocked, so the lost fence response starts from the committed publish.
+          if (scenario === "already fenced restore")
+            await env.DB.prepare("UPDATE table_authority SET projected_revision=?,state='repairing' WHERE page_id=?")
+              .bind(published.projected_revision - 1, pageId)
+              .run();
           if (scenario === "lost fence response") {
             interrupted = await runInDurableObject(stub, async (instance, state) => {
               const internal = instance as unknown as { env: Env; resumeRepair(): Promise<unknown> };
@@ -2195,14 +2238,34 @@ describe("per-table authority", () => {
     ]);
   });
 
-  it("fences again and re-verifies a publish when D1 lifted the fence without it", async () => {
+  it("keeps a publish blocked when D1 lifted the fence below it", async () => {
     const { pageId, member } = await fixture();
     try {
       const published = await loseCommittedPublish(pageId, member);
-      // For example, D1 was restored to before the publish, or an operator lifted the fence by hand.
+      // For example, D1 was restored to before the fence, or an operator lifted the fence by hand.
       await env.DB.prepare("UPDATE table_authority SET projected_revision=? WHERE page_id=?")
         .bind(published.projected_revision - 1, pageId)
         .run();
+      for (let attempt = 0; attempt < 2; attempt++)
+        await expect(requestRepairTableProjection(env, member, pageId)).rejects.toMatchObject({
+          status: 503,
+          code: "table_projection_blocked",
+          message: REPAIR_PROGRESS_UNCONFIRMED,
+        });
+      expect(await tableRepairStatus(env, pageId)).toMatchObject({
+        state: "blocked",
+        reason: REPAIR_PROGRESS_UNCONFIRMED,
+      });
+      await expect(write(pageId, member, "save_view", { name: "Parked" })).rejects.toMatchObject({
+        code: "table_projection_repairing",
+      });
+      expect(await tableRegistryForTest(pageId)).toMatchObject({
+        state: "do",
+        projected_revision: published.projected_revision - 1,
+      });
+      expect(await repairEffects()).toEqual([{ kind: "column" }]);
+      // An operator who lifted the fence by hand, while D1 kept the repair's writes, restores it to resume.
+      await env.DB.prepare("UPDATE table_authority SET state='repairing' WHERE page_id=?").bind(pageId).run();
       expect((await repairTableProjection(env, member, pageId)).projectionMatches).toBe(true);
       expect((await tableRepairStatus(env, pageId)).state).toBe("complete");
       expect(await tableRegistryForTest(pageId)).toMatchObject({
@@ -2210,7 +2273,7 @@ describe("per-table authority", () => {
         projected_revision: published.projected_revision,
       });
       expect(await env.DB.prepare("SELECT active FROM public_forms WHERE id='late-form'").first("active")).toBe(1);
-      // The fence and the publish write the registry; no reused delete is replayed.
+      // The operator and the publish write the registry; no reused delete is replayed.
       expect(await repairEffects()).toEqual([{ kind: "column" }, { kind: "registry" }, { kind: "registry" }]);
     } finally {
       await dropRepairEffects();
@@ -2294,6 +2357,12 @@ describe("per-table authority", () => {
       version === 3 ? { state: "complete" } : { state: "blocked", reason },
     );
     expect(await registryState(pageId)).toBe(version === 3 ? "do" : "repairing");
+    const stored = await runInDurableObject(
+      stub,
+      (_instance, state) => state.storage.sql.exec<{ value: string }>("SELECT value FROM meta WHERE id=1").one().value,
+    );
+    // A rejected retry leaves an unsupported checkpoint as it was.
+    expect(stored === checkpoint).toBe(version !== 3);
     expect(await advanceTableAlarm(stub)).toBe(false);
   });
   it.each(["rows", "blocked", "catch-up eviction", "reopened fence", "reopened publish"] as const)(
@@ -2471,6 +2540,7 @@ describe("per-table authority", () => {
       const deadline = (await state.storage.getAlarm())!;
       const clock = deadline + 1;
       const now = vi.spyOn(Date, "now").mockReturnValue(clock);
+      const warning = vi.spyOn(logger, "warn");
       const original = internal.env;
       let alarmAtRead: number | null | undefined;
       internal.env = {
@@ -2484,6 +2554,8 @@ describe("per-table authority", () => {
                   bind: () => ({
                     first: async () => {
                       alarmAtRead = await state.storage.getAlarm();
+                      // A slow read fails 30 seconds after it started.
+                      now.mockReturnValue(clock + 30_000);
                       throw new Error("registry temporarily unavailable");
                     },
                   }),
@@ -2497,13 +2569,22 @@ describe("per-table authority", () => {
       try {
         await instance.alarm();
         expect(alarmAtRead).toBe(clock + 10_000);
-        expect(await state.storage.getAlarm()).toBe(alarmAtRead);
+        // Discovery backs off from the failure, not from the start of the read.
+        expect(await state.storage.getAlarm()).toBe(clock + 40_000);
+        expect(warning).toHaveBeenCalledWith(
+          "table.repair.discovery_failed",
+          "table",
+          expect.any(String),
+          { tableId: pageId },
+          expect.objectContaining({ message: "registry temporarily unavailable" }),
+        );
         expect(
           JSON.parse(state.storage.sql.exec<{ value: string }>("SELECT value FROM meta").one().value),
         ).not.toHaveProperty("repairIntent");
       } finally {
         internal.env = original;
         now.mockRestore();
+        warning.mockRestore();
       }
     });
     await evictDurableObject(stub);
@@ -2511,6 +2592,51 @@ describe("per-table authority", () => {
     await finishAlarmRepair(pageId);
     expect(await tableRepairStatus(env, pageId)).toMatchObject({ state: "complete" });
     expect(await advanceTableAlarm(stub)).toBe(false);
+  });
+  it("keeps a leftover discovery deadline from running a scheduled repair early", async () => {
+    const { pageId, member } = await fixture();
+    const stub = env.TABLE.getByName(pageId);
+    await enableTableAuthority(env, member, pageId);
+    await runInDurableObject(stub, async (instance) => {
+      const internal = instance as unknown as { scheduleAlarm(delay: number, owner: string): Promise<void> };
+      await internal.scheduleAlarm(5_000, "discovery");
+    });
+    await env.DB.prepare(
+      "CREATE TRIGGER interrupted_repair BEFORE UPDATE OF state ON table_authority WHEN NEW.state='repairing' BEGIN SELECT RAISE(ABORT,'temporary_repair_failure'); END",
+    ).run();
+    try {
+      await expect(requestRepairTableProjection(env, member, pageId)).rejects.toMatchObject({ status: 500 });
+    } finally {
+      await env.DB.prepare("DROP TRIGGER IF EXISTS interrupted_repair").run();
+    }
+    await runInDurableObject(stub, async (instance, state) => {
+      const deadlines = () =>
+        JSON.parse(
+          state.storage.sql.exec<{ value: string }>("SELECT value FROM alarm_deadlines WHERE id=1").one().value,
+        ) as { repair: number; discovery: number | null };
+      // Scheduling the repair's retry dropped the discovery deadline.
+      expect(deadlines()).toMatchObject({ repair: expect.any(Number), discovery: null });
+      const { repair } = deadlines();
+      expect(await state.storage.getAlarm()).toBe(repair);
+      // An earlier build could leave a discovery deadline beside a checkpoint. It waits for the repair's own turn.
+      state.storage.sql.exec(
+        "UPDATE alarm_deadlines SET value=? WHERE id=1",
+        JSON.stringify({ ...deadlines(), discovery: repair - 5_000 }),
+      );
+      const internal = instance as unknown as { alarm(): Promise<void>; resumeRepair(): Promise<unknown> };
+      const resume = vi.spyOn(internal, "resumeRepair");
+      const now = vi.spyOn(Date, "now").mockReturnValue(repair - 4_999);
+      try {
+        await internal.alarm();
+        expect(resume).not.toHaveBeenCalled();
+        expect(await state.storage.getAlarm()).toBe(repair);
+      } finally {
+        now.mockRestore();
+        resume.mockRestore();
+      }
+    });
+    await finishAlarmRepair(pageId);
+    expect(await tableRepairStatus(env, pageId)).toMatchObject({ state: "complete" });
   });
   it.each([
     ["version 2 drain", { version: 2, phase: "drain" }],
@@ -2579,6 +2705,10 @@ describe("per-table authority", () => {
     [{ version: 3, phase: "bookkeeping" }, "bookkeeping cursor", "do"],
     [{ version: 2, replayFormat: 2, phase: "bookkeeping" }, "bookkeeping cursor", "do"],
     [{ version: 4, phase: "bookkeeping" }, "bookkeeping cursor", "do"],
+    // Checked after the legacy checkpoint becomes a deletion catch-up, before any catch-up delete.
+    [{ version: 2, mode: "pure", phase: "rows" }, "registry revision", "repairing"],
+    // Past bookkeeping, D1 lifted the fence below the checkpoint revision.
+    [{ version: 4, phase: "headers" }, "recorded bookkeeping", "do"],
   ] as const)("parks checkpoint %j with unconfirmed %s while D1 is %s", async (checkpoint, progress, registry) => {
     const { pageId, member } = await fixture();
     const stub = env.TABLE.getByName(pageId);
@@ -2589,6 +2719,8 @@ describe("per-table authority", () => {
       const meta = JSON.parse(sql.exec<{ value: string }>("SELECT value FROM meta WHERE id=1").one().value);
       const revision = meta.projectedRevision + 1;
       const intent = { ...checkpoint, generation: meta.generation };
+      if (checkpoint.phase === "rows" || checkpoint.phase === "headers")
+        Object.assign(intent, { pureFrom: revision, revision: meta.revision, headerStep: 0 });
       if (progress === "bookkeeping cursor") {
         const cursor = sql
           .exec<{ position: number; statement: number }>(
@@ -2661,6 +2793,75 @@ describe("per-table authority", () => {
     });
     expect(await advanceTableAlarm(stub)).toBe(false);
   });
+  it.each([
+    ["do", "bookkeeping pause"],
+    ["do", "interrupted drain"],
+    ["repairing", "interrupted drain"],
+  ] as const)(
+    "finishes a repair that starts while D1 is %s behind the Durable Object (%s)",
+    async (registry, interruption) => {
+      const { pageId, member } = await fixture();
+      const stub = env.TABLE.getByName(pageId);
+      await enableTableAuthority(env, member, pageId);
+      if (interruption === "bookkeeping pause") await queueLongPureRepair(pageId, member);
+      else {
+        await write(pageId, member, "create_column", { id: "title", name: "Title", type: "text" });
+        await write(pageId, member, "create_row", { id: "row-a", values: { title: "First" } });
+      }
+      const projectedRevision = await runInDurableObject(
+        stub,
+        (_instance, state) =>
+          JSON.parse(state.storage.sql.exec<{ value: string }>("SELECT value FROM meta WHERE id=1").one().value)
+            .projectedRevision as number,
+      );
+      // For example, D1 was restored to an earlier snapshot before the repair started.
+      await changeProjection(pageId, [
+        {
+          sql: "UPDATE table_authority SET state=?,projected_revision=? WHERE page_id=?",
+          binds: [registry, projectedRevision - 1, pageId],
+        },
+        { sql: "UPDATE table_state SET revision=? WHERE page_id=?", binds: [projectedRevision - 1, pageId] },
+      ]);
+      const firstTurn =
+        interruption === "bookkeeping pause"
+          ? await requestRepairTableProjection(env, member, pageId)
+          : await runInDurableObject(stub, async (instance) => {
+              const internal = instance as unknown as {
+                project(): Promise<boolean>;
+                resumeRepair(ownerRetry: boolean): Promise<unknown>;
+              };
+              // An eviction before the first event drains ends the turn.
+              const project = vi.spyOn(internal, "project").mockRejectedValueOnce(new Error("evicted_before_drain"));
+              try {
+                return await internal.resumeRepair(true).then(
+                  () => ({ error: undefined }),
+                  (error: Error) => ({ error: error.message }),
+                );
+              } finally {
+                project.mockRestore();
+              }
+            });
+      expect(firstTurn).toMatchObject(
+        interruption === "bookkeeping pause"
+          ? { repair: { state: "pending", phase: "bookkeeping" } }
+          : { error: "evicted_before_drain" },
+      );
+      const afterFirstTurn = await tableRegistryForTest(pageId);
+      await evictDurableObject(stub);
+      await finishAlarmRepair(pageId);
+      expect(await tableRepairStatus(env, pageId)).toMatchObject({ state: "complete" });
+      expect((await verifyTableProjection(env, pageId)).projectionMatches).toBe(true);
+      // The first turn starts the repair at the Durable Object's projected revision.
+      expect(afterFirstTurn).toMatchObject({ state: "repairing", projected_revision: projectedRevision });
+      const revision = await runInDurableObject(
+        stub,
+        (_instance, state) =>
+          JSON.parse(state.storage.sql.exec<{ value: string }>("SELECT value FROM meta WHERE id=1").one().value)
+            .revision as number,
+      );
+      expect(await tableRegistryForTest(pageId)).toMatchObject({ state: "do", projected_revision: revision });
+    },
+  );
   it.each(["table_authority", "table_state"])(
     "rejects a change to %s between checking progress and re-fencing",
     async (table) => {
@@ -3792,77 +3993,37 @@ describe("per-table authority", () => {
   it("checkpoints discarded pure SQL only at bounded traversal boundaries", async () => {
     const { pageId, member } = await fixture();
     await enableTableAuthority(env, member, pageId);
-    await write(pageId, member, "create_column", { id: "old", name: "Old", type: "text" });
-    await write(pageId, member, "create_row", { id: "row-a", values: { old: "Before" } });
-    await env.DB.prepare(
-      "CREATE TRIGGER hold_pure_quantum BEFORE INSERT ON table_cells BEGIN SELECT RAISE(ABORT,'temporary_failure'); END",
-    ).run();
-    try {
-      const pending = await write(pageId, member, "update_cells", { rowId: "row-a", values: { old: "After" } });
-      await write(pageId, member, "delete_column", { columnId: "old" });
-      await runInDurableObject(env.TABLE.getByName(pageId), (_instance, state) => {
-        const step = state.storage.sql
-          .exec<{ value: string }>(
-            "SELECT value FROM projection_steps WHERE revision=? AND position=0",
-            pending.revision,
-          )
-          .one();
-        const statements = JSON.parse(step.value) as ProjectionStatement[];
-        const cell = statements.find((statement) => statement.sql.startsWith("INSERT INTO table_cells("))!;
-        const effects = statements.filter(
-          (statement) =>
-            statement.sql.startsWith("INSERT INTO page_contributors") ||
-            statement.sql.startsWith("UPDATE pages SET updated_by="),
+    const pending = await queueLongPureRepair(pageId, member);
+    const writes = await runInDurableObject(env.TABLE.getByName(pageId), async (instance, state) => {
+      const internal = instance as unknown as { putMeta(meta: unknown): void; resumeRepair(): Promise<unknown> };
+      const original = internal.putMeta;
+      let count = 0;
+      internal.putMeta = (meta) => {
+        count++;
+        original.call(internal, meta);
+      };
+      try {
+        expect(await internal.resumeRepair()).toEqual({ pending: true });
+        const meta = JSON.parse(
+          state.storage.sql.exec<{ value: string }>("SELECT value FROM meta WHERE id=1").one().value,
         );
-        state.storage.sql.exec("DELETE FROM projection_steps WHERE revision=?", pending.revision);
-        state.storage.sql.exec(
-          "INSERT INTO projection_steps VALUES(?,0,?)",
-          pending.revision,
-          JSON.stringify([...Array.from({ length: 110 }, () => cell), ...effects]),
-        );
-        state.storage.sql.exec(
-          "UPDATE events SET value=? WHERE revision=?",
-          JSON.stringify({ projectionFormat: 2 }),
-          pending.revision,
-        );
-      });
-      await changeProjection(pageId, [
-        { sql: "DELETE FROM table_columns WHERE id='old' AND page_id=?", binds: [pageId] },
-      ]);
-      await env.DB.prepare("DROP TRIGGER hold_pure_quantum").run();
-      const writes = await runInDurableObject(env.TABLE.getByName(pageId), async (instance, state) => {
-        const internal = instance as unknown as { putMeta(meta: unknown): void; resumeRepair(): Promise<unknown> };
-        const original = internal.putMeta;
-        let count = 0;
-        internal.putMeta = (meta) => {
-          count++;
-          original.call(internal, meta);
-        };
-        try {
-          expect(await internal.resumeRepair()).toEqual({ pending: true });
-          const meta = JSON.parse(
-            state.storage.sql.exec<{ value: string }>("SELECT value FROM meta WHERE id=1").one().value,
-          );
-          expect(meta).toMatchObject({
-            projectedRevision: pending.revision - 1,
-            repairIntent: {
-              version: 4,
-              pureFrom: pending.revision,
-              phase: "bookkeeping",
-              bookkeeping: { revision: pending.revision, position: 0, statement: 99 },
-            },
-          });
-          return count;
-        } finally {
-          internal.putMeta = original;
-        }
-      });
-      expect(writes).toBeLessThan(8);
-      await finishAlarmRepair(pageId);
-      expect((await verifyTableProjection(env, pageId)).projectionMatches).toBe(true);
-    } finally {
-      await env.DB.prepare("DROP TRIGGER IF EXISTS hold_pure_quantum").run();
-    }
+        expect(meta).toMatchObject({
+          projectedRevision: pending.revision - 1,
+          repairIntent: {
+            version: 4,
+            pureFrom: pending.revision,
+            phase: "bookkeeping",
+            bookkeeping: { revision: pending.revision, position: 0, statement: 99 },
+          },
+        });
+        return count;
+      } finally {
+        internal.putMeta = original;
+      }
+    });
+    expect(writes).toBeLessThan(8);
+    await finishAlarmRepair(pageId);
+    expect((await verifyTableProjection(env, pageId)).projectionMatches).toBe(true);
   });
   it("captures only touched-row preimages for a bulk without formulas", async () => {
     const { pageId, member } = await fixture();

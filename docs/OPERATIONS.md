@@ -286,12 +286,25 @@ An owner retry resumes the repair and preserves recorded deletion progress. For 
 this progress, the retry can catch up missed property, option, and view deletes while the original fence is
 still in place. An ambiguous delete can invalidate a publication again.
 
+A repair starts from the Durable Object's projected revision. If D1 is behind it, for example after a D1
+restore, the first turn raises both D1 revisions to it and the rebuild restores the table from the Durable Object.
+Effects of changes D1 lost before the repair started, such as closing a form on a deleted property, are not
+replayed. After the first turn, a D1 revision behind the Durable Object's projected revision blocks every repair
+phase, even while D1 reports `repairing`. A checkpoint from an earlier release that started while D1 was behind is
+blocked the same way.
+
 If the D1 fence lifted during drain or bookkeeping, repair can fence the table again when both D1 revisions
 match the Durable Object's last projected revision and the remaining journal and bookkeeping have no recorded
-replay progress. Bookkeeping also needs a known replay format. A D1 revision behind the Durable Object's
-projected revision blocks drain and bookkeeping even while D1 reports `repairing`. If repair reports that
-replay progress could not be confirmed, recover a consistent D1 and Durable Object state or deploy a compatible
-forward fix before retrying. The Durable Object keeps rejecting writes while the checkpoint is blocked.
+replay progress. Bookkeeping also needs a known replay format. After bookkeeping, repair fences the table again
+only when D1 is at the checkpoint revision, which means its publish committed. If repair reports that replay
+progress could not be confirmed, recover a consistent D1 and Durable Object state or deploy a compatible forward
+fix before retrying. If you lifted the fence by hand and D1 still has the repair's writes, set
+`table_authority.state` back to `repairing` and retry instead. The Durable Object keeps rejecting writes while the
+checkpoint is blocked.
+
+Repair can't detect a D1 restore to a snapshot taken while the same fence was in place, because the revisions
+match. Avoid restoring D1 while a repair is pending. If you must, check the table's forms and the publications
+that include it for stale state after the repair completes.
 
 Catch-up skips reused-row deletes. Builds from `e75ae9e` through `f848f4d` skipped them during bookkeeping.
 The fix in `731018d` restored that replay. An unfinished repair from an affected build can have missed the
@@ -305,9 +318,9 @@ that supports the checkpoint, normally the one that wrote it. Let the repair fin
 endpoint reports `repair.state = 'complete'` with `verification.projectionMatches = true`, then deploy this
 release again.
 
-When a publish checkpoint remains after D1 returns to `do`, repair checks the current projection before
-acknowledging it. If the projection is stale, repair acquires a fence and verifies the rebuilt content before
-publishing. If D1 is ahead of the Durable Object, repair returns `409 table_revision_conflict` and keeps
+When a publish checkpoint remains after D1 returns to `do` at the checkpoint revision, repair checks the current
+projection before acknowledging it. If the projection is stale, repair acquires a fence and verifies the rebuilt
+content before publishing. A lower D1 revision blocks the repair as described above. If D1 is ahead of the Durable Object, repair returns `409 table_revision_conflict` and keeps
 the checkpoint and journal. Resolve the revision mismatch before retrying. If the fence lifted while a legacy
 repair still had ambiguous deletion work, recover from a consistent backup or deploy a compatible forward fix.
 
