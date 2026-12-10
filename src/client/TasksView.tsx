@@ -98,6 +98,8 @@ function LegacyTasksView({
   const leaseExpiresAtRef = useRef(0);
   const [holder, setHolder] = useState<string | null>(null);
   const generation = useRef(0);
+  // The generation of the newest full list load applied; save reconciliation reads older than it are dropped.
+  const appliedLoadGeneration = useRef(0);
   const activeLoad = useRef<number | null>(null);
   const loadedPageCount = useRef(1);
   const eventEpoch = useRef(0);
@@ -196,6 +198,7 @@ function LegacyTasksView({
             nextCursor: result.nextCursor,
           };
           loadedPageCount.current = cursor ? loadedPageCount.current + 1 : fetchedPages;
+          if (!cursor) appliedLoadGeneration.current = request;
           dataRef.current = refreshed;
           setData(refreshed);
           membersRef.current = {
@@ -484,6 +487,7 @@ function LegacyTasksView({
       const rowId = result.rowId;
       if (!task) taskReadVersion.current.set(rowId, readVersion);
       const reconcile = async () => {
+        const startedGeneration = generation.current;
         const response = await taskApi<TaskResponse>(`/api/tasks?rowId=${encodeURIComponent(rowId)}`);
         const assignees =
           listId in membersRef.current
@@ -495,6 +499,8 @@ function LegacyTasksView({
           taskReadVersion.current.get(rowId) !== readVersion
         )
           return false;
+        // A full load that started after this read already shows the save, and it can postdate a repair this read saw.
+        if (appliedLoadGeneration.current > startedGeneration) return true;
         if (assignees) {
           membersRef.current = { ...membersRef.current, [listId]: assignees.members };
           setMembers(membersRef.current);

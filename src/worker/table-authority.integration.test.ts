@@ -5700,6 +5700,91 @@ describe("per-table authority", () => {
       await mutateTask(env, member, pageId, first.rowId, { ...edit, expectedRevision: fresh!.revision }),
     ).toMatchObject({ revision: latest.revision + 1 });
   });
+  it("retries the task refresh after a failed post-repair broadcast", async () => {
+    const { pageId, member } = await fixture(true);
+    await enableTableAuthority(env, member, pageId);
+    const first = await mutateTask(env, member, pageId, null, {
+      operationId: crypto.randomUUID(),
+      expectedRevision: 1,
+      title: "Old title",
+    });
+    await mutateTask(env, member, pageId, first.rowId, {
+      operationId: crypto.randomUUID(),
+      expectedRevision: first.revision,
+      title: "New title",
+    });
+    await changeProjection(pageId, [
+      {
+        sql: "UPDATE table_cells SET text_value='Old title',json_value=json_quote('Old title'),cell_revision=? WHERE row_id=? AND column_id=?",
+        binds: [first.revision, first.rowId, taskColumns(pageId).title],
+      },
+      { sql: "UPDATE table_state SET revision=? WHERE page_id=?", binds: [first.revision, pageId] },
+      { sql: "UPDATE table_authority SET projected_revision=? WHERE page_id=?", binds: [first.revision, pageId] },
+    ]);
+    const stub = env.TABLE.getByName(pageId);
+    const storedState = () =>
+      runInDurableObject(stub, (_instance, state) => ({
+        meta: JSON.parse(
+          state.storage.sql.exec<{ value: string }>("SELECT value FROM meta WHERE id=1").one().value,
+        ) as {
+          repairIntent?: { phase: string };
+          taskRefreshPending?: number;
+        },
+        deadlines: JSON.parse(
+          state.storage.sql.exec<{ value: string }>("SELECT value FROM alarm_deadlines WHERE id=1").one().value,
+        ) as { repair: number | null; projection: number | null },
+      }));
+    const broadcasts: unknown[] = [];
+    let failing = false;
+    let original: Env | undefined;
+    await runInDurableObject(stub, (instance) => {
+      const internal = instance as unknown as { env: Env };
+      const workspaceEvents = internal.env.WORKSPACE_EVENTS;
+      original = internal.env;
+      internal.env = {
+        ...original,
+        WORKSPACE_EVENTS: {
+          getByName: (name: string) => ({
+            fetch: async (request: Request) => {
+              if (new URL(request.url).pathname === "/broadcast") {
+                broadcasts.push(await request.clone().json());
+                if (failing) return new Response("Unavailable", { status: 503 });
+              }
+              return workspaceEvents.getByName(name).fetch(request);
+            },
+          }),
+        } as unknown as Env["WORKSPACE_EVENTS"],
+      };
+    });
+    const refresh = { type: "task-list-invalidated", pageId, forceRefresh: true };
+    try {
+      expect(await requestRepairTableProjection(env, member, pageId)).toMatchObject({ repair: { state: "pending" } });
+      for (let turn = 0; turn < 100 && (await storedState()).meta.repairIntent?.phase !== "verify"; turn++)
+        await advanceTableAlarm(stub);
+      expect((await storedState()).meta.repairIntent).toMatchObject({ phase: "verify" });
+      // The fence's refresh was delivered, so only the finalize refresh is left to fail.
+      expect(broadcasts).toContainEqual(refresh);
+      failing = true;
+      const attempted = broadcasts.length;
+      await finishAlarmRepair(pageId);
+      expect(await tableRepairStatus(env, pageId)).toMatchObject({ state: "complete" });
+      expect(broadcasts.slice(attempted)).toContainEqual(refresh);
+      const parked = await storedState();
+      expect(parked.meta.repairIntent).toBeUndefined();
+      expect(parked.meta.taskRefreshPending).toBeGreaterThan(0);
+      expect(parked.deadlines).toMatchObject({ repair: null, projection: expect.any(Number) });
+
+      failing = false;
+      const retried = broadcasts.length;
+      expect(await advanceTableAlarm(stub)).toBe(true);
+      expect(broadcasts.slice(retried)).toContainEqual(refresh);
+      expect((await storedState()).meta.taskRefreshPending).toBeUndefined();
+    } finally {
+      await runInDurableObject(stub, (instance) => {
+        if (original) (instance as unknown as { env: Env }).env = original;
+      });
+    }
+  });
   it("repairs a D1 projection from authority and purges durable state", async () => {
     const { pageId, member } = await fixture();
     await enableTableAuthority(env, member, pageId);
