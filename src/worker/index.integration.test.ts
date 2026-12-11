@@ -259,6 +259,45 @@ function envWithDatabase<Bindings extends Env>(bindings: Bindings, database: D1D
   });
 }
 
+/** The test database, with the scheduler's task-start INSERT run through `run` on the real bound statement. */
+function withTaskStart(run: (bound: D1PreparedStatement) => Promise<unknown>): D1Database {
+  return new Proxy(env.DB, {
+    get(target, property) {
+      if (property !== "prepare") return bindingMember(target, property);
+      return (query: string) => {
+        if (!query.includes("INSERT INTO observability_task_runs (task_name, last_started_at, run_id"))
+          return target.prepare(query);
+        const statement = target.prepare(query);
+        return { bind: (...values: unknown[]) => ({ run: () => run(statement.bind(...values)) }) };
+      };
+    },
+  });
+}
+
+/** `database`, except a restore cannot confirm its commit: the epoch read fails, and with `failBatch` so do batches. */
+function withoutCommitConfirmation(database: D1Database, { failBatch = false } = {}): D1Database {
+  return new Proxy(database, {
+    get(target, property) {
+      if (failBatch && property === "batch")
+        return async () => {
+          throw new Error("D1 batch unavailable");
+        };
+      if (property !== "prepare") return bindingMember(target, property);
+      return (query: string) => {
+        const statement = target.prepare(query);
+        if (!query.includes("SELECT content_epoch FROM pages WHERE id = ?")) return statement;
+        return {
+          bind: () => ({
+            first: async () => {
+              throw new Error("D1 confirmation unavailable");
+            },
+          }),
+        };
+      };
+    },
+  });
+}
+
 function envWithFailedArchiveCleanup(bindings: Env, beforeFailure?: () => Promise<void>) {
   const database = new Proxy(bindings.DB, {
     get(target, property, receiver) {
@@ -1724,26 +1763,9 @@ describe("Worker integration", () => {
 
   it("records a result when the start committed but its response was lost", async () => {
     const taskName = "test_lost_start_response";
-    const database = new Proxy(env.DB, {
-      get(target, property) {
-        if (property !== "prepare") return bindingMember(target, property);
-        return (query: string) => {
-          if (!query.includes("INSERT INTO observability_task_runs (task_name, last_started_at, run_id"))
-            return target.prepare(query);
-          const statement = target.prepare(query);
-          return {
-            bind: (...values: unknown[]) => {
-              const bound = statement.bind(...values);
-              return {
-                run: async () => {
-                  await bound.run();
-                  throw new Error("start response lost");
-                },
-              };
-            },
-          };
-        };
-      },
+    const database = withTaskStart(async (bound) => {
+      await bound.run();
+      throw new Error("start response lost");
     });
     const bindings = envWithDatabase(env as Env, database);
     const warning = vi.spyOn(console, "warn").mockImplementation(() => undefined);
@@ -1903,27 +1925,10 @@ describe("Worker integration", () => {
       releaseStart = resolve;
     });
     const clock = vi.spyOn(Date, "now").mockReturnValue(1_000);
-    const database = new Proxy(env.DB, {
-      get(target, property) {
-        if (property !== "prepare") return bindingMember(target, property);
-        return (query: string) => {
-          if (!query.includes("INSERT INTO observability_task_runs (task_name, last_started_at, run_id"))
-            return target.prepare(query);
-          const statement = target.prepare(query);
-          return {
-            bind: (...values: unknown[]) => {
-              const bound = statement.bind(...values);
-              return {
-                run: async () => {
-                  markStartPending();
-                  await startBlocked;
-                  return bound.run();
-                },
-              };
-            },
-          };
-        };
-      },
+    const database = withTaskStart(async (bound) => {
+      markStartPending();
+      await startBlocked;
+      return bound.run();
     });
     const bindings = envWithDatabase(env as Env, database);
     let older: Promise<void> | undefined;
@@ -3925,29 +3930,7 @@ describe("Worker integration", () => {
     await runInDurableObject(stub, async (instance, state) => {
       const document = instance as unknown as TestDocument;
       const originalBindings = document.bindings;
-      const unavailableDatabase = new Proxy(originalBindings.DB, {
-        get(target, property) {
-          if (property === "batch")
-            return async () => {
-              throw new Error("D1 batch unavailable");
-            };
-          if (property !== "prepare") return bindingMember(target, property);
-          return (query: string) => {
-            const statement = target.prepare(query);
-            if (!query.includes("SELECT content_epoch FROM pages WHERE id = ?")) return statement;
-            return {
-              bind: (...args: unknown[]) => {
-                statement.bind(...args);
-                return {
-                  first: async () => {
-                    throw new Error("D1 confirmation unavailable");
-                  },
-                };
-              },
-            };
-          };
-        },
-      });
+      const unavailableDatabase = withoutCommitConfirmation(originalBindings.DB, { failBatch: true });
       document.bindings = envWithDatabase(originalBindings, unavailableDatabase);
       // Left over from an earlier pending restore: a new restore starts its
       // reconciliation backoff from scratch.
@@ -4034,22 +4017,7 @@ describe("Worker integration", () => {
       // read defers every attempt and leaves the count as the only record of
       // how many ran.
       const originalBindings = document.bindings;
-      const unavailableDatabase = new Proxy(originalBindings.DB, {
-        get(target, property) {
-          if (property !== "prepare") return bindingMember(target, property);
-          return (query: string) => {
-            const statement = target.prepare(query);
-            if (!query.includes("SELECT content_epoch FROM pages WHERE id = ?")) return statement;
-            return {
-              bind: () => ({
-                first: async () => {
-                  throw new Error("D1 confirmation unavailable");
-                },
-              }),
-            };
-          };
-        },
-      });
+      const unavailableDatabase = withoutCommitConfirmation(originalBindings.DB);
       document.bindings = envWithDatabase(originalBindings, unavailableDatabase);
       const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
       try {
@@ -4096,22 +4064,7 @@ describe("Worker integration", () => {
       document.metadata.restore_attempts = 0;
 
       const originalBindings = document.bindings;
-      const unavailableDatabase = new Proxy(originalBindings.DB, {
-        get(target, property) {
-          if (property !== "prepare") return bindingMember(target, property);
-          return (query: string) => {
-            const statement = target.prepare(query);
-            if (!query.includes("SELECT content_epoch FROM pages WHERE id = ?")) return statement;
-            return {
-              bind: () => ({
-                first: async () => {
-                  throw new Error("D1 confirmation unavailable");
-                },
-              }),
-            };
-          };
-        },
-      });
+      const unavailableDatabase = withoutCommitConfirmation(originalBindings.DB);
       document.bindings = envWithDatabase(originalBindings, unavailableDatabase);
       const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
       try {
@@ -4506,29 +4459,7 @@ describe("Worker integration", () => {
       });
       // The commit fails and its confirmation lookup fails too, so the restore
       // ends with an unknown commit state and schedules a reconciliation retry.
-      const unavailableDatabase = new Proxy(originalBindings.DB, {
-        get(target, property) {
-          if (property === "batch")
-            return async () => {
-              throw new Error("D1 batch unavailable");
-            };
-          if (property !== "prepare") return bindingMember(target, property);
-          return (query: string) => {
-            const statement = target.prepare(query);
-            if (!query.includes("SELECT content_epoch FROM pages WHERE id = ?")) return statement;
-            return {
-              bind: (...args: unknown[]) => {
-                statement.bind(...args);
-                return {
-                  first: async () => {
-                    throw new Error("D1 confirmation unavailable");
-                  },
-                };
-              },
-            };
-          };
-        },
-      });
+      const unavailableDatabase = withoutCommitConfirmation(originalBindings.DB, { failBatch: true });
       document.bindings = new Proxy(originalBindings, {
         get(target, property, receiver) {
           if (property === "DB") return unavailableDatabase;
