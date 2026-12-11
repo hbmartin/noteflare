@@ -75,18 +75,55 @@ test("an untyped dropped photo becomes an image block stored as an image", async
     .toEqual(["image/png"]);
 });
 
+/** A document with the caret on its first line, ahead of a second line the tests move the caret to. */
+async function uploadDestination(page: Page, title: string) {
+  await signInOwner(page);
+  const created = await documentPage(page, title);
+  const editor = page.locator(".bn-editor");
+  await editor.click();
+  await page.keyboard.insertText("Original destination");
+  await page.keyboard.press("Enter");
+  await page.keyboard.insertText("New caret position");
+  const blocks = editor.locator(":scope > .bn-block-group > .bn-block-outer");
+  const origin = editor.getByText("Original destination", { exact: true });
+  await origin.click();
+  return { created, editor, blocks, origin };
+}
+
+/** Paste the files at the caret, or drop them just below the target's first line. `png` files carry a 1px image. */
+async function transferFiles(target: Locator, method: "paste" | "drop", files: Array<{ name: string; png?: boolean }>) {
+  await target.evaluate(
+    (element, { eventType, entries }) => {
+      const png = Uint8Array.from(
+        atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="),
+        (character) => character.charCodeAt(0),
+      );
+      const data = new DataTransfer();
+      for (const entry of entries) data.items.add(new File([entry.png ? png : "plain text"], entry.name));
+      if (eventType === "paste") {
+        const event = new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true });
+        if (!event.clipboardData?.files.length) Object.defineProperty(event, "clipboardData", { value: data });
+        element.dispatchEvent(event);
+        return;
+      }
+      const box = element.getBoundingClientRect();
+      element.dispatchEvent(
+        new DragEvent("drop", {
+          dataTransfer: data,
+          bubbles: true,
+          cancelable: true,
+          clientX: box.left + 15,
+          clientY: box.bottom - 3,
+        }),
+      );
+    },
+    { eventType: method, entries: files },
+  );
+}
+
 for (const method of ["paste", "drop"] as const) {
   test(`multiple untyped files kept in order after a delayed ${method} and caret move`, async ({ page }) => {
-    await signInOwner(page);
-    const created = await documentPage(page, "Original upload destination");
-    const editor = page.locator(".bn-editor");
-    await editor.click();
-    await page.keyboard.insertText("Original destination");
-    await page.keyboard.press("Enter");
-    await page.keyboard.insertText("New caret position");
-    const blocks = editor.locator(":scope > .bn-block-group > .bn-block-outer");
-    const origin = editor.getByText("Original destination", { exact: true });
-    await origin.click();
+    const { created, editor, blocks, origin } = await uploadDestination(page, "Original upload destination");
 
     let finishFirst!: () => void;
     const firstResponse = new Promise<void>((resolve) => {
@@ -98,31 +135,7 @@ for (const method of ["paste", "drop"] as const) {
       await route.continue();
     });
     try {
-      await origin.evaluate((element, eventType) => {
-        const png = Uint8Array.from(
-          atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="),
-          (character) => character.charCodeAt(0),
-        );
-        const data = new DataTransfer();
-        data.items.add(new File([png], "untyped-photo"));
-        data.items.add(new File(["plain text"], "generic-document"));
-        if (eventType === "paste") {
-          const event = new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true });
-          if (!event.clipboardData?.files.length) Object.defineProperty(event, "clipboardData", { value: data });
-          element.dispatchEvent(event);
-          return;
-        }
-        const box = element.getBoundingClientRect();
-        element.dispatchEvent(
-          new DragEvent("drop", {
-            dataTransfer: data,
-            bubbles: true,
-            cancelable: true,
-            clientX: box.left + 15,
-            clientY: box.bottom - 3,
-          }),
-        );
-      }, method);
+      await transferFiles(origin, method, [{ name: "untyped-photo", png: true }, { name: "generic-document" }]);
       const placeholder = blocks.nth(1);
       await expect(placeholder.getByRole("region", { name: "Uploading untyped-photo" })).toBeVisible();
       const id = await placeholder
@@ -146,16 +159,7 @@ for (const method of ["paste", "drop"] as const) {
   test(`removing the first placeholder of a ${method} still inserts the next file at its destination`, async ({
     page,
   }) => {
-    await signInOwner(page);
-    const created = await documentPage(page, "Removed upload placeholder");
-    const editor = page.locator(".bn-editor");
-    await editor.click();
-    await page.keyboard.insertText("Original destination");
-    await page.keyboard.press("Enter");
-    await page.keyboard.insertText("New caret position");
-    const blocks = editor.locator(":scope > .bn-block-group > .bn-block-outer");
-    const origin = editor.getByText("Original destination", { exact: true });
-    await origin.click();
+    const { created, editor, blocks, origin } = await uploadDestination(page, "Removed upload placeholder");
 
     let releaseFirst!: () => void;
     const firstHeld = new Promise<void>((resolve) => {
@@ -170,27 +174,7 @@ for (const method of ["paste", "drop"] as const) {
       await route.abort().catch(() => undefined);
     });
     try {
-      await origin.evaluate((element, eventType) => {
-        const data = new DataTransfer();
-        data.items.add(new File(["first"], "removed-file"));
-        data.items.add(new File(["plain text"], "kept-document"));
-        if (eventType === "paste") {
-          const event = new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true });
-          if (!event.clipboardData?.files.length) Object.defineProperty(event, "clipboardData", { value: data });
-          element.dispatchEvent(event);
-          return;
-        }
-        const box = element.getBoundingClientRect();
-        element.dispatchEvent(
-          new DragEvent("drop", {
-            dataTransfer: data,
-            bubbles: true,
-            cancelable: true,
-            clientX: box.left + 15,
-            clientY: box.bottom - 3,
-          }),
-        );
-      }, method);
+      await transferFiles(origin, method, [{ name: "removed-file" }, { name: "kept-document" }]);
       const placeholder = blocks.nth(1);
       await expect(placeholder.getByRole("region", { name: "Uploading removed-file" })).toBeVisible();
       await placeholder.hover();
