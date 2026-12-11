@@ -8,17 +8,9 @@
 /** How many leading bytes `detectMediaType` needs. */
 export const FILE_SIGNATURE_BYTES = 64;
 
-export type DetectedMediaType =
-  | "image/png"
-  | "image/jpeg"
-  | "image/gif"
-  | "image/webp"
-  | "image/avif"
-  | "video/mp4"
-  | "video/webm"
-  | "video/quicktime";
+export type DetectedMediaType = "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/avif" | "video/mp4";
 
-const DETECTABLE = new Set<string>([
+const CHECKED_MEDIA_TYPES = new Set<string>([
   "image/png",
   "image/jpeg",
   "image/gif",
@@ -30,7 +22,7 @@ const DETECTABLE = new Set<string>([
 ]);
 
 /** Alternative names some platforms send for the same formats. */
-const ALIASES: Record<string, DetectedMediaType> = {
+const ALIASES: Record<string, string> = {
   "image/jpg": "image/jpeg",
   "image/pjpeg": "image/jpeg",
   "video/x-m4v": "video/mp4",
@@ -39,22 +31,9 @@ const ALIASES: Record<string, DetectedMediaType> = {
 
 const GENERIC = new Set(["", "application/octet-stream", "binary/octet-stream", "application/unknown"]);
 
-/** ISO base media brands that mean an MP4 video. HEIC, audio-only M4A and 3GP are left out on purpose. */
-const MP4_BRANDS = new Set([
-  "isom",
-  "iso2",
-  "iso3",
-  "iso4",
-  "iso5",
-  "iso6",
-  "mp41",
-  "mp42",
-  "avc1",
-  "dash",
-  "M4V ",
-  "mmp4",
-  "MSNV",
-]);
+// Only brands that identify video qualify. Generic ISO/MP4 brands also occur in audio-only files.
+const MP4_VIDEO_BRANDS = new Set(["avc1", "M4V "]);
+const NON_MP4_VIDEO_MAJOR_BRANDS = new Set(["qt  ", "M4A ", "M4B ", "M4P ", "heic", "heix", "mif1", "msf1"]);
 
 function baseType(type: string) {
   return type.toLowerCase().split(";", 1)[0]!.trim();
@@ -74,12 +53,11 @@ function ascii(bytes: Uint8Array, offset: number, length: number) {
 function isoBaseMediaType(bytes: Uint8Array): DetectedMediaType | null {
   const major = ascii(bytes, 8, 4);
   const boxSize = ((bytes[0]! << 24) | (bytes[1]! << 16) | (bytes[2]! << 8) | bytes[3]!) >>> 0;
-  const end = Math.min(bytes.length, boxSize || bytes.length);
+  if (boxSize < 16 || boxSize > bytes.length || boxSize % 4 !== 0) return null;
   const brands = [major];
-  for (let offset = 16; offset + 4 <= end; offset += 4) brands.push(ascii(bytes, offset, 4));
+  for (let offset = 16; offset < boxSize; offset += 4) brands.push(ascii(bytes, offset, 4));
   if (brands.includes("avif") || brands.includes("avis")) return "image/avif";
-  if (major === "qt  ") return "video/quicktime";
-  if (MP4_BRANDS.has(major)) return "video/mp4";
+  if (!NON_MP4_VIDEO_MAJOR_BRANDS.has(major) && brands.some((brand) => MP4_VIDEO_BRANDS.has(brand))) return "video/mp4";
   return null;
 }
 
@@ -91,11 +69,6 @@ export function detectMediaType(bytes: Uint8Array): DetectedMediaType | null {
   if (gif === "GIF87a" || gif === "GIF89a") return "image/gif";
   if (ascii(bytes, 0, 4) === "RIFF" && ascii(bytes, 8, 4) === "WEBP") return "image/webp";
   if (ascii(bytes, 4, 4) === "ftyp") return isoBaseMediaType(bytes);
-  // Older QuickTime movies start with a movie or wide atom instead of a file type box.
-  if (["moov", "wide"].includes(ascii(bytes, 4, 4))) return "video/quicktime";
-  // WebM is Matroska with a "webm" document type; other Matroska files are not listed here.
-  if (matches(bytes, [0x1a, 0x45, 0xdf, 0xa3]))
-    return ascii(bytes, 0, bytes.length).includes("webm") ? "video/webm" : null;
   return null;
 }
 
@@ -108,7 +81,7 @@ export type MediaTypeResolution = {
   /** The type to store: the detected type for a generic declaration, otherwise the declared type. */
   type: string;
   /** Set when a declared image or video type this table knows disagrees with the bytes. */
-  mismatch: { declared: string; detected: DetectedMediaType | null } | null;
+  mismatch: { declared: string; detected: DetectedMediaType } | null;
 };
 
 /**
@@ -120,7 +93,7 @@ export function resolveMediaType(declared: string, bytes: Uint8Array): MediaType
   if (isGenericMediaType(declared)) return { type: detected ?? declared, mismatch: null };
   const base = baseType(declared);
   const normalized = ALIASES[base] ?? base;
-  if (DETECTABLE.has(normalized) && detected !== normalized) {
+  if (detected && CHECKED_MEDIA_TYPES.has(normalized) && detected !== normalized) {
     return { type: declared, mismatch: { declared: normalized, detected } };
   }
   return { type: declared, mismatch: null };

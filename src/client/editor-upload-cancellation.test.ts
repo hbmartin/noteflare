@@ -39,6 +39,56 @@ describe("shipped native upload callers", () => {
       host.remove();
     }
   });
+  it("keeps pasted files at their original destination after clipboard access ends and the caret moves", async () => {
+    let finishFirst!: (result: Record<string, unknown>) => void;
+    const firstUpload = new Promise<Record<string, unknown>>((resolve) => {
+      finishFirst = resolve;
+    });
+    const upload = vi.fn((file: File) =>
+      file.name === "photo" ? firstUpload : Promise.resolve("/api/attachments/file"),
+    );
+    const editor = BlockNoteEditor.create({
+      initialContent: [
+        { id: "origin", type: "paragraph", content: "Original destination" },
+        { id: "later", type: "paragraph", content: "New caret position" },
+      ],
+      uploadFile: upload,
+    });
+    const host = document.body.appendChild(document.createElement("div"));
+    editor.mount(host);
+    try {
+      let clipboardReadable = true;
+      const event = new Event("paste", { bubbles: true, cancelable: true });
+      const files = [new File(["image"], "photo"), new File(["file"], "document")];
+      Object.defineProperty(event, "clipboardData", {
+        value: {
+          types: ["Files"],
+          getData: () => "",
+          items: files.map((file) => ({ type: file.type, getAsFile: () => (clipboardReadable ? file : null) })),
+        },
+      });
+      editor.setTextCursorPosition("origin");
+      editor.prosemirrorView.dom.dispatchEvent(event);
+      clipboardReadable = false;
+      const first = editor.document[1];
+      expect(first?.type).toBe("file");
+      expect(upload).toHaveBeenCalledTimes(1);
+
+      editor.setTextCursorPosition("later");
+      finishFirst({ mediaBlockType: "image", props: { name: "photo", url: "/api/attachments/image" } });
+      await vi.waitFor(() => expect(upload).toHaveBeenCalledTimes(2));
+      expect(editor.document.map((block) => block.type)).toEqual(["paragraph", "image", "file", "paragraph"]);
+      expect(editor.document[1]).toMatchObject({
+        id: first?.id,
+        props: { name: "photo", url: "/api/attachments/image" },
+      });
+      expect(editor.document[2]).toMatchObject({ props: { name: "document", url: "/api/attachments/file" } });
+    } finally {
+      editor.unmount();
+      host.remove();
+    }
+  });
+
   it("keeps the placeholder busy until overlapping replacement uploads both settle", async () => {
     const finishes: Array<(url: string) => void> = [];
     const editor = BlockNoteEditor.create({

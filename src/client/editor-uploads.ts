@@ -2,8 +2,17 @@ import { createExtension, type ExtensionOptions } from "@blocknote/core";
 import type { Node as PMNode } from "prosemirror-model";
 import { Plugin, PluginKey } from "prosemirror-state";
 import { Decoration, DecorationSet, type EditorView } from "prosemirror-view";
+import { isGenericMediaType } from "../shared/file-signature";
 import { uploadAttachment } from "./uploads";
 import { retainPendingWork } from "./pending-work";
+
+export type UploadResult =
+  | string
+  | {
+      // Consumed only by BlockNote’s native file insertion handler.
+      mediaBlockType: "image" | "video";
+      props: { name: string; url: string };
+    };
 
 type Entry = {
   file: File;
@@ -14,10 +23,10 @@ type Entry = {
   progress: HTMLProgressElement;
   retry: HTMLButtonElement;
   preview?: string;
-  resolve: (url: string) => void;
+  resolve: (result: UploadResult) => void;
   release: () => void;
   attempt: number;
-  completed?: string;
+  completed?: UploadResult;
 };
 const key = new PluginKey("notesLocalUploads");
 
@@ -34,7 +43,7 @@ export class EditorUploads {
       if (ready && entry.completed) this.applyCompleted(entry);
     }
   }
-  upload(file: File, blockId?: string): Promise<string> {
+  upload(file: File, blockId?: string): Promise<UploadResult> {
     if (!this.ready || !blockId) return Promise.reject(new Error("Connect to the document before uploading."));
     this.forget(blockId);
     return new Promise((resolve) => {
@@ -115,7 +124,12 @@ export class EditorUploads {
         },
       );
       if (this.entries.get(blockId) !== entry || attempt !== entry.attempt) return;
-      entry.completed = `/api/attachments/${result.id}`;
+      const url = `/api/attachments/${result.id}`;
+      const mediaBlockType = result.mime.startsWith("image/") ? "image" : result.mime === "video/mp4" ? "video" : null;
+      entry.completed =
+        isGenericMediaType(entry.file.type) && mediaBlockType
+          ? { mediaBlockType, props: { name: entry.file.name, url } }
+          : url;
       entry.status.textContent = this.ready ? "Uploaded" : "Uploaded. Waiting for the document to reconnect…";
       if (this.ready) this.applyCompleted(entry);
     } catch {
@@ -128,8 +142,7 @@ export class EditorUploads {
   private applyCompleted(entry: Entry) {
     for (const [id, current] of this.entries) {
       if (current !== entry || !entry.completed) continue;
-      const url = entry.completed;
-      this.forget(id, url);
+      this.forget(id, entry.completed);
       this.changed?.();
       break;
     }
@@ -138,7 +151,7 @@ export class EditorUploads {
     for (const id of this.entries.keys()) this.forget(id);
     this.changed?.();
   }
-  private forget(blockId: string, result = "") {
+  private forget(blockId: string, result: UploadResult = "") {
     const entry = this.entries.get(blockId);
     if (!entry) return;
     this.entries.delete(blockId);

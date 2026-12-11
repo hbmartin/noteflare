@@ -20,8 +20,6 @@ const HEADERS = {
   "image/webp": bytes("RIFF", [0x24, 0, 0, 0], "WEBPVP8 "),
   "image/avif": ftyp("avif", "mif1", "miaf"),
   "video/mp4": ftyp("isom", "isom", "iso2", "avc1", "mp41"),
-  "video/webm": bytes([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81, 0x01, 0x42, 0x82, 0x84], "webm"),
-  "video/quicktime": ftyp("qt  ", "qt  "),
 } as const;
 
 describe("file signatures", () => {
@@ -29,10 +27,20 @@ describe("file signatures", () => {
     expect(detectMediaType(header)).toBe(type);
   });
 
-  it("recognizes AVIF behind a generic major brand and old QuickTime movies", () => {
+  it("recognizes AVIF behind a generic major brand and a video-specific MP4 major brand", () => {
     expect(detectMediaType(ftyp("mif1", "avif", "miaf"))).toBe("image/avif");
-    expect(detectMediaType(bytes([0, 0, 0, 8], "wide", [0, 0, 0, 0], "mdat"))).toBe("video/quicktime");
     expect(detectMediaType(ftyp("M4V ", "M4V ", "mp42"))).toBe("video/mp4");
+  });
+
+  it("leaves ambiguous containers and misleading box names untyped", () => {
+    expect(detectMediaType(ftyp("isom", "isom", "iso2", "mp41"))).toBeNull();
+    expect(detectMediaType(ftyp("qt  ", "qt  "))).toBeNull();
+    expect(detectMediaType(bytes([0, 0, 0, 8], "wide", [0, 0, 0, 0], "mdat"))).toBeNull();
+    expect(detectMediaType(bytes("the wide ocean"))).toBeNull();
+    expect(detectMediaType(bytes("the moov fragment"))).toBeNull();
+    expect(detectMediaType(bytes([0x1a, 0x45, 0xdf, 0xa3, 0x42, 0x82, 0x84], "webm"))).toBeNull();
+    expect(detectMediaType(ftyp("isom", "avc1").subarray(0, 18))).toBeNull();
+    expect(detectMediaType(bytes([0, 0, 0, 17], "ftyp", "avc1", [0, 0, 0, 0, 0]))).toBeNull();
   });
 
   it("leaves unlisted formats, truncated headers and other bytes unrecognized", () => {
@@ -61,8 +69,8 @@ describe("file signatures", () => {
 describe("resolving an upload's type", () => {
   it("fills in a generic type from the bytes", () => {
     expect(resolveMediaType("", HEADERS["image/png"])).toEqual({ type: "image/png", mismatch: null });
-    expect(resolveMediaType("application/octet-stream", HEADERS["video/quicktime"])).toEqual({
-      type: "video/quicktime",
+    expect(resolveMediaType("application/octet-stream", HEADERS["video/mp4"])).toEqual({
+      type: "video/mp4",
       mismatch: null,
     });
     expect(resolveMediaType("application/octet-stream", bytes("%PDF"))).toEqual({
@@ -78,7 +86,7 @@ describe("resolving an upload's type", () => {
     });
     expect(resolveMediaType("video/mp4", bytes("not a video"))).toEqual({
       type: "video/mp4",
-      mismatch: { declared: "video/mp4", detected: null },
+      mismatch: null,
     });
     expect(resolveMediaType("image/jpg", HEADERS["image/jpeg"])).toEqual({ type: "image/jpg", mismatch: null });
     expect(resolveMediaType("image/bmp", HEADERS["image/png"])).toEqual({ type: "image/bmp", mismatch: null });

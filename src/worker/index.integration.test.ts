@@ -5844,9 +5844,9 @@ describe("Worker integration", () => {
     const started = await initUpload(installed.cookie, installed.pageId, request);
     expect(started.status).toBe(201);
     const first = filledBytes(5 * MIB, 7);
-    // An MP4 file type box: size, "ftyp", major brand "isom", minor version, compatible brand "mp41".
+    // An MP4 file type box: size, "ftyp", major brand "isom", minor version, compatible video brand "avc1".
     new Uint8Array(first).set([
-      0, 0, 0, 20, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d, 0, 0, 2, 0, 0x6d, 0x70, 0x34, 0x31,
+      0, 0, 0, 20, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d, 0, 0, 2, 0, 0x61, 0x76, 0x63, 0x31,
     ]);
     expect((await putUploadPart(installed.cookie, started.body.upload.id, 1, first)).status).toBe(200);
     expect((await putUploadPart(installed.cookie, started.body.upload.id, 2, filledBytes(1_024, 9))).status).toBe(200);
@@ -5872,36 +5872,115 @@ describe("Worker integration", () => {
     expect(replayed.status).toBe(200);
   });
 
-  it("preserves r2_complete when D1 attachment finalization fails, then commits on retry", async () => {
-    const installed = await bootstrap();
-    const started = await initUpload(installed.cookie, installed.pageId, {
-      attachmentId: crypto.randomUUID(),
-      name: "recoverable.bin",
-      mime: "application/octet-stream",
-      size: 1_024,
-    });
-    expect((await putUploadPart(installed.cookie, started.body.upload.id, 1, filledBytes(1_024))).status).toBe(200);
+  it.each(["route", "reaper"])(
+    "commits detected media after D1 finalization fails through the %s",
+    async (finalizer) => {
+      const installed = await bootstrap();
+      const request = { attachmentId: crypto.randomUUID(), name: "recoverable", size: 1_024 };
+      const start = (mime?: string) => initUpload(installed.cookie, installed.pageId, { ...request, mime });
+      const started = await start(" ");
+      expect(started.status).toBe(201);
+      const id = started.body.upload.id;
+      const body = filledBytes(request.size);
+      new Uint8Array(body).set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+      expect((await putUploadPart(installed.cookie, id, 1, body)).status).toBe(200);
 
-    await env.DB.prepare(
-      `CREATE TRIGGER fail_attachment_commit BEFORE INSERT ON attachments
+      await env.DB.prepare(
+        `CREATE TRIGGER fail_attachment_commit BEFORE INSERT ON attachments
        BEGIN SELECT RAISE(ABORT, 'forced attachment commit failure'); END`,
-    ).run();
-    try {
-      const failed = await completeUpload(installed.cookie, started.body.upload.id);
-      expect(failed.status).toBe(500);
-      expect(
-        await env.DB.prepare(`SELECT state FROM attachment_uploads WHERE id = ?`).bind(started.body.upload.id).first(),
-      ).toEqual({ state: "r2_complete" });
-    } finally {
-      await env.DB.prepare(`DROP TRIGGER fail_attachment_commit`).run();
-    }
+      ).run();
+      try {
+        expect((await completeUpload(installed.cookie, id)).status).toBe(500);
+        expect(
+          await env.DB.prepare(`SELECT state, mime FROM attachment_uploads WHERE id = ?`).bind(id).first(),
+        ).toEqual({ state: "r2_complete", mime: "application/octet-stream" });
+        expect(await start()).toMatchObject({
+          status: 200,
+          body: { status: "r2_complete", upload: { id, mime: "application/octet-stream" } },
+        });
+      } finally {
+        await env.DB.prepare(`DROP TRIGGER fail_attachment_commit`).run();
+      }
 
-    const retried = await completeUpload(installed.cookie, started.body.upload.id);
-    expect(retried.status).toBe(201);
-    expect(retried.body.attachment.id).toBe(started.body.upload.id);
-    expect(
-      await env.DB.prepare(`SELECT 1 FROM attachment_uploads WHERE id = ?`).bind(started.body.upload.id).first(),
-    ).toBeNull();
+      if (finalizer === "route") {
+        // A session whose MIME was already overwritten by an older Worker retains the original request hash.
+        await env.DB.prepare(`UPDATE attachment_uploads SET mime = 'image/png' WHERE id = ?`).bind(id).run();
+        expect(await start()).toMatchObject({ status: 200, body: { status: "r2_complete", upload: { id } } });
+        expect((await start("image/png")).status).toBe(409);
+      }
+
+      if (finalizer === "reaper") {
+        await env.DB.prepare(`UPDATE attachment_uploads SET next_attempt_at = 1 WHERE id = ?`).bind(id).run();
+        await processDueUploadReaps(env);
+      }
+
+      expect(await completeUpload(installed.cookie, id)).toMatchObject({
+        status: finalizer === "reaper" ? 200 : 201,
+        body: { attachment: { id, mime: "image/png" } },
+      });
+      for (const mime of [undefined, "application/octet-stream", "image/png"]) {
+        expect(await start(mime)).toMatchObject({
+          status: 200,
+          body: { status: "committed", attachment: { id, mime: "image/png" } },
+        });
+      }
+      expect(await start("binary/octet-stream")).toMatchObject({
+        status: 409,
+        body: { error: { code: "idempotency_key_reused" } },
+      });
+      expect(await env.DB.prepare(`SELECT 1 FROM attachment_uploads WHERE id = ?`).bind(id).first()).toBeNull();
+      expect(await env.DB.prepare(`SELECT COUNT(*) count FROM attachments WHERE id = ?`).bind(id).first()).toEqual({
+        count: 1,
+      });
+
+      // Rows written before migration 0124 only have the stored identity.
+      await env.DB.prepare(`UPDATE attachments SET upload_request_hash = NULL WHERE id = ?`).bind(id).run();
+      expect((await start("image/png")).status).toBe(200);
+      expect((await start()).status).toBe(409);
+    },
+  );
+
+  it("replays a multipart start if another request commits while its R2 session opens", async () => {
+    const installed = await bootstrap();
+    const id = crypto.randomUUID();
+    const request = { attachmentId: id, name: "photo", mime: "application/octet-stream", size: 1_024 };
+    const png = filledBytes(request.size);
+    new Uint8Array(png).set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const bindings = new Proxy(env, {
+      get(target, property, receiver) {
+        if (property !== "BUCKET") return Reflect.get(target, property, receiver);
+        return new Proxy(target.BUCKET, {
+          get(bucket, member) {
+            if (member === "createMultipartUpload") {
+              return async (...args: Parameters<R2Bucket["createMultipartUpload"]>) => {
+                expect((await initUpload(installed.cookie, installed.pageId, request)).status).toBe(201);
+                expect((await putUploadPart(installed.cookie, id, 1, png)).status).toBe(200);
+                expect((await completeUpload(installed.cookie, id)).status).toBe(201);
+                return bucket.createMultipartUpload(...args);
+              };
+            }
+            const value: unknown = Reflect.get(bucket, member, bucket);
+            return typeof value === "function" ? value.bind(bucket) : value;
+          },
+        });
+      },
+    });
+    const replay = await worker.fetch(
+      authenticatedRequest(installed.cookie, `/api/pages/${installed.pageId}/uploads`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(request),
+      }),
+      bindings,
+      createExecutionContext(),
+    );
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toMatchObject({
+      status: "committed",
+      replayed: true,
+      attachment: { id, mime: "image/png" },
+    });
+    expect(await env.DB.prepare(`SELECT 1 FROM attachment_uploads WHERE id = ?`).bind(id).first()).toBeNull();
   });
 
   it("atomically fences a part upload racing the reaper", async () => {

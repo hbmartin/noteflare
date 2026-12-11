@@ -65,17 +65,20 @@ describe("block-local uploads", () => {
         }),
     );
     const manager = fixture(),
-      result = manager.upload(file(), "media"),
+      result = manager.upload(new File(["image"], "photo"), "media"),
       settled = vi.fn();
     void result.then(settled);
     manager.setReady(false);
     expect(vi.mocked(uploadAttachment).mock.calls[0]![3]!.signal!.aborted).toBe(false);
-    finish({ id: "held", pageId: "page", name: "photo.png", mime: "image/png", size: 5 });
+    finish({ id: "held", pageId: "page", name: "photo", mime: "image/png", size: 5 });
     await vi.waitFor(() => expect(document.body.textContent).toContain("Waiting for the document"));
     expect(settled).not.toHaveBeenCalled();
     expect(hasPendingWork()).toBe(true);
     manager.setReady(true);
-    expect(await result).toBe("/api/attachments/held");
+    expect(await result).toEqual({
+      mediaBlockType: "image",
+      props: { name: "photo", url: "/api/attachments/held" },
+    });
     expect(hasPendingWork()).toBe(false);
   });
   it("cancels in-flight work without accepting a late result", async () => {
