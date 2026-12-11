@@ -669,7 +669,6 @@ export class TableAuthority extends DurableObject<Env> {
     }
     return { ...actor, taskList: Boolean(page.is_task_list) };
   }
-  // fallow-ignore-next-line unused-class-member -- Called by Cloudflare Durable Object runtime.
   async fetch(request: Request): Promise<Response> {
     try {
       this.expireSockets();
@@ -5440,7 +5439,6 @@ export class TableAuthority extends DurableObject<Env> {
     this.putDeadlines(deadlines);
     await this.project();
   }
-  // fallow-ignore-next-line unused-class-member -- Called by Cloudflare Durable Object runtime.
   async alarm() {
     await this.initializeDeadlines();
     if ((this.deadlines().taskRefresh?.nextAttemptAt ?? Infinity) <= Date.now()) await this.startDueTaskRefresh();
@@ -5523,7 +5521,6 @@ export class TableAuthority extends DurableObject<Env> {
     }
     return next;
   }
-  // fallow-ignore-next-line unused-class-member -- Called by Cloudflare Durable Object runtime.
   async webSocketMessage(socket: WebSocket) {
     if (socket.readyState !== WebSocket.OPEN) return;
     const grant = socket.deserializeAttachment() as TableActor | null;

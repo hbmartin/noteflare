@@ -211,6 +211,9 @@ importers:
       fallow:
         specifier: 3.56.0
         version: 3.56.0
+      fallow-type-aware:
+        specifier: 3.56.0
+        version: 3.56.0
       fast-check:
         specifier: 4.11.0
         version: 4.11.0
@@ -2957,6 +2960,16 @@ packages:
   expect-type@1.4.0:
     resolution: {integrity: sha512-KfYbmpRm0VbLjEvVa9yGwCi9GI34xvi7A/HXYWQO65CSD2u3MczUJSuwXKFIxlGsgBQizV9q5J9NHj4VG0n+pA==}
     engines: {node: '>=12.0.0'}
+
+  fallow-type-aware@3.56.0:
+    resolution: {integrity: sha512-xJ+YniCrGmiDFdY1ueS0BUNoYV5N0oPI/pSQAxGWwDaZYXYReiBKWBVg753X1rsC+G+ucfBZpk8iZjznZWQgEw==}
+    engines: {node: '>=20'}
+    hasBin: true
+    peerDependencies:
+      tsrs: '*'
+    peerDependenciesMeta:
+      tsrs:
+        optional: true
 
   fallow@3.56.0:
     resolution: {integrity: sha512-Abd9zCIPpWCS0h98aJUTueWnzRl1bEtwyKPklSyQrRti/g2ZNwZlhIMgSaUBemYBlEtUMd5mR3lNg2sLNQPUoQ==}
@@ -6845,6 +6858,10 @@ snapshots:
       yoctocolors: 2.2.0
 
   expect-type@1.4.0: {}
+
+  fallow-type-aware@3.56.0:
+    dependencies:
+      typescript: 7.0.2
 
   fallow@3.56.0:
     dependencies:

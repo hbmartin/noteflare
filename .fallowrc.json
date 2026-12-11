@@ -12,8 +12,7 @@
     "tests/e2e/fixtures/editor-render-benchmark.mjs",
     "tests/e2e/fixtures/editor-code-reconciliation.mjs",
     "tests/tooling/*.test.mjs",
-    "scripts/*.mjs",
-    "scripts/**/*.test.mjs",
+    "scripts/**/*.mjs",
     "src/plugin-ui/main.tsx",
     "src/plugin-ui/diagram-main.tsx"
   ],
@@ -37,6 +36,7 @@
     "require-suppression-reason": "warn"
   },
   "usedClassMembers": ["options", "callbackOptions"],
+  "ignoreBinaries": ["semgrep"],
   "duplicates": {
     "enabled": true,
     "mode": "mild",

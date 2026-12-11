@@ -137,6 +137,7 @@
     "cross-spawn": "8.0.0",
     "esbuild": "0.28.2",
     "fallow": "3.56.0",
+    "fallow-type-aware": "3.56.0",
     "fast-check": "4.11.0",
     "github-slugger": "2.0.0",
     "jsdom": "31.1.0",
