@@ -6,6 +6,7 @@ import type { Env, MemberContext } from "./env";
 import { publicPageId } from "./integrations";
 import { HttpError, safeHttpError } from "./http";
 import { currentObservabilityContext, logger, safeTelemetryErrorMessage, traced } from "./observability";
+import { pageStateSql } from "./page-visibility";
 
 const WEBHOOK_EVENT_TYPES = [
   "page.created",
@@ -365,7 +366,7 @@ export function webhookEventStatements(
        SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
        WHERE (? IS NULL OR EXISTS (SELECT 1 FROM pages page
          WHERE page.id=? AND page.content_epoch=?))
-         AND (?=0 OR EXISTS (SELECT 1 FROM pages page WHERE page.id=? AND page.import_job_id IS NULL))`,
+         AND (?=0 OR EXISTS (SELECT 1 FROM pages page WHERE page.id=? AND ${pageStateSql({ page: "page", archived: "include" })}))`,
       )
       .bind(
         eventId,

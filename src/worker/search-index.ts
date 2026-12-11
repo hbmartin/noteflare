@@ -1,3 +1,4 @@
+import { pageStateSql } from "./page-visibility.ts";
 const SEARCH_COLUMNS = `(page_id, workspace_id, space_id, title, tags, body, comments, attachments, headings)`;
 
 const SEARCH_PROJECTION = `SELECT p.id, p.workspace_id, p.space_id, p.title,
@@ -9,7 +10,7 @@ const SEARCH_PROJECTION = `SELECT p.id, p.workspace_id, p.space_id, p.title,
 
 // Archived pages stay indexed: the archive-state search filter reads `pages.archived_at`
 // through the join, so removing them here would empty `archive=archived` results.
-const SEARCHABLE_PAGE = `p.import_job_id IS NULL AND p.is_template = 0`;
+const SEARCHABLE_PAGE = pageStateSql({ archived: "include", templates: "exclude" });
 
 export function refreshPageSearchV2Statements(database: D1Database, pageId: string, expectedContentEpoch?: number) {
   const epochGuard = expectedContentEpoch === undefined ? "" : ` AND p.content_epoch = ?`;

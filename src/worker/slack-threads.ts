@@ -8,6 +8,7 @@ import { HttpError } from "./http";
 import { pageForIntegrationBot } from "./integrations";
 import { DeliveryInProgressError } from "./notifications";
 import { pageForMember } from "./page-access";
+import { memberPageVisibleSql, pageStateSql } from "./page-visibility";
 import { logger } from "./observability";
 import { broadcastWorkspaceEvent } from "./workspace-events";
 import {
@@ -309,7 +310,7 @@ export async function setSlackMirror(env: Env, member: MemberContext, subscripti
         WHERE i.id = ? AND i.generation = ? AND i.disconnected_at IS NULL AND wm.user_id = ? AND wm.role = 'owner'
           AND l.installation_generation = i.generation AND l.verified_at = ? AND a.id = ?)
       AND EXISTS (SELECT 1 FROM spaces s WHERE s.id = slack_channel_subscriptions.space_id AND s.workspace_id = ?)
-      AND (page_id IS NULL OR EXISTS (SELECT 1 FROM pages p WHERE p.id = slack_channel_subscriptions.page_id AND p.space_id = slack_channel_subscriptions.space_id AND p.archived_at IS NULL AND p.import_job_id IS NULL))`)
+      AND (page_id IS NULL OR EXISTS (SELECT 1 FROM pages p WHERE p.id = slack_channel_subscriptions.page_id AND p.space_id = slack_channel_subscriptions.space_id AND ${pageStateSql()}))`)
         .bind(
           channel.name,
           channel.is_private ? "private_channel" : "public_channel",
@@ -376,7 +377,7 @@ async function linkFor(env: Env, id: string) {
   const link = await env.DB.prepare(`SELECT l.* FROM slack_thread_links l
     JOIN slack_installations i ON i.id = l.installation_id AND i.generation = l.installation_generation AND i.disconnected_at IS NULL
     JOIN slack_channel_subscriptions s ON s.id = l.subscription_id AND s.installation_id = i.id AND s.channel_id = l.channel_id AND s.mirror_enabled = 1 AND s.validation_state = 'valid'
-    JOIN pages p ON p.id = l.page_id AND p.workspace_id = l.workspace_id AND p.space_id = s.space_id AND p.archived_at IS NULL AND p.import_job_id IS NULL AND p.is_template = 0
+    JOIN pages p ON p.id = l.page_id AND p.workspace_id = l.workspace_id AND p.space_id = s.space_id AND ${pageStateSql({ templates: "exclude" })}
     JOIN comment_threads t ON t.id = l.thread_id AND t.page_id = p.id AND t.workspace_id = i.workspace_id
     WHERE l.id = ? AND l.state IN ('pending', 'active') AND (s.page_id IS NULL OR s.page_id = p.id)`)
     .bind(id)
@@ -417,8 +418,7 @@ function mutationGuard(env: Env, receiptId: string, input: Input, threadId: stri
     WHERE t.id = ? AND t.thread_id = ? AND t.state = 'active' AND t.root_message_ts = ? AND t.channel_id = ?
       AND i.id = ? AND i.generation = ? AND t.installation_generation = i.generation AND i.disconnected_at IS NULL
       AND s.mirror_enabled = 1 AND s.validation_state = 'valid' AND s.channel_id = t.channel_id AND (s.page_id IS NULL OR s.page_id = p.id)
-      AND p.archived_at IS NULL AND p.import_job_id IS NULL AND p.is_template = 0
-      AND (wm.role = 'owner' OR sp.visibility = 'workspace' OR sm.user_id IS NOT NULL)
+      AND ${memberPageVisibleSql({ role: "wm.role", space: "sp", templates: "exclude" })}
       AND (? = 0 OR wm.role = 'owner' OR ct.created_by = wm.user_id OR (wm.role <> 'viewer' AND COALESCE(sm.role, 'editor') <> 'viewer'))
       AND u.slack_user_id = ? AND u.installation_generation = i.generation
       AND u.verification_method = 'slack_openid' AND u.verified_at = ? AND a.id = ? AND a.providerId = 'slack' AND a.accountId = i.team_id || ':' || u.slack_user_id
@@ -908,7 +908,7 @@ async function finishDelivery(env: Env, delivery: Delivery, link: Link, messageT
       AND EXISTS (SELECT 1 FROM slack_installations i JOIN slack_channel_subscriptions s ON s.installation_id = i.id WHERE i.id = slack_thread_links.installation_id AND i.generation = slack_thread_links.installation_generation AND i.disconnected_at IS NULL AND s.id = slack_thread_links.subscription_id AND s.mirror_enabled = 1)
       AND EXISTS (SELECT 1 FROM pages p JOIN comment_threads t ON t.page_id=p.id
         WHERE p.id=slack_thread_links.page_id AND p.workspace_id=slack_thread_links.workspace_id
-          AND p.archived_at IS NULL AND p.import_job_id IS NULL AND p.is_template=0
+          AND ${pageStateSql({ templates: "exclude" })}
           AND t.id=slack_thread_links.thread_id)
       AND EXISTS (SELECT 1 FROM slack_thread_deliveries d WHERE d.id=? AND d.state='sent' AND d.message_ts=?)`).bind(
             messageTs,

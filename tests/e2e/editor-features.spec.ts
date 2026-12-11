@@ -42,6 +42,39 @@ test("disconnect pauses authoring while keeping the cached document readable", a
   await expect(editor).toHaveAttribute("contenteditable", "true");
 });
 
+test("an untyped dropped photo becomes an image block stored as an image", async ({ page }) => {
+  await signInOwner(page);
+  const created = await documentPage(page, "Untyped photo");
+  const editor = page.locator(".bn-editor");
+  await editor.click();
+  await editor.evaluate((element) => {
+    // A 1x1 PNG with no declared type, as some apps and share sheets hand it over.
+    const png = Uint8Array.from(
+      atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="),
+      (character) => character.charCodeAt(0),
+    );
+    const dataTransfer = new DataTransfer();
+    dataTransfer.items.add(new File([png], "IMG_0042", { type: "" }));
+    const box = element.getBoundingClientRect();
+    const event = new DragEvent("drop", {
+      dataTransfer,
+      bubbles: true,
+      cancelable: true,
+      clientX: box.left + 20,
+      clientY: box.top + 10,
+    });
+    element.dispatchEvent(event);
+  });
+  await expect(editor.locator('[data-content-type="image"]')).toHaveCount(1);
+  await expect(editor.locator('[data-content-type="image"] img')).toBeVisible();
+  await expect
+    .poll(async () => {
+      const stored = await page.request.get(`/api/pages/${created.id}/attachments`);
+      return ((await stored.json()) as { attachments: Array<{ mime: string }> }).attachments.map((item) => item.mime);
+    })
+    .toEqual(["image/png"]);
+});
+
 test("a failed pasted file retries in its original block with one attachment identity", async ({ page }) => {
   await signInOwner(page);
   const created = await documentPage(page, "Upload lifecycle");

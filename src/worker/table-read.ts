@@ -2,6 +2,7 @@ import type { Env } from "./env";
 import { HttpError } from "./http";
 import { normalizeSearchValue } from "../shared/search-normalization";
 import { TABLE_PAGE_DEFAULT, TABLE_PAGE_MAX, TABLE_SORT_MAX_OFFSET } from "../shared/table-limits";
+import { pageStateSql } from "./page-visibility";
 
 // Sorting targets a caller-supplied column, so the value expression is chosen from
 // this fixed map keyed by the column's declared type and is never interpolated from
@@ -17,7 +18,7 @@ const SORT_VALUE_EXPRESSIONS: Record<string, string> = {
 /** Fixed SQL shared by public selection and counts; excludes hidden task details before paging. */
 export const PUBLIC_TABLE_ROW_ELIGIBILITY = ` AND (coalesce((SELECT is_task_list FROM pages WHERE id=r.page_id),0)=0 OR EXISTS(
  SELECT 1 FROM table_row_pages link JOIN pages detail ON detail.id=link.page_id
- WHERE link.row_id=r.id AND detail.archived_at IS NULL AND detail.import_job_id IS NULL))`;
+ WHERE link.row_id=r.id AND ${pageStateSql({ page: "detail" })}))`;
 
 export type TableRowQuery = {
   sql: string;

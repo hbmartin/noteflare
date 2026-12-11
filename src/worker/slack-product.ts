@@ -5,6 +5,7 @@ import { HttpError } from "./http";
 import { canonicalJson, sha256Hex } from "../shared/import-integrity";
 import { TASK_STATUSES, TASK_STATUS_LABELS, type Task, type TaskFields } from "../shared/tasks";
 import { effectiveSpaceRole, pageForMember } from "./page-access";
+import { pageStateSql, spaceEditableSql } from "./page-visibility";
 import { listTasks, mutateTask, taskAssignees, taskListStatements, validateTaskFields } from "./tasks";
 import { identityFor, verifiedMember, validateChannel, requireChannelMember } from "./slack-threads";
 import { slackApi, type SlackInstallation, type SlackInteractionPayload, type SlackHistoryMessage } from "./slack";
@@ -326,11 +327,11 @@ export async function openSlackProduct(
 async function destinationOptions(env: Env, member: MemberContext, query: string) {
   const rows = await env.DB.prepare(`SELECT 'space:'||s.id value,s.name title,'Space' kind FROM spaces s
     LEFT JOIN space_members sm ON sm.space_id=s.id AND sm.user_id=? WHERE s.workspace_id=?
-    AND (?='owner' OR ((s.visibility='workspace' OR sm.user_id IS NOT NULL) AND ?<>'viewer' AND coalesce(sm.role,'editor')='editor')) AND instr(lower(s.name),lower(?))>0
+    AND ${spaceEditableSql()} AND instr(lower(s.name),lower(?))>0
     UNION ALL SELECT 'page:'||p.id,p.title,CASE WHEN p.is_task_list=1 THEN 'Task List' ELSE 'Page' END FROM pages p JOIN spaces s ON s.id=p.space_id
-    LEFT JOIN space_members sm ON sm.space_id=s.id AND sm.user_id=? WHERE p.workspace_id=? AND p.archived_at IS NULL AND p.import_job_id IS NULL AND p.is_template=0
+    LEFT JOIN space_members sm ON sm.space_id=s.id AND sm.user_id=? WHERE p.workspace_id=? AND ${pageStateSql({ templates: "exclude" })}
     AND NOT EXISTS(SELECT 1 FROM table_row_pages WHERE page_id=p.id)
-    AND (?='owner' OR ((s.visibility='workspace' OR sm.user_id IS NOT NULL) AND ?<>'viewer' AND coalesce(sm.role,'editor')='editor')) AND instr(lower(p.title),lower(?))>0 ORDER BY title LIMIT 100`)
+    AND ${spaceEditableSql()} AND instr(lower(p.title),lower(?))>0 ORDER BY title LIMIT 100`)
     .bind(
       member.user.id,
       member.workspace.id,
@@ -597,8 +598,8 @@ async function submit(env: Env, payload: SlackInteractionPayload) {
       .bind(dest.spaceId, dest.parentId)
       .first<{ position: string }>();
     const now = Date.now();
-    const permission = `EXISTS(SELECT 1 FROM workspace_members wm JOIN spaces s ON s.workspace_id=wm.workspace_id LEFT JOIN space_members sm ON sm.space_id=s.id AND sm.user_id=wm.user_id WHERE s.id=? AND wm.user_id=? AND (wm.role='owner' OR (wm.role='editor' AND (s.visibility='workspace' OR sm.user_id IS NOT NULL) AND coalesce(sm.role,'editor')='editor')))
-      AND (? IS NULL OR EXISTS(SELECT 1 FROM pages WHERE id=? AND space_id=? AND archived_at IS NULL AND import_job_id IS NULL)) AND ${auth.sql}`;
+    const permission = `EXISTS(SELECT 1 FROM workspace_members wm JOIN spaces s ON s.workspace_id=wm.workspace_id LEFT JOIN space_members sm ON sm.space_id=s.id AND sm.user_id=wm.user_id WHERE s.id=? AND wm.user_id=? AND ${spaceEditableSql("wm.role")})
+      AND (? IS NULL OR EXISTS(SELECT 1 FROM pages WHERE id=? AND space_id=? AND ${pageStateSql({ page: "" })})) AND ${auth.sql}`;
     const guardBinds = [dest.spaceId, member.user.id, dest.parentId, dest.parentId, dest.spaceId, ...auth.binds];
     try {
       await env.DB.batch([

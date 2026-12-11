@@ -15,6 +15,7 @@ import type { Env, MemberContext } from "./env";
 import { HttpError } from "./http";
 import { mentionsInbox, type MentionCursor } from "./mentions-inbox";
 import { pageForMember } from "./page-access";
+import { memberPageVisibleSql, pageStateSql, spaceVisibleSql } from "./page-visibility";
 import { parseSearchRequest, searchPages } from "./search";
 import { createShare, getShare } from "./shares";
 import { homeView, searchModal, slackLabel, type SearchModalFilters } from "./slack-blocks";
@@ -342,7 +343,7 @@ async function suggestions(env: Env, payload: SlackInteractionPayload) {
     if (blockId === "space") {
       const rows = await env.DB.prepare(
         `SELECT s.id, s.name FROM spaces s LEFT JOIN space_members sm ON sm.space_id = s.id AND sm.user_id = ?
-          WHERE s.workspace_id = ? AND (? = 'owner' OR s.visibility = 'workspace' OR sm.user_id IS NOT NULL)
+          WHERE s.workspace_id = ? AND ${spaceVisibleSql()}
             AND lower(s.name) LIKE ? ORDER BY lower(s.name), s.id LIMIT 100`,
       )
         .bind(member.user.id, member.workspace.id, member.role, `%${term}%`)
@@ -360,8 +361,8 @@ async function suggestions(env: Env, payload: SlackInteractionPayload) {
           JOIN pages p ON p.id = pt.page_id AND p.workspace_id = t.workspace_id
           JOIN spaces s ON s.id = p.space_id
           LEFT JOIN space_members sm ON sm.space_id = s.id AND sm.user_id = ?
-          WHERE t.workspace_id = ? AND p.import_job_id IS NULL AND p.is_template = 0
-            AND (? = 'owner' OR s.visibility = 'workspace' OR sm.user_id IS NOT NULL)
+          WHERE t.workspace_id = ?
+            AND ${memberPageVisibleSql({ archived: "include", templates: "exclude" })}
             AND lower(t.name) LIKE ? ORDER BY lower(t.name), t.id LIMIT 100`,
       )
         .bind(member.user.id, member.workspace.id, member.role, `%${term}%`)
@@ -992,8 +993,7 @@ function rootGuard(env: Env, receiptId: string, input: ActionInput, linkId: stri
         AND receipt.received_at > unixepoch('subsec') * 1000 - 600000 AND i.id = ? AND i.generation = ?
         AND l.id = ? AND l.state = 'active' AND l.channel_id = ? AND l.root_message_ts = ?
         AND (mapping.page_id IS NULL OR mapping.page_id = p.id)
-        AND p.archived_at IS NULL AND p.import_job_id IS NULL AND p.is_template = 0
-        AND (wm.role = 'owner' OR space.visibility = 'workspace' OR sm.user_id IS NOT NULL)
+        AND ${memberPageVisibleSql({ role: "wm.role", space: "space", templates: "exclude" })}
         AND (? = 0 OR wm.role = 'owner')
         AND link.slack_user_id = ?
         AND link.verification_method = 'slack_openid' AND link.verified_at = ?
@@ -1077,7 +1077,7 @@ async function deliverHomeAction(env: Env, receiptId: string, input: ActionInput
       ).bind(member.workspace.id, member.user.id, state.asOf),
       env.DB.prepare(`UPDATE notifications SET read_at=coalesce(read_at,?) WHERE workspace_id=? AND user_id=? AND created_at<=?
         AND EXISTS(SELECT 1 FROM pages p JOIN spaces s ON s.id=p.space_id LEFT JOIN space_members sm ON sm.space_id=s.id AND sm.user_id=?
-          WHERE p.id=notifications.page_id AND p.archived_at IS NULL AND p.import_job_id IS NULL AND (?='owner' OR s.visibility='workspace' OR sm.user_id IS NOT NULL))`).bind(
+          WHERE p.id=notifications.page_id AND ${memberPageVisibleSql()})`).bind(
         readAt,
         member.workspace.id,
         member.user.id,
@@ -1331,7 +1331,7 @@ function unfurlGuard(env: Env, receiptId: string, input: ActionInput, referenceI
       WHERE receipt.id = ? AND receipt.processed_at IS NULL
         AND receipt.received_at > unixepoch('subsec') * 1000 - 600000 AND i.id = ? AND i.generation = ?
         AND ref.id = ? AND ref.channel_id = ? AND ref.message_ts = ? AND ref.state <> 'retired'
-        AND p.archived_at IS NULL AND p.import_job_id IS NULL AND p.is_template = 0
+        AND ${pageStateSql({ templates: "exclude" })}
         AND link.slack_user_id = ?
         AND link.verification_method = 'slack_openid' AND link.verified_at = ?
         AND link.user_id = ? AND account.id = ? AND account.providerId = 'slack'
@@ -1723,7 +1723,7 @@ export async function deliverSlackShareResponse(
           AND link.installation_generation=? AND link.user_id=? AND link.slack_user_id=?
           AND link.better_auth_account_id=? AND link.verified_at=?
           AND link.verification_method='slack_openid' AND link.authorization_started_at<=?
-          AND member.role='owner' AND page.id=? AND page.archived_at IS NULL AND page.import_job_id IS NULL AND page.is_template=0
+          AND member.role='owner' AND page.id=? AND ${pageStateSql({ page: "page", templates: "exclude" })}
           AND share.id=? AND share.revoked_at IS NULL
           AND EXISTS(SELECT 1 FROM slack_channel_subscriptions mapping WHERE mapping.installation_id=installation.id
             AND mapping.channel_id=? AND mapping.space_id=page.space_id AND (mapping.page_id IS NULL OR mapping.page_id=page.id)

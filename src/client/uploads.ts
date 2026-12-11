@@ -1,5 +1,6 @@
 import { jitteredBackoff } from "../shared/retry";
 import { api, ApiClientError } from "./api";
+import { withDetectedType } from "./file-type";
 
 /**
  * Attachment uploads, single-shot for small files and chunked for everything else.
@@ -113,11 +114,14 @@ async function completeUpload(uploadId: string, signal?: AbortSignal) {
 
 export async function uploadAttachment(
   pageId: string,
-  file: File,
+  original: File,
   onProgress?: (fraction: number) => void,
   options: { attachmentId?: string; signal?: AbortSignal; onFinalizing?: () => void } = {},
 ) {
   const attachmentId = options.attachmentId ?? crypto.randomUUID();
+  options.signal?.throwIfAborted();
+  // A photo picked or dropped without a type is stored as the image it is.
+  const file = await withDetectedType(original);
   options.signal?.throwIfAborted();
   if (file.size <= SINGLE_SHOT_BYTES) {
     const body = new FormData();

@@ -1,0 +1,15 @@
+rules:
+  - id: page-visibility-inline
+    languages: [typescript]
+    message: >-
+      Build page visibility from src/worker/page-visibility.ts (pageStateSql, spaceVisibleSql, spaceEditableSql, memberPageVisibleSql)
+      instead of writing the rules by hand. A query that deliberately needs different rules keeps its SQL with
+      "-- nosemgrep: page-visibility-inline -- <reason>" on the line above the predicate (inside SQL), or
+      "// nosemgrep: page-visibility-inline -- <reason>" on the same line.
+    severity: ERROR
+    paths:
+      exclude:
+        - /src/worker/page-visibility.ts
+    pattern-either:
+      - pattern-regex: \bimport_job_id\s+IS\s+NULL\b
+      - pattern-regex: \b\w+\.visibility\s*=\s*'workspace'

@@ -37,6 +37,7 @@ import {
   channelActivityActorAuthoritySql,
 } from "./slack";
 import { DeliveryInProgressError } from "./notifications";
+import { pageStateSql } from "./page-visibility";
 
 export type DigestReceipt = {
   id: string;
@@ -220,7 +221,7 @@ function digestEventFilter(
       AND NOT EXISTS(SELECT 1 FROM slack_thread_links l WHERE l.thread_id=e.thread_id AND l.installation_id=? AND l.channel_id=? AND l.state IN ('pending','active'))
       AND ${channelActivityActorAuthoritySql.replaceAll("event.", "e.")}
       AND (${channelActivityActorAccessSql.replaceAll("event.", "e.")} OR page.archived_at IS NOT NULL OR page.space_id<>?)
-      AND page.import_job_id IS NULL AND page.is_template=0
+      AND ${pageStateSql({ page: "page", archived: "include", templates: "exclude" })}
       AND (page.space_id=? OR e.previous_space_id=?) AND (? IS NULL OR page.id=?)`,
     binds: [
       mapping.installation_id,
@@ -469,8 +470,8 @@ export async function digestPages(
   ) {
     const open =
       await env.DB.prepare(`SELECT page.id,page.title,page.plain_text,page.kind,page.content_epoch,${threads} unresolved_threads,${status} task_status
-      FROM pages page WHERE page.space_id=? AND page.workspace_id=? AND (? IS NULL OR page.id=?) AND page.archived_at IS NULL
-      AND page.import_job_id IS NULL AND page.is_template=0 AND (${threads}>0 OR ${status} IN ('todo','doing'))
+      FROM pages page WHERE page.space_id=? AND page.workspace_id=? AND (? IS NULL OR page.id=?)
+      AND ${pageStateSql({ page: "page", templates: "exclude" })} AND (${threads}>0 OR ${status} IN ('todo','doing'))
       AND page.id NOT IN (SELECT value FROM json_each(?))
       AND (? IS NULL OR page.id IN (SELECT value FROM json_each(?)))
       AND (? IS NOT NULL OR NOT EXISTS(SELECT 1 FROM slack_digest_messages prior,json_each(prior.page_ids_json) used WHERE prior.receipt_id=? AND used.value=page.id))

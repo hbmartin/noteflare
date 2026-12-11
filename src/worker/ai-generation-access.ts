@@ -2,7 +2,7 @@ import type { Env } from "./env";
 import { requireAccessIdentity } from "./access-identity";
 import { requireSecurity } from "./security";
 import { HttpError } from "./http";
-import { spaceVisibleSql } from "./page-access";
+import { spaceVisibleSql } from "./page-visibility";
 import { ACCEPTED_PAGE_DELETION_SQL } from "./deletion-policy";
 
 /** Trusted, internal RPC input. The dispatching Worker has authenticated this

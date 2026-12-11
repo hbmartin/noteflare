@@ -3020,6 +3020,7 @@ describe("ChatGPT plugin contracts", () => {
     const privateId = crypto.randomUUID();
     const privatePage = crypto.randomUUID();
     const hiddenId = crypto.randomUUID();
+    const stagedId = crypto.randomUUID();
     const replacementOwner = crypto.randomUUID();
     await env.DB.batch([
       env.DB.prepare(
@@ -3043,6 +3044,9 @@ describe("ChatGPT plugin contracts", () => {
       env.DB.prepare(
         "INSERT INTO pages(id,workspace_id,space_id,kind,position,title,created_by,updated_by,created_at,updated_at,archived_at) VALUES (?,?,?,'document','a1','Archived',?,?,1,1,2)",
       ).bind(hiddenId, connection.workspace.id, connection.page.spaceId, connection.user.id, connection.user.id),
+      env.DB.prepare(
+        "INSERT INTO pages(id,workspace_id,space_id,kind,position,title,created_by,updated_by,created_at,updated_at,import_job_id) VALUES (?,?,?,'document','a2','Staged runbook',?,?,1,1,'staged-import')",
+      ).bind(stagedId, connection.workspace.id, connection.page.spaceId, connection.user.id, connection.user.id),
     ]);
     const spaces = spacesResultSchema.parse(
       (await toolCall(connection.token, "list_spaces", {})).result.structuredContent,
@@ -3060,6 +3064,7 @@ describe("ChatGPT plugin contracts", () => {
     );
     expect(listed.pages.map((page) => page.id)).not.toContain(connection.page.id);
     expect(listed.pages.map((page) => page.id)).not.toContain(hiddenId);
+    expect(listed.pages.map((page) => page.id)).not.toContain(stagedId);
     await env.DB.prepare("INSERT INTO space_members(space_id,user_id,role,created_at) VALUES (?,?,'viewer',1)")
       .bind(privateId, connection.user.id)
       .run();

@@ -25,6 +25,7 @@ import {
   spacesForMember,
   type PageRow,
 } from "./page-access";
+import { pageStateSql } from "./page-visibility";
 import { pageJson } from "./page-row";
 import { parseSearchRequest, searchPages, searchTitles } from "./search";
 import { broadcastWorkspaceEvent } from "./workspace-events";
@@ -421,7 +422,7 @@ async function createPageTool(request: Request, env: Env, context: BackgroundCon
       ...refreshPageSearchV2Statements(env.DB, staged.pageId),
       env.DB.prepare(
         `INSERT INTO subscriptions(id,workspace_id,user_id,resource_type,resource_id,created_by,created_at)
-         SELECT ?,workspace_id,?,'page',id,?,? FROM pages WHERE id=? AND import_job_id IS NULL`,
+         SELECT ?,workspace_id,?,'page',id,?,? FROM pages WHERE id=? AND ${pageStateSql({ page: "", archived: "include" })}`,
       ).bind(
         `page:${staged.pageId}:${access.member.user.id}`,
         access.member.user.id,
@@ -994,7 +995,7 @@ async function listPagesTool(
   }
   const rows = await env.DB.prepare(
     `SELECT p.* FROM pages p WHERE p.workspace_id=? AND p.space_id=? AND p.parent_id IS ?
-      AND p.archived_at IS NULL AND p.import_job_id IS NULL AND p.is_template=0
+      AND ${pageStateSql({ templates: "exclude" })}
       AND (?='' OR p.position>? OR (p.position=? AND p.id>?))
       AND p.id NOT IN (
         WITH RECURSIVE hidden(id) AS (

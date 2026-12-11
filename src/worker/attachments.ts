@@ -1,6 +1,7 @@
 import type { Env } from "./env";
 import { logger, safeTelemetryErrorMessage } from "./observability.ts";
 import { refreshPageSearchV2Statements } from "./search-index.ts";
+import { FILE_SIGNATURE_BYTES, isGenericMediaType, resolveMediaType } from "../shared/file-signature.ts";
 
 /**
  * Attachment upload policy, shared by both upload paths, plus the reaper that
@@ -106,6 +107,50 @@ export function isInlineMime(mime: string) {
     normalizedMime === "text/plain" ||
     normalizedMime === "text/markdown"
   );
+}
+
+/**
+ * The type to store for an upload. A generic declared type takes the type its first bytes show; a specific
+ * one is kept, and a disagreement with the bytes is only logged (without the file's name or bytes).
+ */
+export function storedUploadMime(declared: string, bytes: Uint8Array, uploadPath: "single" | "multipart") {
+  const { type, mismatch } = resolveMediaType(declared, bytes.subarray(0, FILE_SIGNATURE_BYTES));
+  if (mismatch) {
+    logger.warn("upload.type_mismatch", "attachments", "An upload's declared type does not match its bytes.", {
+      uploadPath,
+      declaredType: mismatch.declared,
+      detectedType: mismatch.detected ?? "unknown",
+    });
+  }
+  return type || "application/octet-stream";
+}
+
+/**
+ * Fills in a completed multipart upload's type from its first bytes before its metadata commits. R2 keeps
+ * the type declared when the upload started, so the attachment routes serve the type recorded in D1.
+ */
+export async function detectUploadMime(env: Env, session: { id: string; r2_key: string; mime: string }) {
+  if (!isGenericMediaType(session.mime) && !/^(image|video)\//i.test(session.mime)) return;
+  try {
+    const head = await env.BUCKET.get(session.r2_key, { range: { offset: 0, length: FILE_SIGNATURE_BYTES } });
+    if (!head) return;
+    const mime = storedUploadMime(session.mime, new Uint8Array(await head.arrayBuffer()), "multipart");
+    if (mime === session.mime) return;
+    await env.DB.prepare(
+      `UPDATE attachment_uploads SET mime = ?, updated_at = ? WHERE id = ? AND state = 'r2_complete'`,
+    )
+      .bind(mime, Date.now(), session.id)
+      .run();
+  } catch (error) {
+    // Detection only improves the type; the declared type still commits.
+    logger.warn(
+      "upload.type_detection_failed",
+      "attachments",
+      "Upload type detection failed.",
+      { uploadId: session.id },
+      error,
+    );
+  }
 }
 
 /** Clamps a client's part-size hint into the range R2 and Workers both accept. */
@@ -321,15 +366,16 @@ async function resolveCompletedUpload(env: Env, id: string) {
     `UPDATE attachment_uploads
         SET attempts = attempts + 1, next_attempt_at = ?, updated_at = ?
       WHERE id = ? AND state = 'r2_complete' AND next_attempt_at <= ?
-      RETURNING id, r2_key, r2_upload_id, attempts, page_id`,
+      RETURNING id, r2_key, r2_upload_id, attempts, page_id, mime`,
   )
     .bind(leaseUntil, claimedAt, id, claimedAt)
-    .first<UploadReapRow & { page_id: string }>();
+    .first<UploadReapRow & { page_id: string; mime: string }>();
   if (!claimed) return false;
 
   try {
     const page = await env.DB.prepare(`SELECT 1 found FROM pages WHERE id = ?`).bind(claimed.page_id).first();
     if (page) {
+      await detectUploadMime(env, claimed);
       const timestamp = Date.now();
       await env.DB.batch([
         env.DB.prepare(

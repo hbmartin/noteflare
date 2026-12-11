@@ -2,10 +2,11 @@ import type { ProseMirrorJson } from "../shared/types";
 import { projectDocumentHeadings } from "../shared/document-projection";
 import type { Env } from "./env";
 import { refreshPageSearchV2Statements } from "./search-index";
+import { pageStateSql } from "./page-visibility";
 
 export async function backfillSearchHeadings(env: Env) {
   const rows = await env.DB.prepare(`SELECT p.id,p.content_epoch FROM search_heading_backfill q
-    JOIN pages p ON p.id=q.page_id WHERE p.kind='document' AND p.import_job_id IS NULL ORDER BY q.attempted_at,p.id LIMIT 10`).all<{
+    JOIN pages p ON p.id=q.page_id WHERE p.kind='document' AND ${pageStateSql({ archived: "include" })} ORDER BY q.attempted_at,p.id LIMIT 10`).all<{
     id: string;
     content_epoch: number;
   }>();

@@ -3,6 +3,7 @@ import type { DocumentContentEnvelope } from "../shared/types";
 import type { Env } from "./env";
 import { HttpError } from "./http";
 import { currentObservabilityContext, logger } from "./observability";
+import { pageStateSql, spaceVisibleSql } from "./page-visibility";
 
 export const CHANGE_RETENTION_MS = 30 * 86400_000;
 const MAX_COMPARISON_BYTES = 2 * 1024 * 1024;
@@ -38,8 +39,8 @@ export function checkpointStatements(
       (id,page_id,workspace_id,content_epoch,sequence,before_key,before_epoch,before_sequence,after_key,actor_id,contributor_ids_json,created_at)
       SELECT ?,p.id,p.workspace_id,?,?,?,?,?,?,nullif(?,''),?,? FROM pages p
       JOIN document_projections projection ON projection.page_id=p.id
-      WHERE p.id=? AND p.content_epoch=? AND p.kind='document' AND p.archived_at IS NULL
-        AND p.import_job_id IS NULL AND p.is_template=0 AND projection.r2_key=? AND projection.sequence=?`).bind(
+      WHERE p.id=? AND p.content_epoch=? AND p.kind='document'
+        AND ${pageStateSql({ templates: "exclude" })} AND projection.r2_key=? AND projection.sequence=?`).bind(
       id,
       input.epoch,
       input.sequence,
@@ -63,10 +64,7 @@ export function checkpointStatements(
       LEFT JOIN space_members sm ON sm.space_id=s.id AND sm.user_id=recipient.value
       WHERE c.id=? AND p.archived_at IS NULL AND (c.actor_id IS NULL OR c.actor_id<>recipient.value)
         AND NOT EXISTS(SELECT 1 FROM json_each(c.contributor_ids_json) author WHERE author.value=recipient.value)
-        AND (member.role='owner' OR s.visibility='workspace' OR sm.user_id IS NOT NULL)`).bind(
-      JSON.stringify(input.recipients),
-      id,
-    ),
+        AND ${spaceVisibleSql("member.role")}`).bind(JSON.stringify(input.recipients), id),
     // Existing delivery claims reference outbox rows. These digest-only anchors are never queued.
     env.DB.prepare(`INSERT OR IGNORE INTO outbox(id,workspace_id,topic,payload_json,available_at,enqueued_at,created_at)
       SELECT 'outbox:'||r.id,c.workspace_id,'notification_digest_change','{}',9007199254740991,c.created_at,c.created_at

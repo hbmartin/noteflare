@@ -5697,6 +5697,55 @@ describe("Worker integration", () => {
     expect((await readTable(installed.cookie, tablePage.id, "?count=true")).body.table.rowCount).toBe(1);
   });
 
+  it("stores an untyped photo as the image its bytes show and only logs a contradicted type", async () => {
+    const installed = await bootstrap();
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]);
+    const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 0x10, 0x4a, 0x46, 0x49, 0x46]);
+    const upload = async (file: File, attachmentId = crypto.randomUUID()) => {
+      const form = new FormData();
+      form.set("file", file);
+      form.set("attachmentId", attachmentId);
+      const response = await worker.fetch(
+        authenticatedRequest(installed.cookie, `/api/pages/${installed.pageId}/attachments`, {
+          method: "POST",
+          body: form,
+        }),
+        env,
+        createExecutionContext(),
+      );
+      return { status: response.status, body: await response.json<{ attachment: { id: string; mime: string } }>() };
+    };
+
+    const untypedId = crypto.randomUUID();
+    const untyped = await upload(new File([png], "IMG_0042", { type: "" }), untypedId);
+    expect(untyped.status).toBe(201);
+    expect(untyped.body.attachment.mime).toBe("image/png");
+    const served = await SELF.fetch(authenticatedRequest(installed.cookie, `/api/attachments/${untypedId}`));
+    expect(served.headers.get("content-type")).toBe("image/png");
+    expect(served.headers.get("content-disposition")).toMatch(/^inline/);
+    await served.arrayBuffer();
+    const replay = await upload(new File([png], "IMG_0042", { type: "" }), untypedId);
+    expect(replay.status).toBe(200);
+
+    const unknown = await upload(new File(["plain words"], "notes", { type: "" }));
+    expect(unknown.body.attachment.mime).toBe("application/octet-stream");
+    expect(warning).not.toHaveBeenCalled();
+
+    const contradicted = await upload(new File([jpeg], "holiday.png", { type: "image/png" }));
+    expect(contradicted.status).toBe(201);
+    expect(contradicted.body.attachment.mime).toBe("image/png");
+    expect(warning).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: "upload.type_mismatch",
+        uploadPath: "single",
+        declaredType: "image/png",
+        detectedType: "image/jpeg",
+      }),
+    );
+    expect(JSON.stringify(warning.mock.calls)).not.toContain("holiday");
+  });
+
   it("enforces the bulk byte ceiling without a Content-Length header", async () => {
     const installed = await bootstrap();
     const tablePage = await createPage(installed.cookie, "table");
@@ -5786,6 +5835,41 @@ describe("Worker integration", () => {
     expect(replay.body.attachment.id).toBe(completed.body.attachment.id);
     const status = await SELF.fetch(authenticatedRequest(installed.cookie, `/api/uploads/${started.body.upload.id}`));
     expect(await status.json()).toMatchObject({ status: "committed", attachment: { id: started.body.upload.id } });
+  });
+
+  it("fills in an untyped multipart upload's type from its first bytes", async () => {
+    const installed = await bootstrap();
+    const size = 5 * MIB + 1_024;
+    const request = { name: "clip", mime: "application/octet-stream", size, partSize: 5 * MIB };
+    const started = await initUpload(installed.cookie, installed.pageId, request);
+    expect(started.status).toBe(201);
+    const first = filledBytes(5 * MIB, 7);
+    // An MP4 file type box: size, "ftyp", major brand "isom", minor version, compatible brand "mp41".
+    new Uint8Array(first).set([
+      0, 0, 0, 20, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d, 0, 0, 2, 0, 0x6d, 0x70, 0x34, 0x31,
+    ]);
+    expect((await putUploadPart(installed.cookie, started.body.upload.id, 1, first)).status).toBe(200);
+    expect((await putUploadPart(installed.cookie, started.body.upload.id, 2, filledBytes(1_024, 9))).status).toBe(200);
+
+    const completed = await completeUpload(installed.cookie, started.body.upload.id);
+    expect(completed.status).toBe(201);
+    expect(completed.body.attachment).toMatchObject({ mime: "video/mp4" });
+    const served = await SELF.fetch(
+      authenticatedRequest(installed.cookie, `/api/attachments/${completed.body.attachment.id}`, {
+        headers: { range: "bytes=0-3" },
+      }),
+    );
+    expect(served.status).toBe(206);
+    expect(served.headers.get("content-type")).toBe("video/mp4");
+    expect(served.headers.get("content-disposition")).toMatch(/^inline/);
+    await served.arrayBuffer();
+
+    // Replaying the original start request still finds the committed attachment.
+    const replayed = await initUpload(installed.cookie, installed.pageId, {
+      ...request,
+      attachmentId: started.body.upload.id,
+    });
+    expect(replayed.status).toBe(200);
   });
 
   it("preserves r2_complete when D1 attachment finalization fails, then commits on retry", async () => {

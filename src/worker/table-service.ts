@@ -4,14 +4,8 @@ import { readTableCoverage } from "../shared/table-coverage";
 import type { Env, MemberContext } from "./env";
 import { HttpError } from "./http";
 import { decodeTableResponse, tableReadPages } from "./table-transport";
-import {
-  pageForMember,
-  requirePageEditor,
-  requirePageUnlocked,
-  pageReadableSql,
-  spaceVisibleSql,
-  type PageRow,
-} from "./page-access";
+import { pageForMember, requirePageEditor, requirePageUnlocked, type PageRow } from "./page-access";
+import { pageStateSql, spaceVisibleSql } from "./page-visibility";
 import { canonicalJson, sha256Hex } from "../shared/import-integrity";
 import {
   normalizedColumnName,
@@ -188,7 +182,7 @@ async function queryTableRead<T extends TableQueryCoverage>(
       FROM pages p JOIN spaces s ON s.id=p.space_id AND s.workspace_id=p.workspace_id
       LEFT JOIN space_members sm ON sm.space_id=s.id AND sm.user_id=?
       WHERE p.id IN(SELECT value FROM json_each(?)) AND p.workspace_id=?
-      AND ${pageReadableSql()} AND p.cover_attachment_id IS NOT NULL
+      AND ${pageStateSql()} AND p.cover_attachment_id IS NOT NULL
       AND ${spaceVisibleSql()}`)
             .bind(member.user.id, JSON.stringify(ids), member.workspace.id, member.role)
             .all<{ id: string; cover_attachment_id: string; cover_x: number; cover_y: number }>()
@@ -330,7 +324,7 @@ export async function enableTableAuthority(env: Env, member: MemberContext, page
     try {
       return await env.DB.batch([
         env.DB.prepare(`INSERT OR REPLACE INTO table_publication_guards(page_id,ok)
-          SELECT ?,CASE WHEN EXISTS(SELECT 1 FROM pages WHERE id=? AND kind='table' AND workspace_id=? AND archived_at IS NULL AND import_job_id IS NULL)
+          SELECT ?,CASE WHEN EXISTS(SELECT 1 FROM pages WHERE id=? AND kind='table' AND workspace_id=? AND ${pageStateSql({ page: "" })})
             AND NOT ${acceptedPageDeletionSql("?", "?")}
             AND ${expected ? "EXISTS(SELECT 1 FROM table_authority WHERE page_id=? AND generation=? AND state=?)" : "NOT EXISTS(SELECT 1 FROM table_authority WHERE page_id=?)"}
             THEN 1 ELSE 0 END`).bind(

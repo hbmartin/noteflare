@@ -3,6 +3,7 @@ import { documentBlocks } from "../shared/notion-blocks";
 import { serializeDocument } from "../shared/document-projection";
 import type { Env, MemberContext } from "./env";
 import { pageForMember, type PageRow } from "./page-access";
+import { pageStateSql } from "./page-visibility";
 import { readRoomContent } from "./ai-sources";
 import { tableReadResolved, tableInternal, tableRegistry, type TableRegistry } from "./table-service";
 import { collectRowCells } from "./table-read";
@@ -21,8 +22,8 @@ export type SemanticSource = {
   nextCursor?: string | null;
 };
 export async function semanticPage(env: Env, pageId: string) {
-  return env.DB.prepare(`SELECT p.* FROM pages p WHERE p.id=? AND p.archived_at IS NULL AND p.import_job_id IS NULL
-    AND p.is_template=0 AND NOT ${ACCEPTED_PAGE_DELETION_SQL}`)
+  return env.DB.prepare(`SELECT p.* FROM pages p WHERE p.id=? AND ${pageStateSql({ templates: "exclude" })}
+    AND NOT ${ACCEPTED_PAGE_DELETION_SQL}`)
     .bind(pageId)
     .first<PageRow>();
 }

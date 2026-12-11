@@ -74,6 +74,7 @@ import { notionBodyIssue, notionQueryIssue } from "../shared/notion-request-sche
 import { refreshPageSearchV2Statements, refreshPageSearchV2SubtreeStatements } from "./search-index";
 import { webhookEventStatements, type WebhookEventType } from "./webhooks";
 import { broadcastWorkspaceEvent } from "./workspace-events";
+import { pageStateSql } from "./page-visibility";
 
 export type ApiContext = { Bindings: Env; Variables: { principal: IntegrationPrincipal; requestId: string } };
 
@@ -793,8 +794,8 @@ async function pageMarkdownProjection(
           .all<{ id: string }>()
       : Promise.resolve({ results: [] as Array<{ id: string }> }),
     env.DB.prepare(
-      `SELECT id, title FROM pages WHERE parent_id = ? AND workspace_id = ? AND archived_at IS NULL
-       AND import_job_id IS NULL AND is_template=0 AND kind = 'document'
+      `SELECT id, title FROM pages WHERE parent_id = ? AND workspace_id = ?
+       AND ${pageStateSql({ page: "", templates: "exclude" })} AND kind = 'document'
        AND id NOT IN (SELECT value FROM json_each(?))
        ORDER BY position, id LIMIT ?`,
     )
@@ -1397,7 +1398,7 @@ notionApi.post("/pages", async (c) => {
   const stageId = children.length ? `notion-create:${pageId}` : null;
   const previous = await c.env.DB.prepare(
     `SELECT position FROM pages
-      WHERE workspace_id = ? AND space_id = ? AND parent_id IS ? AND import_job_id IS NULL
+      WHERE workspace_id = ? AND space_id = ? AND parent_id IS ? AND ${pageStateSql({ page: "", archived: "include" })}
       ORDER BY position DESC LIMIT 1`,
   )
     .bind(principal.workspaceId, spaceId, parentId)
@@ -1830,8 +1831,8 @@ notionApi.get("/blocks/:blockId/children", async (c) => {
       await integrationReadDatabase(c.env, principal)
     )
       .prepare(
-        `SELECT * FROM pages WHERE parent_id = ? AND workspace_id = ? AND archived_at IS NULL AND kind = 'document'
-        AND import_job_id IS NULL AND is_template=0
+        `SELECT * FROM pages WHERE parent_id = ? AND workspace_id = ? AND kind = 'document'
+        AND ${pageStateSql({ page: "", templates: "exclude" })}
         ORDER BY position, id LIMIT ? OFFSET ?`,
       )
       .bind(page.id, principal.workspaceId, size + 1, Math.max(0, offset - blocks.length))
@@ -2033,7 +2034,7 @@ async function primaryIntegrationPages(env: Env, principal: IntegrationPrincipal
     await env.DB.prepare(`WITH RECURSIVE granted(id) AS (
     SELECT root_page_id FROM integration_grants g JOIN pages p ON p.id=g.root_page_id AND p.archived_at IS NULL WHERE integration_id=?
     UNION SELECT child.id FROM pages child JOIN granted parent ON child.parent_id=parent.id
-  ) SELECT p.* FROM pages p JOIN granted ON granted.id=p.id WHERE p.workspace_id=? AND p.id IN (SELECT value FROM json_each(?)) AND p.import_job_id IS NULL AND p.archived_at IS NULL`)
+  ) SELECT p.* FROM pages p JOIN granted ON granted.id=p.id WHERE p.workspace_id=? AND p.id IN (SELECT value FROM json_each(?)) AND ${pageStateSql()}`)
       .bind(principal.integrationId, principal.workspaceId, JSON.stringify(ids))
       .all<IntegrationPage>()
   ).results;
@@ -2053,7 +2054,7 @@ notionApi.post("/search", async (c) => {
        SELECT root_page_id FROM integration_grants WHERE integration_id = ?
        UNION SELECT child.id FROM pages child JOIN granted parent ON child.parent_id = parent.id
      ) SELECT page.* FROM pages page JOIN granted ON granted.id = page.id
-       WHERE page.workspace_id = ? AND page.kind = 'document' AND page.archived_at IS NULL AND page.import_job_id IS NULL
+       WHERE page.workspace_id = ? AND page.kind = 'document' AND ${pageStateSql({ page: "page" })}
          AND page.title LIKE ? ESCAPE '\\' ORDER BY page.updated_at DESC, page.id LIMIT ? OFFSET ?`,
     )
     .bind(

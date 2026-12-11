@@ -1,4 +1,5 @@
 import { currentObservabilityContext } from "./observability";
+import { pageStateSql } from "./page-visibility";
 
 // Called in the same D1 transaction as the comment mutation, before legacy fanout.
 export function slackThreadFanoutStatements(
@@ -22,7 +23,7 @@ export function slackThreadFanoutStatements(
         JOIN pages p ON p.id = slack_thread_links.page_id AND p.space_id = s.space_id AND p.workspace_id = i.workspace_id
         WHERE s.id = slack_thread_links.subscription_id AND s.mirror_enabled = 1 AND s.validation_state = 'valid' AND s.channel_id = slack_thread_links.channel_id
           AND (s.page_id IS NULL OR s.page_id = p.id) AND i.disconnected_at IS NULL AND i.generation = slack_thread_links.installation_generation
-          AND p.archived_at IS NULL AND p.import_job_id IS NULL AND p.is_template = 0)`)
+          AND ${pageStateSql({ templates: "exclude" })})`)
       .bind(createdAt, threadId),
     db
       .prepare(`INSERT OR IGNORE INTO slack_delivery_failures
@@ -53,7 +54,7 @@ export function slackThreadFanoutStatements(
         WHERE candidate.installation_id = i.id AND candidate.space_id = p.space_id
           AND (candidate.page_id = p.id OR candidate.page_id IS NULL) AND candidate.mirror_enabled = 1
         ORDER BY candidate.page_id IS NULL, candidate.id LIMIT 1)
-      WHERE p.id = ? AND p.workspace_id = ? AND p.archived_at IS NULL AND p.import_job_id IS NULL AND p.is_template = 0
+      WHERE p.id = ? AND p.workspace_id = ? AND ${pageStateSql({ templates: "exclude" })}
         AND s.validation_state = 'valid'
         AND s.muted_at IS NULL AND (s.snoozed_until IS NULL OR s.snoozed_until <= ?)
         AND NOT EXISTS (SELECT 1 FROM comments WHERE id = ? AND slack_source_receipt_id IS NOT NULL)`)

@@ -47,6 +47,7 @@ import { refreshPageSearchV2Statements } from "./search-index";
 import { broadcastWorkspaceEvent } from "./workspace-events";
 import { webhookEventStatements } from "./webhooks";
 import { logger, recordMetric, traced, withDurableObjectContext } from "./observability";
+import { pageStateSql, spaceEditableSql } from "./page-visibility";
 
 const COMPACTION_DELAY_MS = 30_000;
 const ALARM_RETRY_DELAY_MS = 5_000;
@@ -1398,10 +1399,8 @@ export class Document extends YServer {
           JOIN spaces space ON space.id=destination.space_id
           WHERE product_session.id=? AND product_session.result_page_id=?
             AND json_extract(product_session.identity_json,'$.userId')=member.user_id
-            AND destination.archived_at IS NULL AND destination.import_job_id IS NULL
-            AND (member.role='owner' OR (member.role='editor'
-              AND (space.visibility='workspace' OR space_member.user_id IS NOT NULL)
-              AND coalesce(space_member.role,'editor')='editor'))
+            AND ${pageStateSql({ page: "destination" })}
+            AND ${spaceEditableSql("member.role", { space: "space", grant: "space_member" })}
             AND ${SLACK_PRODUCT_SESSION_ACCESS_SQL}`)
           .bind(body.actorId, body.slackProductSessionId, this.ids.pageId)
           .first();

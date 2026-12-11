@@ -35,6 +35,7 @@ import { correlationHeaders, logger, traced } from "./observability";
 import { HttpError, normalizeFilename, safeHttpError, type HttpErrorStatus } from "./http";
 import { pageJson, type PageJsonRow } from "./page-row";
 import { sidebarHiddenPageIds } from "./page-access";
+import { pageStateSql } from "./page-visibility";
 import { captureFeedbackStatement, recheckSlackCapturePublication, resumeSlackCaptureJob } from "./slack-capture";
 import { notificationFanoutStatements } from "./notifications";
 import { refreshPageSearchV2ForIdsStatements } from "./search-index";
@@ -987,8 +988,8 @@ async function stagePageRows(env: Env, job: JobRow, bundle: ImportBundle) {
     const parentKey = `${page.spaceId}:${parentId ?? "root"}`;
     if (!previous.has(parentKey)) {
       const last = await env.DB.prepare(
-        `SELECT position FROM pages WHERE space_id = ? AND parent_id IS ? AND archived_at IS NULL
-          AND import_job_id IS NULL AND is_template = 0 ORDER BY position DESC, id DESC LIMIT 1`,
+        `SELECT position FROM pages WHERE space_id = ? AND parent_id IS ?
+          AND ${pageStateSql({ page: "", templates: "exclude" })} ORDER BY position DESC, id DESC LIMIT 1`,
       )
         .bind(page.spaceId, parentId)
         .first<{ position: string }>();
@@ -1359,8 +1360,8 @@ async function publishImport(env: Env, job: JobRow, bundle: ImportBundle, option
   let externalPosition: string | null = null;
   if (externalPage && externalParentId) {
     const last = await env.DB.prepare(
-      `SELECT position FROM pages WHERE space_id = ? AND parent_id = ? AND archived_at IS NULL
-        AND import_job_id IS NULL AND is_template = 0 ORDER BY position DESC, id DESC LIMIT 1`,
+      `SELECT position FROM pages WHERE space_id = ? AND parent_id = ?
+        AND ${pageStateSql({ page: "", templates: "exclude" })} ORDER BY position DESC, id DESC LIMIT 1`,
     )
       .bind(externalPage.spaceId, externalParentId)
       .first<{ position: string }>();
@@ -1383,13 +1384,13 @@ async function publishImport(env: Env, job: JobRow, bundle: ImportBundle, option
   const parentGuard = externalParentId
     ? `AND EXISTS (
         SELECT 1 FROM pages parent WHERE parent.id = ? AND parent.workspace_id = ? AND parent.space_id = ?
-          AND parent.archived_at IS NULL AND parent.import_job_id IS NULL AND parent.is_template = 0
+          AND ${pageStateSql({ page: "parent", templates: "exclude" })}
       )`
     : "";
   const taskGuard = task
     ? `AND EXISTS (SELECT 1 FROM pages task_list JOIN table_state state ON state.page_id=task_list.id
-        WHERE task_list.id=? AND task_list.is_task_list=1 AND task_list.archived_at IS NULL
-          AND task_list.import_job_id IS NULL
+        WHERE task_list.id=? AND task_list.is_task_list=1
+          AND ${pageStateSql({ page: "task_list" })}
           AND (SELECT COUNT(*) FROM table_rows WHERE page_id=task_list.id) < ${TABLE_MAX_ROWS}
           AND NOT EXISTS (SELECT 1 FROM table_leases lease
             WHERE lease.page_id=task_list.id AND lease.expires_at>?))`
@@ -1473,7 +1474,7 @@ async function publishImport(env: Env, job: JobRow, bundle: ImportBundle, option
             .prepare(
               `INSERT INTO table_rows(id,page_id,position,created_by,created_at,updated_at)
              SELECT ?,?,(SELECT coalesce(max(position)+1,0) FROM table_rows WHERE page_id=?),?,?,?
-              WHERE EXISTS (SELECT 1 FROM pages WHERE id=? AND parent_id=? AND import_job_id IS NULL)`,
+              WHERE EXISTS (SELECT 1 FROM pages WHERE id=? AND parent_id=? AND ${pageStateSql({ page: "", archived: "include" })})`,
             )
             .bind(
               taskRowId,
@@ -1528,7 +1529,7 @@ async function publishImport(env: Env, job: JobRow, bundle: ImportBundle, option
       .prepare(
         `INSERT OR IGNORE INTO subscriptions (id, workspace_id, user_id, resource_type, resource_id, created_by, created_at)
        SELECT ? || ':' || id, workspace_id, ?, 'page', id, ?, ? FROM pages
-        WHERE id IN (SELECT value FROM json_each(?)) AND import_job_id IS NULL`,
+        WHERE id IN (SELECT value FROM json_each(?)) AND ${pageStateSql({ page: "", archived: "include" })}`,
       )
       .bind(job.id, job.requested_by, job.requested_by, timestamp, pageIds),
     ...refreshPageSearchV2ForIdsStatements(publicationDb, pageIdValues),
@@ -1553,7 +1554,7 @@ async function publishImport(env: Env, job: JobRow, bundle: ImportBundle, option
             .prepare(
               `UPDATE slack_captures SET state='succeeded', page_id=?, published_at=?, updated_at=?
             WHERE id=? AND job_id=? AND state='running'
-              AND EXISTS (SELECT 1 FROM pages WHERE id=? AND import_job_id IS NULL)`,
+              AND EXISTS (SELECT 1 FROM pages WHERE id=? AND ${pageStateSql({ page: "", archived: "include" })})`,
             )
             .bind(publishedRootId, timestamp, timestamp, options.captureId, job.id, publishedRootId),
           captureFeedbackStatement(publicationDb, options.captureId, "succeeded", timestamp),
@@ -1566,7 +1567,7 @@ async function publishImport(env: Env, job: JobRow, bundle: ImportBundle, option
         progress_label = 'Complete', result_json = ?, expires_at = ?, error_code = NULL, error_message = NULL,
         updated_at = ? WHERE id = ? AND attempt = ? AND status = 'running'
         AND (SELECT COUNT(*) FROM pages WHERE id IN (SELECT value FROM json_each(?))
-          AND import_job_id IS NULL) = ?
+          AND ${pageStateSql({ page: "", archived: "include" })}) = ?
         AND (? IS NULL OR EXISTS (
           SELECT 1 FROM slack_captures WHERE id=? AND job_id=? AND state='succeeded' AND page_id=?
         ))
@@ -1614,7 +1615,7 @@ async function publishImport(env: Env, job: JobRow, bundle: ImportBundle, option
     const owned = statements as unknown as ProjectionStatement[];
     const effects = owned.slice(0, 3);
     effects.push({
-      sql: "INSERT OR REPLACE INTO table_publication_guards(page_id,ok) SELECT ?,CASE WHEN (SELECT count(*) FROM pages WHERE id IN (SELECT value FROM json_each(?)) AND import_job_id IS NULL)=? THEN 1 ELSE 0 END",
+      sql: `INSERT OR REPLACE INTO table_publication_guards(page_id,ok) SELECT ?,CASE WHEN (SELECT count(*) FROM pages WHERE id IN (SELECT value FROM json_each(?)) AND ${pageStateSql({ page: "", archived: "include" })})=? THEN 1 ELSE 0 END`,
       binds: [task.listId, pageIds, bundle.pages.length],
     });
     const effectsAfter = owned.slice(3);
@@ -1691,7 +1692,7 @@ async function publishImport(env: Env, job: JobRow, bundle: ImportBundle, option
   };
   try {
     const published = await env.DB.prepare(
-      `SELECT * FROM pages WHERE id IN (SELECT value FROM json_each(?)) AND import_job_id IS NULL ORDER BY position, id`,
+      `SELECT * FROM pages WHERE id IN (SELECT value FROM json_each(?)) AND ${pageStateSql({ page: "", archived: "include" })} ORDER BY position, id`,
     )
       .bind(pageIds)
       .all<PageJsonRow>();

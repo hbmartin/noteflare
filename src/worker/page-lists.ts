@@ -3,7 +3,8 @@
 import { parsePageListConfig, type PageListItem } from "../shared/page-lists";
 import type { Env, MemberContext } from "./env";
 import { HttpError } from "./http";
-import { pageForMember, pageReadableSql, spaceVisibleSql } from "./page-access";
+import { pageForMember } from "./page-access";
+import { pageStateSql, spaceVisibleSql } from "./page-visibility";
 
 type PageListRow = {
   id: string;
@@ -62,7 +63,7 @@ export async function queryPageList(env: Env, member: MemberContext, body: Recor
        JOIN spaces s ON s.id = p.space_id AND s.workspace_id = p.workspace_id
        LEFT JOIN space_members sm ON sm.space_id = s.id AND sm.user_id = ?
        LEFT JOIN user u ON u.id = p.updated_by
-      WHERE p.workspace_id = ? AND p.id <> ? AND ${pageReadableSql()} AND p.is_template = 0
+      WHERE p.workspace_id = ? AND p.id <> ? AND ${pageStateSql({ templates: "exclude" })}
         AND ${spaceVisibleSql()}
         AND NOT EXISTS (SELECT 1 FROM table_row_pages r WHERE r.page_id = p.id)
         AND NOT EXISTS (
