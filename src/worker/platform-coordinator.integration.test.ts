@@ -1,3 +1,4 @@
+import { bindingMember } from "../../tests/helpers/binding-member";
 import { applyD1Migrations, env, reset, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Env } from "./env";
@@ -338,7 +339,7 @@ it("keeps an acknowledgement alarm when an idle scan finishes after a new pause"
       const original = mutable.env;
       const DB = new Proxy(original.DB, {
         get(target, property) {
-          if (property !== "prepare") return Reflect.get(target, property, target);
+          if (property !== "prepare") return bindingMember(target, property);
           return (sql: string) => {
             const statement = target.prepare(sql);
             if (!sql.startsWith("SELECT min(job_due)")) return statement;
@@ -506,7 +507,7 @@ it("discards the result of an overflow probe that completes after the reset", as
     const original = mutable.env;
     const DB = new Proxy(original.DB, {
       get(target, property) {
-        if (property !== "prepare") return Reflect.get(target, property, target);
+        if (property !== "prepare") return bindingMember(target, property);
         return (sql: string) => {
           if (!sql.startsWith(cooldownProbe)) return target.prepare(sql);
           return {
@@ -629,7 +630,7 @@ it.each([false, true])("handles an incomplete Queue recovery projection (mixed: 
             : "created_at,";
           return target.prepare(sql.replace("created_at,dispatch_incarnation,", projection));
         };
-      return Reflect.get(target, property, target);
+      return bindingMember(target, property);
     },
   });
   try {
@@ -1118,7 +1119,7 @@ describe("Queue dispatch cooldown trimming", () => {
                 if (rejectCheck && sql.startsWith(cooldownProbe)) throw new Error("fixture_probe_failed");
                 return target.prepare(sql);
               };
-            return Reflect.get(target, property, target);
+            return bindingMember(target, property);
           },
         });
         mutable.env = { ...original, DB };
@@ -1158,7 +1159,7 @@ describe("Queue dispatch cooldown trimming", () => {
               }
               return target.prepare(sql);
             };
-          return Reflect.get(target, property, target);
+          return bindingMember(target, property);
         },
       });
       mutable.env = { ...original, DB };
@@ -1195,7 +1196,7 @@ describe("Queue dispatch cooldown trimming", () => {
             if (sql.startsWith(cooldownProbe)) probe();
             return target.prepare(sql);
           };
-        return Reflect.get(target, property, target);
+        return bindingMember(target, property);
       },
     });
     return { DB, probe };
@@ -1520,7 +1521,7 @@ describe("Queue dispatch cooldown trimming", () => {
         const failed = observeCooldownProbe(original.DB, true);
         const DB = new Proxy(original.DB, {
           get(target, property) {
-            if (property !== "prepare") return Reflect.get(target, property, target);
+            if (property !== "prepare") return bindingMember(target, property);
             return (sql: string) => {
               const statement = target.prepare(sql);
               if (!sql.startsWith(cooldownProbe)) return statement;
@@ -2003,7 +2004,7 @@ describe("Queue dispatch cooldown trimming", () => {
                     }),
                   };
                 };
-              return Reflect.get(target, property, target);
+              return bindingMember(target, property);
             },
           });
           mutable.env = { ...original, DB };

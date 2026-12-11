@@ -1,3 +1,4 @@
+import { bindingMember } from "../../tests/helpers/binding-member";
 import * as Y from "yjs";
 import { enrollAccount } from "../../tests/helpers/security";
 import { Client } from "@notionhq/client";
@@ -1233,9 +1234,9 @@ describe("Notion-compatible API", () => {
     const sourceLimit = { limit: vi.fn(async () => ({ success: false })) } as unknown as RateLimit;
     const prepare = vi.fn(() => env.DB.prepare("SELECT 1"));
     const database = new Proxy(env.DB, {
-      get(target, property, receiver) {
+      get(target, property) {
         if (property === "prepare") return prepare;
-        return Reflect.get(target, property, receiver);
+        return bindingMember(target, property);
       },
     });
     const bindings = new Proxy(env, {

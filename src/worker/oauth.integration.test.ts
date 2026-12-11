@@ -2812,7 +2812,8 @@ describe("ChatGPT plugin contracts", () => {
           ).bind(connection.workspace.id),
         ]);
       }
-      let heldReads = 0;
+      // Room reads held while access changed: their status and body.
+      const heldReads: Array<{ status: number; body: string }> = [];
       let revokedAt: number | null = null;
       const bindings: Env = {
         ...env,
@@ -2825,9 +2826,10 @@ describe("ChatGPT plugin contracts", () => {
                   fetch: async (request: Request) => {
                     const response = await room.fetch(request);
                     if (new URL(request.url).pathname === "/content") {
-                      heldReads++;
-                      expect(response.status).toBe(200);
-                      expect(JSON.stringify(await response.clone().json<DocumentContentEnvelope>())).toContain(secret);
+                      heldReads.push({
+                        status: response.status,
+                        body: JSON.stringify(await response.clone().json<DocumentContentEnvelope>()),
+                      });
                       // Hold the successful room response until access has changed.
                       if (change === "grant revocation") {
                         revokedAt = Date.now();
@@ -2848,7 +2850,9 @@ describe("ChatGPT plugin contracts", () => {
         }),
       };
       const response = await toolCall(connection.token, "fetch_page", { page_id: pageId }, bindings);
-      expect(heldReads).toBe(1);
+      expect(heldReads).toHaveLength(1);
+      expect(heldReads[0]!.status).toBe(200);
+      expect(heldReads[0]!.body).toContain(secret);
       expect(response.result).toMatchObject({
         isError: true,
         structuredContent: { error: { code: "mcp_access_denied" } },

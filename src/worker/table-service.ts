@@ -500,7 +500,7 @@ export async function enableTableAuthority(env: Env, member: MemberContext, page
   ]);
   return (await tableRegistry(env, pageId))!;
 }
-type TableRepairResult =
+export type TableRepairResult =
   | Awaited<ReturnType<typeof compareTableProjection>>
   | { repair: TableRepairStatus; verification: null };
 

@@ -2171,12 +2171,10 @@ function MountedCollaborativeEditor({
                   return;
                 const value = event.clipboardData.getData("text/plain").trim();
                 if (!safeBookmarkUrl(value) || /\s/.test(value)) return;
-                if (
-                  !(
-                    (member.features?.expandedEmbeds && value.startsWith("https://")) ||
-                    resolveEmbed(value, member.features?.expandedEmbeds)
-                  )
-                )
+                if (!(
+                  (member.features?.expandedEmbeds && value.startsWith("https://")) ||
+                  resolveEmbed(value, member.features?.expandedEmbeds)
+                ))
                   return;
                 const block = editor.getTextCursorPosition().block;
                 if (block.type !== "paragraph" || (Array.isArray(block.content) && block.content.length)) return;

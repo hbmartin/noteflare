@@ -27,7 +27,7 @@ export interface ObservabilityContext {
 }
 
 type LogLevel = "debug" | "info" | "warn" | "error";
-type LogFields = Readonly<Record<string, unknown>>;
+export type LogFields = Readonly<Record<string, unknown>>;
 
 const contextStorage = new AsyncLocalStorage<ObservabilityContext>();
 const SENSITIVE_KEY = /authorization|cookie|password|secret|token|body|content|payload|email/i;

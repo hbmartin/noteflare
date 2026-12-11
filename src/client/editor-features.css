@@ -136,7 +136,7 @@
   flex: 1;
   min-height: 0;
   overflow: auto;
-  padding: 1.5rem max(2rem, calc((100vw - 1440px)/2));
+  padding: 1.5rem max(2rem, calc((100vw - 1440px) / 2));
 }
 .notes-presentation-stage.has-laser {
   cursor: crosshair;

@@ -617,7 +617,6 @@ function OfflineBlockEditor({
       // OfflineEditor waits for this queue before closing IndexedDB.
     };
     // The catalog identity and document epoch are part of this writer's lease.
-    // eslint-disable-next-line react/exhaustive-effect-dependencies
   }, [accountKey, copy, page.pageId, registerFlush, storageKey]);
   const options = useMemo(
     () =>

@@ -203,9 +203,9 @@ describe("TableTimeline", () => {
     const dropOn = (rowId: string, connector: Element) => {
       const track = document.querySelector(`[data-timeline-row="${rowId}"]`)!;
       document.elementFromPoint = vi.fn(() => track);
-      fireEvent.pointerDown(connector, { button: 0, clientX: 10, clientY: 10, pointerId: 2 });
-      fireEvent.pointerMove(connector, { clientX: 40, clientY: 50, pointerId: 2 });
-      fireEvent.pointerUp(connector, { clientX: 40, clientY: 50, pointerId: 2 });
+      fireEvent.pointerDown(connector, { button: 0, clientX: 10, clientY: 10, pointerId: 1 });
+      fireEvent.pointerMove(connector, { clientX: 40, clientY: 50, pointerId: 1 });
+      fireEvent.pointerUp(connector, { clientX: 40, clientY: 50, pointerId: 1 });
     };
     const connectorOf = (name: string) => screen.getByRole("button", { name: `Add dependency from ${name}` });
 
@@ -245,16 +245,16 @@ describe("TableTimeline", () => {
       const { changeView, container } = setup({ rows, dependencies });
       const connector = connectorOf("Build");
       for (const cancel of [
-        () => fireEvent.pointerCancel(connector, { pointerId: 2 }),
-        () => fireEvent.lostPointerCapture(connector, { pointerId: 2 }),
+        () => fireEvent.pointerCancel(connector, { pointerId: 1 }),
+        () => fireEvent.lostPointerCapture(connector, { pointerId: 1 }),
         () => changeView("next-view-revision"),
       ]) {
-        fireEvent.pointerDown(connector, { button: 0, clientX: 10, clientY: 10, pointerId: 2 });
-        fireEvent.pointerMove(connector, { clientX: 40, clientY: 50, pointerId: 2 });
+        fireEvent.pointerDown(connector, { button: 0, clientX: 10, clientY: 10, pointerId: 1 });
+        fireEvent.pointerMove(connector, { clientX: 40, clientY: 50, pointerId: 1 });
         expect(container.querySelector(".table-timeline-link.is-drawing")).not.toBeNull();
         cancel();
         expect(container.querySelector(".table-timeline-link.is-drawing")).toBeNull();
-        fireEvent.pointerUp(connector, { clientX: 40, clientY: 50, pointerId: 2 });
+        fireEvent.pointerUp(connector, { clientX: 40, clientY: 50, pointerId: 1 });
       }
       expect(onLink).not.toHaveBeenCalled();
     });
@@ -337,7 +337,7 @@ describe("TableTimeline", () => {
 
     describe("when rows move under a still pointer", () => {
       const visibleRows = [...rows, row("Ship", "2026-11-18", null), row("Release", "2026-11-19", null)];
-      const point = { clientX: 40, clientY: 50, pointerId: 2 };
+      const point = { clientX: 40, clientY: 50, pointerId: 1 };
       const drawing = (container: HTMLElement) => container.querySelectorAll(".table-timeline-link.is-drawing").length;
       /** Starts a link drag from Build, aimed at Ship. Hit-testing then answers with whichever row `under.id` names. */
       const aimAtShip = (container: HTMLElement) => {
