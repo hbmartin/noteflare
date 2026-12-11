@@ -1,3 +1,4 @@
+import { bindingMember } from "../../tests/helpers/binding-member";
 import { enrollAccount } from "../../tests/helpers/security";
 import {
   applyD1Migrations,
@@ -878,8 +879,8 @@ describe("Worker integration", () => {
       .run();
     let cronWrites = 0;
     const database = new Proxy(env.DB, {
-      get(target, property, receiver) {
-        if (property !== "prepare") return Reflect.get(target, property, receiver);
+      get(target, property) {
+        if (property !== "prepare") return bindingMember(target, property);
         return (query: string) => {
           if (query.includes("INSERT INTO observability_task_runs")) cronWrites++;
           return target.prepare(query);
@@ -1419,13 +1420,13 @@ describe("Worker integration", () => {
       .bind(installed.workspaceId, imageKey)
       .run();
     const database = new Proxy(env.DB, {
-      get(target, property, receiver) {
+      get(target, property) {
         if (property === "prepare")
           return (query: string) => {
             if (query.includes("UPDATE outbox_sweep_state")) throw new Error("Injected outbox failure");
             return target.prepare(query);
           };
-        return Reflect.get(target, property, receiver);
+        return bindingMember(target, property);
       },
     });
     const bindings = new Proxy(envWithDatabase(env, database), {
@@ -1463,13 +1464,13 @@ describe("Worker integration", () => {
     await bootstrap();
     await env.DB.prepare("INSERT INTO oauth_clients VALUES ('abandoned-client','Client','[]',NULL,0,0)").run();
     const database = new Proxy(env.DB, {
-      get(target, property, receiver) {
+      get(target, property) {
         if (property === "prepare")
           return (query: string) => {
             if (query.includes("DELETE FROM rateLimit")) throw new Error("Injected security cleanup failure");
             return target.prepare(query);
           };
-        return Reflect.get(target, property, receiver);
+        return bindingMember(target, property);
       },
     });
     const context = createExecutionContext();
@@ -1512,8 +1513,8 @@ describe("Worker integration", () => {
       );
       const attempted = new Set<string>();
       const database = new Proxy(env.DB, {
-        get(target, property, receiver) {
-          if (property !== "prepare") return Reflect.get(target, property, receiver);
+        get(target, property) {
+          if (property !== "prepare") return bindingMember(target, property);
           return (query: string) => {
             const index = query.includes("UPDATE slack_interaction_receipts")
               ? 0
@@ -1597,8 +1598,8 @@ describe("Worker integration", () => {
   it("inserts a scheduled result when its start state could not be recorded", async () => {
     const taskName = "test_missing_start";
     const database = new Proxy(env.DB, {
-      get(target, property, receiver) {
-        if (property !== "prepare") return Reflect.get(target, property, receiver);
+      get(target, property) {
+        if (property !== "prepare") return bindingMember(target, property);
         return (query: string) => {
           if (query.includes("INSERT INTO observability_task_runs (task_name, last_started_at, run_id")) {
             return { bind: () => ({ run: () => Promise.reject(new Error("start write unavailable")) }) };
@@ -1645,8 +1646,8 @@ describe("Worker integration", () => {
       ),
     );
     const database = new Proxy(env.DB, {
-      get(target, property, receiver) {
-        if (property !== "prepare") return Reflect.get(target, property, receiver);
+      get(target, property) {
+        if (property !== "prepare") return bindingMember(target, property);
         return (query: string) =>
           query.includes("INSERT INTO observability_task_runs (task_name, last_started_at, run_id")
             ? { bind: () => ({ run: () => Promise.reject(new Error("start write unavailable")) }) }
@@ -1724,8 +1725,8 @@ describe("Worker integration", () => {
   it("records a result when the start committed but its response was lost", async () => {
     const taskName = "test_lost_start_response";
     const database = new Proxy(env.DB, {
-      get(target, property, receiver) {
-        if (property !== "prepare") return Reflect.get(target, property, receiver);
+      get(target, property) {
+        if (property !== "prepare") return bindingMember(target, property);
         return (query: string) => {
           if (!query.includes("INSERT INTO observability_task_runs (task_name, last_started_at, run_id"))
             return target.prepare(query);
@@ -1835,8 +1836,8 @@ describe("Worker integration", () => {
     const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
     const warning = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     const database = new Proxy(env.DB, {
-      get(target, property, receiver) {
-        if (property !== "prepare") return Reflect.get(target, property, receiver);
+      get(target, property) {
+        if (property !== "prepare") return bindingMember(target, property);
         return (query: string) =>
           query.includes("INSERT INTO observability_task_runs (task_name, last_started_at, run_id")
             ? { bind: () => ({ run: () => Promise.reject(new Error("newer start unavailable")) }) }
@@ -1903,8 +1904,8 @@ describe("Worker integration", () => {
     });
     const clock = vi.spyOn(Date, "now").mockReturnValue(1_000);
     const database = new Proxy(env.DB, {
-      get(target, property, receiver) {
-        if (property !== "prepare") return Reflect.get(target, property, receiver);
+      get(target, property) {
+        if (property !== "prepare") return bindingMember(target, property);
         return (query: string) => {
           if (!query.includes("INSERT INTO observability_task_runs (task_name, last_started_at, run_id"))
             return target.prepare(query);
@@ -2078,8 +2079,8 @@ describe("Worker integration", () => {
     const writeDataPoint = vi.fn();
     const stateError = new Error("D1 result write unavailable");
     const database = new Proxy(env.DB, {
-      get(target, property, receiver) {
-        if (property !== "prepare") return Reflect.get(target, property, receiver);
+      get(target, property) {
+        if (property !== "prepare") return bindingMember(target, property);
         return (query: string) => {
           if (query.includes("last_succeeded_at = CASE")) {
             return { bind: () => ({ run: () => Promise.reject(stateError) }) };
@@ -2118,8 +2119,8 @@ describe("Worker integration", () => {
     const taskError = new Error("scheduled work failed");
     const stateError = new Error("D1 failure write unavailable");
     const database = new Proxy(env.DB, {
-      get(target, property, receiver) {
-        if (property !== "prepare") return Reflect.get(target, property, receiver);
+      get(target, property) {
+        if (property !== "prepare") return bindingMember(target, property);
         return (query: string) => {
           if (query.includes("last_failed_at = CASE")) {
             return { bind: () => ({ run: () => Promise.reject(stateError) }) };
@@ -2716,13 +2717,13 @@ describe("Worker integration", () => {
         get(target, property, receiver) {
           if (property === "DB") {
             return new Proxy(target.DB, {
-              get(database, databaseProperty, databaseReceiver) {
+              get(database, databaseProperty) {
                 if (databaseProperty === "prepare") {
                   return () => {
                     throw failure;
                   };
                 }
-                return Reflect.get(database, databaseProperty, databaseReceiver);
+                return bindingMember(database, databaseProperty);
               },
             });
           }
@@ -3521,8 +3522,8 @@ describe("Worker integration", () => {
         document.transition = null;
 
         const failingDatabase = new Proxy(originalBindings.DB, {
-          get(target, property, receiver) {
-            if (property !== "prepare") return Reflect.get(target, property, receiver);
+          get(target, property) {
+            if (property !== "prepare") return bindingMember(target, property);
             return (query: string) => {
               if (query.includes("SELECT r2_key FROM page_versions")) throw new Error("D1 unavailable");
               return target.prepare(query);
@@ -3558,8 +3559,8 @@ describe("Worker integration", () => {
         markLookupStarted = resolve;
       });
       const database = new Proxy(originalBindings.DB, {
-        get(target, property, receiver) {
-          if (property !== "prepare") return Reflect.get(target, property, receiver);
+        get(target, property) {
+          if (property !== "prepare") return bindingMember(target, property);
           return (query: string) => {
             const statement = target.prepare(query);
             if (!query.includes("SELECT content_epoch, archived_at FROM pages")) return statement;
@@ -3925,12 +3926,12 @@ describe("Worker integration", () => {
       const document = instance as unknown as TestDocument;
       const originalBindings = document.bindings;
       const unavailableDatabase = new Proxy(originalBindings.DB, {
-        get(target, property, receiver) {
+        get(target, property) {
           if (property === "batch")
             return async () => {
               throw new Error("D1 batch unavailable");
             };
-          if (property !== "prepare") return Reflect.get(target, property, receiver);
+          if (property !== "prepare") return bindingMember(target, property);
           return (query: string) => {
             const statement = target.prepare(query);
             if (!query.includes("SELECT content_epoch FROM pages WHERE id = ?")) return statement;
@@ -4034,8 +4035,8 @@ describe("Worker integration", () => {
       // how many ran.
       const originalBindings = document.bindings;
       const unavailableDatabase = new Proxy(originalBindings.DB, {
-        get(target, property, receiver) {
-          if (property !== "prepare") return Reflect.get(target, property, receiver);
+        get(target, property) {
+          if (property !== "prepare") return bindingMember(target, property);
           return (query: string) => {
             const statement = target.prepare(query);
             if (!query.includes("SELECT content_epoch FROM pages WHERE id = ?")) return statement;
@@ -4096,8 +4097,8 @@ describe("Worker integration", () => {
 
       const originalBindings = document.bindings;
       const unavailableDatabase = new Proxy(originalBindings.DB, {
-        get(target, property, receiver) {
-          if (property !== "prepare") return Reflect.get(target, property, receiver);
+        get(target, property) {
+          if (property !== "prepare") return bindingMember(target, property);
           return (query: string) => {
             const statement = target.prepare(query);
             if (!query.includes("SELECT content_epoch FROM pages WHERE id = ?")) return statement;
@@ -4506,12 +4507,12 @@ describe("Worker integration", () => {
       // The commit fails and its confirmation lookup fails too, so the restore
       // ends with an unknown commit state and schedules a reconciliation retry.
       const unavailableDatabase = new Proxy(originalBindings.DB, {
-        get(target, property, receiver) {
+        get(target, property) {
           if (property === "batch")
             return async () => {
               throw new Error("D1 batch unavailable");
             };
-          if (property !== "prepare") return Reflect.get(target, property, receiver);
+          if (property !== "prepare") return bindingMember(target, property);
           return (query: string) => {
             const statement = target.prepare(query);
             if (!query.includes("SELECT content_epoch FROM pages WHERE id = ?")) return statement;

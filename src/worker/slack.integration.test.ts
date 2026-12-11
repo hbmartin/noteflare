@@ -1,3 +1,4 @@
+import { bindingMember } from "../../tests/helpers/binding-member";
 import { enrollAccount, responseCookies, securityRequest } from "../../tests/helpers/security";
 import { applyD1Migrations, createExecutionContext, env, reset, SELF, waitOnExecutionContext } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -369,13 +370,13 @@ describe("mutation classification and sweep scheduling", () => {
   function trackedBindings(enabled = true) {
     const claims: string[] = [];
     const DB = new Proxy(env.DB, {
-      get(target, property, receiver) {
+      get(target, property) {
         if (property === "prepare")
           return (sql: string) => {
             if (/UPDATE outbox_sweep_state\s+SET lease_token = \?/i.test(sql)) claims.push(sql);
             return target.prepare(sql);
           };
-        return Reflect.get(target, property, receiver);
+        return bindingMember(target, property);
       },
     });
     const send = vi.fn().mockResolvedValue(undefined);

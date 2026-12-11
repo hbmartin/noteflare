@@ -1,3 +1,4 @@
+import { bindingMember } from "../../tests/helpers/binding-member";
 import { applyD1Migrations, env, reset, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Env, MemberContext } from "./env";
@@ -295,7 +296,7 @@ describe("durable platform release", () => {
             if (sql.includes("ORDER BY available_at,id")) selectJobs(sql);
             return target.prepare(sql.replace("created_at,dispatch_incarnation,", "created_at,"));
           };
-        return Reflect.get(target, property, target);
+        return bindingMember(target, property);
       },
     });
     const configured = { ...bindings(), DB, PLATFORM_QUEUE: { send, sendBatch: vi.fn(), metrics: vi.fn() } };

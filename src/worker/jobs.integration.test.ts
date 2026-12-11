@@ -1,3 +1,4 @@
+import { bindingMember } from "../../tests/helpers/binding-member";
 import { evictDurableObject } from "cloudflare:test";
 import { enrollAccount } from "../../tests/helpers/security";
 import { docxDocument, docxPng } from "../../tests/helpers/docx";
@@ -5946,13 +5947,13 @@ describe("delivery outbox", () => {
       .run();
     const prepared: string[] = [];
     const database = new Proxy(env.DB, {
-      get(target, property, receiver) {
+      get(target, property) {
         if (property === "prepare")
           return (sql: string) => {
             prepared.push(sql);
             return target.prepare(sql);
           };
-        return Reflect.get(target, property, receiver);
+        return bindingMember(target, property);
       },
     });
     const send = vi.fn(async (_body: unknown) => undefined);
