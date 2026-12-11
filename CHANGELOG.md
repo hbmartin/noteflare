@@ -4,7 +4,7 @@ User-visible and operator-relevant changes. The dated summaries below are retros
 
 ## Unreleased
 
-- Untyped PNG, JPEG, GIF, WebP, AVIF, and MP4 files with a video-specific signature become image or video blocks after upload. Ambiguous containers stay generic. The editor keeps pasted and dropped files in order at their original destination. Private attachment downloads use the stored type, and the server logs positive disagreements with a specific declared type. Apply D1 migration 0124 before deploying the Worker. It preserves the original multipart request identity when the stored type changes.
+- Untyped PNG, JPEG, GIF, WebP, AVIF, and MP4 files with a video-specific signature become image or video blocks after upload. Ambiguous containers stay generic. The editor keeps pasted and dropped files in order at their original destination. Deleting or undoing one placeholder while a batch uploads drops only that file; the rest still arrive. Private attachment downloads use the stored type, and the server logs positive disagreements with a specific declared type. Apply D1 migration 0124 before deploying the Worker. It preserves the original multipart request identity when the stored type changes.
 
 - Page visibility is now defined once in the Worker. Member lists, search, mentions, notifications, Slack, MCP, `/v1`, shares, exports and background jobs build their page and space rules from shared helpers in `src/worker/page-visibility.ts`, and the new `pnpm check:access` (part of `pnpm check`) rejects hand-written copies. Behavior is unchanged: staged imports, archived pages, templates and private spaces stay hidden where they were before. No migration is required.
 

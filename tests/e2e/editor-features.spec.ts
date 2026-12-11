@@ -142,6 +142,72 @@ for (const method of ["paste", "drop"] as const) {
       finishFirst();
     }
   });
+
+  test(`removing the first placeholder of a ${method} still inserts the next file at its destination`, async ({
+    page,
+  }) => {
+    await signInOwner(page);
+    const created = await documentPage(page, "Removed upload placeholder");
+    const editor = page.locator(".bn-editor");
+    await editor.click();
+    await page.keyboard.insertText("Original destination");
+    await page.keyboard.press("Enter");
+    await page.keyboard.insertText("New caret position");
+    const blocks = editor.locator(":scope > .bn-block-group > .bn-block-outer");
+    const origin = editor.getByText("Original destination", { exact: true });
+    await origin.click();
+
+    let releaseFirst!: () => void;
+    const firstHeld = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let requests = 0;
+    await page.route(`**/api/pages/${created.id}/attachments`, async (route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      if (++requests > 1) return route.continue();
+      await firstHeld;
+      // Removing the placeholder aborts this upload, so the request may already be gone.
+      await route.abort().catch(() => undefined);
+    });
+    try {
+      await origin.evaluate((element, eventType) => {
+        const data = new DataTransfer();
+        data.items.add(new File(["first"], "removed-file"));
+        data.items.add(new File(["plain text"], "kept-document"));
+        if (eventType === "paste") {
+          const event = new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true });
+          if (!event.clipboardData?.files.length) Object.defineProperty(event, "clipboardData", { value: data });
+          element.dispatchEvent(event);
+          return;
+        }
+        const box = element.getBoundingClientRect();
+        element.dispatchEvent(
+          new DragEvent("drop", {
+            dataTransfer: data,
+            bubbles: true,
+            cancelable: true,
+            clientX: box.left + 15,
+            clientY: box.bottom - 3,
+          }),
+        );
+      }, method);
+      const placeholder = blocks.nth(1);
+      await expect(placeholder.getByRole("region", { name: "Uploading removed-file" })).toBeVisible();
+      await placeholder.hover();
+      await page.locator('[data-test="dragHandle"]').click();
+      await page.getByText("Delete", { exact: true }).last().click();
+
+      await expect(editor.getByRole("region", { name: /^Uploading / })).toHaveCount(0);
+      await expect(blocks).toHaveCount(3);
+      await expect(blocks.nth(0)).toContainText("Original destination");
+      await expect(blocks.nth(1).locator('[data-content-type="file"]')).toContainText("kept-document");
+      await expect(blocks.nth(2)).toContainText("New caret position");
+      await expect(editor).not.toContainText("removed-file");
+      expect(requests).toBe(2);
+    } finally {
+      releaseFirst();
+    }
+  });
 }
 
 test("an embedded callout input keeps ownership of an untyped file paste", async ({ page }) => {
