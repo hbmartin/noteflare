@@ -68,18 +68,33 @@
       }
     },
     {
-      "files": [
-        "src/client/NotificationsPanel.tsx",
-        "src/client/TasksView.tsx",
-        "src/client/WritingPanel.tsx",
-        "src/plugin-ui/PluginApp.tsx"
-      ],
+      "files": ["src/client/NotificationsPanel.tsx"],
+      "rules": {
+        "react/exhaustive-effect-dependencies": "off",
+        "react/set-state-in-effect": "off"
+      }
+    },
+    {
+      "files": ["src/client/TasksView.tsx"],
+      "rules": {
+        "react/immutability": "off",
+        "react/memo-dependencies": "off",
+        "react/refs": "off"
+      }
+    },
+    {
+      "files": ["src/client/WritingPanel.tsx"],
+      "rules": {
+        "react/memo-dependencies": "off",
+        "react/set-state-in-effect": "off"
+      }
+    },
+    {
+      "files": ["src/plugin-ui/PluginApp.tsx"],
       "rules": {
         "react/exhaustive-effect-dependencies": "off",
         "react/immutability": "off",
-        "react/memo-dependencies": "off",
         "react/preserve-manual-memoization": "off",
-        "react/refs": "off",
         "react/set-state-in-effect": "off"
       }
     }
