@@ -70,14 +70,17 @@ import { createAuth, requireEditor, requireMember, requireOwner } from "./auth";
 import { pruneSecurityState, requireSecurity } from "./security";
 import { ARCHIVE_DISCONNECT_RUN_LIMIT, processArchiveDisconnectTargets, processDueArchiveDisconnects } from "./archive";
 import {
+  detectUploadMime,
   isInlineMime,
   isUnsafeMime,
   MAX_ATTACHMENT_BYTES,
   MAX_UPLOAD_BYTES,
   processDueUploadReaps,
   resolvePartSize,
+  storedUploadMime,
   UPLOAD_SESSION_TTL_MS,
 } from "./attachments";
+import { isGenericMediaType } from "../shared/file-signature";
 import {
   acceptPageDeletion,
   acceptedDeletionJob,
@@ -5570,8 +5573,8 @@ app.post("/api/pages/:id/attachments", async (c) => {
   const file = form.get("file");
   if (!(file instanceof File)) throw new HttpError(422, "file_required", "Attach one file in the file field.");
   if (file.size > MAX_UPLOAD_BYTES) throw new HttpError(413, "upload_too_large", "Uploads are limited to 10 MiB.");
-  const mime = file.type || "application/octet-stream";
-  if (isUnsafeMime(mime, file.name))
+  const declaredMime = file.type || "application/octet-stream";
+  if (isUnsafeMime(declaredMime, file.name))
     throw new HttpError(415, "unsafe_file_type", "HTML, SVG, and executable web content cannot be uploaded.");
   const suppliedId = form.get("attachmentId");
   const id = suppliedId === null ? crypto.randomUUID() : text(suppliedId, "attachmentId", 100);
@@ -5579,21 +5582,25 @@ app.post("/api/pages/:id/attachments", async (c) => {
   const name = normalizeFilename(file.name);
   const declaredContentSha = optionalSha256(form.get("contentSha256"), "contentSha256");
   const suppliedRequestHash = optionalSha256(form.get("requestHash"), "requestHash");
-  const actualContentSha = await sha256Hex(new Uint8Array(await file.arrayBuffer()));
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const actualContentSha = await sha256Hex(bytes);
   if (declaredContentSha && declaredContentSha !== actualContentSha) {
     throw new HttpError(422, "attachment_hash_mismatch", "The uploaded bytes do not match contentSha256.");
   }
   const contentSha256 = declaredContentSha ?? actualContentSha;
+  // The request hash covers what the client sent; the stored type may be filled in from the bytes.
   const canonicalRequestHash = await sha256Hex(
-    canonicalJson({ attachmentId: id, pageId: page.id, name, mime, size: file.size, contentSha256 }),
+    canonicalJson({ attachmentId: id, pageId: page.id, name, mime: declaredMime, size: file.size, contentSha256 }),
   );
   if (suppliedRequestHash && suppliedRequestHash !== canonicalRequestHash) {
     throw new HttpError(422, "request_hash_mismatch", "requestHash does not match the attachment metadata.");
   }
+  const mime = storedUploadMime(declaredMime, bytes, "single");
   const expected = { pageId: page.id, name, mime, size: file.size, contentSha256 };
   const existing = await attachmentById(c.env, member.workspace.id, id);
   if (existing) {
-    if (!sameAttachment(existing, expected)) {
+    // Rows stored before types were detected keep the declared type, so a replay may match either.
+    if (!sameAttachment(existing, expected) && !sameAttachment(existing, { ...expected, mime: declaredMime })) {
       throw new HttpError(409, "idempotency_key_reused", "That attachment id already describes another file.");
     }
     return c.json({ attachment: attachmentJson(existing), replayed: true });
@@ -5656,6 +5663,8 @@ app.get("/api/attachments/:id", async (c) => {
   if (!r2Object) throw new HttpError(404, "attachment_missing", "The attachment data is missing.");
   const headers = new Headers();
   r2Object.writeHttpMetadata(headers);
+  // D1 holds the authoritative type: a multipart upload's detected type is only recorded there.
+  headers.set("content-type", attachment.mime);
   headers.set("etag", r2Object.httpEtag);
   headers.set("accept-ranges", "bytes");
   headers.set("cache-control", "private, max-age=0, must-revalidate");
@@ -5811,7 +5820,8 @@ app.post("/api/pages/:id/uploads", async (c) => {
   const expected = { pageId: page.id, name, mime, size, contentSha256, requestHash };
   const completed = await attachmentById(c.env, member.workspace.id, id);
   if (completed) {
-    if (!sameAttachment(completed, expected)) {
+    const detectedReplay = isGenericMediaType(mime) && sameAttachment(completed, { ...expected, mime: completed.mime });
+    if (!sameAttachment(completed, expected) && !detectedReplay) {
       throw new HttpError(409, "idempotency_key_reused", "That attachment id already describes another file.");
     }
     return c.json({ status: "committed", attachment: attachmentJson(completed), replayed: true });
@@ -6057,6 +6067,7 @@ app.post("/api/uploads/:uploadId/complete", async (c) => {
   if (session.state !== "r2_complete") {
     throw new HttpError(503, "upload_completion_in_progress", "The upload is still being finalised. Retry it.");
   }
+  await detectUploadMime(c.env, session);
 
   const timestamp = now();
   // If this batch fails, the completed R2 object and r2_complete row are deliberately

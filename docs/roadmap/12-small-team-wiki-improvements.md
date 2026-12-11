@@ -133,6 +133,8 @@ Support retry and cancel with explicit semantics. Retrying an ambiguous completi
 
 Verify paragraph/list/table/tab placement before replacing installed BlockNote insertion behavior. Include existing-file replacement and MIME-less dropped media. Keep relative attachment URLs and current R2/session receipt contracts.
 
+**MIME-less media (done, December 2026).** Following AFFiNE (toeverything/AFFiNE#16069), [file signatures](../../src/shared/file-signature.ts) recognize PNG, JPEG, GIF, WebP, AVIF, MP4, WebM and QuickTime from the first bytes. In the editor, a drop or paste with an untyped file is re-sent with the detected types, so BlockNote creates an image or video block, and uploads send the detected type. The server fills in an empty or `application/octet-stream` type on both upload paths: from the form body, or from the first bytes of a completed multipart object. It keeps a specific declared type that the bytes contradict and only logs it (`upload.type_mismatch`, without names or bytes). The private attachment route now serves the type recorded in D1, like the public and `/v1` routes.
+
 ### Editing and content contracts
 
 - Keyboard traversal and selection for images, video, files, math, Mermaid, linked tables, and diagram cards must work beside text and native tables. Delete/Backspace, captions, arrow keys, read-only mode, and IME must have predictable behavior.
