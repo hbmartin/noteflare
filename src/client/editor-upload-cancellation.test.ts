@@ -123,85 +123,73 @@ describe("shipped native upload callers", () => {
     }
   });
 
-  it("keeps inserting the rest of a paste at its destination after the first placeholder is removed", async () => {
-    const { editor, upload, paste, finish, uploadedId, outline, close } = editorWithHeldUploads([
-      { id: "origin", type: "paragraph", content: "Original destination" },
-      { id: "later", type: "paragraph", content: "New caret position" },
-    ]);
-    try {
-      editor.setTextCursorPosition("origin");
-      paste(["one", "two", "three"]);
-      await vi.waitFor(() => expect(upload).toHaveBeenCalledTimes(1));
-      // Deleting a placeholder settles its upload with "", as EditorUploads does.
-      editor.removeBlocks([uploadedId(0)]);
-      editor.setTextCursorPosition("later");
-      finish("one", "");
-
-      await vi.waitFor(() => expect(upload).toHaveBeenCalledTimes(2));
-      finish("two", "/api/attachments/two");
-      await vi.waitFor(() => expect(upload).toHaveBeenCalledTimes(3));
-      finish("three", "/api/attachments/three");
-      await vi.waitFor(() =>
-        expect(editor.getBlock(uploadedId(2))?.props).toMatchObject({ url: "/api/attachments/three" }),
-      );
-      expect(outline()).toEqual(["Original destination", "file:two", "file:three", "New caret position"]);
-      expect(editor.getBlock(uploadedId(1))?.props).toMatchObject({ url: "/api/attachments/two" });
-    } finally {
-      close();
-    }
-  });
-
-  it("puts the next file after an earlier surviving placeholder when a later one is removed", async () => {
-    const { editor, upload, paste, finish, uploadedId, outline, close } = editorWithHeldUploads([
-      { id: "origin", type: "paragraph", content: "Original destination" },
-      { id: "later", type: "paragraph", content: "New caret position" },
-    ]);
-    try {
-      editor.setTextCursorPosition("origin");
-      paste(["one", "two", "three"]);
-      await vi.waitFor(() => expect(upload).toHaveBeenCalledTimes(1));
-      finish("one", "/api/attachments/one");
-      await vi.waitFor(() => expect(upload).toHaveBeenCalledTimes(2));
-      editor.removeBlocks([uploadedId(1)]);
-      finish("two", "");
-
-      await vi.waitFor(() => expect(upload).toHaveBeenCalledTimes(3));
-      finish("three", "/api/attachments/three");
-      await vi.waitFor(() =>
-        expect(editor.getBlock(uploadedId(2))?.props).toMatchObject({ url: "/api/attachments/three" }),
-      );
-      expect(outline()).toEqual(["Original destination", "file:one", "file:three", "New caret position"]);
-    } finally {
-      close();
-    }
-  });
-
-  it("puts the next file before the following block when the removed placeholder replaced an empty one", async () => {
-    const { editor, upload, paste, finish, uploadedId, outline, close } = editorWithHeldUploads([
-      { id: "empty", type: "paragraph" },
-      { id: "after", type: "paragraph", content: "Following block" },
-      { id: "later", type: "paragraph", content: "New caret position" },
-    ]);
-    try {
-      editor.setTextCursorPosition("empty");
-      paste(["one", "two"]);
-      await vi.waitFor(() => expect(upload).toHaveBeenCalledTimes(1));
-      // The first file takes over the empty paragraph, so nothing precedes it.
-      expect(uploadedId(0)).toBe("empty");
-      editor.removeBlocks([uploadedId(0)]);
-      editor.setTextCursorPosition("later");
-      finish("one", "");
-
-      await vi.waitFor(() => expect(upload).toHaveBeenCalledTimes(2));
-      finish("two", "/api/attachments/two");
-      await vi.waitFor(() =>
-        expect(editor.getBlock(uploadedId(1))?.props).toMatchObject({ url: "/api/attachments/two" }),
-      );
-      expect(outline()).toEqual(["file:two", "Following block", "New caret position"]);
-    } finally {
-      close();
-    }
-  });
+  it.each([
+    {
+      removed: "the first placeholder",
+      initialContent: [
+        { id: "origin", type: "paragraph", content: "Original destination" },
+        { id: "later", type: "paragraph", content: "New caret position" },
+      ],
+      files: ["one", "two", "three"],
+      removedIndex: 0,
+      expected: ["Original destination", "file:two", "file:three", "New caret position"],
+    },
+    {
+      removed: "a later placeholder after an earlier one survives",
+      initialContent: [
+        { id: "origin", type: "paragraph", content: "Original destination" },
+        { id: "later", type: "paragraph", content: "New caret position" },
+      ],
+      files: ["one", "two", "three"],
+      removedIndex: 1,
+      expected: ["Original destination", "file:one", "file:three", "New caret position"],
+    },
+    {
+      // The first file takes over the empty paragraph, so the next one goes before the following block.
+      removed: "a placeholder that replaced an empty paragraph",
+      initialContent: [
+        { id: "origin", type: "paragraph" },
+        { id: "after", type: "paragraph", content: "Following block" },
+        { id: "later", type: "paragraph", content: "New caret position" },
+      ],
+      files: ["one", "two"],
+      removedIndex: 0,
+      expected: ["file:two", "Following block", "New caret position"],
+    },
+  ] satisfies Array<{
+    removed: string;
+    initialContent: PartialBlock[];
+    files: string[];
+    removedIndex: number;
+    expected: string[];
+  }>)(
+    "keeps inserting the rest of a paste at its destination after $removed is removed",
+    async ({ initialContent, files, removedIndex, expected }) => {
+      const { editor, upload, paste, finish, uploadedId, outline, close } = editorWithHeldUploads(initialContent);
+      try {
+        editor.setTextCursorPosition("origin");
+        paste(files);
+        for (const [index, name] of files.entries()) {
+          await vi.waitFor(() => expect(upload).toHaveBeenCalledTimes(index + 1));
+          if (index !== removedIndex) {
+            finish(name, `/api/attachments/${name}`);
+            continue;
+          }
+          // Deleting a placeholder settles its upload with "", as EditorUploads does.
+          editor.removeBlocks([uploadedId(index)]);
+          editor.setTextCursorPosition("later");
+          finish(name, "");
+        }
+        const last = files.length - 1;
+        await vi.waitFor(() =>
+          expect(editor.getBlock(uploadedId(last))?.props).toMatchObject({ url: `/api/attachments/${files[last]}` }),
+        );
+        expect(outline()).toEqual(expected);
+      } finally {
+        close();
+      }
+    },
+  );
 
   it("keeps the placeholder busy until overlapping replacement uploads both settle", async () => {
     const finishes: Array<(url: string) => void> = [];
