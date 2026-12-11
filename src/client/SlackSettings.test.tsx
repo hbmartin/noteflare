@@ -380,14 +380,14 @@ describe("Slack thread mirror controls", () => {
   it("requires explicit owner opt-in and supports disabling an enabled mapping", async () => {
     setupMirror();
     render(<SlackSettings owner spaces={[space]} pages={[page]} />);
-    fireEvent.click(await screen.findByRole("button", { name: "Enable thread mirror for #product" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Validate and enable mirror for #product" }));
     await waitFor(() =>
       expect(api).toHaveBeenCalledWith(
         "/api/slack/channels/mapping/mirror",
         expect.objectContaining({ method: "PATCH", body: JSON.stringify({ mirrorEnabled: true }) }),
       ),
     );
-    fireEvent.click(await screen.findByRole("button", { name: "Disable thread mirror for #product" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Disable mirror for #product" }));
     await waitFor(() =>
       expect(api).toHaveBeenCalledWith(
         "/api/slack/channels/mapping/mirror",
@@ -398,13 +398,13 @@ describe("Slack thread mirror controls", () => {
   it("keeps enabling disabled for unlinked identities", async () => {
     setupMirror("unlinked");
     render(<SlackSettings owner spaces={[space]} pages={[page]} />);
-    expect(await screen.findByRole("button", { name: "Enable thread mirror for #product" })).toBeDisabled();
+    expect(await screen.findByRole("button", { name: "Validate and enable mirror for #product" })).toBeDisabled();
   });
   it("shows uncertain delivery health while allowing the owner to disable mirroring", async () => {
     setupMirror("verified", true, 2);
     render(<SlackSettings owner spaces={[space]} pages={[page]} />);
     expect(await screen.findByText(/2 deliveries need reconciliation/)).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Disable thread mirror for #product" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Disable mirror for #product" })).toBeEnabled();
   });
   it("shows mute state and lets an owner unmute without an active root", async () => {
     setupMirror();
@@ -432,7 +432,7 @@ describe("Slack thread mirror controls", () => {
     setupMirror();
     render(<SlackSettings owner={false} spaces={[space]} pages={[page]} />);
     await screen.findByText("Your Slack identity is verified.");
-    expect(screen.queryByRole("button", { name: /thread mirror/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /mirror for #/ })).not.toBeInTheDocument();
     expect(api).not.toHaveBeenCalledWith("/api/slack/channels");
   });
 });

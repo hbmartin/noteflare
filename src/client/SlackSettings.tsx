@@ -482,6 +482,7 @@ export function SlackSettings({ owner, spaces, pages }: { owner: boolean; spaces
                 (subscription.mutedAt !== null && subscription.mutedAt !== undefined) ||
                 (subscription.snoozedUntil ?? 0) > currentTime;
               const pauseLabel = paused ? "Unmute" : "Mute";
+              const mirrorLabel = subscription.mirrorEnabled ? "Disable mirror" : "Validate and enable mirror";
               return (
                 <article key={subscription.id}>
                   <div>
@@ -561,10 +562,11 @@ export function SlackSettings({ owner, spaces, pages }: { owner: boolean; spaces
                   )}
                   <button
                     disabled={busy || (!subscription.mirrorEnabled && status?.identity?.state !== "verified")}
-                    aria-label={`${subscription.mirrorEnabled ? "Disable" : "Enable"} thread mirror for #${subscription.channelName || subscription.channelId}`}
+                    // The accessible name starts with the visible label, so speech users can say what they see.
+                    aria-label={`${mirrorLabel} for #${subscription.channelName || subscription.channelId}`}
                     onClick={() => void toggleMirror(subscription)}
                   >
-                    {subscription.mirrorEnabled ? "Disable mirror" : "Validate and enable mirror"}
+                    {mirrorLabel}
                   </button>
                   {subscription.notificationBlockedAt && (
                     <button
