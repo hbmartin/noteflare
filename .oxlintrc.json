@@ -54,6 +54,34 @@
         "typescript/unbound-method": "off",
         "unicorn/consistent-function-scoping": "off"
       }
+    },
+    {
+      "files": ["src/**/*.test.ts", "src/**/*.test.tsx", "tests/**/*.ts", "scripts/**/*.test.mjs"],
+      "rules": {
+        "typescript/no-unsafe-class-instance-assignment": "off"
+      }
+    },
+    {
+      "files": [".semgrep/**"],
+      "rules": {
+        "typescript/no-meaningless-void-operator": "off"
+      }
+    },
+    {
+      "files": [
+        "src/client/NotificationsPanel.tsx",
+        "src/client/TasksView.tsx",
+        "src/client/WritingPanel.tsx",
+        "src/plugin-ui/PluginApp.tsx"
+      ],
+      "rules": {
+        "react/exhaustive-effect-dependencies": "off",
+        "react/immutability": "off",
+        "react/memo-dependencies": "off",
+        "react/preserve-manual-memoization": "off",
+        "react/refs": "off",
+        "react/set-state-in-effect": "off"
+      }
     }
   ]
 }

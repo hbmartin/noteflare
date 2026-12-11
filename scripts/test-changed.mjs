@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { accessSync, constants, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, normalize, parse, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
-import crossSpawn from "cross-spawn";
+import { spawnSync } from "cross-spawn";
 import { createVitest } from "vitest/node";
 import { mutationTargets } from "../tests/tooling/mutation-targets.mjs";
 import {
@@ -844,9 +844,9 @@ export function runPnpm(root, args, env = process.env) {
   delete childEnv.NOTES_E2E_BASE_URL;
   const entry = childEnv.npm_execpath || "pnpm";
   if (/\.[cm]?js$/i.test(entry)) {
-    return crossSpawn.sync(process.execPath, [entry, ...args], { cwd: root, env: childEnv, stdio: "inherit" });
+    return spawnSync(process.execPath, [entry, ...args], { cwd: root, env: childEnv, stdio: "inherit" });
   }
-  return crossSpawn.sync(entry, args, { cwd: root, env: childEnv, stdio: "inherit" });
+  return spawnSync(entry, args, { cwd: root, env: childEnv, stdio: "inherit" });
 }
 
 async function main(argv) {

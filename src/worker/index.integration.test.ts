@@ -5955,6 +5955,8 @@ describe("Worker integration", () => {
     const request = { attachmentId: id, name: "photo", mime: "application/octet-stream", size: 1_024 };
     const png = filledBytes(request.size);
     new Uint8Array(png).set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    // Statuses of the competing upload that commits while the replayed start opens its R2 session.
+    const competing: number[] = [];
     const bindings = new Proxy(env, {
       get(target, property, receiver) {
         if (property !== "BUCKET") return Reflect.get(target, property, receiver);
@@ -5962,9 +5964,9 @@ describe("Worker integration", () => {
           get(bucket, member) {
             if (member === "createMultipartUpload") {
               return async (...args: Parameters<R2Bucket["createMultipartUpload"]>) => {
-                expect((await initUpload(installed.cookie, installed.pageId, request)).status).toBe(201);
-                expect((await putUploadPart(installed.cookie, id, 1, png)).status).toBe(200);
-                expect((await completeUpload(installed.cookie, id)).status).toBe(201);
+                competing.push((await initUpload(installed.cookie, installed.pageId, request)).status);
+                competing.push((await putUploadPart(installed.cookie, id, 1, png)).status);
+                competing.push((await completeUpload(installed.cookie, id)).status);
                 return bucket.createMultipartUpload(...args);
               };
             }
@@ -5983,6 +5985,7 @@ describe("Worker integration", () => {
       bindings,
       createExecutionContext(),
     );
+    expect(competing).toEqual([201, 200, 201]);
     expect(replay.status).toBe(200);
     expect(await replay.json()).toMatchObject({
       status: "committed",

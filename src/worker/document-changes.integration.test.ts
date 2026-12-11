@@ -1095,14 +1095,16 @@ it("releases the cleanup lease before an immediately consumed continuation", asy
   await seedCheckpointRows(page, 501, Date.now() - CHANGE_RETENTION_MS - 1);
   const ack = vi.fn(),
     retry = vi.fn();
+  // The cleanup lease as each continuation was enqueued.
+  const leasesAtSend: unknown[] = [];
   const configured: Env = new Proxy(bindings, {
     get(target, property, receiver) {
       if (property === "DELIVERY_QUEUE")
         return {
           send: async (body: DeliveryQueueMessage) => {
-            expect(
+            leasesAtSend.push(
               await env.DB.prepare("SELECT lease_token,lease_until FROM document_changes_cleanup_state").first(),
-            ).toEqual({ lease_token: null, lease_until: 0 });
+            );
             await consumeDeliveryMessage(configured, {
               body,
               ack,
@@ -1115,6 +1117,7 @@ it("releases the cleanup lease before an immediately consumed continuation", asy
     },
   });
   expect(await pruneDocumentChanges(configured)).toBe("completed");
+  expect(leasesAtSend).toEqual([{ lease_token: null, lease_until: 0 }]);
   expect(ack).toHaveBeenCalledOnce();
   expect(retry).not.toHaveBeenCalled();
   expect(await env.DB.prepare("SELECT count(*) count FROM page_change_checkpoints").first()).toEqual({ count: 0 });

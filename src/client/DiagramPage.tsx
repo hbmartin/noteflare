@@ -14,13 +14,13 @@ import {
   ReactFlow,
   ReactFlowProvider,
   ViewportPortal,
-  applyEdgeChanges,
-  applyNodeChanges,
-  useStoreApi,
+  EdgeChangeset,
+  NodeChangeset,
+  useReactFlowStoreApi,
   type Connection,
   type EdgeChange,
   type NodeChange,
-  type NodePositionChange,
+  type PositionChange,
   type OnSelectionChangeParams,
   type ReactFlowInstance,
 } from "@xyflow/react";
@@ -871,19 +871,19 @@ function DiagramCanvas({
     [bundle.doc, editable, roots.edges, synced, transactionOrigin],
   );
 
-  const flowStore = useStoreApi<FlowNode, FlowEdge>();
+  const { optionsStore: flowStore } = useReactFlowStoreApi<FlowNode, FlowEdge>();
   const nodeDrag = useRef<
     | (NodeDrag & {
         shift: boolean;
         cancelled: boolean;
-        latest: NodePositionChange[];
+        latest: PositionChange[];
       })
     | null
   >(null);
   const applyChanges = useCallback(
     (changes: NodeChange<FlowNode>[]) => {
       const accepted = editable && synced ? changes : changes.filter((change) => change.type === "select");
-      setNodes((current) => applyNodeChanges(accepted, current));
+      setNodes((current) => new NodeChangeset(accepted).applyTo(current));
       bundle.doc.transact(() => {
         const positioned = new Set(
           accepted.flatMap((change) => (change.type === "position" && change.position ? [change.id] : [])),
@@ -940,8 +940,8 @@ function DiagramCanvas({
     if (!drag || drag.cancelled) return;
     drag.cancelled = true;
     flowStore.setState({ snapToGrid: true });
-    const stopped: NodePositionChange[] = drag.latest.map(({ id }) => ({ type: "position", id, dragging: false }));
-    setNodes((current) => applyNodeChanges(stopped, current));
+    const stopped: PositionChange[] = drag.latest.map(({ id }) => ({ type: "position", id, dragging: false }));
+    setNodes((current) => new NodeChangeset<FlowNode>(stopped).applyTo(current));
   }, [flowStore]);
 
   useLayoutEffect(() => {
@@ -981,11 +981,12 @@ function DiagramCanvas({
   useLayoutEffect(() => endNodeDrag, [endNodeDrag]);
 
   const onNodesChange = useCallback(
-    (changes: NodeChange<FlowNode>[]) => {
+    (changeset: NodeChangeset<FlowNode>) => {
+      const changes = changeset.toArray();
       const drag = nodeDrag.current;
       if (!drag) return applyChanges(changes);
       const positions = changes.filter(
-        (change): change is NodePositionChange =>
+        (change): change is PositionChange =>
           change.type === "position" && change.dragging !== undefined && drag.origins.has(change.id),
       );
       if (!positions.length) return applyChanges(changes);
@@ -1004,9 +1005,10 @@ function DiagramCanvas({
   );
 
   const onEdgesChange = useCallback(
-    (changes: EdgeChange<FlowEdge>[]) => {
+    (changeset: EdgeChangeset<FlowEdge>) => {
+      const changes: EdgeChange<FlowEdge>[] = changeset.toArray();
       const accepted = editable && synced ? changes : changes.filter((change) => change.type === "select");
-      setEdges((current) => applyEdgeChanges(accepted, current));
+      setEdges((current) => new EdgeChangeset(accepted).applyTo(current));
       bundle.doc.transact(() => {
         for (const change of changes) {
           if (change.type === "select") {
@@ -1129,6 +1131,8 @@ function DiagramCanvas({
           deleteKeyCode={editable ? ["Backspace", "Delete"] : null}
           snapToGrid
           snapGrid={diagramGrid}
+          // React Flow 13 follows the system color mode unless told otherwise.
+          forceColorMode="light"
           fitView
           minZoom={0.1}
           maxZoom={4}

@@ -3740,19 +3740,17 @@ describe("job execution", () => {
   it("keeps a parented import detached until verification and attaches it at publication", async () => {
     const installed = await bootstrap();
     const job = await confirmedParentImport(installed);
-    let stagedId: string | undefined;
+    // What the import and the sidebar looked like just before the publish step ran.
+    let beforePublish: { staged: Record<string, unknown> | null; sidebar: string[] } | undefined;
     const step = {
       async do<T>(name: string, callback: () => Promise<T>) {
         if (name === "publish import") {
           const staged = await env.DB.prepare(`SELECT id, parent_id, import_job_id FROM pages WHERE import_job_id = ?`)
             .bind(job.id)
-            .first<{ id: string; parent_id: string | null; import_job_id: string }>();
-          expect(staged).toMatchObject({ parent_id: null, import_job_id: job.id });
-          stagedId = staged!.id;
+            .first();
           const tree = await worker.fetch(request(installed.cookie, "/api/pages/tree"), env, createExecutionContext());
-          expect((await tree.json<{ pages: Array<{ id: string }> }>()).pages.map((page) => page.id)).not.toContain(
-            stagedId,
-          );
+          const sidebar = (await tree.json<{ pages: Array<{ id: string }> }>()).pages.map((page) => page.id);
+          beforePublish = { staged, sidebar };
         }
         return callback();
       },
@@ -3760,6 +3758,9 @@ describe("job execution", () => {
     await withAuditRequest({ ...env, AUDIT_ENABLED: "true" }, "import-publication-counts", (auditEnv) =>
       runImport(auditEnv, job, step as Parameters<typeof runImport>[2]),
     );
+    expect(beforePublish?.staged).toMatchObject({ parent_id: null, import_job_id: job.id });
+    const stagedId = beforePublish!.staged!.id as string;
+    expect(beforePublish!.sidebar).not.toContain(stagedId);
     expect(
       await env.DB.prepare(`SELECT parent_id, import_job_id FROM pages WHERE id = ?`).bind(stagedId).first(),
     ).toMatchObject({ parent_id: installed.pageId, import_job_id: null });

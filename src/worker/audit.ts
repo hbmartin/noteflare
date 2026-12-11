@@ -171,6 +171,8 @@ function auditDatabase(database: D1Database): D1Database {
     return results.slice(1, -1);
   };
   const wrap = (original: D1PreparedStatement, mutation: boolean): D1PreparedStatement => {
+    // Workers types declare D1 as classes; this wrapper implements the statement interface structurally.
+    // eslint-disable-next-line typescript/no-unsafe-class-instance-assignment
     const statement: D1PreparedStatement = {
       bind: (...values) => wrap(original.bind(...values), mutation),
       async first<T>(column?: string): Promise<T | null> {
@@ -189,6 +191,7 @@ function auditDatabase(database: D1Database): D1Database {
     originals.set(statement, { original, mutation });
     return statement;
   };
+  // eslint-disable-next-line typescript/no-unsafe-class-instance-assignment
   const wrapped: D1Database = {
     prepare(sql) {
       const normalized = sql.replace(/\/\*[\s\S]*?\*\/|--[^\n]*/g, " ").trim();

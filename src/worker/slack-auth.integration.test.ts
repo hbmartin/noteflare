@@ -789,7 +789,23 @@ describe("Slack OAuth authorization boundaries", () => {
     ).toEqual([{ installation_id: "other-installation" }]);
   });
 
-  it.each(["session revoked", "generation changed"])("reports a guarded disconnect no-op after %s", async (mode) => {
+  it.each([
+    {
+      mode: "session revoked",
+      removesLink: false,
+      async change(_user: string, sessionId: string) {
+        await env.DB.prepare("DELETE FROM session WHERE id=?").bind(sessionId).run();
+      },
+    },
+    {
+      mode: "generation changed",
+      // The generation-revocation trigger removes the original link.
+      removesLink: true,
+      async change(user: string) {
+        await env.DB.prepare("UPDATE account_security SET generation=generation+1 WHERE user_id=?").bind(user).run();
+      },
+    },
+  ])("reports a guarded disconnect no-op after $mode", async ({ change, removesLink }) => {
     const { cookie, user, workspace } = await account();
     await callback(await start(cookie));
     const session = (await env.DB.prepare("SELECT id FROM session WHERE userId=?").bind(user).first<{ id: string }>())!;
@@ -798,26 +814,20 @@ describe("Slack OAuth authorization boundaries", () => {
     ).bind(user);
     let expectedLink = await link.first();
     expect(expectedLink).not.toBeNull();
+    let linkRemoved: boolean | undefined;
     const db = new Proxy(env.DB, {
       get(target, property) {
         if (property === "batch")
           return async (statements: D1PreparedStatement[]) => {
-            if (mode === "session revoked")
-              await env.DB.prepare("DELETE FROM session WHERE id=?").bind(session.id).run();
-            else {
-              await env.DB.prepare("UPDATE account_security SET generation=generation+1 WHERE user_id=?")
-                .bind(user)
-                .run();
-              // The generation-revocation trigger removes the original link before reconnection.
-              expect(await link.first()).toBeNull();
-              // A newly connected link must survive the stale revocation request.
+            await change(user, session.id);
+            linkRemoved = (await link.first()) === null;
+            // A link connected again before the stale revocation request lands must survive it.
+            if (linkRemoved)
               await env.DB.prepare(`INSERT INTO slack_user_links(installation_id,user_id,slack_user_id,linked_at,security_generation)
               VALUES('installation',?,'UNEWER',?,1)`)
                 .bind(user, Date.now())
                 .run();
-              expectedLink = await link.first();
-              expect(expectedLink).not.toBeNull();
-            }
+            expectedLink = await link.first();
             return target.batch(statements);
           };
         const value: unknown = Reflect.get(target, property, target);
@@ -827,6 +837,8 @@ describe("Slack OAuth authorization boundaries", () => {
     await expect(
       disconnectSlackIdentity({ ...configured(), DB: db }, user, session.id, workspace),
     ).rejects.toMatchObject({ status: 409, code: "slack_link_changed" });
+    expect(linkRemoved).toBe(removesLink);
+    expect(expectedLink).not.toBeNull();
     expect(await link.first()).toEqual(expectedLink);
   });
 

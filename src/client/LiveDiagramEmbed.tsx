@@ -83,6 +83,7 @@ export function LiveDiagramEmbed({ account, pageId, title }: { account: string; 
               panOnScroll={false}
               zoomOnPinch
               panOnDrag
+              forceColorMode="light"
               fitView
               minZoom={0.1}
               maxZoom={4}
