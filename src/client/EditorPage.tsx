@@ -34,7 +34,6 @@ import {
 } from "./writing-target";
 import { collaborationUndoLifecycleExtension } from "./collaboration-undo";
 import { EditorUploads, editorUploadsExtension } from "./editor-uploads";
-import { untypedFileInsertionExtension } from "./untyped-file-insertion";
 import { deferredSyntaxExtension } from "./deferred-syntax";
 import { FindReplace, findReplaceExtension } from "./find-replace";
 import { tabsExtension, footnotesExtension, insertFootnote, selectionInsideTabs } from "./editor-feature-blocks";
@@ -1560,7 +1559,6 @@ function editorOptions(
     },
     extensions: [
       editorUploadsExtension({ manager: uploads }),
-      untypedFileInsertionExtension(),
       findReplaceExtension,
       tabsExtension,
       footnotesExtension,

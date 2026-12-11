@@ -75,6 +75,97 @@ test("an untyped dropped photo becomes an image block stored as an image", async
     .toEqual(["image/png"]);
 });
 
+for (const method of ["paste", "drop"] as const) {
+  test(`multiple untyped files kept in order after a delayed ${method} and caret move`, async ({ page }) => {
+    await signInOwner(page);
+    const created = await documentPage(page, "Original upload destination");
+    const editor = page.locator(".bn-editor");
+    await editor.click();
+    await page.keyboard.insertText("Original destination");
+    await page.keyboard.press("Enter");
+    await page.keyboard.insertText("New caret position");
+    const blocks = editor.locator(":scope > .bn-block-group > .bn-block-outer");
+    const origin = editor.getByText("Original destination", { exact: true });
+    await origin.click();
+
+    let finishFirst!: () => void;
+    const firstResponse = new Promise<void>((resolve) => {
+      finishFirst = resolve;
+    });
+    let requests = 0;
+    await page.route(`**/api/pages/${created.id}/attachments`, async (route) => {
+      if (route.request().method() === "POST" && ++requests === 1) await firstResponse;
+      await route.continue();
+    });
+    try {
+      await origin.evaluate((element, eventType) => {
+        const png = Uint8Array.from(
+          atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="),
+          (character) => character.charCodeAt(0),
+        );
+        const data = new DataTransfer();
+        data.items.add(new File([png], "untyped-photo"));
+        data.items.add(new File(["plain text"], "generic-document"));
+        if (eventType === "paste") {
+          const event = new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true });
+          if (!event.clipboardData?.files.length) Object.defineProperty(event, "clipboardData", { value: data });
+          element.dispatchEvent(event);
+          return;
+        }
+        const box = element.getBoundingClientRect();
+        element.dispatchEvent(
+          new DragEvent("drop", {
+            dataTransfer: data,
+            bubbles: true,
+            cancelable: true,
+            clientX: box.left + 15,
+            clientY: box.bottom - 3,
+          }),
+        );
+      }, method);
+      const placeholder = blocks.nth(1);
+      await expect(placeholder.getByRole("region", { name: "Uploading untyped-photo" })).toBeVisible();
+      const id = await placeholder
+        .locator('[data-content-type="file"]')
+        .evaluate((element) => element.closest("[data-id]")?.getAttribute("data-id"));
+      expect(id).toBeTruthy();
+      await editor.getByText("New caret position", { exact: true }).click();
+      finishFirst();
+
+      const promoted = blocks.nth(1).locator('[data-content-type="image"]');
+      await expect(promoted.locator("img")).toBeVisible();
+      expect(await promoted.evaluate((element) => element.closest("[data-id]")?.getAttribute("data-id"))).toBe(id);
+      await expect(blocks.nth(2).locator('[data-content-type="file"]')).toContainText("generic-document");
+      await expect(blocks.nth(3)).toContainText("New caret position");
+      expect(requests).toBe(2);
+    } finally {
+      finishFirst();
+    }
+  });
+}
+
+test("an embedded callout input keeps ownership of an untyped file paste", async ({ page }) => {
+  await signInOwner(page);
+  await documentPage(page, "File paste in a callout control");
+  const editor = page.locator(".bn-editor");
+  await editor.click();
+  await page.keyboard.type("/callout", { delay: 80 });
+  await page.getByText("Callout", { exact: true }).last().click();
+  const input = editor.getByRole("textbox", { name: "Callout icon" });
+  await input.focus();
+  const handledByEditor = await input.evaluate((element) => {
+    const data = new DataTransfer();
+    data.items.add(new File(["untyped"], "embedded-file"));
+    const event = new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true });
+    if (!event.clipboardData?.files.length) Object.defineProperty(event, "clipboardData", { value: data });
+    element.dispatchEvent(event);
+    return event.defaultPrevented;
+  });
+  expect(handledByEditor).toBe(false);
+  await expect(editor.locator('[data-content-type="file"]')).toHaveCount(0);
+  await expect(input).toBeFocused();
+});
+
 test("a failed pasted file retries in its original block with one attachment identity", async ({ page }) => {
   await signInOwner(page);
   const created = await documentPage(page, "Upload lifecycle");

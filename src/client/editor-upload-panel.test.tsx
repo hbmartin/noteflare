@@ -5,12 +5,20 @@ import { act, fireEvent, render, screen } from "@testing-library/react";
 import type { ContextType, ReactNode } from "react";
 import { expect, it, vi } from "vitest";
 
-it("settles native file-panel cancellation without replacing the existing file or showing failure", async () => {
-  let finish!: (url: string) => void;
+it.each([
+  { outcome: "cancellation", result: "", expectedUrl: "/api/attachments/existing", expectedName: "existing.txt" },
+  {
+    outcome: "detection",
+    result: { mediaBlockType: "image", props: { name: "replacement", url: "/api/attachments/detected" } },
+    expectedUrl: "/api/attachments/detected",
+    expectedName: "replacement",
+  },
+])("keeps the native file-panel block type after $outcome", async ({ result, expectedUrl, expectedName }) => {
+  let finish!: (update: string | Record<string, unknown>) => void;
   const editor = BlockNoteEditor.create({
     initialContent: [{ id: "media", type: "file", props: { url: "/api/attachments/existing", name: "existing.txt" } }],
     uploadFile: () =>
-      new Promise<string>((resolve) => {
+      new Promise<string | Record<string, unknown>>((resolve) => {
         finish = resolve;
       }),
   });
@@ -22,7 +30,7 @@ it("settles native file-panel cancellation without replacing the existing file o
     FilePanel: {
       TabPanel: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
       FileInput: ({ onChange }: ComponentProps["FilePanel"]["FileInput"]) => (
-        <button onClick={() => onChange(new File(["replacement"], "replacement.txt"))}>Choose replacement</button>
+        <button onClick={() => onChange(new File(["replacement"], "replacement"))}>Choose replacement</button>
       ),
     },
   } as unknown as ContextType<typeof ComponentsContext>;
@@ -36,10 +44,13 @@ it("settles native file-panel cancellation without replacing the existing file o
     );
     fireEvent.click(screen.getByRole("button", { name: "Choose replacement" }));
     expect(loading).toHaveBeenLastCalledWith(true);
-    await act(async () => finish(""));
+    await act(async () => finish(result));
     expect(loading).toHaveBeenLastCalledWith(false);
-    expect(update).not.toHaveBeenCalled();
-    expect(editor.getBlock("media")?.props).toMatchObject({ url: "/api/attachments/existing", name: "existing.txt" });
+    expect(update).toHaveBeenCalledTimes(result === "" ? 0 : 1);
+    expect(editor.getBlock("media")).toMatchObject({
+      type: "file",
+      props: { url: expectedUrl, name: expectedName },
+    });
     expect(mounted.container.querySelector(".bn-error-text")).toBeNull();
     mounted.unmount();
   } finally {

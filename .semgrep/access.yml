@@ -11,5 +11,6 @@ rules:
       exclude:
         - /src/worker/page-visibility.ts
     pattern-either:
-      - pattern-regex: \bimport_job_id\s+IS\s+NULL\b
-      - pattern-regex: \b\w+\.visibility\s*=\s*'workspace'
+      - pattern-regex: (?i:\bimport_job_id\s+IS\s+NULL\b)
+      - pattern-regex: (?i:\b\w+\s*\.\s*visibility)\s*=\s*'workspace'
+      - pattern-regex: (?i:\b(?:WHERE|AND|OR|ON)\b\s*\(*\s*visibility)\s*=\s*'workspace'

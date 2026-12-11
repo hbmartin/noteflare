@@ -70,7 +70,7 @@ import { createAuth, requireEditor, requireMember, requireOwner } from "./auth";
 import { pruneSecurityState, requireSecurity } from "./security";
 import { ARCHIVE_DISCONNECT_RUN_LIMIT, processArchiveDisconnectTargets, processDueArchiveDisconnects } from "./archive";
 import {
-  detectUploadMime,
+  finalizeCompletedUpload,
   isInlineMime,
   isUnsafeMime,
   MAX_ATTACHMENT_BYTES,
@@ -80,7 +80,6 @@ import {
   storedUploadMime,
   UPLOAD_SESSION_TTL_MS,
 } from "./attachments";
-import { isGenericMediaType } from "../shared/file-signature";
 import {
   acceptPageDeletion,
   acceptedDeletionJob,
@@ -5499,6 +5498,7 @@ app.post("/api/mentions/read", async (c) => {
 
 type AttachmentRow = {
   id: string;
+  upload_request_hash: string | null;
   workspace_id: string;
   page_id: string;
   r2_key: string;
@@ -5754,25 +5754,32 @@ function uploadJson(session: UploadSessionRow) {
   };
 }
 
-function sameUpload(
-  session: UploadSessionRow,
-  expected: {
-    pageId: string;
-    name: string;
-    mime: string;
-    size: number;
-    contentSha256: string | null;
-    requestHash: string;
-  },
-) {
+type UploadIdentity = {
+  pageId: string;
+  name: string;
+  mime: string;
+  size: number;
+  contentSha256: string | null;
+  requestHash: string;
+};
+
+function sameUpload(session: UploadSessionRow, expected: UploadIdentity) {
+  // The request hash includes the original MIME even if an older Worker changed the session's MIME.
   return (
     session.page_id === expected.pageId &&
     session.name === expected.name &&
-    session.mime === expected.mime &&
     session.size === expected.size &&
     session.content_sha256 === expected.contentSha256 &&
-    session.request_hash === expected.requestHash
+    session.request_hash === expected.requestHash &&
+    session.state !== "reaping" &&
+    session.state !== "aborting"
   );
+}
+
+function sameCompletedUpload(attachment: AttachmentRow, expected: UploadIdentity) {
+  // Only a recorded original request can match when the stored type differs.
+  const mime = attachment.upload_request_hash === expected.requestHash ? attachment.mime : expected.mime;
+  return sameAttachment(attachment, { ...expected, mime });
 }
 
 // The size of one part, which is fixed for every part except the last. R2 rejects a
@@ -5791,7 +5798,10 @@ app.post("/api/pages/:id/uploads", async (c) => {
   requirePageEditor(page);
   const body = await jsonBody(c.req.raw);
   const name = normalizeFilename(text(body.name, "name", 400));
-  const mime = body.mime === undefined ? "application/octet-stream" : text(body.mime, "mime", 200);
+  const mime =
+    body.mime === undefined || (typeof body.mime === "string" && !body.mime.trim())
+      ? "application/octet-stream"
+      : text(body.mime, "mime", 200);
   const size = Number(body.size);
   if (!Number.isInteger(size) || size <= 0) {
     throw new HttpError(422, "invalid_input", "size must be a positive integer.");
@@ -5820,8 +5830,7 @@ app.post("/api/pages/:id/uploads", async (c) => {
   const expected = { pageId: page.id, name, mime, size, contentSha256, requestHash };
   const completed = await attachmentById(c.env, member.workspace.id, id);
   if (completed) {
-    const detectedReplay = isGenericMediaType(mime) && sameAttachment(completed, { ...expected, mime: completed.mime });
-    if (!sameAttachment(completed, expected) && !detectedReplay) {
+    if (!sameCompletedUpload(completed, expected)) {
       throw new HttpError(409, "idempotency_key_reused", "That attachment id already describes another file.");
     }
     return c.json({ status: "committed", attachment: attachmentJson(completed), replayed: true });
@@ -5830,7 +5839,7 @@ app.post("/api/pages/:id/uploads", async (c) => {
     .bind(id, member.workspace.id)
     .first<UploadSessionRow>();
   if (existing) {
-    if (!sameUpload(existing, expected) || existing.state === "reaping" || existing.state === "aborting") {
+    if (!sameUpload(existing, expected)) {
       throw new HttpError(409, "idempotency_key_reused", "That attachment id is already used by another upload.");
     }
     return c.json({ status: existing.state, upload: uploadJson(existing), replayed: true });
@@ -5842,11 +5851,13 @@ app.post("/api/pages/:id/uploads", async (c) => {
   });
   const timestamp = now();
   try {
-    await c.env.DB.prepare(
+    // The attachment can commit while R2 opens this request's multipart session.
+    const inserted = await c.env.DB.prepare(
       `INSERT INTO attachment_uploads
          (id, workspace_id, page_id, r2_key, r2_upload_id, name, mime, size, part_size, part_count,
           created_by, created_at, updated_at, next_attempt_at, state, request_hash, content_sha256)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)`,
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?
+        WHERE NOT EXISTS (SELECT 1 FROM attachments WHERE id = ?)`,
     )
       .bind(
         id,
@@ -5865,8 +5876,12 @@ app.post("/api/pages/:id/uploads", async (c) => {
         timestamp + UPLOAD_SESSION_TTL_MS,
         requestHash,
         contentSha256,
+        id,
       )
       .run();
+    if (!inserted.meta.changes) {
+      throw new HttpError(409, "idempotency_key_reused", "That attachment id already describes another file.");
+    }
   } catch (error) {
     // Nothing records this upload yet, so abandoning it here would leak parts with no
     // row for the reaper to find them by.
@@ -5880,7 +5895,7 @@ app.post("/api/pages/:id/uploads", async (c) => {
       );
     });
     const completedReplay = await attachmentById(c.env, member.workspace.id, id);
-    if (completedReplay && sameAttachment(completedReplay, expected)) {
+    if (completedReplay && sameCompletedUpload(completedReplay, expected)) {
       return c.json({ status: "committed", attachment: attachmentJson(completedReplay), replayed: true });
     }
     const replay = await c.env.DB.prepare(`SELECT * FROM attachment_uploads WHERE id = ? AND workspace_id = ?`)
@@ -6067,28 +6082,15 @@ app.post("/api/uploads/:uploadId/complete", async (c) => {
   if (session.state !== "r2_complete") {
     throw new HttpError(503, "upload_completion_in_progress", "The upload is still being finalised. Retry it.");
   }
-  await detectUploadMime(c.env, session);
-
-  const timestamp = now();
-  // If this batch fails, the completed R2 object and r2_complete row are deliberately
-  // preserved. A retry only commits metadata; it never completes the upload again.
-  await c.env.DB.batch([
-    c.env.DB.prepare(
-      `INSERT INTO attachments
-           (id, workspace_id, page_id, r2_key, name, mime, size, content_sha256, created_by, created_at)
-         SELECT id, workspace_id, page_id, r2_key, name, mime, size, content_sha256, created_by, ?
-           FROM attachment_uploads WHERE id = ? AND state = 'r2_complete'`,
-    ).bind(timestamp, session.id),
-    c.env.DB.prepare(
-      `UPDATE attachment_uploads SET state = 'committed', updated_at = ? WHERE id = ? AND state = 'r2_complete'`,
-    ).bind(timestamp, session.id),
-    c.env.DB.prepare(`DELETE FROM attachment_uploads WHERE id = ? AND state = 'committed'`).bind(session.id),
-    ...refreshPageSearchV2Statements(c.env.DB, session.page_id),
-  ]);
+  // A failed commit leaves the R2 object and the original session ready to retry.
+  const committed = await finalizeCompletedUpload(c.env, session);
   const attachment = await attachmentById(c.env, member.workspace.id, session.id);
   if (!attachment)
     throw new HttpError(503, "attachment_commit_failed", "The completed upload metadata was not committed.");
-  return c.json({ status: "committed", attachment: attachmentJson(attachment), replayed: false }, 201);
+  return c.json(
+    { status: "committed", attachment: attachmentJson(attachment), replayed: !committed },
+    committed ? 201 : 200,
+  );
 });
 
 app.delete("/api/uploads/:uploadId", async (c) => {

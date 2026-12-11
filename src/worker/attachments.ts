@@ -119,30 +119,20 @@ export function storedUploadMime(declared: string, bytes: Uint8Array, uploadPath
     logger.warn("upload.type_mismatch", "attachments", "An upload's declared type does not match its bytes.", {
       uploadPath,
       declaredType: mismatch.declared,
-      detectedType: mismatch.detected ?? "unknown",
+      detectedType: mismatch.detected,
     });
   }
   return type || "application/octet-stream";
 }
 
-/**
- * Fills in a completed multipart upload's type from its first bytes before its metadata commits. R2 keeps
- * the type declared when the upload started, so the attachment routes serve the type recorded in D1.
- */
-export async function detectUploadMime(env: Env, session: { id: string; r2_key: string; mime: string }) {
-  if (!isGenericMediaType(session.mime) && !/^(image|video)\//i.test(session.mime)) return;
+export type CompletedUpload = { id: string; page_id: string; r2_key: string; mime: string };
+
+async function detectUploadMime(env: Env, session: CompletedUpload): Promise<string> {
+  if (!isGenericMediaType(session.mime) && !/^(image|video)\//i.test(session.mime)) return session.mime;
   try {
     const head = await env.BUCKET.get(session.r2_key, { range: { offset: 0, length: FILE_SIGNATURE_BYTES } });
-    if (!head) return;
-    const mime = storedUploadMime(session.mime, new Uint8Array(await head.arrayBuffer()), "multipart");
-    if (mime === session.mime) return;
-    await env.DB.prepare(
-      `UPDATE attachment_uploads SET mime = ?, updated_at = ? WHERE id = ? AND state = 'r2_complete'`,
-    )
-      .bind(mime, Date.now(), session.id)
-      .run();
+    if (head) return storedUploadMime(session.mime, new Uint8Array(await head.arrayBuffer()), "multipart");
   } catch (error) {
-    // Detection only improves the type; the declared type still commits.
     logger.warn(
       "upload.type_detection_failed",
       "attachments",
@@ -151,6 +141,27 @@ export async function detectUploadMime(env: Env, session: { id: string; r2_key: 
       error,
     );
   }
+  return session.mime;
+}
+
+/** Keep the original request in the session until the attachment and its replay identity commit together. */
+export async function finalizeCompletedUpload(env: Env, session: CompletedUpload) {
+  const mime = await detectUploadMime(env, session);
+  const timestamp = Date.now();
+  const [inserted] = await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO attachments
+           (id, workspace_id, page_id, r2_key, name, mime, size, content_sha256, created_by, created_at, upload_request_hash)
+         SELECT id, workspace_id, page_id, r2_key, name, ?, size, content_sha256, created_by, ?, request_hash
+           FROM attachment_uploads WHERE id = ? AND state = 'r2_complete'`,
+    ).bind(mime, timestamp, session.id),
+    env.DB.prepare(
+      `UPDATE attachment_uploads SET state = 'committed', updated_at = ? WHERE id = ? AND state = 'r2_complete'`,
+    ).bind(timestamp, session.id),
+    env.DB.prepare(`DELETE FROM attachment_uploads WHERE id = ? AND state = 'committed'`).bind(session.id),
+    ...refreshPageSearchV2Statements(env.DB, session.page_id),
+  ]);
+  return inserted!.meta.changes > 0;
 }
 
 /** Clamps a client's part-size hint into the range R2 and Workers both accept. */
@@ -375,21 +386,7 @@ async function resolveCompletedUpload(env: Env, id: string) {
   try {
     const page = await env.DB.prepare(`SELECT 1 found FROM pages WHERE id = ?`).bind(claimed.page_id).first();
     if (page) {
-      await detectUploadMime(env, claimed);
-      const timestamp = Date.now();
-      await env.DB.batch([
-        env.DB.prepare(
-          `INSERT INTO attachments
-               (id, workspace_id, page_id, r2_key, name, mime, size, content_sha256, created_by, created_at)
-             SELECT id, workspace_id, page_id, r2_key, name, mime, size, content_sha256, created_by, ?
-               FROM attachment_uploads WHERE id = ? AND state = 'r2_complete'`,
-        ).bind(timestamp, id),
-        env.DB.prepare(
-          `UPDATE attachment_uploads SET state = 'committed', updated_at = ? WHERE id = ? AND state = 'r2_complete'`,
-        ).bind(timestamp, id),
-        env.DB.prepare(`DELETE FROM attachment_uploads WHERE id = ? AND state = 'committed'`).bind(id),
-        ...refreshPageSearchV2Statements(env.DB, claimed.page_id),
-      ]);
+      await finalizeCompletedUpload(env, claimed);
       return true;
     }
     await env.BUCKET.delete(claimed.r2_key);

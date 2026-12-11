@@ -18,6 +18,12 @@ export async function examples() {
   // ruleid: page-visibility-inline
   const spaced = `(? = 'owner' OR s.visibility = 'workspace' OR sm.user_id IS NOT NULL)`;
 
+  // ruleid: page-visibility-inline
+  const lowercase = "select id from pages where import_job_id is null";
+
+  // ruleid: page-visibility-inline
+  const unqualified = "select id from spaces where (visibility = 'workspace')";
+
   // ok: page-visibility-inline
   await env.DB.prepare(`SELECT p.* FROM pages p WHERE p.id = ? AND ${pageStateSql()} AND ${spaceVisibleSql()}`).run();
 
@@ -30,5 +36,5 @@ export async function examples() {
   // ok: page-visibility-inline
   await env.DB.prepare("UPDATE spaces SET visibility = 'workspace' WHERE id = ?").bind(id).run();
 
-  return [staged, condition, spaced];
+  return [staged, condition, spaced, lowercase, unqualified];
 }

@@ -1,6 +1,5 @@
 import { jitteredBackoff } from "../shared/retry";
 import { api, ApiClientError } from "./api";
-import { withDetectedType } from "./file-type";
 
 /**
  * Attachment uploads, single-shot for small files and chunked for everything else.
@@ -114,14 +113,11 @@ async function completeUpload(uploadId: string, signal?: AbortSignal) {
 
 export async function uploadAttachment(
   pageId: string,
-  original: File,
+  file: File,
   onProgress?: (fraction: number) => void,
   options: { attachmentId?: string; signal?: AbortSignal; onFinalizing?: () => void } = {},
 ) {
   const attachmentId = options.attachmentId ?? crypto.randomUUID();
-  options.signal?.throwIfAborted();
-  // A photo picked or dropped without a type is stored as the image it is.
-  const file = await withDetectedType(original);
   options.signal?.throwIfAborted();
   if (file.size <= SINGLE_SHOT_BYTES) {
     const body = new FormData();
@@ -136,10 +132,11 @@ export async function uploadAttachment(
     return result.attachment;
   }
 
-  const started = await api<{
-    upload?: { id: string; partSize: number; partCount: number };
-    attachment?: UploadedAttachment;
-  }>(`/api/pages/${pageId}/uploads`, {
+  const started = await api<
+    UploadStatus & {
+      upload?: { id: string; partSize: number; partCount: number };
+    }
+  >(`/api/pages/${pageId}/uploads`, {
     method: "POST",
     signal: options.signal,
     body: JSON.stringify({
@@ -156,6 +153,11 @@ export async function uploadAttachment(
   if (!started.upload)
     throw new ApiClientError(502, "invalid_upload_response", "The upload session could not be opened.");
   const { id, partSize, partCount } = started.upload;
+  if (started.status === "completing" || started.status === "r2_complete") {
+    onProgress?.(1);
+    options.onFinalizing?.();
+    return completeUpload(id, options.signal);
+  }
   const parts = new AbortController();
   const signal = options.signal ? AbortSignal.any([parts.signal, options.signal]) : parts.signal;
   try {

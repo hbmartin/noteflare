@@ -113,6 +113,23 @@ describe("uploadAttachment", () => {
     expect(completions).toBe(2);
   });
 
+  it.each(["completing", "r2_complete"])("resumes %s without sending parts again", async (status) => {
+    const size = 9 * 1024 * 1024;
+    const attachment = { id: "u1", pageId: "p1", name: "clip", mime: "video/mp4", size };
+    vi.mocked(api).mockResolvedValueOnce({ status, upload: { id: "u1", partSize: 5 * 1024 * 1024, partCount: 2 } });
+    vi.mocked(api).mockResolvedValueOnce({ attachment });
+    const onFinalizing = vi.fn();
+    const file = fileOfSize(size, "clip", "");
+    await expect(uploadAttachment("p1", file, undefined, { onFinalizing })).resolves.toEqual(attachment);
+    expect(onFinalizing).toHaveBeenCalledOnce();
+    expect(vi.mocked(api).mock.calls.map(([path]) => path)).toEqual([
+      "/api/pages/p1/uploads",
+      "/api/uploads/u1/complete",
+    ]);
+    const [, start] = vi.mocked(api).mock.calls[0]!;
+    expect(JSON.parse(start?.body as string)).toMatchObject({ mime: "application/octet-stream", name: "clip" });
+  });
+
   it("preserves the session after retryable completion failures", async () => {
     vi.mocked(api).mockImplementation(async (path: string) => {
       if (path === "/api/pages/p1/uploads") {
