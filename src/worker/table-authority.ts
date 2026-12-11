@@ -81,6 +81,7 @@ import { taskColumns } from "../shared/tasks";
 import { acceptedPageDeletionSql } from "./deletion-policy";
 import { logger } from "./observability";
 import { publicTaskRowIds } from "./public-task-rows";
+import { pageStateSql, spaceVisibleSql } from "./page-visibility";
 
 export type ProjectionStatement = { sql: string; binds: (string | number | null)[] };
 const REPAIR_ENTITY_LIMIT = 100;
@@ -621,7 +622,7 @@ export class TableAuthority extends DurableObject<Env> {
       const form =
         await this.env.DB.prepare(`SELECT f.fields_json,si.user_id principal_id FROM public_forms f JOIN service_identities si ON si.workspace_id=f.workspace_id JOIN pages p ON p.id=f.page_id JOIN table_authority a ON a.page_id=p.id
         WHERE f.id=? AND f.version=? AND f.active=1 AND (f.expires_at IS NULL OR f.expires_at>?) AND f.page_id=? AND f.workspace_id=?
-        AND p.archived_at IS NULL AND p.import_job_id IS NULL AND p.is_task_list=0 AND a.state='do' AND a.generation=?`)
+        AND ${pageStateSql()} AND p.is_task_list=0 AND a.state='do' AND a.generation=?`)
           .bind(actor.form.id, actor.form.version, Date.now(), actor.pageId, actor.workspaceId, actor.generation)
           .first<{ fields_json: string; principal_id: string }>();
       if (!form || this.repairWork || this.meta().repairIntent)
@@ -634,7 +635,7 @@ export class TableAuthority extends DurableObject<Env> {
     const page =
       await this.env.DB.prepare(`SELECT p.id,p.is_task_list,p.locked_at,wm.role,s.visibility,sm.role space_role,a.state,a.generation FROM pages p JOIN spaces s ON s.id=p.space_id
       JOIN workspace_members wm ON wm.workspace_id=p.workspace_id AND wm.user_id=? LEFT JOIN space_members sm ON sm.space_id=s.id AND sm.user_id=wm.user_id
-      JOIN table_authority a ON a.page_id=p.id WHERE p.id=? AND p.workspace_id=? AND p.kind='table' AND p.archived_at IS NULL AND p.import_job_id IS NULL ${actor.authorization ? `AND (${actor.authorization.sql})` : ""}`)
+      JOIN table_authority a ON a.page_id=p.id WHERE p.id=? AND p.workspace_id=? AND p.kind='table' AND ${pageStateSql()} ${actor.authorization ? `AND (${actor.authorization.sql})` : ""}`)
         .bind(actor.userId, actor.pageId, actor.workspaceId, ...(actor.authorization?.binds ?? []))
         .first<{
           is_task_list: number;
@@ -1088,7 +1089,7 @@ export class TableAuthority extends DurableObject<Env> {
           after = url.searchParams.get("after") ?? "";
         if (!targetId || !targetRowId) return fail("Choose a target row.");
         const allowed = await this.env.DB.prepare(
-          "SELECT 1 FROM pages source JOIN pages target ON source.space_id=target.space_id AND source.workspace_id=target.workspace_id WHERE source.id=? AND target.id=? AND target.archived_at IS NULL AND target.import_job_id IS NULL",
+          `SELECT 1 FROM pages source JOIN pages target ON source.space_id=target.space_id AND source.workspace_id=target.workspace_id WHERE source.id=? AND target.id=? AND ${pageStateSql({ page: "target" })}`,
         )
           .bind(actor.pageId, targetId)
           .first();
@@ -1104,7 +1105,7 @@ export class TableAuthority extends DurableObject<Env> {
           await this.env.DB.prepare(`SELECT DISTINCT p.id,a.generation,p.title FROM table_relation_sources relation
           JOIN pages p ON p.id=relation.source_page_id JOIN pages target ON target.id=? AND target.space_id=p.space_id AND target.workspace_id=p.workspace_id
           JOIN table_authority a ON a.page_id=p.id AND a.state='do'
-          WHERE relation.target_page_id=? AND relation.deleted=0 AND p.archived_at IS NULL AND p.import_job_id IS NULL AND p.id>? ORDER BY p.id LIMIT 20`)
+          WHERE relation.target_page_id=? AND relation.deleted=0 AND ${pageStateSql()} AND p.id>? ORDER BY p.id LIMIT 20`)
             .bind(actor.pageId, actor.pageId, after)
             .all<{ id: string; generation: number; title: string }>();
         const sources = await Promise.all(
@@ -1328,7 +1329,7 @@ export class TableAuthority extends DurableObject<Env> {
   private async relatedInput(actor: TableActor, targetPageId: string, rowIds: string[]): Promise<RelationInput> {
     const sameSpace = async () =>
       await this.env.DB.prepare(`SELECT a.generation FROM pages source JOIN pages target ON source.space_id=target.space_id AND source.workspace_id=target.workspace_id JOIN table_authority a ON a.page_id=target.id
-      WHERE source.id=? AND target.id=? AND target.archived_at IS NULL AND target.import_job_id IS NULL AND a.state='do'`)
+      WHERE source.id=? AND target.id=? AND ${pageStateSql({ page: "target" })} AND a.state='do'`)
         .bind(actor.pageId, targetPageId)
         .first<{ generation: number }>();
     const target = await sameSpace();
@@ -1428,7 +1429,7 @@ export class TableAuthority extends DurableObject<Env> {
         if (columns.get(columnId) !== "person" || !Array.isArray(value)) continue;
         if (value.length > 100) return fail("Too many people.");
         const rows = await this.env.DB.prepare(
-          `SELECT wm.user_id id,u.name FROM workspace_members wm JOIN user u ON u.id=wm.user_id JOIN pages p ON p.workspace_id=wm.workspace_id JOIN spaces s ON s.id=p.space_id LEFT JOIN space_members sm ON sm.user_id=wm.user_id AND sm.space_id=s.id WHERE p.id=? AND wm.user_id IN (SELECT value FROM json_each(?)) AND (wm.role='owner' OR s.visibility='workspace' OR sm.user_id IS NOT NULL)`,
+          `SELECT wm.user_id id,u.name FROM workspace_members wm JOIN user u ON u.id=wm.user_id JOIN pages p ON p.workspace_id=wm.workspace_id JOIN spaces s ON s.id=p.space_id LEFT JOIN space_members sm ON sm.user_id=wm.user_id AND sm.space_id=s.id WHERE p.id=? AND wm.user_id IN (SELECT value FROM json_each(?)) AND ${spaceVisibleSql("wm.role")}`,
         )
           .bind(actor.pageId, JSON.stringify(value))
           .all<{ id: string; name: string }>();
@@ -1448,7 +1449,7 @@ export class TableAuthority extends DurableObject<Env> {
   }
   private async people(actor: TableActor) {
     const current = await this.env.DB.prepare(
-      "SELECT u.id,u.name FROM user u JOIN workspace_members wm ON wm.user_id=u.id JOIN pages p ON p.workspace_id=wm.workspace_id JOIN spaces s ON s.id=p.space_id LEFT JOIN space_members sm ON sm.user_id=u.id AND sm.space_id=s.id WHERE p.id=? AND (wm.role='owner' OR s.visibility='workspace' OR sm.user_id IS NOT NULL) ORDER BY u.name,u.id",
+      `SELECT u.id,u.name FROM user u JOIN workspace_members wm ON wm.user_id=u.id JOIN pages p ON p.workspace_id=wm.workspace_id JOIN spaces s ON s.id=p.space_id LEFT JOIN space_members sm ON sm.user_id=u.id AND sm.space_id=s.id WHERE p.id=? AND ${spaceVisibleSql("wm.role")} ORDER BY u.name,u.id`,
     )
       .bind(actor.pageId)
       .all<{ id: string; name: string }>();

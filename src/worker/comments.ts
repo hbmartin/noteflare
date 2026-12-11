@@ -9,6 +9,7 @@ import { notificationFanoutStatements } from "./notifications";
 import { refreshPageSearchV2Statements } from "./search-index";
 import { correlationHeaders, logger } from "./observability";
 import { webhookEventStatements } from "./webhooks";
+import { memberPageVisibleSql } from "./page-visibility";
 
 const COMMENT_BODY_MAX_BYTES = 32 * 1024;
 const COMMENT_BODY_MAX_NODES = 2_000;
@@ -346,8 +347,7 @@ export async function setCommentReaction(
   const permission = `EXISTS (SELECT 1 FROM pages p JOIN spaces s ON s.id=p.space_id
     JOIN workspace_members wm ON wm.workspace_id=p.workspace_id AND wm.user_id=?
     LEFT JOIN space_members sm ON sm.space_id=s.id AND sm.user_id=wm.user_id
-    WHERE p.id=? AND p.archived_at IS NULL AND p.import_job_id IS NULL
-      AND (wm.role='owner' OR s.visibility='workspace' OR sm.user_id IS NOT NULL))`;
+    WHERE p.id=? AND ${memberPageVisibleSql({ role: "wm.role" })})`;
   if (present) {
     await env.DB.prepare(
       `INSERT OR IGNORE INTO comment_reactions(comment_id,user_id,emoji,created_at)

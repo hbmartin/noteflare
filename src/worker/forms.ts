@@ -2,6 +2,7 @@ import { setUsageIdentity } from "./usage";
 import type { Env } from "./env";
 import { requireMember, requireOwner } from "./auth";
 import { pageForMember } from "./page-access";
+import { pageStateSql } from "./page-visibility";
 import { queryTable, tableRegistry } from "./table-service";
 import { tableActorSignature, type TableActor } from "./table-authority";
 import { formFields, type FormField } from "../shared/public-forms";
@@ -31,7 +32,7 @@ export async function liveForm(env: Env, key: string): Promise<PublicForm | null
   requireFormChallenge(env);
   const form =
     await env.DB.prepare(`SELECT f.* FROM public_forms f JOIN pages p ON p.id=f.page_id JOIN table_authority a ON a.page_id=p.id
-    WHERE f.url_key=? AND f.active=1 AND (f.expires_at IS NULL OR f.expires_at>?) AND p.archived_at IS NULL AND p.import_job_id IS NULL AND p.is_task_list=0 AND a.state='do'`)
+    WHERE f.url_key=? AND f.active=1 AND (f.expires_at IS NULL OR f.expires_at>?) AND ${pageStateSql()} AND p.is_task_list=0 AND a.state='do'`)
       .bind(key, Date.now())
       .first<PublicForm>();
   if (form) setUsageIdentity(form.workspace_id, form.page_id);

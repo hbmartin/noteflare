@@ -4,6 +4,7 @@ import type { Env, MemberContext } from "./env";
 import type { PageJsonRow } from "./page-row";
 import { HttpError } from "./http";
 import type { ReadDatabase } from "./read-session";
+import { pageStateSql, spaceVisibleSql } from "./page-visibility";
 
 export type PageRow = PageJsonRow & {
   created_by: string;
@@ -35,14 +36,6 @@ export function requirePageEditor(page: PageRow) {
 /** Content writes stop while a page is locked; structure, comments and sharing do not. */
 export function requirePageUnlocked(page: Pick<PageJsonRow, "locked_at">) {
   if (page.locked_at) throw new HttpError(409, "page_locked", "This page is locked. Unlock it to edit.");
-}
-
-/** SQL expressions supplied here are fixed by callers, never request input. */
-export function spaceVisibleSql(role = "?", aliases = { space: "s", grant: "sm" }) {
-  return `(${role} = 'owner' OR ${aliases.space}.visibility = 'workspace' OR ${aliases.grant}.user_id IS NOT NULL)`;
-}
-export function pageReadableSql(includeArchived = false) {
-  return `p.import_job_id IS NULL${includeArchived ? "" : " AND p.archived_at IS NULL"}`;
 }
 
 export async function spaceForMember(env: Env, member: MemberContext, spaceId: string) {
@@ -92,7 +85,7 @@ export async function pageForMember(
        ${live ? "JOIN workspace_members wm ON wm.workspace_id=p.workspace_id AND wm.user_id=?" : ""}
        JOIN spaces s ON s.id = p.space_id AND s.workspace_id = p.workspace_id
        LEFT JOIN space_members sm ON sm.space_id = s.id AND sm.user_id = ${live ? "wm.user_id" : "?"}
-      WHERE p.id = ? AND p.workspace_id = ? AND ${pageReadableSql(includeArchived)}
+      WHERE p.id = ? AND p.workspace_id = ? AND ${pageStateSql({ archived: includeArchived ? "include" : "exclude" })}
         AND ${spaceVisibleSql(live ? "wm.role" : "?")}`,
   )
     .bind(member.user.id, pageId, member.workspace.id, ...(live ? [] : [member.role]))

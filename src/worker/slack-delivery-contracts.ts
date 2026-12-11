@@ -1,5 +1,6 @@
 import type { Env } from "./env";
 import { slackRecoveryEligibleSql } from "./slack-auth-policy";
+import { pageStateSql } from "./page-visibility";
 
 export type DeliveryOutcome = "completed" | "paused" | "competing" | "retryable" | "uncertain";
 
@@ -197,7 +198,7 @@ export function thumbnailEligibilitySql(artifact = "r", now = Date.now(), recove
     JOIN slack_channel_subscriptions m ON m.space_id=p.space_id AND (m.page_id IS NULL OR m.page_id=p.id)
     JOIN slack_installations installation ON installation.id=m.installation_id
     WHERE p.id=${artifact}.page_id AND p.content_epoch=${artifact}.content_epoch AND d.thumbnail_hash=${artifact}.content_sha256
-      AND d.thumbnail_r2_key=${artifact}.thumbnail_r2_key AND p.archived_at IS NULL AND p.import_job_id IS NULL AND p.is_template=0
+      AND d.thumbnail_r2_key=${artifact}.thumbnail_r2_key AND ${pageStateSql({ templates: "exclude" })}
       AND installation.id=${artifact}.installation_id AND installation.generation=${artifact}.installation_generation
       AND installation.disconnected_at IS NULL AND m.cadence='digest'
       AND (m.validation_state='valid' OR ${mappingDeliveryPauseSql("m", now)})

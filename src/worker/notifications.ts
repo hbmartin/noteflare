@@ -29,6 +29,7 @@ import {
   slackChannelFanoutStatements,
 } from "./slack";
 import { currentObservabilityContext, logger, recordMetric, safeTelemetryErrorMessage, traced } from "./observability";
+import { memberPageVisibleSql, pageStateSql, spaceVisibleSql } from "./page-visibility";
 
 export const NOTIFICATION_EVENT_TYPES = [
   "mention",
@@ -143,11 +144,11 @@ export function notificationFanoutStatements(database: D1Database, fanout: Notif
            JOIN pages p ON p.id = ? AND p.workspace_id = wm.workspace_id
            JOIN spaces s ON s.id = p.space_id
            LEFT JOIN space_members sm ON sm.space_id = s.id AND sm.user_id = recipient.value
-          WHERE (? IS NULL OR recipient.value <> ?) AND p.archived_at IS NULL AND p.import_job_id IS NULL AND p.is_template = 0
+          WHERE (? IS NULL OR recipient.value <> ?) AND ${pageStateSql({ templates: "exclude" })}
             AND (? IS NULL OR p.content_epoch = ?)
             AND (? IS NULL OR EXISTS(SELECT 1 FROM task_mutation_receipts tr WHERE tr.workspace_id=p.workspace_id AND tr.actor_id=? AND tr.operation_id=? AND tr.detail_page_id=p.id))
             AND (? IS NULL OR EXISTS(SELECT 1 FROM table_row_pages link WHERE link.row_id=? AND link.page_id=p.id))
-            AND (wm.role = 'owner' OR s.visibility = 'workspace' OR sm.user_id IS NOT NULL)
+            AND ${spaceVisibleSql("wm.role")}
             AND (? IS NULL OR EXISTS (SELECT 1 FROM date_reminders reminder
               WHERE reminder.id=? AND reminder.generation=? AND reminder.state='delivered'
                 AND reminder.delivery_receipt_id=?))
@@ -208,7 +209,7 @@ export function notificationFanoutStatements(database: D1Database, fanout: Notif
     database
       .prepare(`INSERT OR IGNORE INTO workspace_activity(id,workspace_id,page_id,space_id,actor_id,thread_id,event_type,created_at,slack_eligible,contributor_ids_json)
       SELECT ?,p.workspace_id,p.id,p.space_id,nullif(?,''),?,?,?,?,? FROM pages p WHERE p.id=? AND p.workspace_id=?
-        AND p.archived_at IS NULL AND p.import_job_id IS NULL AND p.is_template=0
+        AND ${pageStateSql({ templates: "exclude" })}
         AND (? IS NULL OR p.content_epoch=?)
         AND ? IN ('mention','reply','thread_resolved','thread_reopened','page_edit')
         AND (SELECT activity_enabled FROM round2_runtime WHERE id=1)=1`)
@@ -268,9 +269,8 @@ const ACCESSIBLE_NOTIFICATION_SQL = `
   LEFT JOIN user actor ON actor.id = n.actor_id
   LEFT JOIN notification_preferences preference
     ON preference.user_id = n.user_id AND preference.event_type = n.event_type
- WHERE n.user_id = ? AND n.workspace_id = ? AND p.archived_at IS NULL AND p.import_job_id IS NULL
-   AND p.is_template = 0
-   AND (wm.role = 'owner' OR s.visibility = 'workspace' OR sm.user_id IS NOT NULL)`;
+ WHERE n.user_id = ? AND n.workspace_id = ?
+   AND ${memberPageVisibleSql({ role: "wm.role", templates: "exclude" })}`;
 
 const NOTIFICATION_COLUMNS = `
   n.id, n.event_type, n.actor_id, actor.name actor_name, actor.email actor_email,
@@ -318,8 +318,7 @@ export async function markNotifications(
     JOIN spaces s ON s.id = p.space_id AND s.workspace_id = p.workspace_id
     LEFT JOIN space_members sm ON sm.space_id = s.id AND sm.user_id = ?
     WHERE p.id = notifications.page_id AND p.workspace_id = notifications.workspace_id
-      AND p.archived_at IS NULL AND p.import_job_id IS NULL AND p.is_template = 0
-      AND (? = 'owner' OR s.visibility = 'workspace' OR sm.user_id IS NOT NULL)
+      AND ${memberPageVisibleSql({ templates: "exclude" })}
   )`;
   // An explicit selection, even an empty one, never widens into the mark-all branch.
   if (ids !== null) {
@@ -483,8 +482,8 @@ export async function listSubscriptions(env: Env, member: MemberContext) {
        LEFT JOIN space_members sm ON sm.space_id = s.id AND sm.user_id = subscription.user_id
       WHERE subscription.user_id = ? AND subscription.workspace_id = ? AND s.workspace_id = ?
         AND (subscription.resource_type = 'space'
-          OR (p.archived_at IS NULL AND p.import_job_id IS NULL AND p.is_template = 0))
-        AND (? = 'owner' OR s.visibility = 'workspace' OR sm.user_id IS NOT NULL)
+          OR (${pageStateSql({ templates: "exclude" })}))
+        AND ${spaceVisibleSql()}
       ORDER BY subscription.created_at DESC, subscription.id`,
   )
     .bind(member.user.id, member.workspace.id, member.workspace.id, member.role)
@@ -1152,9 +1151,8 @@ function digestSuppressionStatements(
   const inaccessible = `NOT EXISTS(SELECT 1 FROM pages p JOIN spaces s ON s.id=p.space_id
     JOIN workspace_members m ON m.workspace_id=p.workspace_id AND m.user_id=?
     LEFT JOIN space_members sm ON sm.space_id=s.id AND sm.user_id=m.user_id
-    WHERE p.id=c.page_id AND p.workspace_id=? AND p.archived_at IS NULL
-      AND p.import_job_id IS NULL AND p.is_template=0
-      AND (m.role='owner' OR s.visibility='workspace' OR sm.user_id IS NOT NULL))`;
+    WHERE p.id=c.page_id AND p.workspace_id=?
+      AND ${memberPageVisibleSql({ role: "m.role", templates: "exclude" })})`;
   const covered = `WITH covered AS (
     SELECT c.id,r.id recipient_id,r.user_id FROM json_each(?) selected
     JOIN page_change_recipients anchor ON anchor.id=selected.value

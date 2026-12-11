@@ -38,6 +38,7 @@ import {
   round2WakeStatement,
   resumeSlackFileCleanup,
 } from "./slack-delivery-contracts";
+import { pageStateSql, spaceVisibleSql } from "./page-visibility";
 export { SLACK_MIRROR_SCOPES } from "./slack-delivery-contracts";
 export { SLACK_REDRIVE_STALE_MS } from "./slack-outbox";
 
@@ -2157,12 +2158,14 @@ function escapeSlackMrkdwn(value: string) {
   return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll("|", "¦");
 }
 
+// The actor's space access, removed again below for departures.
+const channelActorSpaceAccessSql = spaceVisibleSql("wm.role", { space: "sp" });
 const channelActorAccessSql = `(
   EXISTS (SELECT 1 FROM workspace_members wm JOIN spaces sp ON sp.workspace_id = wm.workspace_id AND sp.id = page.space_id
     JOIN slack_protected_accounts protection ON protection.user_id=wm.user_id
     LEFT JOIN space_members sm ON sm.space_id = sp.id AND sm.user_id = wm.user_id
     WHERE wm.workspace_id = page.workspace_id AND wm.user_id = event.actor_id
-      AND (wm.role = 'owner' OR sp.visibility = 'workspace' OR sm.user_id IS NOT NULL))
+      AND ${channelActorSpaceAccessSql})
   OR EXISTS (
     WITH RECURSIVE ancestors(id, parent_id) AS (
       SELECT id, parent_id FROM pages WHERE id = page.id AND workspace_id = page.workspace_id
@@ -2185,13 +2188,13 @@ export const channelActivityActorAccessSql = channelActorAccessSql.replace(
 // A departure may hide page details, but its actor must still hold the original
 // workspace authority and the capabilities required for this activity.
 export const channelActivityActorAuthoritySql = channelActivityActorAccessSql
-  .replace("AND (wm.role = 'owner' OR sp.visibility = 'workspace' OR sm.user_id IS NOT NULL)", "")
+  .replace(`AND ${channelActorSpaceAccessSql}`, "")
   .replace("JOIN pages grant_page ON grant_page.id = grant_row.root_page_id AND grant_page.archived_at IS NULL", "");
 
 export const slackBulkCandidateSql = `e.round2_state='pending' AND e.delivered_at IS NULL AND e.suppressed_at IS NULL
   AND installation.generation=r.installation_generation AND installation.disconnected_at IS NULL
   AND m.installation_id=r.installation_id AND m.channel_id=r.channel_id AND e.event_type=r.event_type
-  AND page.import_job_id IS NULL AND page.is_template=0
+  AND ${pageStateSql({ page: "page", archived: "include", templates: "exclude" })}
   AND EXISTS(SELECT 1 FROM workspace_members owner WHERE owner.workspace_id=installation.workspace_id AND owner.user_id=m.created_by AND owner.role='owner')
   AND ${channelActivityActorAuthoritySql.replaceAll("event.", "e.")}
   AND (${channelActivityActorAccessSql.replaceAll("event.", "e.")} OR page.archived_at IS NOT NULL OR page.space_id<>m.space_id)
@@ -2401,7 +2404,7 @@ export async function handleSlackEvent(env: Env, payload: SlackEventPayload) {
     if (!pageId) continue;
     const page = await env.DB.prepare(
       `SELECT p.id, p.title, p.kind, p.plain_text, p.space_id, s.name space_name, s.visibility,
-              (? = 'owner' OR s.visibility = 'workspace' OR sm.user_id IS NOT NULL) accessible,
+              ${spaceVisibleSql()} accessible,
               EXISTS (SELECT 1 FROM slack_channel_subscriptions subscription
                 WHERE subscription.installation_id = ? AND subscription.channel_id = ?
                   AND subscription.space_id = p.space_id AND (subscription.page_id IS NULL OR subscription.page_id = p.id)) mapped,
@@ -2411,7 +2414,7 @@ export async function handleSlackEvent(env: Env, payload: SlackEventPayload) {
                   AND (subscription.page_id IS NULL OR subscription.page_id = p.id)) actionable
          FROM pages p JOIN spaces s ON s.id = p.space_id
          LEFT JOIN space_members sm ON sm.space_id = s.id AND sm.user_id = ?
-        WHERE p.id = ? AND p.workspace_id = ? AND p.archived_at IS NULL AND p.import_job_id IS NULL AND p.is_template = 0`,
+        WHERE p.id = ? AND p.workspace_id = ? AND ${pageStateSql({ templates: "exclude" })}`,
     )
       .bind(
         member.role,
@@ -2665,7 +2668,7 @@ export async function deliverSlackUnfurl(env: Env, unfurlId: string, outboxId: s
     if (!pageId) continue;
     const access = await env.DB.prepare(
       `SELECT s.visibility,
-              (wm.role = 'owner' OR s.visibility = 'workspace' OR sm.user_id IS NOT NULL) accessible,
+              ${spaceVisibleSql("wm.role")} accessible,
               EXISTS (SELECT 1 FROM slack_channel_subscriptions subscription
                 WHERE subscription.installation_id = ? AND subscription.channel_id = ?
                   AND subscription.space_id = p.space_id
@@ -2674,8 +2677,8 @@ export async function deliverSlackUnfurl(env: Env, unfurlId: string, outboxId: s
          JOIN spaces s ON s.id = p.space_id
          JOIN workspace_members wm ON wm.workspace_id = p.workspace_id AND wm.user_id = ?
          LEFT JOIN space_members sm ON sm.space_id = s.id AND sm.user_id = wm.user_id
-        WHERE p.id = ? AND p.workspace_id = ? AND p.archived_at IS NULL
-          AND p.import_job_id IS NULL AND p.is_template = 0`,
+        WHERE p.id = ? AND p.workspace_id = ?
+          AND ${pageStateSql({ templates: "exclude" })}`,
     )
       .bind(row.id, row.channel_id, row.user_id, pageId, row.workspace_id)
       .first<{ visibility: "workspace" | "private"; accessible: number; mapped: number }>();

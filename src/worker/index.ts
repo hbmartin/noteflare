@@ -50,17 +50,18 @@ import { taskListStatements, listTasks, mutateTask, requireTaskProjectionReady, 
 import { acceptSlackReply, acceptSlackThreadAction, setSlackMirror } from "./slack-threads";
 import { acceptSlackWorkspaceInteraction, openSlackSearch, purgeExpiredSlackSearchSessions } from "./slack-workspace";
 import {
-  pageForMember,
+  editableSpaceForMember,
   effectiveSpaceRole,
-  sidebarHiddenPageIds,
+  pageForMember,
   requirePageEditor,
   requirePageUnlocked,
+  sidebarHiddenPageIds,
   spaceForMember,
-  editableSpaceForMember,
   spacesForMember,
   type PageRow,
   type SpaceRow,
 } from "./page-access";
+import { memberPageVisibleSql, pageStateSql, spaceEditableSql, spaceVisibleSql } from "./page-visibility";
 import { mentionsInbox, markMentionsRead } from "./mentions-inbox";
 import { generateJitteredKeyBetween, generateNJitteredKeysBetween } from "fractional-indexing-jittered";
 import { Hono, type Context } from "hono";
@@ -1109,9 +1110,8 @@ async function activeTablePage<T = unknown>(
        FROM pages p
        JOIN spaces s ON s.id = p.space_id AND s.workspace_id = p.workspace_id
        LEFT JOIN space_members sm ON sm.space_id = s.id AND sm.user_id = ?
-      WHERE p.id = ? AND p.workspace_id = ? ${includeArchived ? "" : "AND p.archived_at IS NULL"}
-        AND p.import_job_id IS NULL
-        AND (? = 'owner' OR s.visibility = 'workspace' OR sm.user_id IS NOT NULL)`,
+      WHERE p.id = ? AND p.workspace_id = ?
+        AND ${memberPageVisibleSql({ archived: includeArchived ? "include" : "exclude" })}`,
   )
     .bind(...extra.binds, member.user.id, pageId, member.workspace.id, member.role)
     .first<PageRow & T>();
@@ -1900,9 +1900,8 @@ app.get("/api/favorites", async (c) => {
       JOIN pages p ON p.id = f.page_id
       JOIN spaces s ON s.id = p.space_id
       LEFT JOIN space_members sm ON sm.space_id = s.id AND sm.user_id = ?
-     WHERE f.user_id = ? AND p.workspace_id = ? AND p.archived_at IS NULL
-       AND p.is_template = 0 AND p.import_job_id IS NULL
-       AND (? = 'owner' OR s.visibility = 'workspace' OR sm.user_id IS NOT NULL)
+     WHERE f.user_id = ? AND p.workspace_id = ?
+       AND ${memberPageVisibleSql({ templates: "exclude" })}
      ORDER BY f.position, p.id`,
   )
     .bind(member.user.id, member.user.id, member.workspace.id, member.role)
@@ -1948,8 +1947,8 @@ app.get("/api/spaces/:id/pins", async (c) => {
   const space = await spaceForMember(c.env, member, c.req.param("id"));
   const rows = await c.env.DB.prepare(
     `SELECT p.* FROM space_pins sp JOIN pages p ON p.id = sp.page_id
-      WHERE sp.space_id = ? AND p.space_id = ? AND p.archived_at IS NULL
-        AND p.is_template = 0 AND p.import_job_id IS NULL
+      WHERE sp.space_id = ? AND p.space_id = ?
+        AND ${pageStateSql({ templates: "exclude" })}
       ORDER BY sp.position, p.id`,
   )
     .bind(space.id, space.id)
@@ -2009,9 +2008,8 @@ app.get("/api/tags", async (c) => {
       LEFT JOIN (
         SELECT p.id FROM pages p JOIN spaces s ON s.id = p.space_id
         LEFT JOIN space_members sm ON sm.space_id = s.id AND sm.user_id = ?
-        WHERE p.workspace_id = ? AND p.archived_at IS NULL
-          AND p.import_job_id IS NULL AND p.is_template = 0
-          AND (? = 'owner' OR s.visibility = 'workspace' OR sm.user_id IS NOT NULL)
+        WHERE p.workspace_id = ?
+          AND ${memberPageVisibleSql({ templates: "exclude" })}
       ) visible ON visible.id = pt.page_id
      WHERE t.workspace_id = ? GROUP BY t.id ORDER BY lower(t.name), t.id`,
   )
@@ -2153,9 +2151,9 @@ app.get("/api/templates", async (c) => {
     `SELECT p.* FROM pages p
       JOIN spaces s ON s.id = p.space_id
       LEFT JOIN space_members sm ON sm.space_id = s.id AND sm.user_id = ?
-     WHERE p.workspace_id = ? AND p.is_template = 1 AND p.archived_at IS NULL AND p.import_job_id IS NULL
+     WHERE p.workspace_id = ? AND ${pageStateSql({ templates: "only" })}
        AND (? IS NULL OR p.space_id = ?)
-       AND (? = 'owner' OR s.visibility = 'workspace' OR sm.user_id IS NOT NULL)
+       AND ${spaceVisibleSql()}
      ORDER BY s.position, p.position, p.id`,
   )
     .bind(member.user.id, member.workspace.id, requestedSpaceId ?? null, requestedSpaceId ?? null, member.role)
@@ -2580,7 +2578,7 @@ app.get("/api/jobs", async (c) => {
       LEFT JOIN spaces s ON s.id = j.space_id
       LEFT JOIN space_members sm ON sm.space_id = s.id AND sm.user_id = ?
      WHERE j.workspace_id = ? AND j.requested_by = ?
-       AND (j.space_id IS NULL OR ? = 'owner' OR s.visibility = 'workspace' OR sm.user_id IS NOT NULL)
+       AND (j.space_id IS NULL OR ${spaceVisibleSql()})
      ORDER BY j.created_at DESC, j.id DESC LIMIT ?`,
   )
     .bind(member.user.id, member.workspace.id, member.user.id, member.role, limit)
@@ -3399,7 +3397,7 @@ app.get("/api/pages/tree", async (c) => {
       LEFT JOIN space_members sm ON sm.space_id = s.id AND sm.user_id = ?
      WHERE p.workspace_id = ? AND p.archived_at IS ${archived ? "NOT " : ""}NULL
        ${archived ? `AND NOT ${ACCEPTED_PAGE_DELETION_SQL}` : ""}
-       ${archived ? "" : "AND p.is_template = 0"} AND p.import_job_id IS NULL
+       AND ${pageStateSql({ archived: "include", templates: archived ? "include" : "exclude" })}
        AND p.id NOT IN (
          WITH RECURSIVE hidden(id) AS (
            SELECT page_id FROM page_import_sources WHERE source_role = 'table_row_detail'
@@ -3408,7 +3406,7 @@ app.get("/api/pages/tree", async (c) => {
            SELECT child.id FROM pages child JOIN hidden ON child.parent_id = hidden.id
          ) SELECT id FROM hidden
        )
-       AND (? = 'owner' OR s.visibility = 'workspace' OR sm.user_id IS NOT NULL)
+       AND ${spaceVisibleSql()}
      ORDER BY p.position, p.id`,
     )
     .bind(member.user.id, member.workspace.id, member.role)
@@ -5122,9 +5120,8 @@ app.get("/api/mentions/suggestions", async (c) => {
       `SELECT p.id, p.title, p.icon FROM pages p
         JOIN spaces s ON s.id = p.space_id
         LEFT JOIN space_members sm ON sm.space_id = s.id AND sm.user_id = ?
-        WHERE p.workspace_id = ? AND p.archived_at IS NULL AND p.title LIKE ? ESCAPE '\\'
-          AND p.import_job_id IS NULL AND p.is_template = 0
-          AND (? = 'owner' OR s.visibility = 'workspace' OR sm.user_id IS NOT NULL)
+        WHERE p.workspace_id = ? AND p.title LIKE ? ESCAPE '\\'
+          AND ${memberPageVisibleSql({ templates: "exclude" })}
         ORDER BY CASE WHEN p.title LIKE ? ESCAPE '\\' THEN 0 ELSE 1 END, p.title, p.id LIMIT 10`,
     )
       .bind(member.user.id, member.workspace.id, pattern, member.role, `${escapedQuery}%`)
@@ -5292,10 +5289,8 @@ function linkedHostAuthorization(host: PageRow, member: MemberContext) {
         JOIN spaces s ON s.id=host.space_id AND s.workspace_id=host.workspace_id
         JOIN workspace_members member ON member.workspace_id=host.workspace_id AND member.user_id=?
         LEFT JOIN space_members grant ON grant.space_id=s.id AND grant.user_id=member.user_id
-        WHERE host.id=? AND host.workspace_id=? AND host.archived_at IS NULL AND host.import_job_id IS NULL
-          AND (member.role='owner' OR (member.role<>'viewer'
-            AND (s.visibility='workspace' OR grant.user_id IS NOT NULL)
-            AND (grant.role IS NULL OR grant.role='editor')))`,
+        WHERE host.id=? AND host.workspace_id=? AND ${pageStateSql({ page: "host" })}
+          AND ${spaceEditableSql("member.role", { grant: "grant" })}`,
     binds: [member.user.id, host.id, member.workspace.id],
   };
 }
@@ -5413,9 +5408,8 @@ app.get("/api/pages/:id/backlinks", async (c) => {
        FROM page_references reference JOIN pages source ON source.id = reference.source_page_id
        JOIN spaces s ON s.id = source.space_id
        LEFT JOIN space_members sm ON sm.space_id = s.id AND sm.user_id = ?
-      WHERE reference.target_page_id = ? AND source.workspace_id = ? AND source.archived_at IS NULL
-        AND source.import_job_id IS NULL AND source.is_template = 0
-        AND (? = 'owner' OR s.visibility = 'workspace' OR sm.user_id IS NOT NULL)
+      WHERE reference.target_page_id = ? AND source.workspace_id = ?
+        AND ${memberPageVisibleSql({ page: "source", templates: "exclude" })}
       ORDER BY source.updated_at DESC, source.id`,
     )
     .bind(member.user.id, page.id, member.workspace.id, member.role)
@@ -5434,8 +5428,7 @@ app.get("/api/mentions/unread-count", async (c) => {
        LEFT JOIN mention_reads reads
          ON reads.workspace_id = mention.workspace_id AND reads.user_id = mention.target_user_id
       WHERE mention.workspace_id = ? AND mention.target_user_id = ?
-        AND source.import_job_id IS NULL AND source.is_template = 0
-        AND (? = 'owner' OR s.visibility = 'workspace' OR sm.user_id IS NOT NULL)
+        AND ${memberPageVisibleSql({ page: "source", templates: "exclude" })}
         AND mention.first_seen_at > COALESCE(reads.read_at, 0)`,
   )
     .bind(member.user.id, member.workspace.id, member.user.id, member.role)
@@ -5493,8 +5486,7 @@ app.post("/api/mentions/read", async (c) => {
        LEFT JOIN mention_reads reads
          ON reads.workspace_id = mention.workspace_id AND reads.user_id = mention.target_user_id
       WHERE mention.workspace_id = ? AND mention.target_user_id = ?
-        AND source.import_job_id IS NULL AND source.is_template = 0
-        AND (? = 'owner' OR s.visibility = 'workspace' OR sm.user_id IS NOT NULL)
+        AND ${memberPageVisibleSql({ page: "source", templates: "exclude" })}
         AND mention.first_seen_at > COALESCE(reads.read_at, 0)`,
   )
     .bind(member.user.id, member.workspace.id, member.user.id, member.role)

@@ -1,5 +1,6 @@
 import type { Env, MemberContext } from "./env";
 import { pageJson, type PageJsonRow } from "./page-row";
+import { memberPageVisibleSql } from "./page-visibility";
 
 export type MentionCursor = { firstSeenAt: number; pageId: string };
 
@@ -24,8 +25,7 @@ export async function mentionsInbox(
        LEFT JOIN mention_reads reads
          ON reads.workspace_id = mention.workspace_id AND reads.user_id = mention.target_user_id
       WHERE mention.workspace_id = ? AND mention.target_user_id = ? AND mention.first_seen_at <= ?
-        AND source.import_job_id IS NULL AND source.is_template = 0
-        AND (? = 'owner' OR space.visibility = 'workspace' OR sm.user_id IS NOT NULL)
+        AND ${memberPageVisibleSql({ page: "source", archived: "include", templates: "exclude", space: "space" })}
         AND (? IS NULL OR mention.first_seen_at < ?
           OR (mention.first_seen_at = ? AND source.id > ?))
       ORDER BY mention.first_seen_at DESC, source.id LIMIT ?`,

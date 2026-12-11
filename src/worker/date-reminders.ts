@@ -6,6 +6,7 @@ import { HttpError } from "./http";
 import { notificationFanoutStatements } from "./notifications";
 import { correlationHeaders, logger, recordMetric } from "./observability";
 import type { PageRow } from "./page-access";
+import { memberPageVisibleSql } from "./page-visibility";
 
 type ReminderRow = {
   id: string;
@@ -480,8 +481,7 @@ async function deliverDueDateReminders(env: Env) {
           JOIN workspace_members wm ON wm.workspace_id=p.workspace_id AND wm.user_id=?
           LEFT JOIN space_members sm ON sm.space_id=s.id AND sm.user_id=?
          WHERE p.id=? AND p.workspace_id=? AND p.content_epoch=?
-           AND p.archived_at IS NULL AND p.import_job_id IS NULL AND p.is_template=0
-           AND (wm.role='owner' OR s.visibility='workspace' OR sm.user_id IS NOT NULL)`,
+           AND ${memberPageVisibleSql({ role: "wm.role", templates: "exclude" })}`,
       )
         .bind(row.user_id, row.user_id, row.page_id, row.workspace_id, row.content_epoch)
         .first<{ space_id: string; content_epoch: number }>();

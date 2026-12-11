@@ -24,6 +24,7 @@ import { tableTemplateSnapshot } from "./table-service";
 import { computeRowFormulas } from "../shared/table-computed";
 import { copyDownloadArtifact } from "./job-artifacts";
 import { isErrorCell, prepareFormulaEvaluation } from "../shared/formula";
+import { memberPageVisibleSql, pageStateSql } from "./page-visibility";
 
 const EXPORT_MAX_BYTES = 64 * 1024 * 1024;
 const LINKED_DIAGRAM_ASSET_LIMIT = 64;
@@ -141,8 +142,7 @@ async function linkedDiagramAssets(
            ON projection.page_id = page.id AND projection.content_epoch = page.content_epoch
         WHERE page.id IN (SELECT value FROM json_each(?))
           AND page.workspace_id = ? AND page.kind = 'diagram'
-          AND page.archived_at IS NULL AND page.import_job_id IS NULL
-          AND (member.role = 'owner' OR space.visibility = 'workspace' OR space_member.user_id IS NOT NULL)`,
+          AND ${memberPageVisibleSql({ page: "page", role: "member.role", space: "space", grant: "space_member" })}`,
     )
       .bind(
         requestedBy,
@@ -641,7 +641,7 @@ async function runExportObserved(env: Env, job: JobRow, step: Pick<WorkflowStep,
     await deleteR2Prefix(env.BUCKET, `jobs/${job.id}/attempts/${job.attempt}/output/`);
     const page = await env.DB.prepare(
       `SELECT id, workspace_id, content_epoch, kind, title, is_task_list, cover_attachment_id, cover_x, cover_y FROM pages
-        WHERE id = ? AND workspace_id = ? AND space_id = ? AND import_job_id IS NULL AND is_template = 0`,
+        WHERE id = ? AND workspace_id = ? AND space_id = ? AND ${pageStateSql({ page: "", archived: "include", templates: "exclude" })}`,
     )
       .bind(options.pageId, job.workspace_id, job.space_id)
       .first<ExportPage>();

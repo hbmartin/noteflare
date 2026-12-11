@@ -2,6 +2,7 @@ import { hostnameApi, hostnameResult, lookupHostname, leaseHostname, releaseHost
 import type { Env } from "./env";
 import { requireMember, requireOwner } from "./auth";
 import { spaceForMember } from "./page-access";
+import { pageStateSql } from "./page-visibility";
 import { HttpError, assertSameOrigin } from "./http";
 import {
   publicationConfig,
@@ -65,8 +66,7 @@ export type PublicationPage = {
 };
 /** Only trusted SQL aliases are supplied by the publication queries below. */
 function ordinaryPublicationPage(alias = "") {
-  const p = alias ? `${alias}.` : "";
-  return `${p}archived_at IS NULL AND ${p}import_job_id IS NULL AND ${p}is_template=0`;
+  return pageStateSql({ page: alias, templates: "exclude" });
 }
 /** Explicit owner-facing contract: private captures and provenance never cross this boundary. */
 function settingsSite(pub: Publication, roots: string[]) {

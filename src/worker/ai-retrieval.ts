@@ -4,7 +4,7 @@ import { semanticMatches, type RetrievalStatus } from "./semantic";
 import { readSemanticSource } from "./semantic-source";
 import { SEMANTIC_VERSION } from "./semantic-model";
 import { HttpError, sha256 } from "./http";
-import { pageReadableSql, spaceVisibleSql } from "./page-access";
+import { pageStateSql, spaceVisibleSql } from "./page-visibility";
 import { ACCEPTED_PAGE_DELETION_SQL } from "./deletion-policy";
 
 /** One primary statement authorizes the complete evidence set without making
@@ -15,7 +15,7 @@ export async function readableAiSourceIds(env: Env, member: MemberContext, ids: 
     JOIN workspace_members wm ON wm.workspace_id=p.workspace_id AND wm.user_id=?
     JOIN spaces s ON s.id=p.space_id AND s.workspace_id=p.workspace_id
     LEFT JOIN space_members sm ON sm.space_id=s.id AND sm.user_id=wm.user_id
-    WHERE p.workspace_id=? AND p.id IN (SELECT value FROM json_each(?)) AND ${pageReadableSql()} AND ${spaceVisibleSql("wm.role")} AND NOT ${ACCEPTED_PAGE_DELETION_SQL}`)
+    WHERE p.workspace_id=? AND p.id IN (SELECT value FROM json_each(?)) AND ${pageStateSql()} AND ${spaceVisibleSql("wm.role")} AND NOT ${ACCEPTED_PAGE_DELETION_SQL}`)
     .bind(member.user.id, member.workspace.id, JSON.stringify(ids))
     .all<{ id: string }>();
   return new Set(rows.results.map((row) => row.id));

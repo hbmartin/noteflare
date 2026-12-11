@@ -3,12 +3,13 @@ import { CHANNEL_EVENT_TYPES } from "../shared/activity";
 import type { Env, MemberContext } from "./env";
 import { HttpError } from "./http";
 import { contributorsJsonSql, eventContributors } from "./contributor-identity";
+import { pageStateSql, spaceVisibleSql } from "./page-visibility";
 
 export const OPEN_THREAD_COUNT_SQL = `(SELECT count(*) FROM comment_threads t WHERE t.page_id=p.id AND t.resolved_at IS NULL)`;
 export const TASK_STATUS_SQL = `(SELECT coalesce(substr(c.select_value,length(r.page_id)+2),'todo')
  FROM table_row_pages link JOIN table_rows r ON r.id=link.row_id JOIN pages list ON list.id=r.page_id AND list.is_task_list=1
  LEFT JOIN table_cells c ON c.row_id=r.id AND c.column_id=r.page_id||'-status'
- WHERE link.page_id=p.id AND list.archived_at IS NULL AND list.import_job_id IS NULL)`;
+ WHERE link.page_id=p.id AND ${pageStateSql({ page: "list" })})`;
 type ActivityRow = {
   id: string;
   page_id: string;
@@ -81,7 +82,7 @@ export async function listActivity(
     const mapping = await env.DB.prepare(`SELECT m.space_id,m.page_id,m.event_types_json,m.channel_id,m.installation_id
       FROM slack_channel_subscriptions m JOIN slack_installations i ON i.id=m.installation_id JOIN spaces s ON s.id=m.space_id
       WHERE m.id=? AND i.workspace_id=? AND i.disconnected_at IS NULL
-      AND (?='owner' OR s.visibility='workspace' OR EXISTS(SELECT 1 FROM space_members WHERE space_id=s.id AND user_id=?))`)
+      AND ${spaceVisibleSql("?", { grantCondition: "EXISTS(SELECT 1 FROM space_members WHERE space_id=s.id AND user_id=?)" })}`)
       .bind(query.mappingId, member.workspace.id, member.role, member.user.id)
       .first<{
         space_id: string;
@@ -139,8 +140,8 @@ export async function listActivity(
     ${OPEN_THREAD_COUNT_SQL} unresolved_threads,${TASK_STATUS_SQL} task_status
     FROM pages p JOIN spaces s ON s.id=p.space_id
     ${open ? "" : "JOIN workspace_activity a ON a.page_id=p.id LEFT JOIN user actor ON actor.id=a.actor_id"}
-    WHERE p.workspace_id=? AND (?='owner' OR s.visibility='workspace' OR EXISTS(SELECT 1 FROM space_members WHERE space_id=s.id AND user_id=?))
-      AND p.import_job_id IS NULL AND p.is_template=0
+    WHERE p.workspace_id=? AND ${spaceVisibleSql("?", { grantCondition: "EXISTS(SELECT 1 FROM space_members WHERE space_id=s.id AND user_id=?)" })}
+      AND ${pageStateSql({ archived: "include", templates: "exclude" })}
       ${open ? `AND p.archived_at IS NULL AND (${OPEN_THREAD_COUNT_SQL}>0 OR ${TASK_STATUS_SQL} IN ('todo','doing'))` : ""}
       ${scope} ORDER BY ${open ? "p.id" : "a.created_at DESC,a.id DESC"} LIMIT ?`)
       .bind(...binds, limit + 1)

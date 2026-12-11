@@ -13,7 +13,8 @@ import { beginReadSession, type ReadDatabase } from "./read-session";
 import { semanticMatches, type RetrievalStatus } from "./semantic";
 import { seal, unseal } from "./ai-auth";
 import { sha256 } from "./http";
-import { pageForMember, sidebarHiddenPageIds, SIDEBAR_HIDDEN_ANCESTORS_SQL } from "./page-access";
+import { pageForMember, SIDEBAR_HIDDEN_ANCESTORS_SQL, sidebarHiddenPageIds } from "./page-access";
+import { pageStateSql, spaceVisibleSql } from "./page-visibility";
 import { HttpError } from "./http";
 import { ACCEPTED_PAGE_DELETION_SQL } from "./deletion-policy";
 import { pageJson, type PageJsonRow } from "./page-row";
@@ -40,7 +41,7 @@ export async function normalizeQueuedTitles(database: ReadDatabase, workspaceId?
         .prepare(`UPDATE page_title_titles AS t SET normalized_title=json_extract(input.value,'$.normalized')
         FROM json_each(?) input JOIN pages p ON p.id=json_extract(input.value,'$.id')
         WHERE t.page_id=p.id AND p.title=json_extract(input.value,'$.title') AND p.updated_at=json_extract(input.value,'$.updated_at')
-        AND p.is_template=0 AND p.import_job_id IS NULL`)
+        AND ${pageStateSql({ archived: "include", templates: "exclude" })}`)
         .bind(payload),
       database
         .prepare(`DELETE FROM page_title_normalization_queue WHERE page_id IN(
@@ -185,10 +186,9 @@ export async function searchPages(
   const conditions = [
     "page_search_v2 MATCH ?",
     "p.workspace_id = ?",
-    "p.import_job_id IS NULL",
-    "p.is_template = 0",
+    pageStateSql({ archived: "include", templates: "exclude" }),
     `NOT ${ACCEPTED_PAGE_DELETION_SQL}`,
-    "(? = 'owner' OR s.visibility = 'workspace' OR sm.user_id IS NOT NULL)",
+    spaceVisibleSql(),
   ];
   const whereBindings: unknown[] = [match, member.workspace.id, member.role];
   const { filters } = request;
@@ -325,10 +325,10 @@ export async function searchTitles(
         `SELECT p.*, s.name space_name, s.icon space_icon
          FROM pages p JOIN spaces s ON s.id = p.space_id
          LEFT JOIN space_members sm ON sm.space_id = s.id AND sm.user_id = ?
-        WHERE p.workspace_id = ? AND p.import_job_id IS NULL AND p.is_template = 0
-          AND p.archived_at IS NULL AND instr(lower(p.title), lower(?)) > 0
+        WHERE p.workspace_id = ? AND ${pageStateSql({ templates: "exclude" })}
+          AND instr(lower(p.title), lower(?)) > 0
           AND (? IS NULL OR p.kind = ?)
-          AND (? = 'owner' OR s.visibility = 'workspace' OR sm.user_id IS NOT NULL)
+          AND ${spaceVisibleSql()}
           ${sidebarFilter}
         ORDER BY CASE WHEN lower(trim(p.title)) = lower(?) THEN 0
                       WHEN instr(lower(p.title), lower(?)) = 1 THEN 1 ELSE 2 END,
@@ -387,10 +387,9 @@ async function hydrateSearch(env: Env, member: MemberContext, ids: string[], fil
   const conditions = [
     "p.id IN (SELECT value FROM json_each(?))",
     "p.workspace_id=?",
-    "p.import_job_id IS NULL",
-    "p.is_template=0",
+    pageStateSql({ archived: "include", templates: "exclude" }),
     `NOT ${ACCEPTED_PAGE_DELETION_SQL}`,
-    "(wm.role='owner' OR s.visibility='workspace' OR sm.user_id IS NOT NULL)",
+    spaceVisibleSql("wm.role"),
   ];
   const values: unknown[] = [JSON.stringify(ids), member.workspace.id];
   if (filters.spaceId) {

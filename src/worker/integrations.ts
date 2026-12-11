@@ -4,6 +4,7 @@ import { sha256Hex } from "../shared/import-integrity";
 import { bytesToBase64Url } from "../shared/security";
 import type { Env, MemberContext } from "./env";
 import { HttpError } from "./http";
+import { pageStateSql } from "./page-visibility";
 
 export type IntegrationCapabilities = {
   readContent: boolean;
@@ -371,7 +372,7 @@ export async function pageForIntegration(
          JOIN ancestors child ON parent.id = child.parent_id WHERE parent.workspace_id = ?
      )
      SELECT page.* FROM pages page WHERE page.id = ? AND page.workspace_id = ?
-       AND page.import_job_id IS NULL ${includeTrash ? "" : "AND page.archived_at IS NULL"}
+       AND ${pageStateSql({ page: "page", archived: includeTrash ? "include" : "exclude" })}
        AND EXISTS (
          SELECT 1 FROM integration_grants grant_row
            JOIN pages grant_page ON grant_page.id = grant_row.root_page_id AND grant_page.archived_at IS NULL

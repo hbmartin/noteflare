@@ -3,6 +3,7 @@ import { generateJitteredKeyBetween } from "fractional-indexing-jittered";
 import type { Env, MemberContext } from "./env";
 import { HttpError, sha256 } from "./http";
 import { effectiveSpaceRole, pageForMember } from "./page-access";
+import { memberPageVisibleSql, spaceEditableSql } from "./page-visibility";
 import { canonicalJson, sha256Hex } from "../shared/import-integrity";
 import { ID_PATTERN, PAGE_TITLE_MAX } from "../shared/validation";
 import {
@@ -76,8 +77,7 @@ const TASK_FROM = `FROM table_rows r JOIN pages list ON list.id=r.page_id AND li
  LEFT JOIN user u ON u.id=assignee.text_value
  LEFT JOIN table_cells status ON status.row_id=r.id AND status.column_id=list.id||'-status'
  LEFT JOIN table_cells due ON due.row_id=r.id AND due.column_id=list.id||'-due'
- WHERE list.workspace_id=? AND list.archived_at IS NULL AND list.import_job_id IS NULL
- AND (?='owner' OR s.visibility='workspace' OR sm.user_id IS NOT NULL)`;
+ WHERE list.workspace_id=? AND ${memberPageVisibleSql({ page: "list" })}`;
 
 type TaskCursor =
   | { list: true; position: number; id: string }
@@ -581,8 +581,8 @@ export async function mutateTask(
       WHERE st.page_id=? AND st.revision=? AND l.token_hash=? AND l.holder_session_id=? AND l.expires_at>? AND p.archived_at IS NULL
         AND EXISTS(SELECT 1 FROM workspace_members wm JOIN spaces s ON s.id=p.space_id
           LEFT JOIN space_members sm ON sm.space_id=s.id AND sm.user_id=wm.user_id
-          WHERE wm.workspace_id=p.workspace_id AND wm.user_id=? AND wm.role<>'viewer'
-          AND (wm.role='owner' OR (s.visibility='workspace' AND coalesce(sm.role,'editor')='editor') OR sm.role='editor')))
+          WHERE wm.workspace_id=p.workspace_id AND wm.user_id=?
+          AND ${spaceEditableSql("wm.role")}))
       AND NOT EXISTS(SELECT 1 FROM task_mutation_receipts WHERE workspace_id=? AND actor_id=? AND operation_id=?) ${authorization ? `AND ${authorization.sql}` : ""}
       ${body.archived === false ? `AND NOT (${TASK_DELETION_PENDING_SQL})` : ""}`;
     const guards = [

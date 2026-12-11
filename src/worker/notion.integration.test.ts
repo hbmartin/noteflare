@@ -616,12 +616,22 @@ describe("Notion-compatible API", () => {
     expect(withChild.markdown).toContain("Child specification");
     expect(withChild.markdown).toContain("?page=");
     expect(withChild.unknown_block_ids).toEqual([]);
+    const searchIds = async () =>
+      (await client.search({ query: "Child specification" })).results.map((result) => result.id);
+    expect(await searchIds()).toContain(child.id);
     await env.DB.prepare(`UPDATE pages SET is_template=1 WHERE id=?`).bind(child.id).run();
     const withoutTemplate = await client.pages.retrieveMarkdown({ page_id: installed.pageId });
     expect(withoutTemplate.markdown).not.toContain("Child specification");
     await env.DB.prepare(`UPDATE pages SET is_template=0,import_job_id='staged' WHERE id=?`).bind(child.id).run();
     const withoutStaged = await client.pages.retrieveMarkdown({ page_id: installed.pageId });
     expect(withoutStaged.markdown).not.toContain("Child specification");
+    expect(await searchIds()).not.toContain(child.id);
+    await env.DB.prepare(`UPDATE pages SET import_job_id=NULL,archived_at=? WHERE id=?`)
+      .bind(Date.now(), child.id)
+      .run();
+    const withoutArchived = await client.pages.retrieveMarkdown({ page_id: installed.pageId });
+    expect(withoutArchived.markdown).not.toContain("Child specification");
+    expect(await searchIds()).not.toContain(child.id);
     const missing = await SELF.fetch(notionRequest("invalid", `/pages/${installed.pageId}/markdown`));
     expect(missing.status).toBe(401);
     const deniedCapability = await SELF.fetch(

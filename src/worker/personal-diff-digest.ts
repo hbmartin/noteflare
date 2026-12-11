@@ -3,6 +3,7 @@ import { digestText, digestLink } from "./slack-blocks";
 import { comparisonLines, comparisonUrl, digestComparison, type ChangeCheckpoint } from "./document-changes";
 import { digestExcerpts } from "../shared/block-diff";
 import type { Env } from "./env";
+import { memberPageVisibleSql } from "./page-visibility";
 
 export type DigestRow = {
   id: string;
@@ -139,8 +140,8 @@ export async function composePersonalDigest(
   const accessible =
     await env.DB.prepare(`SELECT p.id,p.title,p.kind FROM pages p JOIN workspace_members m ON m.workspace_id=p.workspace_id AND m.user_id=?
       JOIN spaces s ON s.id=p.space_id LEFT JOIN space_members sm ON sm.space_id=s.id AND sm.user_id=m.user_id
-      WHERE p.id IN (SELECT value FROM json_each(?)) AND p.workspace_id=? AND p.archived_at IS NULL AND p.import_job_id IS NULL AND p.is_template=0
-      AND (m.role='owner' OR s.visibility='workspace' OR sm.user_id IS NOT NULL)`)
+      WHERE p.id IN (SELECT value FROM json_each(?)) AND p.workspace_id=?
+      AND ${memberPageVisibleSql({ role: "m.role", templates: "exclude" })}`)
       .bind(rows[0]!.user_id, JSON.stringify(rendered.map((item) => item.row.page_id)), rows[0]!.workspace_id)
       .all<{ id: string; title: string; kind: string }>();
 

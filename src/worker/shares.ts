@@ -15,6 +15,7 @@ import { diagramThumbnailResponse } from "./diagram-thumbnail";
 import type { Env, MemberContext } from "./env";
 import { HttpError } from "./http";
 import { correlationHeaders } from "./observability";
+import { pageStateSql } from "./page-visibility";
 
 export type ShareOptions = Partial<{
   includeSubpages: boolean;
@@ -92,7 +93,7 @@ async function activeShareForPage(env: Env, member: MemberContext, pageId: strin
   const row = await env.DB.prepare(
     `SELECT share.* FROM share_links share JOIN pages page ON page.id = share.root_page_id
       WHERE share.root_page_id = ? AND share.workspace_id = ? AND share.revoked_at IS NULL
-        AND page.archived_at IS NULL AND page.import_job_id IS NULL`,
+        AND ${pageStateSql({ page: "page" })}`,
   )
     .bind(pageId, member.workspace.id)
     .first<ShareRow>();
@@ -129,7 +130,7 @@ export async function createShare(
     .first();
   if (!owner) throw new HttpError(404, "page_not_found", "Page not found.");
   const page = await env.DB.prepare(
-    `SELECT id, kind FROM pages WHERE id = ? AND workspace_id = ? AND archived_at IS NULL AND import_job_id IS NULL`,
+    `SELECT id, kind FROM pages WHERE id = ? AND workspace_id = ? AND ${pageStateSql({ page: "" })}`,
   )
     .bind(pageId, member.workspace.id)
     .first<{ id: string; kind: PageKind }>();
@@ -154,8 +155,8 @@ export async function createShare(
          show_last_updated, created_by, created_at, updated_at, password_hash, expires_at)
        SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
         WHERE EXISTS (SELECT 1 FROM workspace_members WHERE workspace_id = ? AND user_id = ? AND role = 'owner')
-          AND EXISTS (SELECT 1 FROM pages WHERE id = ? AND workspace_id = ? AND archived_at IS NULL
-            AND import_job_id IS NULL AND kind <> 'diagram')`,
+          AND EXISTS (SELECT 1 FROM pages WHERE id = ? AND workspace_id = ?
+            AND ${pageStateSql({ page: "" })} AND kind <> 'diagram')`,
     ).bind(
       id,
       member.workspace.id,
@@ -290,21 +291,21 @@ async function resolveSharedTarget(
   const pageId = requestedPageId ?? share.root_page_id;
   const page = await env.DB.prepare(
     `WITH RECURSIVE ancestors(id, parent_id, depth) AS (
-       SELECT id, parent_id, 0 FROM pages WHERE id = ? AND archived_at IS NULL AND import_job_id IS NULL
+       SELECT id, parent_id, 0 FROM pages WHERE id = ? AND ${pageStateSql({ page: "" })}
        UNION ALL
        SELECT parent.id, parent.parent_id, child.depth + 1
          FROM pages parent JOIN ancestors child ON parent.id = child.parent_id
-        WHERE parent.archived_at IS NULL AND parent.import_job_id IS NULL AND child.depth < 50
+        WHERE ${pageStateSql({ page: "parent" })} AND child.depth < 50
      )
      SELECT share.*, page.id page_id, page.parent_id, page.title page_title, page.icon page_icon,
             page.kind page_kind, page.full_width, page.content_epoch, page.updated_at page_updated_at
        FROM share_links share JOIN pages page ON page.id = ?
       WHERE share.id = ? AND share.revoked_at IS NULL AND (share.expires_at IS NULL OR share.expires_at > ?)
-        AND page.workspace_id = share.workspace_id AND page.archived_at IS NULL AND page.import_job_id IS NULL
+        AND page.workspace_id = share.workspace_id AND ${pageStateSql({ page: "page" })}
         AND page.kind ${target === "diagram" ? "=" : "<>"} 'diagram'
         AND EXISTS (
           SELECT 1 FROM pages root
-           WHERE root.id = share.root_page_id AND root.archived_at IS NULL AND root.import_job_id IS NULL
+           WHERE root.id = share.root_page_id AND ${pageStateSql({ page: "root" })}
         )
         AND (page.id = share.root_page_id OR
              (share.include_subpages = 1 AND EXISTS (SELECT 1 FROM ancestors WHERE id = share.root_page_id)))`,
@@ -330,7 +331,7 @@ async function sharedTree(env: Env, share: SharedPageRow) {
        UNION ALL
        SELECT child.id, child.parent_id, child.title, child.kind, child.position, tree.depth + 1
          FROM pages child JOIN tree ON child.parent_id = tree.id
-        WHERE child.archived_at IS NULL AND child.import_job_id IS NULL AND tree.depth < 50
+        WHERE ${pageStateSql({ page: "child" })} AND tree.depth < 50
      )
      SELECT id, parent_id parentId, title FROM tree WHERE kind <> 'diagram'
       ORDER BY depth, position, id LIMIT 500`,
@@ -421,13 +422,13 @@ async function eligibleSharedDiagramIds(env: Env, share: SharedPageRow, requeste
        SELECT ?, 0
        UNION ALL
        SELECT child.id, subtree.depth + 1 FROM pages child JOIN subtree ON child.parent_id = subtree.id
-        WHERE child.archived_at IS NULL AND child.import_job_id IS NULL AND subtree.depth < 50
+        WHERE ${pageStateSql({ page: "child" })} AND subtree.depth < 50
      )
      SELECT page.id
        FROM pages page JOIN subtree ON subtree.id = page.id
        JOIN json_each(?) requested ON requested.value = page.id
       WHERE page.workspace_id = ? AND page.kind = 'diagram'
-        AND page.archived_at IS NULL AND page.import_job_id IS NULL`,
+        AND ${pageStateSql({ page: "page" })}`,
   )
     .bind(share.root_page_id, JSON.stringify([...requested]), share.workspace_id)
     .all<{ id: string }>();
@@ -543,7 +544,7 @@ async function publicTableHtml(
     const children = share.include_subpages
       ? (
           await env.DB.prepare(
-            "SELECT id,cover_attachment_id FROM pages WHERE parent_id=? AND archived_at IS NULL AND import_job_id IS NULL AND id IN (SELECT value FROM json_each(?))",
+            `SELECT id,cover_attachment_id FROM pages WHERE parent_id=? AND ${pageStateSql({ page: "" })} AND id IN (SELECT value FROM json_each(?))`,
           )
             .bind(share.page_id, JSON.stringify(rows.map((row) => row.detailPageId).filter(Boolean)))
             .all<{ id: string; cover_attachment_id: string | null }>()

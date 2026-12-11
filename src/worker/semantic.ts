@@ -6,6 +6,7 @@ import { readSemanticSource, semanticPage } from "./semantic-source";
 import { enqueuePlatformJob, PlatformJobDeferred, type PlatformJob } from "./platform-jobs";
 import { ACCEPTED_PAGE_DELETION_SQL } from "./deletion-policy";
 import { beginReadSession } from "./read-session";
+import { memberPageVisibleSql, spaceVisibleSql } from "./page-visibility";
 
 export type RetrievalStatus = "available" | "disabled" | "unavailable" | "budget_exhausted";
 export type SemanticMatch = {
@@ -333,8 +334,7 @@ export async function semanticMatches(
   // membership even when this user currently has no readable spaces.
   const access = await env.DB.prepare(`SELECT wm.role,s.id space_id FROM workspace_members wm
     LEFT JOIN spaces s ON s.workspace_id=wm.workspace_id AND (? IS NULL OR s.id=?)
-      AND (wm.role='owner' OR s.visibility='workspace' OR EXISTS(
-        SELECT 1 FROM space_members sm WHERE sm.space_id=s.id AND sm.user_id=wm.user_id))
+      AND ${spaceVisibleSql("wm.role", { grantCondition: "EXISTS(SELECT 1 FROM space_members sm WHERE sm.space_id=s.id AND sm.user_id=wm.user_id)" })}
     WHERE wm.workspace_id=? AND wm.user_id=? ORDER BY s.id LIMIT 513`)
     .bind(spaceId ?? null, spaceId ?? null, member.workspace.id, member.user.id)
     .all<{ role: MemberContext["role"]; space_id: string | null }>();
@@ -396,8 +396,8 @@ export async function semanticMatches(
     JOIN workspace_members wm ON wm.workspace_id=p.workspace_id AND wm.user_id=?
     LEFT JOIN space_members sm ON sm.space_id=s.id AND sm.user_id=wm.user_id
     WHERE c.id IN (SELECT value FROM json_each(?)) AND p.workspace_id=? AND d.space_id=p.space_id
-    AND d.content_epoch=p.content_epoch AND d.model_version=? AND p.archived_at IS NULL AND p.import_job_id IS NULL AND p.is_template=0
-    AND (wm.role='owner' OR s.visibility='workspace' OR sm.user_id IS NOT NULL) AND NOT ${ACCEPTED_PAGE_DELETION_SQL}`)
+    AND d.content_epoch=p.content_epoch AND d.model_version=?
+    AND ${memberPageVisibleSql({ role: "wm.role", templates: "exclude" })} AND NOT ${ACCEPTED_PAGE_DELETION_SQL}`)
     .bind(
       member.user.id,
       JSON.stringify(candidates.matches.map((match) => match.id)),

@@ -18,7 +18,7 @@ import {
 } from "../shared/comment-submissions";
 import { protectedSessionGuard } from "./security";
 import { SQL_NOW_MS } from "./sql-clock";
-import { pageReadableSql, spaceVisibleSql } from "./page-access";
+import { pageStateSql, spaceVisibleSql } from "./page-visibility";
 
 export function requireCommentProtocol(request: Request) {
   if (request.headers.get(COMMENT_PROTOCOL_HEADER) !== String(COMMENT_PROTOCOL_VERSION))
@@ -244,7 +244,7 @@ export async function publishCommentSubmission(
       JOIN workspace_members member ON member.workspace_id=p.workspace_id AND member.user_id=s.user_id
       LEFT JOIN space_members grant ON grant.space_id=space.id AND grant.user_id=s.user_id
       WHERE s.user_id=? AND s.operation_id=? AND p.id=? AND p.workspace_id=? AND p.space_id=?
-      AND p.kind='document' AND ${pageReadableSql()}
+      AND p.kind='document' AND ${pageStateSql()}
       AND ${spaceVisibleSql("member.role", { space: "space", grant: "grant" })}
       AND s.state='prepared' AND s.anchor_token=? AND s.anchor_expires_at>${now} AND s.expires_at>${now}
       AND p.content_epoch=s.content_epoch AND p.content_epoch=?

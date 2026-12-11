@@ -88,6 +88,7 @@ import {
   traced,
   withObservabilityContext,
 } from "./observability";
+import { pageStateSql, spaceVisibleSql } from "./page-visibility";
 
 const REINDEX_BATCH_SIZE = 100;
 const OUTBOX_SWEEP_BATCH_SIZE = 50;
@@ -699,7 +700,7 @@ async function stageTemplateClone(env: Env, job: JobRow, options: TemplateCloneO
   }
   const source = await env.DB.prepare(
     `SELECT * FROM pages WHERE id = ? AND workspace_id = ? AND space_id = ?
-      AND archived_at IS NULL AND import_job_id IS NULL`,
+      AND ${pageStateSql({ page: "" })}`,
   )
     .bind(options.sourcePageId, job.workspace_id, options.targetSpaceId)
     .first<TemplateSourceRow>();
@@ -716,7 +717,7 @@ async function stageTemplateClone(env: Env, job: JobRow, options: TemplateCloneO
   const parent = options.parentId
     ? await env.DB.prepare(
         `SELECT id FROM pages WHERE id = ? AND workspace_id = ? AND space_id = ?
-          AND archived_at IS NULL AND import_job_id IS NULL AND is_template = 0`,
+          AND ${pageStateSql({ page: "", templates: "exclude" })}`,
       )
         .bind(options.parentId, job.workspace_id, options.targetSpaceId)
         .first<{ id: string }>()
@@ -724,7 +725,7 @@ async function stageTemplateClone(env: Env, job: JobRow, options: TemplateCloneO
   if (options.parentId && !parent)
     throw new HttpError(409, "job_failed", "The template destination is no longer available.");
   if (source.kind === "table") await captureTemplateTable(env, job, options);
-  const siblings = `space_id = ? AND parent_id IS ? AND archived_at IS NULL AND import_job_id IS NULL AND is_template = ?`;
+  const siblings = `space_id = ? AND parent_id IS ? AND ${pageStateSql({ page: "" })} AND is_template = ?`;
   const anchor = options.placeAfter
     ? await env.DB.prepare(`SELECT position FROM pages WHERE id = ? AND ${siblings}`)
         .bind(options.placeAfter, options.targetSpaceId, options.parentId, options.isTemplate ? 1 : 0)
@@ -957,7 +958,9 @@ async function publishTemplateClone(env: Env, job: JobRow, options: TemplateClon
        WHERE id = ? AND attempt = ? AND status = 'running'`,
     ).bind(result, timestamp + JOB_ARTIFACT_TTL_MS, timestamp, job.id, job.attempt),
   ]);
-  const page = await env.DB.prepare(`SELECT * FROM pages WHERE id = ? AND import_job_id IS NULL`)
+  const page = await env.DB.prepare(
+    `SELECT * FROM pages WHERE id = ? AND ${pageStateSql({ page: "", archived: "include" })}`,
+  )
     .bind(options.targetPageId)
     .first<PageJsonRow>();
   if (!page) throw new Error("The cloned page could not be published.");
@@ -1081,7 +1084,7 @@ export async function jobForMember(env: Env, member: MemberContext, jobId: strin
       LEFT JOIN spaces s ON s.id = j.space_id
       LEFT JOIN space_members sm ON sm.space_id = s.id AND sm.user_id = ?
      WHERE j.id = ? AND j.workspace_id = ? AND j.requested_by = ?
-       AND (j.space_id IS NULL OR ? = 'owner' OR s.visibility = 'workspace' OR sm.user_id IS NOT NULL)`,
+       AND (j.space_id IS NULL OR ${spaceVisibleSql()})`,
   )
     .bind(member.user.id, jobId, member.workspace.id, member.user.id, member.role)
     .first<JobRow>();
@@ -1565,7 +1568,7 @@ async function assertJobActive(env: Env, job: Pick<JobRow, "id" | "attempt">) {
 async function reindexPageBatch(env: Env, workspaceId: string, afterId: string) {
   const pages = await env.DB.prepare(
     `SELECT id FROM pages WHERE workspace_id = ?
-      AND import_job_id IS NULL AND is_template = 0 AND id > ? ORDER BY id LIMIT ?`,
+      AND ${pageStateSql({ page: "", archived: "include", templates: "exclude" })} AND id > ? ORDER BY id LIMIT ?`,
   )
     .bind(workspaceId, afterId, REINDEX_BATCH_SIZE)
     .all<{ id: string }>();
@@ -1582,7 +1585,7 @@ async function migrateCommentPageBatch(env: Env, workspaceId: string, afterId: s
   const pages = await env.DB.prepare(
     `SELECT p.id, p.workspace_id, p.space_id, p.content_epoch, p.created_by
        FROM pages p LEFT JOIN comment_migrations migration ON migration.page_id = p.id
-      WHERE p.workspace_id = ? AND p.kind = 'document' AND p.import_job_id IS NULL
+      WHERE p.workspace_id = ? AND p.kind = 'document' AND ${pageStateSql({ archived: "include" })}
         AND migration.page_id IS NULL AND p.id > ? ORDER BY p.id LIMIT ?`,
   )
     .bind(workspaceId, afterId, REINDEX_BATCH_SIZE)
@@ -1599,7 +1602,7 @@ export async function runCommentMigration(env: Env, job: JobRow, step: Pick<Work
     const count = await env.DB.prepare(
       `SELECT COUNT(*) count FROM pages p
         LEFT JOIN comment_migrations migration ON migration.page_id = p.id
-       WHERE p.workspace_id = ? AND p.kind = 'document' AND p.import_job_id IS NULL
+       WHERE p.workspace_id = ? AND p.kind = 'document' AND ${pageStateSql({ archived: "include" })}
          AND migration.page_id IS NULL`,
     )
       .bind(job.workspace_id)
@@ -1735,7 +1738,7 @@ export class NotesJobWorkflow extends WorkflowEntrypoint<Env, JobWorkflowParams>
         await assertJobActive(requestEnv, identity);
         const count = await requestEnv.DB.prepare(
           `SELECT COUNT(*) count FROM pages WHERE workspace_id = ?
-            AND import_job_id IS NULL AND is_template = 0`,
+            AND ${pageStateSql({ page: "", archived: "include", templates: "exclude" })}`,
         )
           .bind(job.workspace_id)
           .first<{ count: number }>();

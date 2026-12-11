@@ -1359,6 +1359,15 @@ describe("Slack security and integration", () => {
     });
 
     fetchMock.mockClear();
+    await env.DB.prepare("UPDATE pages SET import_job_id='staged-import' WHERE id=?").bind(page.id).run();
+    await handleSlackEvent(slackEnv(), { ...payload, event_id: "Ev-staged-unfurl" });
+    expect(
+      await env.DB.prepare(`SELECT id FROM outbox WHERE id = 'outbox:slack-unfurl:Ev-staged-unfurl'`).first(),
+    ).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+    await env.DB.prepare("UPDATE pages SET import_job_id=NULL WHERE id=?").bind(page.id).run();
+
+    fetchMock.mockClear();
     await handleSlackEvent(slackEnv(), {
       ...payload,
       event_id: "Ev-no-ts",
