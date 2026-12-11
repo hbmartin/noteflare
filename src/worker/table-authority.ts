@@ -163,7 +163,15 @@ const UNSUPPORTED_REPAIR_FORMAT =
 const REPAIR_PROGRESS_UNCONFIRMED =
   "D1 repair replay progress could not be confirmed. Recover a consistent D1 and Durable Object state before retrying.";
 type WorkAlarm = "repair" | "projection" | "discovery";
-type AlarmDeadlines = { version: 1; repair: number | null; projection: number | null; discovery?: number | null };
+type TaskRefreshAttempt = { refreshId: string; pageId: string; workspaceId: string };
+type AlarmDeadlines = {
+  version: 1;
+  repair: number | null;
+  projection: number | null;
+  discovery?: number | null;
+  taskRefresh?: { id: string; nextAttemptAt: number };
+};
+const TASK_REFRESH_RETRY_MS = 10_000;
 type RepairWatermark = { projected_revision: number; table_revision: number };
 type RepairIntent = {
   generation: number;
@@ -253,7 +261,7 @@ type Meta = TableActor & {
   seeded: boolean;
   schemaRevision?: number;
   repairIntent?: RepairIntent;
-  // Counts forced task-list refreshes still to be broadcast; a send clears only the count it read.
+  // An earlier build stored pending refreshes here.
   taskRefreshPending?: number;
 };
 export type TableRepairStatus = {
@@ -366,6 +374,23 @@ export class TableAuthority extends DurableObject<Env> {
           ctx.storage.sql.exec("DELETE FROM publication_snapshots");
         });
     }
+    if (
+      !this.deletionIntent &&
+      this.rows("SELECT id FROM meta WHERE id=1 AND json_extract(value,'$.taskRefreshPending')>0").length
+    ) {
+      void ctx.blockConcurrencyWhile(async () => {
+        await this.initializeDeadlines();
+        await ctx.storage.transaction(async () => {
+          const meta = this.meta();
+          delete meta.taskRefreshPending;
+          this.putMeta(meta);
+          const deadlines = this.deadlines();
+          deadlines.taskRefresh ??= { id: crypto.randomUUID(), nextAttemptAt: Date.now() };
+          this.putDeadlines(deadlines);
+          await this.armAlarm();
+        });
+      });
+    }
   }
   private rows<T>(sql: string, ...binds: (string | number | null)[]): T[] {
     return this.ctx.storage.sql.exec(sql, ...binds).toArray() as unknown as T[];
@@ -417,6 +442,7 @@ export class TableAuthority extends DurableObject<Env> {
     const active = !this.deletionIntent && !this.purged;
     const next = Math.min(
       this.expireSockets(),
+      active ? (deadlines.taskRefresh?.nextAttemptAt ?? Infinity) : Infinity,
       active ? (deadlines.repair ?? Infinity) : Infinity,
       active && !intent ? (discovery ?? Infinity) : Infinity,
       active && !intent && discovery === null ? (deadlines.projection ?? Infinity) : Infinity,
@@ -443,6 +469,7 @@ export class TableAuthority extends DurableObject<Env> {
       state.repair = null;
       state.projection = null;
       state.discovery = null;
+      delete state.taskRefresh;
     }
     this.putDeadlines(state);
     await this.armAlarm();
@@ -4911,8 +4938,7 @@ export class TableAuthority extends DurableObject<Env> {
         return fail("Pending table publications must complete before repair.", 503, "table_projection_pending");
       if (intent.generation !== initial.generation)
         fail("Repair generation changed.", 409, "table_generation_conflict");
-      // The alarm handler cleared this turn's deadline. Keep a stored checkpoint's alarm across the D1 reads below, so
-      // an eviction during them still leaves a turn to resume it.
+      // Advance the stored checkpoint's wakeup before reading D1.
       if (initial.repairIntent) await this.scheduleAlarm(1000, "repair");
       const revision = initial.revision;
       const registry = await this.readRepairRegistry(initial.pageId, intent.generation, revision);
@@ -4969,8 +4995,12 @@ export class TableAuthority extends DurableObject<Env> {
         if (registry.projected_revision < projectedRevision || registry.table_revision < projectedRevision)
           await this.applyProjection([], projectedRevision, true, revision);
         intent = { ...intent, phase: "drain" };
-        this.putMeta(this.requestTaskRefresh({ ...this.meta(), repairIntent: intent }));
-        this.ctx.waitUntil(this.flushTaskRefresh());
+        const refresh = await this.ctx.storage.transaction(async () => {
+          const meta = { ...this.meta(), repairIntent: intent };
+          this.putMeta(meta);
+          return this.queueTaskRefresh(meta, this.deadlines());
+        });
+        this.startTaskRefresh(refresh);
       }
       if (intent.phase === "drain") {
         try {
@@ -5197,45 +5227,69 @@ export class TableAuthority extends DurableObject<Env> {
   }
   private async finalizeRepair(intent: RepairIntent, hashes: RepairHashes) {
     this.requireActive();
-    this.ctx.storage.transactionSync(() => {
+    const refresh = await this.ctx.storage.transaction(async () => {
       const current = this.meta();
       if (current.revision !== intent.revision || current.generation !== intent.generation)
         fail("Repair snapshot changed.", 409, "table_revision_conflict");
       delete current.repairIntent;
-      this.putMeta(this.requestTaskRefresh({ ...current, projectedRevision: current.revision }));
+      this.putMeta({ ...current, projectedRevision: current.revision });
       this.ctx.storage.sql.exec("DELETE FROM projection_steps WHERE revision<=?", current.revision);
+      const deadlines = this.deadlines();
+      deadlines.repair = null;
+      return this.queueTaskRefresh(current, deadlines);
     });
-    await this.clearWorkAlarm("repair");
-    // Clients that stop auto-refreshing rely on this broadcast to re-enable their tasks, so a failed send is retried.
-    await this.flushTaskRefresh();
+    this.startTaskRefresh(refresh);
     const { canonicalHash, projectionHash } = hashes;
     return { ...(await this.verification()), canonicalHash, projectionHash, consistent: true, projectionMatches: true };
   }
-  private requestTaskRefresh(meta: Meta): Meta {
-    return { ...meta, taskRefreshPending: (meta.taskRefreshPending ?? 0) + 1 };
+  private async queueTaskRefresh(
+    { pageId, workspaceId }: Meta,
+    deadlines: AlarmDeadlines,
+  ): Promise<TaskRefreshAttempt> {
+    const refreshId = crypto.randomUUID();
+    // The immediate send runs after commit. Its retry is durable even if the first send never starts.
+    deadlines.taskRefresh = { id: refreshId, nextAttemptAt: Date.now() + TASK_REFRESH_RETRY_MS };
+    this.putDeadlines(deadlines);
+    await this.armAlarm();
+    return { refreshId, pageId, workspaceId };
   }
-  private async flushTaskRefresh() {
-    if (this.purged || this.deletionIntent) return;
-    const { pageId, workspaceId, taskRefreshPending: pending } = this.meta();
-    if (!pending) return;
+  private async startDueTaskRefresh() {
+    const attempt = await this.ctx.storage.transaction<TaskRefreshAttempt | undefined>(async () => {
+      if (this.purged || this.deletionIntent) return undefined;
+      const deadlines = this.deadlines();
+      const now = Date.now();
+      if (!deadlines.taskRefresh || deadlines.taskRefresh.nextAttemptAt > now) return undefined;
+      const { id: refreshId } = deadlines.taskRefresh;
+      const { pageId, workspaceId } = this.meta();
+      // Keep a wakeup for this delivery even if the object resets during the send.
+      deadlines.taskRefresh.nextAttemptAt = now + TASK_REFRESH_RETRY_MS;
+      this.putDeadlines(deadlines);
+      await this.armAlarm();
+      return { refreshId, pageId, workspaceId };
+    });
+    if (attempt) this.startTaskRefresh(attempt);
+  }
+  private startTaskRefresh(attempt: TaskRefreshAttempt) {
+    if (!this.purged && !this.deletionIntent) this.ctx.waitUntil(this.sendTaskRefresh(attempt));
+  }
+  private async sendTaskRefresh({ refreshId, pageId, workspaceId }: TaskRefreshAttempt) {
     try {
       await broadcastWorkspaceEvent(this.env, workspaceId, {
         type: "task-list-invalidated",
         pageId,
         forceRefresh: true,
       });
+      await this.ctx.storage.transaction(async () => {
+        if (this.purged || this.deletionIntent) return;
+        const deadlines = this.deadlines();
+        if (deadlines.taskRefresh?.id !== refreshId) return;
+        delete deadlines.taskRefresh;
+        this.putDeadlines(deadlines);
+        await this.armAlarm();
+      });
     } catch (error) {
       logger.warn("table.repair.task_refresh_failed", "table", "Task list refresh failed.", { tableId: pageId }, error);
-      // A repair's own alarm turns retry while it runs; afterwards a projection alarm carries the retry.
-      if (!this.purged && !this.deletionIntent && !this.meta().repairIntent)
-        await this.scheduleAlarm(10_000).catch(() => undefined);
-      return;
     }
-    if (this.purged || this.deletionIntent) return;
-    const current = this.meta();
-    if (current.taskRefreshPending !== pending) return;
-    delete current.taskRefreshPending;
-    this.putMeta(current);
   }
   private async deleteJobRow(request: Request) {
     if (request.method !== "POST") return fail("Use POST.", 405);
@@ -5388,6 +5442,7 @@ export class TableAuthority extends DurableObject<Env> {
   // fallow-ignore-next-line unused-class-member -- Called by Cloudflare Durable Object runtime.
   async alarm() {
     await this.initializeDeadlines();
+    if ((this.deadlines().taskRefresh?.nextAttemptAt ?? Infinity) <= Date.now()) await this.startDueTaskRefresh();
     if (this.env.AUDIT_ENABLED === "true") {
       try {
         if (await flushLocalAudit(this.env, this.ctx.storage.sql)) await this.scheduleAlarm(1000);
@@ -5414,8 +5469,17 @@ export class TableAuthority extends DurableObject<Env> {
         await this.scheduleAlarm(1000, "repair");
         return;
       }
-      deadlines.repair = null;
-      if (projectionDue && meta.repairIntent.phase !== "blocked") deadlines.projection = null;
+      const format = repairFormat(meta.repairIntent.version);
+      if (
+        meta.repairIntent.phase === "blocked" ||
+        format === "unsupported" ||
+        (format === "legacy" && !meta.repairIntent.legacyRetry)
+      ) {
+        await this.clearWorkAlarm("repair");
+        return;
+      }
+      // Leave the due checkpoint eligible until performRepair advances or clears its deadline.
+      if (projectionDue) deadlines.projection = null;
     } else {
       if (repairDue) deadlines.repair = null;
       const discovery = deadlines.discovery ?? null;
@@ -5431,12 +5495,8 @@ export class TableAuthority extends DurableObject<Env> {
     }
     this.putDeadlines(deadlines);
     try {
-      await this.flushTaskRefresh();
-      if (meta.repairIntent) {
-        const format = repairFormat(meta.repairIntent.version);
-        if (format === "unsupported" || (format === "legacy" && !meta.repairIntent.legacyRetry)) return;
-        if (meta.repairIntent.phase !== "blocked") await this.resumeRepair();
-      } else if (typeof deadlines.discovery === "number") {
+      if (meta.repairIntent) await this.resumeRepair();
+      else if (typeof deadlines.discovery === "number") {
         await this.armAlarm();
         await this.discoverRepair(meta, deadlines.discovery);
       } else await this.project();

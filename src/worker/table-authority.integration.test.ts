@@ -107,6 +107,56 @@ async function finishAlarmRepair(pageId: string) {
   }
   throw new Error("Alarm repair did not finish.");
 }
+async function repairRefreshState(stub: DurableObjectStub) {
+  return runInDurableObject(stub, async (_instance, state) => {
+    const deadlines = JSON.parse(
+      state.storage.sql.exec<{ value: string }>("SELECT value FROM alarm_deadlines WHERE id=1").one().value,
+    ) as {
+      repair: number | null;
+      projection: number | null;
+      discovery?: number | null;
+      taskRefresh?: { id: string; nextAttemptAt: number };
+    };
+    return { ...deadlines, alarm: await state.storage.getAlarm() };
+  });
+}
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((complete) => {
+    resolve = complete;
+  });
+  return { promise, resolve };
+}
+async function interceptRepairRefresh(
+  stub: DurableObjectStub,
+  pageId: string,
+  send: () => Response | Promise<Response>,
+) {
+  let original: Env;
+  await runInDurableObject(stub, (instance) => {
+    const internal = instance as unknown as { env: Env };
+    original = internal.env;
+    internal.env = {
+      ...original,
+      WORKSPACE_EVENTS: {
+        getByName: (name: string) => ({
+          fetch: async (request: Request) => {
+            if (new URL(request.url).pathname === "/broadcast") {
+              const event = await request.clone().json<{ type: string; pageId?: string; forceRefresh?: boolean }>();
+              if (event.type === "task-list-invalidated" && event.pageId === pageId && event.forceRefresh)
+                return send();
+            }
+            return original.WORKSPACE_EVENTS.getByName(name).fetch(request);
+          },
+        }),
+      } as unknown as Env["WORKSPACE_EVENTS"],
+    };
+  });
+  return () =>
+    runInDurableObject(stub, (instance) => {
+      (instance as unknown as { env: Env }).env = original;
+    });
+}
 async function writeRows(
   pageId: string,
   member: MemberContext,
@@ -1145,13 +1195,12 @@ describe("per-table authority", () => {
       await expect(repairTableProjection(env, member, pageId)).rejects.toMatchObject({
         code: "table_projection_blocked",
       });
-      await runInDurableObject(stub, async (_instance, state) => {
+      await runInDurableObject(stub, (_instance, state) => {
         expect(
           JSON.parse(state.storage.sql.exec<{ value: string }>("SELECT value FROM meta").one().value).repairIntent,
         ).toMatchObject({ phase: "blocked", blocked: { resumePhase: "drain" } });
-        expect(await state.storage.getAlarm()).toBeNull();
       });
-      expect(await advanceTableAlarm(stub)).toBe(false);
+      expect((await repairRefreshState(stub)).repair).toBeNull();
       await changeProjection(pageId, [
         {
           sql: "INSERT INTO table_columns(id,page_id,name,type,position,config_json,property_revision,property_generation,name_key) VALUES('old',?,'Old','text',0,?,1,1,'old')",
@@ -1996,15 +2045,15 @@ describe("per-table authority", () => {
       expect(await registryState(pageId)).toBe("do");
       expect(await env.DB.prepare("SELECT active FROM public_forms WHERE id='late-form'").first("active")).toBe(1);
       expect(await repairEffects()).toEqual([{ kind: "column" }]);
-      await runInDurableObject(stub, async (_instance, state) => {
+      await runInDurableObject(stub, (_instance, state) => {
         const meta = JSON.parse(
           state.storage.sql.exec<{ value: string }>("SELECT value FROM meta WHERE id=1").one().value,
         );
         expect(meta.projectedRevision).toBe(published.projected_revision);
         expect(meta.repairIntent).toBeUndefined();
         expect(state.storage.sql.exec("SELECT count(*) count FROM projection_steps").one()).toEqual({ count: 0 });
-        expect(await state.storage.getAlarm()).toBeNull();
       });
+      expect((await repairRefreshState(stub)).repair).toBeNull();
     } finally {
       await dropRepairEffects();
     }
@@ -2046,7 +2095,7 @@ describe("per-table authority", () => {
         await env.DB.prepare("SELECT row_revision FROM table_rows WHERE id='newer-row'").first("row_revision"),
       ).toBe(newer);
       expect(await checkpoint()).toEqual(before);
-      expect(await advanceTableAlarm(stub)).toBe(false);
+      expect((await repairRefreshState(stub)).repair).toBeNull();
       expect(await repairEffects()).toEqual([{ kind: "column" }]);
     } finally {
       await dropRepairEffects();
@@ -2167,7 +2216,7 @@ describe("per-table authority", () => {
         reason: REPAIR_PROGRESS_UNCONFIRMED,
       });
       expect(await registryState(pageId)).toBe("repairing");
-      expect(await advanceTableAlarm(stub)).toBe(false);
+      expect((await repairRefreshState(stub)).repair).toBeNull();
     },
   );
 
@@ -2437,7 +2486,7 @@ describe("per-table authority", () => {
     );
     // A rejected retry leaves an unsupported checkpoint as it was.
     expect(stored === checkpoint).toBe(version !== 3);
-    expect(await advanceTableAlarm(stub)).toBe(false);
+    expect((await repairRefreshState(stub)).repair).toBeNull();
   });
   it.each(["rows", "blocked", "catch-up eviction", "reopened fence", "reopened publish"] as const)(
     "handles ambiguous deletes from an earlier release (%s)",
@@ -2675,7 +2724,7 @@ describe("per-table authority", () => {
     expect(await advanceTableAlarm(stub)).toBe(true);
     await finishAlarmRepair(pageId);
     expect(await tableRepairStatus(env, pageId)).toMatchObject({ state: "complete" });
-    expect(await advanceTableAlarm(stub)).toBe(false);
+    expect(await repairRefreshState(stub)).toMatchObject({ repair: null, projection: null, discovery: null });
   });
   it.each(["succeeds after the owner schedules a retry", "fails after the owner completes repair"] as const)(
     "ignores a discovery read that %s",
@@ -2743,14 +2792,20 @@ describe("per-table authority", () => {
           } else {
             for (let turn = 0; turn < 3; turn++) await internal.resumeRepair(true);
           }
-          const alarmAfterOwner = await state.storage.getAlarm();
-          expect(alarmAfterOwner).toBe(retrying ? Date.now() + 10_000 : null);
+          const readWorkDeadlines = () => {
+            const { repair, discovery } = JSON.parse(
+              state.storage.sql.exec<{ value: string }>("SELECT value FROM alarm_deadlines WHERE id=1").one().value,
+            ) as { repair: number | null; discovery?: number | null };
+            return { repair, discovery: discovery ?? null };
+          };
+          const deadlinesAfterOwner = readWorkDeadlines();
+          expect(deadlinesAfterOwner).toEqual({ repair: retrying ? Date.now() + 10_000 : null, discovery: null });
           resume.mockClear();
           if (retrying) resolveRead({ generation: 1, state: "do" });
           else rejectRead(new Error("late discovery failure"));
           await alarm;
           expect(resume).not.toHaveBeenCalled();
-          expect(await state.storage.getAlarm()).toBe(alarmAfterOwner);
+          expect(readWorkDeadlines()).toEqual(deadlinesAfterOwner);
         } finally {
           resolveRead({ generation: 1, state: "do" });
           await alarm;
@@ -2964,7 +3019,7 @@ describe("per-table authority", () => {
     await expect(write(pageId, member, "save_view", { name: "Parked" })).rejects.toMatchObject({
       code: "table_projection_repairing",
     });
-    expect(await advanceTableAlarm(stub)).toBe(false);
+    expect((await repairRefreshState(stub)).repair).toBeNull();
   });
   it.each([
     ["do", "bookkeeping pause"],
@@ -4269,14 +4324,13 @@ describe("per-table authority", () => {
       });
       await finishAlarmRepair(pageId);
       await evictDurableObject(stub);
-      await runInDurableObject(stub, async (_instance, state) => {
+      await runInDurableObject(stub, (_instance, state) => {
         const intent = JSON.parse(
           state.storage.sql.exec<{ value: string }>("SELECT value FROM meta WHERE id=1").one().value,
         ).repairIntent;
         expect(intent).toMatchObject({ phase: "blocked", mismatches: 2, blocked: { resumePhase: "headers" } });
-        expect(await state.storage.getAlarm()).toBeNull();
       });
-      expect(await advanceTableAlarm(stub)).toBe(false);
+      expect((await repairRefreshState(stub)).repair).toBeNull();
       await env.DB.prepare("DROP TRIGGER permanent_parity_mismatch").run();
       expect((await repairTableProjection(env, member, pageId)).projectionMatches).toBe(true);
     } finally {
@@ -4520,7 +4574,7 @@ describe("per-table authority", () => {
         text_value: "Canonical",
       });
       await env.DB.prepare("UPDATE table_authority SET generation=1 WHERE page_id=?").bind(pageId).run();
-      expect(await advanceTableAlarm(stub)).toBe(false);
+      expect((await repairRefreshState(stub)).repair).toBeNull();
       expect((await repairTableProjection(env, member, pageId)).projectionMatches).toBe(true);
       expect((await verifyTableProjection(env, pageId)).projectionMatches).toBe(true);
     } finally {
@@ -5700,89 +5754,163 @@ describe("per-table authority", () => {
       await mutateTask(env, member, pageId, first.rowId, { ...edit, expectedRevision: fresh!.revision }),
     ).toMatchObject({ revision: latest.revision + 1 });
   });
-  it("retries the task refresh after a failed post-repair broadcast", async () => {
+  it("keeps the completion refresh armed through eviction and a failed broadcast", async () => {
     const { pageId, member } = await fixture(true);
     await enableTableAuthority(env, member, pageId);
-    const first = await mutateTask(env, member, pageId, null, {
-      operationId: crypto.randomUUID(),
-      expectedRevision: 1,
-      title: "Old title",
-    });
-    await mutateTask(env, member, pageId, first.rowId, {
-      operationId: crypto.randomUUID(),
-      expectedRevision: first.revision,
-      title: "New title",
-    });
-    await changeProjection(pageId, [
-      {
-        sql: "UPDATE table_cells SET text_value='Old title',json_value=json_quote('Old title'),cell_revision=? WHERE row_id=? AND column_id=?",
-        binds: [first.revision, first.rowId, taskColumns(pageId).title],
-      },
-      { sql: "UPDATE table_state SET revision=? WHERE page_id=?", binds: [first.revision, pageId] },
-      { sql: "UPDATE table_authority SET projected_revision=? WHERE page_id=?", binds: [first.revision, pageId] },
-    ]);
     const stub = env.TABLE.getByName(pageId);
-    const storedState = () =>
-      runInDurableObject(stub, (_instance, state) => ({
-        meta: JSON.parse(
-          state.storage.sql.exec<{ value: string }>("SELECT value FROM meta WHERE id=1").one().value,
-        ) as {
-          repairIntent?: { phase: string };
-          taskRefreshPending?: number;
-        },
-        deadlines: JSON.parse(
-          state.storage.sql.exec<{ value: string }>("SELECT value FROM alarm_deadlines WHERE id=1").one().value,
-        ) as { repair: number | null; projection: number | null },
-      }));
-    const broadcasts: unknown[] = [];
-    let failing = false;
-    let original: Env | undefined;
-    await runInDurableObject(stub, (instance) => {
-      const internal = instance as unknown as { env: Env };
-      const workspaceEvents = internal.env.WORKSPACE_EVENTS;
-      original = internal.env;
-      internal.env = {
-        ...original,
-        WORKSPACE_EVENTS: {
-          getByName: (name: string) => ({
-            fetch: async (request: Request) => {
-              if (new URL(request.url).pathname === "/broadcast") {
-                broadcasts.push(await request.clone().json());
-                if (failing) return new Response("Unavailable", { status: 503 });
-              }
-              return workspaceEvents.getByName(name).fetch(request);
-            },
-          }),
-        } as unknown as Env["WORKSPACE_EVENTS"],
-      };
-    });
-    const refresh = { type: "task-list-invalidated", pageId, forceRefresh: true };
+    const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
     try {
-      expect(await requestRepairTableProjection(env, member, pageId)).toMatchObject({ repair: { state: "pending" } });
-      for (let turn = 0; turn < 100 && (await storedState()).meta.repairIntent?.phase !== "verify"; turn++)
-        await advanceTableAlarm(stub);
-      expect((await storedState()).meta.repairIntent).toMatchObject({ phase: "verify" });
-      // The fence's refresh was delivered, so only the finalize refresh is left to fail.
-      expect(broadcasts).toContainEqual(refresh);
-      failing = true;
-      const attempted = broadcasts.length;
-      await finishAlarmRepair(pageId);
-      expect(await tableRepairStatus(env, pageId)).toMatchObject({ state: "complete" });
-      expect(broadcasts.slice(attempted)).toContainEqual(refresh);
-      const parked = await storedState();
-      expect(parked.meta.repairIntent).toBeUndefined();
-      expect(parked.meta.taskRefreshPending).toBeGreaterThan(0);
-      expect(parked.deadlines).toMatchObject({ repair: null, projection: expect.any(Number) });
-
-      failing = false;
-      const retried = broadcasts.length;
-      expect(await advanceTableAlarm(stub)).toBe(true);
-      expect(broadcasts.slice(retried)).toContainEqual(refresh);
-      expect((await storedState()).meta.taskRefreshPending).toBeUndefined();
-    } finally {
       await runInDurableObject(stub, (instance) => {
-        if (original) (instance as unknown as { env: Env }).env = original;
+        // Interrupt dispatch after the enqueue transaction commits, as a reset could.
+        (instance as unknown as { startTaskRefresh(): void }).startTaskRefresh = () => undefined;
       });
+      expect(await repairTableProjection(env, member, pageId)).toMatchObject({ projectionMatches: true });
+      const completed = await repairRefreshState(stub);
+      expect(completed).toMatchObject({
+        repair: null,
+        taskRefresh: { id: expect.any(String) },
+        alarm: expect.any(Number),
+      });
+      await evictDurableObject(stub);
+
+      const send = vi.fn().mockImplementationOnce(() => new Response(null, { status: 503 }));
+      send.mockImplementationOnce(() => new Response(null, { status: 202 }));
+      const restore = await interceptRepairRefresh(stub, pageId, send);
+      try {
+        expect(await advanceTableAlarm(stub)).toBe(true);
+        await expect.poll(() => send.mock.calls.length).toBe(1);
+        const retry = await repairRefreshState(stub);
+        expect(retry.taskRefresh).toMatchObject({ id: completed.taskRefresh!.id });
+        expect(retry.taskRefresh!.nextAttemptAt).toBeGreaterThan(completed.taskRefresh!.nextAttemptAt);
+        expect(retry.alarm).toBe(retry.taskRefresh!.nextAttemptAt);
+        expect(await advanceTableAlarm(stub)).toBe(true);
+        await expect.poll(async () => (await repairRefreshState(stub)).taskRefresh).toBeUndefined();
+        expect(send).toHaveBeenCalledTimes(2);
+      } finally {
+        await restore();
+      }
+      expect(await tableRepairStatus(env, pageId)).toMatchObject({ state: "complete" });
+    } finally {
+      now.mockRestore();
+    }
+  });
+  it("completes repair and accepts edits while a fence refresh is still in flight", async () => {
+    const { pageId, member } = await fixture(true);
+    await enableTableAuthority(env, member, pageId);
+    const stub = env.TABLE.getByName(pageId);
+    const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+    const fenceAck = deferred<Response>();
+    const send = vi
+      .fn((): Response | Promise<Response> => new Response(null, { status: 200 }))
+      .mockImplementationOnce(() => new Response(null, { status: 503 }))
+      .mockImplementationOnce(() => fenceAck.promise)
+      .mockImplementationOnce(() => new Response(null, { status: 503 }));
+    const restore = await interceptRepairRefresh(stub, pageId, send);
+    try {
+      const started = await requestRepairTableProjection(env, member, pageId);
+      expect(started).toHaveProperty("repair");
+      const fence = (await repairRefreshState(stub)).taskRefresh!;
+      await expect.poll(() => send.mock.calls.length).toBe(1);
+      expect(await advanceTableAlarm(stub, fence.nextAttemptAt)).toBe(true);
+      await expect.poll(() => send.mock.calls.length).toBe(2);
+      expect(await tableRepairStatus(env, pageId)).toMatchObject({ phase: "verify" });
+      const complete = await requestRepairTableProjection(env, member, pageId);
+      expect(complete).toMatchObject({ projectionMatches: true });
+      const completed = (await repairRefreshState(stub)).taskRefresh!;
+      expect(completed.id).not.toBe(fence.id);
+      await expect.poll(() => send.mock.calls.length).toBe(3);
+      await expect(
+        mutateTask(env, member, pageId, null, {
+          operationId: crypto.randomUUID(),
+          expectedRevision: 1,
+          title: "After repair",
+        }),
+      ).resolves.toMatchObject({ revision: 2 });
+
+      fenceAck.resolve(new Response(null, { status: 200 }));
+      expect(await tableRepairStatus(env, pageId)).toMatchObject({ state: "complete" });
+      const retry = (await repairRefreshState(stub)).taskRefresh;
+      expect(retry).toMatchObject({ id: completed.id });
+      expect(await advanceTableAlarm(stub, retry!.nextAttemptAt)).toBe(true);
+      await expect.poll(() => send.mock.calls.length).toBe(5);
+      await expect.poll(async () => (await repairRefreshState(stub)).taskRefresh).toBeUndefined();
+    } finally {
+      fenceAck.resolve(new Response(null, { status: 200 }));
+      await restore();
+      now.mockRestore();
+    }
+  });
+  it("retries a fence refresh while the repair is blocked", async () => {
+    const { pageId, member } = await fixture(true);
+    await enableTableAuthority(env, member, pageId);
+    const stub = env.TABLE.getByName(pageId);
+    const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+    const send = vi.fn().mockImplementationOnce(() => new Response(null, { status: 503 }));
+    send.mockImplementation(() => new Response(null, { status: 200 }));
+    const restore = await interceptRepairRefresh(stub, pageId, send);
+    try {
+      await requestRepairTableProjection(env, member, pageId);
+      await expect.poll(() => send.mock.calls.length).toBe(1);
+      await runInDurableObject(stub, async (instance, state) => {
+        state.storage.sql.exec("UPDATE meta SET value=json_set(value, '$.repairIntent.phase', 'blocked') WHERE id=1");
+        await (instance as unknown as { clearWorkAlarm(owner: "repair"): Promise<void> }).clearWorkAlarm("repair");
+      });
+      const parked = await repairRefreshState(stub);
+      expect(parked).toMatchObject({ repair: null, taskRefresh: { nextAttemptAt: parked.alarm } });
+      expect(await advanceTableAlarm(stub)).toBe(true);
+      await expect.poll(async () => (await repairRefreshState(stub)).taskRefresh).toBeUndefined();
+      expect(await tableRepairStatus(env, pageId)).toMatchObject({ state: "blocked" });
+      expect(await advanceTableAlarm(stub)).toBe(false);
+    } finally {
+      await restore();
+      now.mockRestore();
+    }
+  });
+  it("arms a refresh when waking with an old numeric marker", async () => {
+    const { pageId, member } = await fixture(true);
+    await enableTableAuthority(env, member, pageId);
+    const stub = env.TABLE.getByName(pageId);
+    const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+    try {
+      await runInDurableObject(stub, async (_instance, state) => {
+        state.storage.sql.exec("UPDATE meta SET value=json_set(value, '$.taskRefreshPending', 1) WHERE id=1");
+        await state.storage.deleteAlarm();
+      });
+      await evictDurableObject(stub);
+      expect(await repairRefreshState(stub)).toMatchObject({
+        alarm: expect.any(Number),
+        taskRefresh: { id: expect.any(String) },
+      });
+      expect(await advanceTableAlarm(stub)).toBe(true);
+      await expect.poll(async () => (await repairRefreshState(stub)).taskRefresh).toBeUndefined();
+      await evictDurableObject(stub);
+      expect(await advanceTableAlarm(stub)).toBe(false);
+    } finally {
+      now.mockRestore();
+    }
+  });
+  it("clears scheduled refresh work on deletion while delivery is in flight", async () => {
+    const { pageId, member } = await fixture(true);
+    await enableTableAuthority(env, member, pageId);
+    const stub = env.TABLE.getByName(pageId);
+    const ack = deferred<Response>();
+    const send = vi.fn(() => ack.promise);
+    const restore = await interceptRepairRefresh(stub, pageId, send);
+    try {
+      await requestRepairTableProjection(env, member, pageId);
+      await expect.poll(() => send.mock.calls.length).toBe(1);
+      expect((await repairRefreshState(stub)).taskRefresh).toBeDefined();
+      await env.DB.prepare("UPDATE pages SET archived_at=1 WHERE id=?").bind(pageId).run();
+      const deletion = await acceptPageDeletion(env, member.workspace.id, member.user.id, pageId);
+      await processDeletionJob(env, deletion.jobId);
+      ack.resolve(new Response(null, { status: 200 }));
+      await expect(tableInternal(env, pageId, "/verify")).rejects.toMatchObject({ code: "table_purged" });
+      const purged = await repairRefreshState(stub);
+      expect(purged.taskRefresh).toBeUndefined();
+      expect(purged.alarm).toBeNull();
+    } finally {
+      ack.resolve(new Response(null, { status: 200 }));
+      await restore();
     }
   });
   it("repairs a D1 projection from authority and purges durable state", async () => {
@@ -6183,12 +6311,12 @@ async function tableRegistryForTest(pageId: string) {
 
 /** Unlike runDurableObjectAlarm, reach the stored deadline before invoking work.
  * Table alarms distinguish work deadlines from earlier socket-only wakes. */
-async function advanceTableAlarm(stub: DurableObjectStub) {
+async function advanceTableAlarm(stub: DurableObjectStub, atLeast = 0) {
   return runInDurableObject(stub, async (instance, state) => {
     const deadline = await state.storage.getAlarm();
     if (deadline === null) return false;
     const original = Date.now;
-    Date.now = () => Math.max(original(), deadline + 1);
+    Date.now = () => Math.max(original(), deadline + 1, atLeast);
     try {
       await (instance as { alarm(): Promise<void> }).alarm();
       return true;
