@@ -5872,9 +5872,28 @@ describe("Worker integration", () => {
     expect(replayed.status).toBe(200);
   });
 
-  it.each(["route", "reaper"])(
-    "commits detected media after D1 finalization fails through the %s",
-    async (finalizer) => {
+  it.each([
+    {
+      finalizer: "route",
+      committedStatus: 201,
+      // A session whose MIME was already overwritten by an older Worker retains the original request hash.
+      async beforeFinalizing(id: string, start: (mime?: string) => ReturnType<typeof initUpload>) {
+        await env.DB.prepare(`UPDATE attachment_uploads SET mime = 'image/png' WHERE id = ?`).bind(id).run();
+        expect(await start()).toMatchObject({ status: 200, body: { status: "r2_complete", upload: { id } } });
+        expect((await start("image/png")).status).toBe(409);
+      },
+    },
+    {
+      finalizer: "reaper",
+      committedStatus: 200,
+      async beforeFinalizing(id: string) {
+        await env.DB.prepare(`UPDATE attachment_uploads SET next_attempt_at = 1 WHERE id = ?`).bind(id).run();
+        await processDueUploadReaps(env);
+      },
+    },
+  ])(
+    "commits detected media after D1 finalization fails through the $finalizer",
+    async ({ committedStatus, beforeFinalizing }) => {
       const installed = await bootstrap();
       const request = { attachmentId: crypto.randomUUID(), name: "recoverable", size: 1_024 };
       const start = (mime?: string) => initUpload(installed.cookie, installed.pageId, { ...request, mime });
@@ -5902,20 +5921,10 @@ describe("Worker integration", () => {
         await env.DB.prepare(`DROP TRIGGER fail_attachment_commit`).run();
       }
 
-      if (finalizer === "route") {
-        // A session whose MIME was already overwritten by an older Worker retains the original request hash.
-        await env.DB.prepare(`UPDATE attachment_uploads SET mime = 'image/png' WHERE id = ?`).bind(id).run();
-        expect(await start()).toMatchObject({ status: 200, body: { status: "r2_complete", upload: { id } } });
-        expect((await start("image/png")).status).toBe(409);
-      }
-
-      if (finalizer === "reaper") {
-        await env.DB.prepare(`UPDATE attachment_uploads SET next_attempt_at = 1 WHERE id = ?`).bind(id).run();
-        await processDueUploadReaps(env);
-      }
+      await beforeFinalizing(id, start);
 
       expect(await completeUpload(installed.cookie, id)).toMatchObject({
-        status: finalizer === "reaper" ? 200 : 201,
+        status: committedStatus,
         body: { attachment: { id, mime: "image/png" } },
       });
       for (const mime of [undefined, "application/octet-stream", "image/png"]) {

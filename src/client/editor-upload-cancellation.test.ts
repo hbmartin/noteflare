@@ -1,6 +1,40 @@
 // @vitest-environment jsdom
 import { describe, expect, it, vi } from "vitest";
-import { BlockNoteEditor } from "@blocknote/core";
+import { BlockNoteEditor, type PartialBlock } from "@blocknote/core";
+
+/** An editor whose uploads stay pending until the test settles each one by file name. */
+function editorWithHeldUploads(initialContent: PartialBlock[]) {
+  const finishes = new Map<string, (url: string) => void>();
+  const upload = vi.fn((file: File) => new Promise<string>((resolve) => finishes.set(file.name, resolve)));
+  const editor = BlockNoteEditor.create({ initialContent, uploadFile: upload });
+  const host = document.body.appendChild(document.createElement("div"));
+  editor.mount(host);
+  const paste = (names: string[]) => {
+    const files = names.map((name) => new File([name], name));
+    const event = new Event("paste", { bubbles: true, cancelable: true });
+    Object.defineProperty(event, "clipboardData", {
+      value: {
+        types: ["Files"],
+        getData: () => "",
+        items: files.map((file) => ({ type: file.type, getAsFile: () => file })),
+      },
+    });
+    editor.prosemirrorView.dom.dispatchEvent(event);
+  };
+  const finish = (name: string, url: string) => finishes.get(name)!(url);
+  const uploadedId = (call: number) => (upload.mock.calls[call] as unknown as [File, string])[1];
+  const outline = () =>
+    editor.document.map((block) =>
+      block.type === "paragraph"
+        ? (block.content as Array<{ text: string }>).map((part) => part.text).join("")
+        : `${block.type}:${(block.props as { name: string }).name}`,
+    );
+  const close = () => {
+    editor.unmount();
+    host.remove();
+  };
+  return { editor, upload, paste, finish, uploadedId, outline, close };
+}
 
 describe("shipped native upload callers", () => {
   it.each(["read-only", "unmounted"])("stops a multi-file paste after its editor becomes %s", async (transition) => {
@@ -86,6 +120,86 @@ describe("shipped native upload callers", () => {
     } finally {
       editor.unmount();
       host.remove();
+    }
+  });
+
+  it("keeps inserting the rest of a paste at its destination after the first placeholder is removed", async () => {
+    const { editor, upload, paste, finish, uploadedId, outline, close } = editorWithHeldUploads([
+      { id: "origin", type: "paragraph", content: "Original destination" },
+      { id: "later", type: "paragraph", content: "New caret position" },
+    ]);
+    try {
+      editor.setTextCursorPosition("origin");
+      paste(["one", "two", "three"]);
+      await vi.waitFor(() => expect(upload).toHaveBeenCalledTimes(1));
+      // Deleting a placeholder settles its upload with "", as EditorUploads does.
+      editor.removeBlocks([uploadedId(0)]);
+      editor.setTextCursorPosition("later");
+      finish("one", "");
+
+      await vi.waitFor(() => expect(upload).toHaveBeenCalledTimes(2));
+      finish("two", "/api/attachments/two");
+      await vi.waitFor(() => expect(upload).toHaveBeenCalledTimes(3));
+      finish("three", "/api/attachments/three");
+      await vi.waitFor(() =>
+        expect(editor.getBlock(uploadedId(2))?.props).toMatchObject({ url: "/api/attachments/three" }),
+      );
+      expect(outline()).toEqual(["Original destination", "file:two", "file:three", "New caret position"]);
+      expect(editor.getBlock(uploadedId(1))?.props).toMatchObject({ url: "/api/attachments/two" });
+    } finally {
+      close();
+    }
+  });
+
+  it("puts the next file after an earlier surviving placeholder when a later one is removed", async () => {
+    const { editor, upload, paste, finish, uploadedId, outline, close } = editorWithHeldUploads([
+      { id: "origin", type: "paragraph", content: "Original destination" },
+      { id: "later", type: "paragraph", content: "New caret position" },
+    ]);
+    try {
+      editor.setTextCursorPosition("origin");
+      paste(["one", "two", "three"]);
+      await vi.waitFor(() => expect(upload).toHaveBeenCalledTimes(1));
+      finish("one", "/api/attachments/one");
+      await vi.waitFor(() => expect(upload).toHaveBeenCalledTimes(2));
+      editor.removeBlocks([uploadedId(1)]);
+      finish("two", "");
+
+      await vi.waitFor(() => expect(upload).toHaveBeenCalledTimes(3));
+      finish("three", "/api/attachments/three");
+      await vi.waitFor(() =>
+        expect(editor.getBlock(uploadedId(2))?.props).toMatchObject({ url: "/api/attachments/three" }),
+      );
+      expect(outline()).toEqual(["Original destination", "file:one", "file:three", "New caret position"]);
+    } finally {
+      close();
+    }
+  });
+
+  it("puts the next file before the following block when the removed placeholder replaced an empty one", async () => {
+    const { editor, upload, paste, finish, uploadedId, outline, close } = editorWithHeldUploads([
+      { id: "empty", type: "paragraph" },
+      { id: "after", type: "paragraph", content: "Following block" },
+      { id: "later", type: "paragraph", content: "New caret position" },
+    ]);
+    try {
+      editor.setTextCursorPosition("empty");
+      paste(["one", "two"]);
+      await vi.waitFor(() => expect(upload).toHaveBeenCalledTimes(1));
+      // The first file takes over the empty paragraph, so nothing precedes it.
+      expect(uploadedId(0)).toBe("empty");
+      editor.removeBlocks([uploadedId(0)]);
+      editor.setTextCursorPosition("later");
+      finish("one", "");
+
+      await vi.waitFor(() => expect(upload).toHaveBeenCalledTimes(2));
+      finish("two", "/api/attachments/two");
+      await vi.waitFor(() =>
+        expect(editor.getBlock(uploadedId(1))?.props).toMatchObject({ url: "/api/attachments/two" }),
+      );
+      expect(outline()).toEqual(["file:two", "Following block", "New caret position"]);
+    } finally {
+      close();
     }
   });
 
