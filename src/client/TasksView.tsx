@@ -98,7 +98,6 @@ function LegacyTasksView({
   const leaseExpiresAtRef = useRef(0);
   const [holder, setHolder] = useState<string | null>(null);
   const generation = useRef(0);
-  // The generation of the newest full list load applied; save reconciliation reads older than it are dropped.
   const appliedLoadGeneration = useRef(0);
   const activeLoad = useRef<number | null>(null);
   const loadedPageCount = useRef(1);
@@ -486,21 +485,24 @@ function LegacyTasksView({
       }
       const rowId = result.rowId;
       if (!task) taskReadVersion.current.set(rowId, readVersion);
+      const isCurrentRead = () =>
+        active.current && viewEpoch.current === startedViewEpoch && taskReadVersion.current.get(rowId) === readVersion;
       const reconcile = async () => {
-        const startedGeneration = generation.current;
-        const response = await taskApi<TaskResponse>(`/api/tasks?rowId=${encodeURIComponent(rowId)}`);
-        const assignees =
-          listId in membersRef.current
-            ? null
-            : await taskApi<{ members: Person[] }>(`/api/task-lists/${listId}/assignees`);
-        if (
-          !active.current ||
-          viewEpoch.current !== startedViewEpoch ||
-          taskReadVersion.current.get(rowId) !== readVersion
-        )
-          return false;
-        // A full load that started after this read already shows the save, and it can postdate a repair this read saw.
-        if (appliedLoadGeneration.current > startedGeneration) return true;
+        let generationAtRead: number;
+        let response: TaskResponse;
+        let assignees: { members: Person[] } | null;
+        do {
+          if (!isCurrentRead()) return false;
+          generationAtRead = appliedLoadGeneration.current;
+          response = await taskApi<TaskResponse>(`/api/tasks?rowId=${encodeURIComponent(rowId)}`);
+          if (!isCurrentRead()) return false;
+          assignees =
+            listId in membersRef.current
+              ? null
+              : await taskApi<{ members: Person[] }>(`/api/task-lists/${listId}/assignees`);
+          if (!isCurrentRead()) return false;
+          // A list load can reflect a repair that this read missed, or omit a saved row beyond the loaded pages.
+        } while (appliedLoadGeneration.current !== generationAtRead);
         if (assignees) {
           membersRef.current = { ...membersRef.current, [listId]: assignees.members };
           setMembers(membersRef.current);
@@ -527,6 +529,7 @@ function LegacyTasksView({
         onTaskOperationSettled?.(operationId, reconciled);
       } catch (cause) {
         onTaskOperationSettled?.(operationId, false);
+        if (!isCurrentRead()) return true;
         retryRef.current = async () => {
           try {
             const refreshed = await reconcile();

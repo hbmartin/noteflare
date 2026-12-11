@@ -49,6 +49,13 @@ const fixture: Task = {
 let task: Task;
 let blocked: boolean;
 let revision: number;
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((complete) => {
+    resolve = complete;
+  });
+  return { promise, resolve };
+}
 beforeEach(() => {
   const stored = new Map<string, string>();
   vi.stubGlobal("localStorage", {
@@ -116,29 +123,110 @@ describe("task views", () => {
       .at(-1);
     expect(JSON.parse(String(lastSave?.[1]?.body))).toMatchObject({ expectedRevision: 2 });
   });
-  it("ignores a repair-time reconcile that resolves after a newer forced load", async () => {
+  it.each(["forced", "save-triggered"] as const)("rereads a task after an overlapping %s load", async (kind) => {
     const original = vi.mocked(api).getMockImplementation()!;
-    let resolveReconcile: ((response: TaskResponse) => void) | undefined;
+    const reconcile = deferred<TaskResponse>();
+    const earlierLoad = deferred<TaskResponse>();
+    let pauseNextLoad = false;
+    let rowReads = 0;
     vi.mocked(api).mockImplementation(async (path, init) => {
-      if (path === "/api/tasks?rowId=task")
-        return new Promise<TaskResponse>((resolve) => {
-          resolveReconcile = resolve;
-        });
+      if (path === "/api/tasks?rowId=task" && ++rowReads === 1) return reconcile.promise;
+      if (path === "/api/tasks?mine=true" && pauseNextLoad) {
+        pauseNextLoad = false;
+        return earlierLoad.promise;
+      }
       return original(path, init);
     });
     const select = vi.fn();
-    const view = render(<TasksView member={member} onSelectPage={select} forceRefreshVersion={0} />);
-    fireEvent.change(await screen.findByLabelText("Status for Ship release"), { target: { value: "doing" } });
-    await waitFor(() => expect(resolveReconcile).toBeDefined());
-    // The reconcile read saw the list mid-repair; the forced load after the repair sees it editable again.
-    const repairing = { ...task, title: "Restored title", revision: TASK_REPAIR_READ_REVISION, editable: false };
-    task = { ...task, title: "Repaired title", editable: true };
-    view.rerender(<TasksView member={member} onSelectPage={select} forceRefreshVersion={1} />);
+    const settled = vi.fn();
+    const view = render(
+      <TasksView member={member} onSelectPage={select} onTaskOperationSettled={settled} forceRefreshVersion={0} />,
+    );
+    const status = await screen.findByLabelText("Status for Ship release");
+    if (kind === "save-triggered") {
+      pauseNextLoad = true;
+      fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+      task = { ...task, title: "Repaired title" };
+    }
+    await waitFor(() => expect(pauseNextLoad).toBe(false));
+    fireEvent.change(status, { target: { value: "doing" } });
+    await waitFor(() => expect(rowReads).toBe(1));
+    if (kind === "forced") {
+      task = { ...task, title: "Repaired title" };
+      view.rerender(
+        <TasksView member={member} onSelectPage={select} onTaskOperationSettled={settled} forceRefreshVersion={1} />,
+      );
+    }
     expect(await screen.findByLabelText("Status for Repaired title")).toBeEnabled();
-    await act(async () => resolveReconcile!({ tasks: [repairing], hasMore: false, nextCursor: null }));
+    const repairing = { ...task, title: "Restored title", revision: TASK_REPAIR_READ_REVISION, editable: false };
+    await act(async () => {
+      earlierLoad.resolve({ tasks: [fixture], hasMore: false, nextCursor: null });
+      reconcile.resolve({ tasks: [repairing], hasMore: false, nextCursor: null });
+    });
+    expect(rowReads).toBe(2);
+    expect(settled).toHaveBeenCalledExactlyOnceWith(expect.any(String), true);
     expect(screen.getByLabelText("Status for Repaired title")).toBeEnabled();
     expect(screen.queryByLabelText("Status for Restored title")).toBeNull();
     expect(screen.queryByText("Some tasks are read-only while their lists are being repaired.")).toBeNull();
+  });
+  it("shows a saved task outside the pages loaded by an overlapping refresh", async () => {
+    const original = vi.mocked(api).getMockImplementation()!;
+    const firstRead = deferred<TaskResponse>();
+    const created = { ...fixture, id: "new-task", title: "New task", revision: 2, position: 100 };
+    let rowReads = 0;
+    vi.mocked(api).mockImplementation(async (path, init) => {
+      if (path === "/api/tasks?listId=list") return { tasks: [fixture], hasMore: true, nextCursor: "second" };
+      if (path === "/api/task-lists/list/tasks" && init?.method === "POST")
+        return { revision: created.revision, rowId: created.id, detailPageId: created.detailPageId };
+      if (path === "/api/tasks?rowId=new-task") {
+        if (++rowReads === 1) return firstRead.promise;
+        return { tasks: [created], hasMore: false, nextCursor: null };
+      }
+      return original(path, init);
+    });
+    const settled = vi.fn();
+    render(<TasksView page={page} member={member} onSelectPage={vi.fn()} onTaskOperationSettled={settled} />);
+    await screen.findByRole("button", { name: "Ship release" });
+    fireEvent.click(screen.getByRole("button", { name: "Edit tasks" }));
+    const title = screen.getByLabelText("New task title");
+    await waitFor(() => expect(title).toBeEnabled());
+    fireEvent.change(title, { target: { value: created.title } });
+    fireEvent.click(screen.getByRole("button", { name: "Add task" }));
+    await waitFor(() => expect(rowReads).toBe(1));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Refresh" })));
+    expect(screen.queryByRole("button", { name: created.title })).toBeNull();
+    await act(async () => firstRead.resolve({ tasks: [created], hasMore: false, nextCursor: null }));
+    expect(await screen.findByRole("button", { name: created.title })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Load more tasks" })).toBeEnabled();
+    expect(settled).toHaveBeenCalledExactlyOnceWith(expect.any(String), true);
+  });
+  it.each(["filter change", "newer save"] as const)("drops an obsolete row read after a %s", async (kind) => {
+    const original = vi.mocked(api).getMockImplementation()!;
+    const firstRead = deferred<TaskResponse>();
+    let rowReads = 0;
+    vi.mocked(api).mockImplementation(async (path, init) => {
+      if (path === "/api/tasks?rowId=task" && ++rowReads === 1) return firstRead.promise;
+      if (path === "/api/tasks?mine=true&status=done") return { tasks: [], hasMore: false, nextCursor: null };
+      return original(path, init);
+    });
+    const settled = vi.fn();
+    render(<TasksView member={member} onSelectPage={vi.fn()} onTaskOperationSettled={settled} />);
+    const status = await screen.findByLabelText("Status for Ship release");
+    fireEvent.change(status, { target: { value: "doing" } });
+    await waitFor(() => expect(rowReads).toBe(1));
+    if (kind === "filter change") {
+      fireEvent.change(screen.getByLabelText("Task status filter"), { target: { value: "done" } });
+      await screen.findByText(/No assigned tasks match this view/);
+    } else {
+      fireEvent.change(status, { target: { value: "done" } });
+      await screen.findByDisplayValue("Done");
+    }
+    await act(async () =>
+      firstRead.resolve({ tasks: [{ ...task, status: "done", title: "Old read" }], hasMore: false, nextCursor: null }),
+    );
+    expect(settled).toHaveBeenLastCalledWith(expect.any(String), false);
+    expect(screen.queryByLabelText("Status for Old read")).toBeNull();
+    expect(rowReads).toBe(kind === "newer save" ? 2 : 1);
   });
   it("uses a lease for edits, preserves values on the board, and releases when leaving", async () => {
     const select = vi.fn();
