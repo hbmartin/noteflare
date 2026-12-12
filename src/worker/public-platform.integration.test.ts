@@ -15,7 +15,8 @@ import { publicationPageAllowed, publicationPages, type Publication } from "./pu
 import { cleanupPublicationArtifacts, putPublicationObject } from "./publication-storage";
 import { cleanupPublicCache } from "./public-cache";
 import { liveForm } from "./forms";
-import { fetchPublic, fetchPublicContent } from "./public-worker";
+import { fetchPublic } from "./public-worker";
+import { fetchPublicContent } from "./public-routing";
 import { imageDerivative } from "./images";
 import { enableTableAuthority, tableCommand, tableInternal, queryTable } from "./table-service";
 import { tableActorSignature, type TableActor } from "./table-authority";
