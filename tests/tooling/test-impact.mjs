@@ -221,14 +221,14 @@ export function selectRuntime(file, exists, add) {
     else group.e2e.forEach((name) => add("e2e", spec(name), file));
     group.bombadil.forEach((name) => add("bombadil", name, file));
   }
-  if (!groups.length && matches(file, "src/{client,worker,shared}/**")) {
-    if (!file.startsWith("src/client/")) add("worker", null, `unmapped runtime dependency ${file}`);
+  if (!groups.length && matches(file, "src/{browser,client,worker,shared}/**")) {
+    if (!matches(file, "src/{browser,client}/**")) add("worker", null, `unmapped runtime dependency ${file}`);
     add("e2e", null, `unmapped runtime dependency ${file}`);
     add("bombadil", null, `unmapped runtime dependency ${file}`);
   }
   if (!exists && matches(file, "{src,scripts}/**")) {
     add("unit", null, `unavailable dependency ${file}`);
-    if (matches(file, "src/{client,shared}/**")) add("property", null, `unavailable dependency ${file}`);
+    if (matches(file, "src/{browser,client,shared}/**")) add("property", null, `unavailable dependency ${file}`);
     if (matches(file, "src/shared/**")) add("mutation", null, `unavailable dependency ${file}`);
   }
 }

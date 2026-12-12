@@ -802,6 +802,7 @@ const productionSpecs = ["phase1-production", "phase3-date-mentions", "phase4-of
   (name) => `tests/e2e/${name}.spec.ts`,
 );
 const diagnosticsSpec = "tests/e2e/diagnostics.spec.ts";
+const performanceSpec = "tests/e2e/browser-performance.spec.ts";
 
 export function commandsFor(lane, { all, targets }) {
   const files = all ? [] : [...targets].sort(compare);
@@ -823,15 +824,15 @@ export function commandsFor(lane, { all, targets }) {
       ];
     case "e2e": {
       if (all) return [["test:e2e"], ["test:e2e:mobile-sidebar"], ["test:e2e:production"], ["test:e2e:diagnostics"]];
-      const normal = files.filter(
-        (file) => file !== diagnosticsSpec && ![productionSpecs[0], productionSpecs[2]].includes(file),
-      );
+      const separate = [diagnosticsSpec, performanceSpec, productionSpecs[0], productionSpecs[2]];
+      const normal = files.filter((file) => !separate.includes(file));
       const production = files.filter((file) => productionSpecs.includes(file));
       return [
         ...(normal.length ? [["test:e2e", ...normal.map(escapedSpec)]] : []),
         ...(files.includes("tests/e2e/notes.spec.ts") ? [["test:e2e:mobile-sidebar"]] : []),
         ...(production.length ? [["test:e2e:production", ...production.map(escapedSpec)]] : []),
         ...(files.includes(diagnosticsSpec) ? [["test:e2e:diagnostics"]] : []),
+        ...(files.includes(performanceSpec) ? [["perf:browser"]] : []),
       ];
     }
     default:
