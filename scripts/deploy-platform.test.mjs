@@ -20,7 +20,9 @@ function configuration(publicWorker) {
       { pattern: new URL(publicWorker ? profile.publicOrigin : profile.appOrigin).hostname, custom_domain: true },
     ],
     assets: { binding: "ASSETS", run_worker_first: true },
-    services: [{ binding: "PUBLIC_OPERATOR_SETTINGS", service: profile.publicName }],
+    services: publicWorker
+      ? [{ binding: "PUBLIC_CONTENT", service: profile.name, entrypoint: "PublicContent" }]
+      : [{ binding: "PUBLIC_OPERATOR_SETTINGS", service: profile.publicName }],
     vars: {
       BETTER_AUTH_URL: profile.appOrigin,
       PUBLIC_BASE_URL: profile.publicOrigin,

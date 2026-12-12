@@ -48,6 +48,7 @@ export interface AppBindings {
   BETTER_AUTH_URL: string;
   CANONICAL_REDIRECTS_ENABLED?: "true";
   PUBLIC_OPERATOR_SETTINGS?: { getOperatorSettings(): Promise<OperatorSnapshot> };
+  PUBLIC_CONTENT?: Fetcher;
   BOOTSTRAP_TOKEN: string;
   DO_LOCATION_HINT?: DurableObjectLocationHint;
   WORKFLOW_INLINE?: "true";
@@ -127,6 +128,7 @@ declare global {
       | "ASSETS"
       | "BROWSER"
       | "PUBLIC_OPERATOR_SETTINGS"
+      | "PUBLIC_CONTENT"
       | "CHATGPT_CONNECTION_ENABLED"
       | "EXPANDED_EMBEDS_ENABLED"
       | "EDITOR_BLOCKS_V2_ENABLED"

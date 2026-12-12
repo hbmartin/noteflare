@@ -2,7 +2,7 @@ display_information:
   name: NoteFlare
   description: Capture messages, manage tasks, search notes, and follow team discussions.
   background_color: "#5452a8"
-# The installed production Worker keeps its existing hostname through the NoteFlare rebrand.
+# Production integration endpoints use the canonical application hostname.
 features:
   app_home:
     home_tab_enabled: true
@@ -13,7 +13,7 @@ features:
     always_online: false
   slash_commands:
     - command: /notes
-      url: https://cloudflare-realtime-notes.harold-martin.workers.dev/api/slack/commands
+      url: https://notes.sparkedinnovations.training/api/slack/commands
       description: Search notes, create pages, or manage tasks
       usage_hint: <query> | new | task | tasks | task-list | link
       should_escape: false
@@ -28,8 +28,8 @@ features:
       description: Create a NoteFlare page from this thread
 oauth_config:
   redirect_urls:
-    - https://cloudflare-realtime-notes.harold-martin.workers.dev/api/slack/oauth/callback
-    - https://cloudflare-realtime-notes.harold-martin.workers.dev/api/auth/callback/slack
+    - https://notes.sparkedinnovations.training/api/slack/oauth/callback
+    - https://notes.sparkedinnovations.training/api/auth/callback/slack
   scopes:
     bot:
       - commands
@@ -45,7 +45,7 @@ oauth_config:
       - files:write
 settings:
   event_subscriptions:
-    request_url: https://cloudflare-realtime-notes.harold-martin.workers.dev/api/slack/events
+    request_url: https://notes.sparkedinnovations.training/api/slack/events
     bot_events:
       - link_shared
       - message.channels
@@ -53,8 +53,8 @@ settings:
       - app_home_opened
   interactivity:
     is_enabled: true
-    request_url: https://cloudflare-realtime-notes.harold-martin.workers.dev/api/slack/interactions
-    message_menu_options_url: https://cloudflare-realtime-notes.harold-martin.workers.dev/api/slack/interactions
+    request_url: https://notes.sparkedinnovations.training/api/slack/interactions
+    message_menu_options_url: https://notes.sparkedinnovations.training/api/slack/interactions
   org_deploy_enabled: false
   socket_mode_enabled: false
   token_rotation_enabled: true

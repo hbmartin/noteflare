@@ -214,7 +214,13 @@ describe("Cloudflare platform provisioning", () => {
     expect(configs.publicWorker.vars.CANONICAL_REDIRECTS_ENABLED).toBe("true");
     expect(configs.publicWorker).not.toHaveProperty("ai");
     expect(configs.publicWorker.r2_buckets.map((item) => item.binding)).toEqual(["BUCKET", "PUBLICATIONS_BUCKET"]);
-    expect(configs.publicWorker.durable_objects.bindings.every((item) => item.script_name === base.name)).toBe(true);
+    expect(configs.publicWorker).not.toHaveProperty("durable_objects");
+    expect(configs.publicWorker.services).toEqual([
+      { binding: "PUBLIC_CONTENT", service: base.name, entrypoint: "PublicContent" },
+    ]);
+    expect(() =>
+      validatePlatformConfiguration(configs.publicWorker, { publicWorker: true, secretNames: [] }),
+    ).not.toThrow();
     expect(configs.application).not.toHaveProperty("configPath");
     const stage = deploymentConfigs(platformProfile("staging"), "database", "sitekey", base, publicBase, {
       applicationVars: {
@@ -307,11 +313,11 @@ describe("Cloudflare platform provisioning", () => {
     expect(api.mock.calls.filter(([, options]) => options?.method)).toHaveLength(writes);
     expect(next.changes.every((change) => !change.changed)).toBe(true);
   });
-  it("never generates a replacement production authentication secret", async () => {
+  it("requires the installed application authentication secret before creating a public shell", async () => {
     const api = vi.fn(async (path) => (path.endsWith("-public/settings") ? null : { bindings: [] })),
       execute = vi.fn();
     await expect(bootstrap(platformProfile(), api, "/tmp/noteflare-bootstrap-test", {}, execute)).rejects.toThrow(
-      "never generated or replaced",
+      "production application Worker must already have BETTER_AUTH_SECRET",
     );
     expect(api.mock.calls.map(([path]) => path)).toEqual([
       "/workers/scripts/cloudflare-realtime-notes/settings",
@@ -320,7 +326,7 @@ describe("Cloudflare platform provisioning", () => {
     expect(execute).not.toHaveBeenCalled();
   });
   it.each([false, true])(
-    "initializes identity separately from the old Turnstile sitekey (existing public %s)",
+    "prepares an independent public shell without copying the application secret (existing public %s)",
     async (existingPublic) => {
       const profile = platformProfile();
       const directory = mkdtempSync(join(tmpdir(), "noteflare-bootstrap-mismatch-"));
@@ -356,7 +362,6 @@ describe("Cloudflare platform provisioning", () => {
           api,
           directory,
           {
-            BETTER_AUTH_SECRET: "x".repeat(32),
             CF_ANALYTICS_API_TOKEN: "analytics-test-token",
           },
           execute,
@@ -369,11 +374,7 @@ describe("Cloudflare platform provisioning", () => {
         const writes = api.mock.calls
           .filter(([, options]) => options?.method === "PUT")
           .map(([path, options]) => [path, options.body.name]);
-        const publicPath = `/workers/scripts/${profile.publicName}/secrets`;
-        expect(writes).toEqual([
-          [publicPath, "BETTER_AUTH_SECRET"],
-          [`/workers/scripts/${profile.name}/secrets`, "CF_ANALYTICS_API_TOKEN"],
-        ]);
+        expect(writes).toEqual([[`/workers/scripts/${profile.name}/secrets`, "CF_ANALYTICS_API_TOKEN"]]);
       } finally {
         rmSync(directory, { recursive: true, force: true });
       }
@@ -483,6 +484,9 @@ describe("Cloudflare platform provisioning", () => {
       const initial = await bootstrap(profile, api, directory, productionOnly, execute);
       expect(initial.awaitingTurnstileFirstPair).toEqual([profile.name, profile.publicName]);
       expect(api.mock.calls.filter(([, options]) => options?.body?.name === "TURNSTILE_SECRET_KEY")).toEqual([]);
+      expect(
+        api.mock.calls.filter(([, options]) => options?.body?.name === "BETTER_AUTH_SECRET").map(([path]) => path),
+      ).toEqual([`/workers/scripts/${profile.name}/secrets`]);
       const persisted = readFileSync(join(directory, "bootstrap.env"), "utf8");
       expect(persisted).toMatch(/^BETTER_AUTH_SECRET=[\w-]{64}\nBOOTSTRAP_TOKEN=[\w-]{64}\n$/);
       expect(persisted).not.toContain(productionOnly.BETTER_AUTH_SECRET);

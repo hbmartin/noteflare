@@ -16,6 +16,7 @@ import { cleanupPublicationArtifacts, putPublicationObject } from "./publication
 import { cleanupPublicCache } from "./public-cache";
 import { liveForm } from "./forms";
 import { fetchPublic } from "./public-worker";
+import { fetchPublicContent } from "./public-routing";
 import { imageDerivative } from "./images";
 import { enableTableAuthority, tableCommand, tableInternal, queryTable } from "./table-service";
 import { tableActorSignature, type TableActor } from "./table-authority";
@@ -831,6 +832,45 @@ async function formFixture() {
   return { stub, submit, actor };
 }
 describe("anonymous TableAuthority forms", () => {
+  it("delegates protected operations to the application without exposing its signing key", async () => {
+    await formFixture();
+    const application = {
+      ...configured(),
+      FORMS_ENABLED: "true",
+      TURNSTILE_ENABLED: "true",
+      TURNSTILE_SITE_KEY: "site-key",
+      TURNSTILE_SECRET_KEY: "test-key",
+    } satisfies Env;
+    const context = createExecutionContext();
+    const delegate = vi.fn((request: Request) => fetchPublicContent(request, application, context));
+    const publicWorker = {
+      ...application,
+      BETTER_AUTH_SECRET: "",
+      PUBLIC_CONTENT: { fetch: delegate } as unknown as Fetcher,
+    };
+    const origin = application.PUBLIC_BASE_URL!;
+    expect((await fetchPublic(new Request(origin + "/forms/key"), publicWorker, context)).status).toBe(200);
+    expect(delegate).not.toHaveBeenCalled();
+    expect((await delegate(new Request(origin + "/api/me"))).status).toBe(404);
+    expect((await delegate(new Request("https://other.example.test/forms/key", { method: "POST" }))).status).toBe(404);
+    const submit = (turnstileToken?: string) =>
+      fetchPublic(
+        new Request(origin + "/forms/key", {
+          method: "POST",
+          headers: { origin, "content-type": "application/json" },
+          body: JSON.stringify({ submissionId: crypto.randomUUID(), values: { title: "Submitted" }, turnstileToken }),
+        }),
+        publicWorker,
+        context,
+      );
+    expect((await submit()).status).toBe(403);
+    vi.stubGlobal("fetch", async () =>
+      Response.json({ success: true, hostname: new URL(origin).hostname, action: "form-submit" }),
+    );
+    expect((await submit("test-challenge")).status).toBe(200);
+    expect((await queryTable(application, member, tableId, "limit=1")).rows).toHaveLength(1);
+    await waitOnExecutionContext(context);
+  });
   it("excludes archived task details before pagination for legacy and canonical public tables", async () => {
     await insertPage(tableId, null, "table").run();
     await env.DB.batch([
