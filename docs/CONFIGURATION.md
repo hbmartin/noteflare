@@ -469,7 +469,7 @@ See [the coordinated release runbook](implementation/cloudflare-platform-release
 
 | Name                          | Meaning                                                                                         |
 | ----------------------------- | ----------------------------------------------------------------------------------------------- |
-| `CANONICAL_REDIRECTS_ENABLED` | Redirect workers.dev to the canonical Worker origin in managed releases; `false` turns it off.  |
+| `CANONICAL_REDIRECTS_ENABLED` | Redirect workers.dev in managed releases. Disable that ingress before setting this to `false`.  |
 | `PUBLIC_OPERATOR_SETTINGS`    | Private service binding for reading public Worker settings in the owner dashboard.              |
 | `PUBLIC_CONTENT`              | Public Worker's private binding to the application entry point for shares and form submissions. |
 

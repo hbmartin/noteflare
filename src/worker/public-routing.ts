@@ -1,4 +1,10 @@
-import { canonicalOrigin, canonicalRedirect, invalidCanonicalOrigin } from "./canonical-redirect";
+import {
+  canonicalOrigin,
+  canonicalRedirect,
+  disabledWorkersDev,
+  invalidCanonicalOrigin,
+  isWorkersDev,
+} from "./canonical-redirect";
 import { withUsage, setUsageIdentity, addUsage, delegateUsage } from "./usage";
 import { logger } from "./observability";
 import type { Env } from "./env";
@@ -25,12 +31,25 @@ import type { PublicationManifest } from "./publication-builder";
 import { imagePlaceholder, IMAGE_PRESETS, type ImagePreset } from "./images";
 import { deliverPublicAttachment, publicImagesEnabled } from "./public-attachment";
 import { IMAGE_PRIVACY_VERSION } from "./image-policy";
+const USAGE_HANDOFF_HEADER = "x-noteflare-public-usage";
+const USAGE_HANDOFF_VERSION = "v1";
+const USAGE_HANDOFF_RECORDED = "v1-recorded";
+
 const missing = () => new Response("Not found.", { status: 404, headers: { "cache-control": "no-store" } });
-const unavailable = () =>
-  new Response("This site is being updated. Please try again shortly.", {
-    status: 503,
-    headers: { "cache-control": "no-store", "retry-after": "30" },
-  });
+function unavailable(formSubmission = false): Response {
+  const init = { status: 503, headers: { "cache-control": "no-store", "retry-after": "30" } };
+  return formSubmission
+    ? Response.json(
+        {
+          error: {
+            code: "form_unavailable",
+            message: "This form is temporarily unavailable. Please try again shortly.",
+          },
+        },
+        init,
+      )
+    : new Response("This site is being updated. Please try again shortly.", init);
+}
 /** Cache entries never bypass the caller's primary D1 gate. Browsers retain no authorization decisions. */
 async function cached(
   request: Request,
@@ -252,21 +271,24 @@ async function routePublicRequest(
 ): Promise<Response> {
   try {
     const url = new URL(request.url);
-    const managed = env.CANONICAL_REDIRECTS_ENABLED === "true";
-    const origin = managed ? canonicalOrigin(env.PUBLIC_BASE_URL) : null;
-    if (managed && !origin) return invalidCanonicalOrigin("public");
-    const canonical = !!env.PUBLIC_BASE_URL && url.origin === (origin ?? new URL(env.PUBLIC_BASE_URL)).origin;
-    if (origin && url.hostname.endsWith(".workers.dev")) {
-      const redirect = canonicalRedirect(request, origin);
-      if (redirect) return redirect;
+    const redirects = env.CANONICAL_REDIRECTS_ENABLED === "true";
+    const origin = redirects ? canonicalOrigin(env.PUBLIC_BASE_URL) : null;
+    if (redirects && !origin) return invalidCanonicalOrigin("public");
+    if (isWorkersDev(url)) {
+      if (!redirects && publicContent) return disabledWorkersDev();
+      if (origin) {
+        const redirect = canonicalRedirect(request, origin);
+        if (redirect) return redirect;
+      }
     }
+    const canonical = !!env.PUBLIC_BASE_URL && url.origin === (origin ?? new URL(env.PUBLIC_BASE_URL)).origin;
     const parts = url.pathname.split("/").filter(Boolean);
     if (publicContent && usesPrivatePublicContent(parts, request.method)) {
+      const headers = new Headers(request.headers);
+      headers.set(USAGE_HANDOFF_HEADER, USAGE_HANDOFF_VERSION);
+      let response: Response;
       try {
-        const response = await publicContent.fetch(request);
-        // The application recorded this request with its workspace and page.
-        delegateUsage();
-        return response;
+        response = await publicContent.fetch(new Request(request, { headers }));
       } catch (error) {
         // For example, an application rolled back to a build without the PublicContent entry point.
         logger.error(
@@ -276,8 +298,15 @@ async function routePublicRequest(
           { operation: parts[0] },
           error,
         );
-        return unavailable();
+        return unavailable(parts[0] === "forms");
       }
+      const acknowledgement = response.headers.get(USAGE_HANDOFF_HEADER);
+      if (acknowledgement === null) return response;
+
+      const reply = new Response(response.body, response);
+      reply.headers.delete(USAGE_HANDOFF_HEADER);
+      if (acknowledgement === USAGE_HANDOFF_RECORDED) delegateUsage();
+      return reply;
     }
     const host = canonical
       ? null
@@ -320,14 +349,20 @@ async function routePublicRequest(
   }
 }
 /** One usage data point per public request, with its declared response size. */
-function meteredPublic(env: Env, respond: (bindings: Env) => Promise<Response>) {
-  return withUsage(env, "http.public", async (bindings) => {
-    addUsage({ requests: 1 });
-    const response = await respond(bindings);
-    const length = response.headers.get("content-length");
-    if (length && /^\d+$/.test(length)) addUsage({ bytes: Number(length) });
-    return response;
-  });
+function meteredPublic(env: Env, respond: (bindings: Env) => Promise<Response>, onRecorded?: () => void) {
+  return withUsage(
+    env,
+    "http.public",
+    async (bindings) => {
+      addUsage({ requests: 1 });
+      const response = await respond(bindings);
+      const length = response.headers.get("content-length");
+      if (length && /^\d+$/.test(length)) addUsage({ bytes: Number(length) });
+      return response;
+    },
+    undefined,
+    onRecorded,
+  );
 }
 
 export function fetchPublic(request: Request, env: Env, context: ExecutionContext) {
@@ -339,8 +374,21 @@ export function servePublic(request: Request, env: Env, context: ExecutionContex
   return meteredPublic(env, (bindings) => fetchPublic(request, bindings, context));
 }
 
-export function fetchPublicContent(request: Request, env: Env, context: ExecutionContext) {
+export async function fetchPublicContent(request: Request, env: Env, context: ExecutionContext) {
   const parts = new URL(request.url).pathname.split("/").filter(Boolean);
   if (!usesPrivatePublicContent(parts, request.method)) return missing();
-  return meteredPublic(env, (bindings) => routePublicRequest(request, bindings, context));
+  const respond = (bindings: Env) => routePublicRequest(request, bindings, context);
+  if (request.headers.get(USAGE_HANDOFF_HEADER) !== USAGE_HANDOFF_VERSION)
+    return withUsage(env, "http.public.content", respond);
+
+  let recorded = false;
+  const response = await meteredPublic(env, respond, () => {
+    recorded = true;
+  });
+  if (!recorded && !response.headers.has(USAGE_HANDOFF_HEADER)) return response;
+
+  const reply = new Response(response.body, response);
+  if (recorded) reply.headers.set(USAGE_HANDOFF_HEADER, USAGE_HANDOFF_RECORDED);
+  else reply.headers.delete(USAGE_HANDOFF_HEADER);
+  return reply;
 }

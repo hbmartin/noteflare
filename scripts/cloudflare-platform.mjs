@@ -152,8 +152,32 @@ function workerSettings(profile, api) {
 function hasInstalledSecret(settings, name) {
   return settings?.bindings.some((binding) => binding.name === name && binding.type === "secret_text");
 }
-function hasLiveBinding(settings, name) {
-  return settings?.bindings.some((binding) => binding.name === name);
+export async function assertWorkersDevDisabled(api, name) {
+  const worker = await api(`/workers/workers/${name}`);
+  if (worker?.subdomain?.enabled !== false || worker.subdomain.previews_enabled !== false)
+    throw new Error(`Disable workers.dev and Preview URLs for ${name}, verify both are off, then prepare again.`);
+}
+
+function releaseSecretNames(settings, installsTurnstile) {
+  return [
+    ...settings.bindings.filter((binding) => binding.type === "secret_text").map((binding) => binding.name),
+    ...(installsTurnstile ? ["TURNSTILE_SECRET_KEY"] : []),
+  ];
+}
+
+export function validatePublicRelease(config, live, installsTurnstile) {
+  // The legacy public Worker still needs its signing key until the private binding is deployed.
+  const retiringAuthSecret =
+    delegatesToApplication(config) &&
+    hasInstalledSecret(live, "BETTER_AUTH_SECRET") &&
+    !live.bindings.some((binding) => binding.name === "PUBLIC_CONTENT");
+  validatePlatformConfiguration(config, {
+    publicWorker: true,
+    secretNames: releaseSecretNames(live, installsTurnstile).filter(
+      (name) => !retiringAuthSecret || name !== "BETTER_AUTH_SECRET",
+    ),
+  });
+  return retiringAuthSecret;
 }
 export function turnstilePairing(settings, sitekey) {
   const vars = liveVars(settings);
@@ -182,8 +206,15 @@ export function settingsFingerprint(settings) {
     .filter((binding) => binding.type === "secret_text")
     .map((binding) => binding.name)
     .sort();
+  const publicContent = settings?.bindings.find((binding) => binding.name === "PUBLIC_CONTENT");
+  const delegation = publicContent && [
+    publicContent.type,
+    publicContent.service,
+    publicContent.environment,
+    publicContent.entrypoint,
+  ];
   return createHash("sha256")
-    .update(JSON.stringify([!!settings, vars, secrets]))
+    .update(JSON.stringify([!!settings, vars, secrets, delegation]))
     .digest("hex");
 }
 function releaseVars(profile, sitekey, baseline, live, enable, publicWorker = false) {
@@ -588,23 +619,16 @@ export async function prepare(profile, api, directory, cutoverReady = false, ena
     enable,
   });
   assertSharedReleaseFlags(configs.application.vars, configs.publicWorker.vars);
-  const secretNames = (workerState, name) => [
-    ...(workerState?.bindings ?? []).filter((binding) => binding.type === "secret_text").map((binding) => binding.name),
-    ...(replaceTurnstile || firstPair.includes(name) ? ["TURNSTILE_SECRET_KEY"] : []),
-  ];
-  // A public Worker set up before the private binding still runs code that needs the signing key.
-  // Its operator removes the key after this release; once PUBLIC_CONTENT is live, validation refuses it.
-  const retiringAuthSecret =
-    delegatesToApplication(configs.publicWorker) &&
-    hasInstalledSecret(publicSettings, "BETTER_AUTH_SECRET") &&
-    !hasLiveBinding(publicSettings, "PUBLIC_CONTENT");
-  validatePlatformConfiguration(configs.application, { secretNames: secretNames(settings, profile.name) });
-  validatePlatformConfiguration(configs.publicWorker, {
-    publicWorker: true,
-    secretNames: secretNames(publicSettings, profile.publicName).filter(
-      (name) => !retiringAuthSecret || name !== "BETTER_AUTH_SECRET",
-    ),
+  validatePlatformConfiguration(configs.application, {
+    secretNames: releaseSecretNames(settings, replaceTurnstile || firstPair.includes(profile.name)),
   });
+  const retiringAuthSecret = validatePublicRelease(
+    configs.publicWorker,
+    publicSettings,
+    replaceTurnstile || firstPair.includes(profile.publicName),
+  );
+  if (configs.application.workers_dev === false)
+    await Promise.all([profile.name, profile.publicName].map((name) => assertWorkersDevDisabled(api, name)));
   mkdirSync(directory, { recursive: true });
   for (const [name, config] of Object.entries(configs))
     writeFileSync(resolve(directory, `${name}.jsonc`), JSON.stringify(config, null, 2) + "\n");

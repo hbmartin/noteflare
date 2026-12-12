@@ -10,6 +10,7 @@ import { platformProfile, settingsFingerprint } from "./cloudflare-platform.mjs"
 vi.mock("wrangler", () => ({ unstable_readConfig: vi.fn() }));
 const profile = platformProfile();
 const activeSitekey = (text) => ({ bindings: [{ type: "plain_text", name: "TURNSTILE_SITE_KEY", text }] });
+const privateSubdomain = { enabled: false, previews_enabled: false };
 function configuration(publicWorker) {
   return {
     account_id: profile.account,
@@ -57,7 +58,9 @@ it.each(["true", "false"])(
     execute.mockClear();
     const paired = activeSitekey("replacement-sitekey");
     await deployPlatform("production", execute, {
-      connect: async () => ({ api: async () => paired }),
+      connect: async () => ({
+        api: async (path) => (path.startsWith("/workers/workers/") ? { subdomain: privateSubdomain } : paired),
+      }),
       readFingerprints: () =>
         Object.fromEntries([profile.name, profile.publicName].map((name) => [name, settingsFingerprint(paired)])),
     });
@@ -201,6 +204,89 @@ it.each([true, false])(
       }),
     ).rejects.toThrow(`Live settings for ${profile.publicName} changed`);
     expect(execute.mock.calls.map(([, args]) => args.includes("--dry-run"))).toEqual([true, true]);
+  },
+);
+
+it.each([false, true])(
+  "rejects public binding drift with a legacy key after application upload %s",
+  async (partial) => {
+    const app = activeSitekey("replacement-sitekey");
+    const legacyPublic = { bindings: [...app.bindings, { type: "secret_text", name: "BETTER_AUTH_SECRET" }] };
+    const delegatedPublic = {
+      bindings: [
+        ...legacyPublic.bindings,
+        { type: "service", name: "PUBLIC_CONTENT", service: profile.name, entrypoint: "PublicContent" },
+      ],
+    };
+    let applicationUploaded = false;
+    const execute = vi.fn((_node, args) => {
+      if (!args.includes("--dry-run") && args.at(-1).endsWith("application.jsonc")) applicationUploaded = true;
+      return { status: 0 };
+    });
+    const connect = async () => ({
+      api: async (path) =>
+        path.endsWith("-public/settings") ? (!partial || applicationUploaded ? delegatedPublic : legacyPublic) : app,
+    });
+    const prepared = {
+      [profile.name]: settingsFingerprint(app),
+      [profile.publicName]: settingsFingerprint(legacyPublic),
+    };
+    await expect(deployPlatform("production", execute, { connect, readFingerprints: () => prepared })).rejects.toThrow(
+      `Live settings for ${profile.publicName} changed`,
+    );
+    expect(applicationUploaded).toBe(partial);
+    expect(execute.mock.calls).toHaveLength(partial ? 3 : 2);
+
+    // Even a matching fingerprint cannot grant the legacy exception to a delegating public Worker.
+    execute.mockClear();
+    prepared[profile.publicName] = settingsFingerprint(delegatedPublic);
+    await expect(deployPlatform("production", execute, { connect, readFingerprints: () => prepared })).rejects.toThrow(
+      "BETTER_AUTH_SECRET must not be configured",
+    );
+    expect(execute.mock.calls).toHaveLength(2);
+  },
+);
+
+it.each(["preflight", "after application upload", "before public upload", "after public upload"])(
+  "stops a redirects-off release when subdomain readback changes %s",
+  async (phase) => {
+    vi.mocked(unstable_readConfig).mockImplementation(({ config }) => {
+      const worker = configuration(config.endsWith("publicWorker.jsonc"));
+      worker.workers_dev = false;
+      worker.vars.CANONICAL_REDIRECTS_ENABLED = "false";
+      return worker;
+    });
+    const baseline = activeSitekey("replacement-sitekey");
+    const uploads = [];
+    const execute = vi.fn((_node, args) => {
+      if (!args.includes("--dry-run"))
+        uploads.push(args.at(-1).endsWith("publicWorker.jsonc") ? profile.publicName : profile.name);
+      return { status: 0 };
+    });
+    const api = vi.fn(async (path) => {
+      if (!path.startsWith("/workers/workers/")) return baseline;
+      const isPublic = path.endsWith("-public");
+      const active =
+        (phase === "preflight" && isPublic) ||
+        (phase === "after application upload" && !isPublic && uploads.length === 1) ||
+        (phase === "before public upload" && isPublic && uploads.length === 1) ||
+        (phase === "after public upload" && isPublic && uploads.length === 2);
+      return { subdomain: active ? { ...privateSubdomain, enabled: true } : privateSubdomain };
+    });
+    await expect(
+      deployPlatform("production", execute, {
+        connect: async () => ({ api }),
+        readFingerprints: () =>
+          Object.fromEntries([profile.name, profile.publicName].map((name) => [name, settingsFingerprint(baseline)])),
+      }),
+    ).rejects.toThrow("Disable workers.dev and Preview URLs");
+    expect(uploads).toEqual(
+      phase === "preflight"
+        ? []
+        : phase === "after public upload"
+          ? [profile.name, profile.publicName]
+          : [profile.name],
+    );
   },
 );
 

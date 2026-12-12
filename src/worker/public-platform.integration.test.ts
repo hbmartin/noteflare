@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import {
   applyD1Migrations,
   env,
@@ -18,6 +19,7 @@ import { liveForm } from "./forms";
 import { fetchPublic } from "./public-worker";
 import { fetchPublicContent, servePublic } from "./public-routing";
 import { imageDerivative } from "./images";
+import { IMAGE_PRIVACY_VERSION } from "./image-policy";
 import { enableTableAuthority, tableCommand, tableInternal, queryTable } from "./table-service";
 import { tableActorSignature, type TableActor } from "./table-authority";
 import { formFields } from "../shared/public-forms";
@@ -872,9 +874,10 @@ describe("anonymous TableAuthority forms", () => {
     expect((await queryTable(application, member, tableId, "limit=1")).rows).toHaveLength(1);
     await waitOnExecutionContext(context);
   });
-  it("books a delegated request once, in the application, with its workspace and page", async () => {
+  it("books a delegated form once and falls back to local metering when the application write fails", async () => {
     await formFixture();
-    const writeDataPoint = vi.fn();
+    const appUsage = vi.fn();
+    const publicUsage = vi.fn();
     const application = {
       ...configured(),
       FORMS_ENABLED: "true",
@@ -882,13 +885,13 @@ describe("anonymous TableAuthority forms", () => {
       TURNSTILE_SITE_KEY: "site-key",
       TURNSTILE_SECRET_KEY: "test-key",
       COST_REPORTING_ENABLED: "true",
-      OBSERVABILITY: { writeDataPoint } as unknown as AnalyticsEngineDataset,
+      OBSERVABILITY: { writeDataPoint: appUsage } as unknown as AnalyticsEngineDataset,
     } satisfies Env;
     const origin = application.PUBLIC_BASE_URL!;
-    const submission = () =>
+    const submission = (headers: Record<string, string> = {}) =>
       new Request(origin + "/forms/key", {
         method: "POST",
-        headers: { origin, "content-type": "application/json" },
+        headers: { origin, "content-type": "application/json", ...headers },
         body: JSON.stringify({
           submissionId: crypto.randomUUID(),
           values: { title: "Metered" },
@@ -898,39 +901,85 @@ describe("anonymous TableAuthority forms", () => {
     vi.stubGlobal("fetch", async () =>
       Response.json({ success: true, hostname: new URL(origin).hostname, action: "form-submit" }),
     );
-    const context = createExecutionContext();
-    // The application's PublicContent entry point runs in its own Worker, outside any public usage scope.
-    expect((await fetchPublicContent(submission(), application, context)).status).toBe(200);
-    expect(writeDataPoint).toHaveBeenCalledTimes(1);
-    const [point] = writeDataPoint.mock.calls[0]!;
-    expect(point.indexes).toEqual(["usage:workspace"]);
-    expect(point.blobs.slice(1)).toEqual(["workspace", tableId, "http.public"]);
-    expect(point.doubles[USAGE_COUNTERS.indexOf("requests")]).toBe(1);
-    // The public Worker hands the same request over and writes nothing of its own.
-    writeDataPoint.mockClear();
+    const appContext = createExecutionContext();
+    const publicContext = createExecutionContext();
+    // The binding hands the request to a separate Worker without inheriting the caller's usage scope.
+    const runInApplication = AsyncLocalStorage.snapshot();
+    const delegate = vi.fn((request: Request) =>
+      runInApplication(() => fetchPublicContent(request, application, appContext)),
+    );
     const publicWorker = {
       ...application,
       BETTER_AUTH_SECRET: "",
-      PUBLIC_CONTENT: { fetch: async () => new Response("Submitted.") } as unknown as Fetcher,
+      OBSERVABILITY: { writeDataPoint: publicUsage } as unknown as AnalyticsEngineDataset,
+      PUBLIC_CONTENT: { fetch: delegate } as unknown as Fetcher,
     };
-    expect((await servePublic(submission(), publicWorker, context)).status).toBe(200);
-    expect(writeDataPoint).not.toHaveBeenCalled();
-    // A failed handoff, such as a rolled-back application, is a retryable outage counted by the public Worker.
-    const unavailable = {
-      ...publicWorker,
-      PUBLIC_CONTENT: {
-        fetch: async () => {
-          throw new Error("Entrypoint PublicContent not found");
-        },
-      } as unknown as Fetcher,
-    };
-    const failed = await servePublic(submission(), unavailable, context);
+    const header = "x-noteflare-public-usage";
+    const response = await servePublic(submission({ [header]: "client-supplied" }), publicWorker, publicContext);
+    expect(response.status).toBe(200);
+    expect(response.headers.has(header)).toBe(false);
+    expect(delegate.mock.calls[0]![0].headers.get(header)).toBe("v1");
+    expect(appUsage).toHaveBeenCalledTimes(1);
+    const [point] = appUsage.mock.calls[0]!;
+    expect(point.indexes).toEqual(["usage:workspace"]);
+    expect(point.blobs.slice(1)).toEqual(["workspace", tableId, "http.public"]);
+    expect(point.doubles[USAGE_COUNTERS.indexOf("requests")]).toBe(1);
+    expect(publicUsage).not.toHaveBeenCalled();
+
+    appUsage.mockImplementationOnce(() => {
+      throw new Error("Analytics write failed");
+    });
+    const fallback = await servePublic(submission(), publicWorker, publicContext);
+    expect(fallback.status).toBe(200);
+    expect(fallback.headers.has(header)).toBe(false);
+    expect(delegate).toHaveBeenCalledTimes(2);
+    expect(publicUsage).toHaveBeenCalledTimes(1);
+    const [localPoint] = publicUsage.mock.calls[0]!;
+    expect(localPoint.indexes).toEqual(["usage:installation"]);
+    expect(localPoint.doubles[USAGE_COUNTERS.indexOf("requests")]).toBe(1);
+    expect((await queryTable(application, member, tableId, "limit=3")).rows).toHaveLength(2);
+
+    const legacy = await fetchPublicContent(submission(), application, appContext);
+    expect(legacy.status).toBe(200);
+    expect(legacy.headers.has(header)).toBe(false);
+    const [legacyPoint] = appUsage.mock.calls[2]!;
+    expect(legacyPoint.blobs.slice(1)).toEqual(["workspace", tableId, "http.public.content"]);
+    expect(legacyPoint.doubles[USAGE_COUNTERS.indexOf("requests")]).toBe(0);
+    await waitOnExecutionContext(appContext);
+    await waitOnExecutionContext(publicContext);
+  });
+
+  it("returns a retryable JSON form error and meters a failed handoff in the public Worker", async () => {
+    const writeDataPoint = vi.fn();
+    const delegate = vi.fn(async () => {
+      throw new Error("Entrypoint PublicContent not found");
+    });
+    const publicWorker = {
+      ...configured(),
+      COST_REPORTING_ENABLED: "true",
+      OBSERVABILITY: { writeDataPoint } as unknown as AnalyticsEngineDataset,
+      PUBLIC_CONTENT: { fetch: delegate } as unknown as Fetcher,
+    } satisfies Env;
+    const context = createExecutionContext();
+    const failed = await servePublic(
+      new Request(publicWorker.PUBLIC_BASE_URL + "/forms/key", { method: "POST" }),
+      publicWorker,
+      context,
+    );
     expect(failed.status).toBe(503);
     expect(failed.headers.get("retry-after")).toBe("30");
+    expect(failed.headers.get("cache-control")).toBe("no-store");
+    expect(await failed.json()).toEqual({
+      error: { code: "form_unavailable", message: "This form is temporarily unavailable. Please try again shortly." },
+    });
+    expect(delegate).toHaveBeenCalledTimes(1);
     expect(writeDataPoint).toHaveBeenCalledTimes(1);
-    expect(writeDataPoint.mock.calls[0]![0].indexes).toEqual(["usage:installation"]);
+    const [point] = writeDataPoint.mock.calls[0]!;
+    expect(point.indexes).toEqual(["usage:installation"]);
+    expect(point.doubles[USAGE_COUNTERS.indexOf("requests")]).toBe(1);
     await waitOnExecutionContext(context);
   });
+
   it("excludes archived task details before pagination for legacy and canonical public tables", async () => {
     await insertPage(tableId, null, "table").run();
     await env.DB.batch([
@@ -1415,6 +1464,59 @@ describe("platform review regressions", () => {
     expect(await (await cache.match(url))!.text()).toBe("historical body");
     expect(new TextDecoder().decode(await (await publicFetch(path)).arrayBuffer())).toBe("fresh image");
   });
+  it("attributes declared shared-response bytes to the application through the private binding", async () => {
+    const pageId = "metered-share";
+    await insertPage(pageId).run();
+    const { createShare, resolveSharedPage } = await import("./shares");
+    const share = await createShare(configured(), member, pageId, "https://public.example.test", {});
+    const shareUrl = new URL(share.url);
+    const source = (await resolveSharedPage(configured(), shareUrl.pathname.split("/").at(-1)!))!;
+    const cacheKey = new URL(shareUrl);
+    cacheKey.searchParams.set(
+      "__public_generation",
+      `share:${source.id}:${source.access_generation ?? 1}:${source.content_generation ?? 1}:images:0:${IMAGE_PRIVACY_VERSION}`,
+    );
+    const html = "<p>Shared page</p>";
+    const cache = await caches.open("public-pages-v2");
+    await cache.put(
+      new Request(cacheKey),
+      new Response(html, {
+        headers: { "cache-control": "public,max-age=86400", "content-length": String(html.length) },
+      }),
+    );
+
+    const appUsage = vi.fn();
+    const publicUsage = vi.fn();
+    const application = {
+      ...configured(),
+      COST_REPORTING_ENABLED: "true",
+      IMAGES_ENABLED: "false",
+      OBSERVABILITY: { writeDataPoint: appUsage } as unknown as AnalyticsEngineDataset,
+    } satisfies Env;
+    const appContext = createExecutionContext();
+    const publicContext = createExecutionContext();
+    const runInApplication = AsyncLocalStorage.snapshot();
+    const publicWorker = {
+      ...application,
+      OBSERVABILITY: { writeDataPoint: publicUsage } as unknown as AnalyticsEngineDataset,
+      PUBLIC_CONTENT: {
+        fetch: (request: Request) => runInApplication(() => fetchPublicContent(request, application, appContext)),
+      } as unknown as Fetcher,
+    };
+    const response = await servePublic(new Request(shareUrl), publicWorker, publicContext);
+    expect(response.status).toBe(200);
+    expect(response.headers.has("x-noteflare-public-usage")).toBe(false);
+    expect(await response.text()).toBe(html);
+    expect(appUsage).toHaveBeenCalledTimes(1);
+    const [point] = appUsage.mock.calls[0]!;
+    expect(point.blobs.slice(1)).toEqual(["workspace", pageId, "http.public"]);
+    expect(point.doubles[USAGE_COUNTERS.indexOf("requests")]).toBe(1);
+    expect(point.doubles[USAGE_COUNTERS.indexOf("bytes")]).toBe(html.length);
+    expect(publicUsage).not.toHaveBeenCalled();
+    await waitOnExecutionContext(appContext);
+    await waitOnExecutionContext(publicContext);
+  });
+
   it("serves original shared images through both public paths with Images disabled", async () => {
     await insertPage("image-page").run();
     const { createShare, resolveSharedPage, publicAttachment } = await import("./shares");

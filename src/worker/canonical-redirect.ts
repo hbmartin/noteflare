@@ -14,6 +14,14 @@ export function invalidCanonicalOrigin(worker: "application" | "public"): Respon
   return new Response("Service unavailable.", { status: 503, headers: { "cache-control": "no-store" } });
 }
 
+export function isWorkersDev(url: URL): boolean {
+  return url.hostname.replace(/\.$/, "").endsWith(".workers.dev");
+}
+
+export function disabledWorkersDev(): Response {
+  return new Response("Not found.", { status: 404, headers: { "cache-control": "no-store" } });
+}
+
 export function canonicalRedirect(request: Request, target: URL): Response | undefined {
   const source = new URL(request.url);
   if (source.origin === target.origin) return undefined;

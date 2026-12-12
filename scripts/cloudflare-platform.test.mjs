@@ -44,12 +44,18 @@ function preparePlatformApi(profile, state) {
     if (path.startsWith("/challenges/widgets?")) return { result: [widget] };
     if (path.startsWith("/d1/database?"))
       return { result: [{ name: profile.name, uuid: base.d1_databases[0].database_id }] };
+    if (path.startsWith("/workers/workers/")) {
+      return { subdomain: path.endsWith("-public") ? state.publicSubdomain : state.appSubdomain };
+    }
     if (path.endsWith("/settings")) {
       const publicWorker = path.endsWith("-public/settings");
       const sitekey = publicWorker ? state.publicWidget : state.appWidget;
       return {
         bindings: [
           { type: "plain_text", name: "BETTER_AUTH_URL", text: profile.appOrigin },
+          ...(state.redirects === undefined
+            ? []
+            : [{ type: "plain_text", name: "CANONICAL_REDIRECTS_ENABLED", text: state.redirects }]),
           ...(sitekey && sitekey !== "unpaired"
             ? [{ type: "plain_text", name: "TURNSTILE_SITE_KEY", text: sitekey }]
             : []),
@@ -613,6 +619,38 @@ describe("Cloudflare platform provisioning", () => {
       state.appWidget = widget.sitekey;
       await prepare(profile, api, directory, false, ["turnstile"]);
       expect(latest().turnstileFirstPair).toEqual({ sitekey: widget.sitekey, workers: [profile.publicName] });
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+  it("requires both live subdomains and previews to be disabled before preparing redirects off", async () => {
+    const profile = platformProfile();
+    const directory = mkdtempSync(join(tmpdir(), "noteflare-private-ingress-"));
+    const disabled = { enabled: false, previews_enabled: false };
+    const state = {
+      redirects: "false",
+      appSubdomain: disabled,
+      publicSubdomain: undefined,
+      appWidget: "managed-widget",
+      publicWidget: "managed-widget",
+    };
+    const { api } = preparePlatformApi(profile, state);
+    try {
+      for (const publicSubdomain of [
+        undefined,
+        { ...disabled, enabled: true },
+        { ...disabled, previews_enabled: true },
+      ]) {
+        state.publicSubdomain = publicSubdomain;
+        await expect(prepare(profile, api, directory)).rejects.toThrow(
+          `Disable workers.dev and Preview URLs for ${profile.publicName}`,
+        );
+        expect(readdirSync(directory)).toEqual([]);
+      }
+      state.publicSubdomain = disabled;
+      const prepared = await prepare(profile, api, directory);
+      expect(JSON.parse(readFileSync(prepared.application, "utf8")).workers_dev).toBe(false);
+      expect(JSON.parse(readFileSync(prepared.publicWorker, "utf8")).workers_dev).toBe(false);
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }

@@ -2,7 +2,7 @@
 
 The application origin is `https://notes.sparkedinnovations.training`; public delivery uses `https://public.sparkedinnovations.training`. Each Worker keeps its workers.dev URL reachable as a redirect to its canonical origin. Preview URLs remain disabled. Redirects preserve the request path, query and method. The canonical application continues to redirect public share routes to public delivery. Public custom hostnames provisioned for customer sites retain their existing publication routing. Access stays local unless the operator explicitly enables it. Customer SaaS hostnames, Basin and read replication remain separately controlled.
 
-Coordinated deployments default `CANONICAL_REDIRECTS_ENABLED` to `true` and preserve explicit settings. Set the same value on both Workers before preparing a release. With `false`, the coordinated deploy turns off both workers.dev URLs, so they never serve traffic outside the zone's edge rules.
+Coordinated deployments default `CANONICAL_REDIRECTS_ENABLED` to `true` and preserve explicit settings. To turn off redirects, first disable workers.dev and Preview URLs for **both** Workers in Cloudflare's Domains & Routes settings while both live redirect flags are still `true`. Verify the subdomains are off and both canonical origins still work. Then set both Workers' flags to `false` and prepare a new release. Prepare and deploy verify that the subdomains remain off. Managed Worker code also rejects workers.dev requests when redirects are off.
 
 ## Prepare and verify resources
 

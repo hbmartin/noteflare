@@ -1,5 +1,11 @@
 import { MAX_ATTACHMENT_BYTES } from "../shared/attachment-limits";
-import { canonicalOrigin, canonicalRedirect, invalidCanonicalOrigin } from "./canonical-redirect";
+import {
+  canonicalOrigin,
+  canonicalRedirect,
+  disabledWorkersDev,
+  invalidCanonicalOrigin,
+  isWorkersDev,
+} from "./canonical-redirect";
 import { queryPageList } from "./page-lists";
 import { backgroundUsage, withUsage, addUsage } from "./usage";
 import { publicReadFailure } from "./public-utils";
@@ -7726,6 +7732,8 @@ export default {
           if (!origin) return invalidCanonicalOrigin("application");
           const redirect = canonicalRedirect(request, origin);
           if (redirect) return redirect;
+        } else if (env.PUBLIC_OPERATOR_SETTINGS && isWorkersDev(new URL(request.url))) {
+          return disabledWorkersDev();
         }
         return withUsage(env, "http.application", async (usageEnv) => {
           const startedAt = performance.now();
