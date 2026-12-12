@@ -2222,7 +2222,7 @@ function ViewEditor({
   const payload = {
     name,
     kind,
-    columnId: kind === "grid" ? null : columnId,
+    columnId: kind === "grid" || kind === "gallery" ? null : columnId,
     personal,
     filters: { kind: "group", operator: join, filters },
     sorts,

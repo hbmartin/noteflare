@@ -1064,7 +1064,13 @@ describe("anonymous TableAuthority forms", () => {
     await tableCommand(configured(), member, tableId, {
       operationId: crypto.randomUUID(),
       kind: "save_view",
-      payload: { id: "gallery", name: "Cards", kind: "gallery", gallery: { preview: "none", cardSize: "small" } },
+      payload: {
+        id: "gallery",
+        name: "Cards",
+        kind: "gallery",
+        columnId: "",
+        gallery: { preview: "none", cardSize: "small" },
+      },
     });
     await runInDurableObject(stub, (_instance, state) => {
       state.storage.transactionSync(() => {
@@ -1073,7 +1079,7 @@ describe("anonymous TableAuthority forms", () => {
       });
     });
     let table = await tableInternal<TableQueryResult>(configured(), tableId, "/public-query?limit=100&viewId=gallery");
-    expect(table.view?.kind).toBe("gallery");
+    expect(table.view).toMatchObject({ kind: "gallery", columnId: null });
     const ids = table.rows.map((row) => row.id);
     while (table.nextCursor) {
       table = await tableInternal<TableQueryResult>(

@@ -707,6 +707,19 @@ describe("collaborative table UI", () => {
       }),
     );
   });
+  it("saves a gallery without a grouping column", async () => {
+    show("", { ...member, features: { expandedEmbeds: false, tableGallery: true } });
+    fireEvent.click(await screen.findByRole("button", { name: "Views" }));
+    fireEvent.change(screen.getByLabelText("View name"), { target: { value: "Cards" } });
+    fireEvent.change(screen.getByLabelText("Layout"), { target: { value: "gallery" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save view" }));
+    await waitFor(() =>
+      expect(writes[0]).toMatchObject({
+        kind: "save_view",
+        payload: { name: "Cards", kind: "gallery", columnId: null },
+      }),
+    );
+  });
   it("keeps a view draft's revision through refresh and conflict until explicitly reloaded", async () => {
     show("grid");
     fireEvent.click(await screen.findByRole("button", { name: "Views" }));
