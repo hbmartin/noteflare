@@ -134,6 +134,19 @@ describe("block-local uploads", () => {
     expect(document.querySelector(".local-upload")).toBeNull();
     expect(hasPendingWork()).toBe(false);
   });
+  it("skips the request when the file block has already become a paragraph under the same ID", async () => {
+    vi.mocked(uploadAttachment).mockImplementation(() => new Promise(() => {}));
+    const manager = fixture();
+    view.dispatch(view.state.tr.setNodeMarkup(1, schema.nodes.paragraph));
+
+    const result = manager.upload(file(), "media");
+
+    expect(uploadAttachment).not.toHaveBeenCalled();
+    expect(await result).toBe("");
+    expect(document.querySelector(".local-upload")).toBeNull();
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:local");
+    expect(hasPendingWork()).toBe(false);
+  });
   it("settles replacement and disposal once while ignoring both late transfers", async () => {
     const finishes: Array<(value: Awaited<ReturnType<typeof uploadAttachment>>) => void> = [];
     vi.mocked(uploadAttachment).mockImplementation(() => new Promise((resolve) => finishes.push(resolve)));

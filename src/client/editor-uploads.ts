@@ -101,7 +101,8 @@ export class EditorUploads {
       for (const child of [name, status, progress, retry, cancel]) element.appendChild(child);
       this.entries.set(blockId, entry);
       this.changed?.();
-      void this.start(blockId, entry);
+      // Refreshing decorations can cancel the entry before the request starts.
+      if (this.entries.get(blockId) === entry) void this.start(blockId, entry);
     });
   }
   private async start(blockId: string, entry: Entry) {
