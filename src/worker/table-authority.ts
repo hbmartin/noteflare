@@ -1946,7 +1946,11 @@ export class TableAuthority extends DurableObject<Env> {
       )
         return fail("This view layout is awaiting release acceptance.", 503, "table_view_creation_disabled");
       const columnId =
-        p.columnId === undefined ? (previous?.columnId ?? null) : p.columnId === null ? null : id(p.columnId);
+        kind === "gallery" || p.columnId === null
+          ? null
+          : p.columnId === undefined
+            ? (previous?.columnId ?? null)
+            : id(p.columnId);
       if (kind === "board" || kind === "calendar" || kind === "timeline") {
         const column = this.column(columnId);
         if (kind === "board" && !["select", "status"].includes(column.type))
@@ -2042,7 +2046,7 @@ export class TableAuthority extends DurableObject<Env> {
         kind: kind as TableView["kind"],
         revision: (previous?.revision ?? 0) + 1,
         ownerId: p.personal === undefined ? (previous?.ownerId ?? null) : p.personal ? actor.userId : null,
-        columnId: kind === "gallery" ? null : columnId,
+        columnId,
         filters,
         sorts,
         visibleColumnIds,
