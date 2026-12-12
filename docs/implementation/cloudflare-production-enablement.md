@@ -2,6 +2,8 @@
 
 The application origin is `https://notes.sparkedinnovations.training`; public delivery uses `https://public.sparkedinnovations.training`. Each Worker keeps its workers.dev URL reachable as a redirect to its canonical origin. Preview URLs remain disabled. Redirects preserve the request path, query and method. The canonical application continues to redirect public share routes to public delivery. Public custom hostnames provisioned for customer sites retain their existing publication routing. Access stays local unless the operator explicitly enables it. Customer SaaS hostnames, Basin and read replication remain separately controlled.
 
+Coordinated deployments default `CANONICAL_REDIRECTS_ENABLED` to `true` and preserve explicit settings. Set the same value on both Workers before preparing a release.
+
 ## Prepare and verify resources
 
 `pnpm platform:provision plan production` reads current resources without changing the account. `pnpm platform:provision apply production` creates missing private publication/audit buckets, installs retention policies, creates the 384-dimensional cosine Vectorize index and its string spaceId metadata index, and creates the canonical-host Turnstile widget. It does not buy subscriptions. Staging uses the same commands with `staging`, separate resources and the notes-staging/public-staging hostnames.
