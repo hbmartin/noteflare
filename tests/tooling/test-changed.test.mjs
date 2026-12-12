@@ -1209,6 +1209,8 @@ await test("selects direct tests and fixture consumers and routes Playwright thr
   ]);
   for (const lane of ["unit", "worker", "property", "mutation", "bombadil"])
     assert.deepEqual(commandsFor(lane, selection.get(lane)), []);
+  const performance = await selectTests(root, ["tests/e2e/browser-performance.spec.ts"], ["e2e"], noImports);
+  assert.deepEqual(commandsFor("e2e", performance.get("e2e")), [["perf:browser"]]);
 });
 
 await test("widens selection for migrations and unresolved runtime dependencies while skipping docs", async () => {
@@ -1220,6 +1222,9 @@ await test("widens selection for migrations and unresolved runtime dependencies 
   assert([...migrations].every(([lane, entry]) => entry.all === ["worker", "e2e", "bombadil"].includes(lane)));
   const unknown = await selectTests(root, ["src/worker/removed.ts"], undefined, noImports);
   assert(unknown.get("worker").all && unknown.get("e2e").all && unknown.get("bombadil").all);
+  const browser = await selectTests(root, ["src/browser/chunk-recovery.ts"], undefined, noImports);
+  assert(browser.get("e2e").all && browser.get("bombadil").all);
+  assert.deepEqual(commandsFor("worker", browser.get("worker")), []);
 });
 
 await test("uses a full requested suite if dependency discovery fails", async () => {

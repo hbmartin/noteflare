@@ -2650,6 +2650,7 @@ describe("writing synchronization races", () => {
         preference: "api",
         quota: { ...status.quota, remaining: 1, checkedAt: now, resetsAt: now + 86400000 },
       };
+      const { checkedAt: _legacy, ...legacyQuota } = available.quota;
       mocks.api.mockImplementation((url: string, options?: RequestInit) => {
         if (url !== "/api/ai/status") return original(url, options);
         reads++;
@@ -2683,10 +2684,10 @@ describe("writing synchronization races", () => {
           older.resolve({
             ...available,
             connected: false,
-            quota: {
-              ...available.quota,
-              ...(ordering === "legacy" ? {} : { checkedAt: now + (ordering === "greater" ? 1000 : 0) }),
-            },
+            quota:
+              ordering === "legacy"
+                ? legacyQuota
+                : { ...available.quota, checkedAt: now + (ordering === "greater" ? 1000 : 0) },
           }),
         );
       expect(reads).toBe(3);
@@ -2799,6 +2800,7 @@ describe("writing refresh ownership", () => {
         preference: "api",
         quota: { ...status.quota, remaining: 1, checkedAt: now, resetsAt: now + 86400000 },
       };
+      const { checkedAt: _legacy, ...legacyQuota } = available.quota;
       const older = deferred<AiStatus>(),
         fresh = deferred<AiStatus>(),
         done = deferred<void>();
@@ -2834,11 +2836,10 @@ describe("writing refresh ownership", () => {
         await act(async () =>
           older.resolve({
             ...available,
-            quota: {
-              ...available.quota,
-              remaining: 0,
-              ...(ordering === "legacy" ? {} : { checkedAt: now + (ordering === "greater" ? 1000 : 500) }),
-            },
+            quota:
+              ordering === "legacy"
+                ? { ...legacyQuota, remaining: 0 }
+                : { ...available.quota, remaining: 0, checkedAt: now + (ordering === "greater" ? 1000 : 500) },
           }),
         );
       expect(reads).toBe(3);

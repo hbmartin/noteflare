@@ -26,9 +26,18 @@ test("measures startup in five fresh browser contexts against a built workspace"
     try {
       const measurement = await fresh.newPage();
       await measurement.goto(address, { waitUntil: "commit" });
-      const measuredEditor = await editableDocument(measurement, pageId);
-      await expect(measuredEditor).toContainText(text);
-      samples.push(await measurement.evaluate(() => performance.now()));
+      // Read the clock in the frame where the editor is ready, so Playwright's retry delay isn't counted.
+      const ready = await measurement.waitForFunction(
+        ({ id, fixture }) => {
+          if (new URL(location.href).searchParams.get("page") !== id) return false;
+          const target = document.querySelector(`[data-document-page-id="${CSS.escape(id)}"] .notes-editor .bn-editor`);
+          const loaded = target?.getAttribute("contenteditable") === "true" && target.textContent?.includes(fixture);
+          return loaded ? performance.now() : false;
+        },
+        { id: pageId, fixture: text },
+        { polling: "raf", timeout: 25_000 },
+      );
+      samples.push((await ready.jsonValue()) as number); // waitForFunction resolves only with a truthy result
     } finally {
       await fresh.close();
     }
