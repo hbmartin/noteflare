@@ -165,10 +165,17 @@ for (const method of ["paste", "drop"] as const) {
     const firstHeld = new Promise<void>((resolve) => {
       releaseFirst = resolve;
     });
+    // The placeholder renders before its request reaches the route. Deleting it earlier would abort the request
+    // unseen, and the route would then hold kept-document instead.
+    let interceptFirst!: (body: string) => void;
+    const firstIntercepted = new Promise<string>((resolve) => {
+      interceptFirst = resolve;
+    });
     let requests = 0;
     await page.route(`**/api/pages/${created.id}/attachments`, async (route) => {
       if (route.request().method() !== "POST") return route.continue();
       if (++requests > 1) return route.continue();
+      interceptFirst(route.request().postDataBuffer()?.toString("latin1") ?? "");
       await firstHeld;
       // Removing the placeholder aborts this upload, so the request may already be gone.
       await route.abort().catch(() => undefined);
@@ -177,6 +184,7 @@ for (const method of ["paste", "drop"] as const) {
       await transferFiles(origin, method, [{ name: "removed-file" }, { name: "kept-document" }]);
       const placeholder = blocks.nth(1);
       await expect(placeholder.getByRole("region", { name: "Uploading removed-file" })).toBeVisible();
+      expect(await firstIntercepted).toContain('filename="removed-file"');
       await placeholder.hover();
       await page.locator('[data-test="dragHandle"]').click();
       await page.getByText("Delete", { exact: true }).last().click();

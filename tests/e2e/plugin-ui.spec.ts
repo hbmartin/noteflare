@@ -1131,7 +1131,10 @@ for (const timing of ["before", "after"] as const) {
       await settlePluginFocus(preview);
       expect(await preview.evaluate(() => document.activeElement === document.body)).toBe(true);
       await page.keyboard.press(key);
-      const expected = ui.getByRole("button", { name: key === "Tab" ? "New document" : "Refresh", exact: true });
+      // The preview is the frame's last content. Tab therefore continues to the host's next control after the frame,
+      // as Chromium 160 does (Chromium 156 wrapped to the frame's first control). Shift+Tab reaches the frame's last one.
+      const expected =
+        key === "Tab" ? page.locator("#fail-next-load") : ui.getByRole("button", { name: "Refresh", exact: true });
       await expect(expected).toBeFocused();
       if (timing === "before") {
         await completeHostAction(page, "Complete listing");

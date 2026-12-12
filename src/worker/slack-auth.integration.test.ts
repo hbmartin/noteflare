@@ -822,12 +822,14 @@ describe("Slack OAuth authorization boundaries", () => {
             await change(user, session.id);
             linkRemoved = (await link.first()) === null;
             // A link connected again before the stale revocation request lands must survive it.
-            if (linkRemoved)
+            if (linkRemoved) {
               await env.DB.prepare(`INSERT INTO slack_user_links(installation_id,user_id,slack_user_id,linked_at,security_generation)
               VALUES('installation',?,'UNEWER',?,1)`)
                 .bind(user, Date.now())
                 .run();
-            expectedLink = await link.first();
+              expectedLink = await link.first();
+            }
+            // Otherwise the link must still match the snapshot taken before the session was revoked.
             return target.batch(statements);
           };
         const value: unknown = Reflect.get(target, property, target);

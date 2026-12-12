@@ -94,10 +94,15 @@ index f27910dc4b95b8bad149070d5dd851e7470a5074..cc1d2d496e60e7356fd8761259d3f1b4
  		};
  	}
 diff --git a/dist/src-D5w0XAHX.js b/dist/src-D5w0XAHX.js
-index 71a06e762e7c032c1660f2f623de6346081bffc0..690a786dcb82b001ef3696c287b09138b0929e41 100644
+index 71a06e762e7c032c1660f2f623de6346081bffc0..46100a03774e64d83a0979d65bfa5ffcbedfe674 100644
 --- a/dist/src-D5w0XAHX.js
 +++ b/dist/src-D5w0XAHX.js
-@@ -119,8 +119,19 @@ function xt(e, t) {
+@@ -1,3 +1,4 @@
++import { yUndoPluginKey as uploadHistoryKey } from "y-prosemirror";
+ import { At as e, Cn as t, Ct as n, En as r, Ft as i, It as a, Lt as o, Mt as s, Nt as c, O as l, On as u, Pn as d, Sn as f, Tn as p, Tt as m, Un as h, W as g, Wn as _, Yt as ee, an as te, bn as ne, bt as re, er as ie, f as ae, gn as oe, in as se, ir as v, jn as y, jt as ce, m as le, nr as ue, or as de, rn as fe, rr as b, sr as x, t as pe, tr as S, wn as C, xn as me } from "./blocks-DaEUT0O1.js";
+ import { o as he, r as ge, t as _e } from "./BlockNoteExtension-CbvDA0F7.js";
+ import { A as ve, C as ye, F as be, M as xe, N as Se, O as Ce, P as we, S as Te, T as Ee, b as De, c as Oe, g as ke, h as Ae, k as je, m as Me, s as Ne, w as Pe, x as Fe, y as Ie } from "./extensions-B1JQURVF.js";
+@@ -119,8 +120,19 @@ function xt(e, t) {
  //#endregion
  //#region src/api/blockManipulation/commands/insertBlocks/insertBlocks.ts
  function L(e, t, n, r = "before") {
@@ -118,7 +123,7 @@ index 71a06e762e7c032c1660f2f623de6346081bffc0..690a786dcb82b001ef3696c287b09138
  		return t.check(), t;
  	}), l = c(a, e.doc);
  	if (!l) throw Error(`Block with ID ${a} not found`);
-@@ -1379,58 +1390,120 @@ function lr(e, t, n, r = "after") {
+@@ -1379,58 +1391,147 @@ function lr(e, t, n, r = "after") {
  	let i;
  	return i = Array.isArray(t.content) && t.content.length === 0 ? e.updateBlock(t, n).id : e.insertBlocks([n], t, r)[0].id, i;
  }
@@ -204,8 +209,35 @@ index 71a06e762e7c032c1660f2f623de6346081bffc0..690a786dcb82b001ef3696c287b09138
 +    type: item.type
 +  }));
 +  const uploadView = editor.prosemirrorView;
++  const separately = (edit) => {
++    const history = uploadHistoryKey.getState(editor.prosemirrorState)?.undoManager;
++    history?.stopCapturing();
++    try {
++      return edit();
++    } finally {
++      history?.stopCapturing();
++    }
++  };
 +  const placed = [];
-+  let origin;
++  let destination;
++  const placeAtDestination = (target, fileBlock) => {
++    const anchor = placed.findLast((id) => editor.getBlock(id));
++    if (anchor) return editor.insertBlocks([fileBlock], anchor, "after")[0].id;
++    if (target.previous && editor.getBlock(target.previous)) {
++      return editor.insertBlocks([fileBlock], target.previous, "after")[0].id;
++    }
++    if (target.next && editor.getBlock(target.next)) {
++      return editor.insertBlocks([fileBlock], target.next, "before")[0].id;
++    }
++    const parent = target.parent ? editor.getBlock(target.parent) : void 0;
++    if (parent) {
++      if (parent.children.length) {
++        return editor.insertBlocks([fileBlock], parent.children[0], "before")[0].id;
++      }
++      return editor.updateBlock(parent, { children: [fileBlock] }).children[0].id;
++    }
++    return lr(editor, editor.getTextCursorPosition().block, fileBlock);
++  };
 +  for (const { file, type } of files) {
 +    if (!file) continue;
 +    if (uploadView.isDestroyed || !editor.isEditable) return;
@@ -224,14 +256,12 @@ index 71a06e762e7c032c1660f2f623de6346081bffc0..690a786dcb82b001ef3696c287b09138
 +      props: { name: file.name }
 +    };
 +    let insertedBlockId;
-+    const anchor = placed.findLast((id) => editor.getBlock(id));
-+    if (anchor) {
-+      insertedBlockId = editor.insertBlocks([fileBlock], anchor, "after")[0].id;
-+    } else if (origin && editor.getBlock(origin.id)) {
-+      insertedBlockId = editor.insertBlocks([fileBlock], origin.id, origin.placement)[0].id;
++    if (destination) {
++      const target = destination;
++      insertedBlockId = separately(() => placeAtDestination(target, fileBlock));
 +    } else if (event.type === "paste") {
 +      const currentBlock2 = editor.getTextCursorPosition().block;
-+      insertedBlockId = lr(editor, currentBlock2, fileBlock);
++      insertedBlockId = separately(() => lr(editor, currentBlock2, fileBlock));
 +    } else if (event.type === "drop") {
 +      const coords = {
 +        left: event.clientX,
@@ -241,7 +271,7 @@ index 71a06e762e7c032c1660f2f623de6346081bffc0..690a786dcb82b001ef3696c287b09138
 +      if (!pos) {
 +        return;
 +      }
-+      insertedBlockId = editor.transact((tr) => {
++      insertedBlockId = separately(() => editor.transact((tr) => {
 +        const blockInfo = ue(tr, pos.pos);
 +        const id = x(blockInfo.bnBlock.node, tr.doc);
 +        const blockElement = editor.domElement?.querySelector(
@@ -258,32 +288,34 @@ index 71a06e762e7c032c1660f2f623de6346081bffc0..690a786dcb82b001ef3696c287b09138
 +          fileBlock,
 +          blockRect && (blockRect.top + blockRect.bottom) / 2 > coords.top ? "before" : "after"
 +        );
-+      });
++      }));
 +    } else {
 +      return;
 +    }
 +    if (!insertedBlockId) return;
-+    if (!placed.length) {
-+      const previous = editor.getPrevBlock(insertedBlockId);
-+      const next = previous ? void 0 : editor.getNextBlock(insertedBlockId);
-+      origin = previous ? { id: previous.id, placement: "after" } : next ? { id: next.id, placement: "before" } : void 0;
-+    }
++    destination ??= {
++      previous: editor.getPrevBlock(insertedBlockId)?.id,
++      next: editor.getNextBlock(insertedBlockId)?.id,
++      parent: editor.getParentBlock(insertedBlockId)?.id
++    };
 +    placed.push(insertedBlockId);
 +    const updateData = await editor.uploadFile(file, insertedBlockId);
 +    if (uploadView.isDestroyed || !editor.isEditable) return;
 +    const currentBlock = editor.getBlock(insertedBlockId);
 +    if (!currentBlock || updateData === "") continue;
 +    if (typeof updateData === "string") {
-+      editor.updateBlock(insertedBlockId, {
++      const id2 = insertedBlockId;
++      separately(() => editor.updateBlock(id2, {
 +        props: { url: updateData }
-+      });
++      }));
 +      continue;
 +    }
 +    const { mediaBlockType, ...updatedFileBlock } = updateData;
 +    if ((mediaBlockType === "image" || mediaBlockType === "video") && currentBlock.type === "file" && "url" in currentBlock.props && currentBlock.props.url === "" && editor.schema.blockSpecs[mediaBlockType]) {
 +      updatedFileBlock.type = mediaBlockType;
 +    }
-+    editor.updateBlock(insertedBlockId, updatedFileBlock);
++    const id2 = insertedBlockId;
++    separately(() => editor.updateBlock(id2, updatedFileBlock));
 +  }
  }
 +
@@ -291,7 +323,7 @@ index 71a06e762e7c032c1660f2f623de6346081bffc0..690a786dcb82b001ef3696c287b09138
  //#region src/api/clipboard/fromClipboard/fileDropExtension.ts
  var dr = (e) => D.create({
 diff --git a/dist/src-th5uZEvx.cjs b/dist/src-th5uZEvx.cjs
-index af3594d14c49195ff10c62ee2ac03606a6b4809a..7c7838fcb329c157f91cb62630202f940790f18c 100644
+index af3594d14c49195ff10c62ee2ac03606a6b4809a..5d2147fdc7482e301610943120d405f430744623 100644
 --- a/dist/src-th5uZEvx.cjs
 +++ b/dist/src-th5uZEvx.cjs
 @@ -1,5 +1,5 @@
@@ -301,12 +333,13 @@ index af3594d14c49195ff10c62ee2ac03606a6b4809a..7c7838fcb329c157f91cb62630202f94
  `);throw Error(`Blocks with the following IDs could not be found in the editor: `+e)}return i.fixColumns!==!1&&l.forEach(e=>x(t,e)),{insertedBlocks:o.map(n=>e.wn(n,t.doc)),removedBlocks:c}}function ae(t,n,r,i,o){let s;if(!n)throw Error(`blockContent is required`);if(typeof n==`string`)s=e.It([n],t.pmSchema,i);else if(Array.isArray(n))s=e.It(n,t.pmSchema,i);else if(n.type===`tableContent`)s=e.Lt(n,t.pmSchema);else throw new e.Wn(n.type);let c=(o?.document??document).createDocumentFragment();for(let n of s)if(n.type.name!==`text`&&t.schema.inlineContentSchema[n.type.name]){let i=t.schema.inlineContentSpecs[n.type.name].implementation;if(i){let a=e.Tn(n,t.schema.inlineContentSchema,t.schema.styleSchema),s=i.render.call({renderType:`dom`,props:void 0},a,()=>{},t);if(s){if(c.appendChild(s.dom),s.contentDOM){let e=r.serializeFragment(n.content,o);s.contentDOM.dataset.editable=``,s.contentDOM.appendChild(e)}continue}}}else if(n.type.name===`text`){let e=document.createTextNode(n.textContent);for(let r of n.marks.toReversed())if(r.type.name in t.schema.styleSpecs){let n=t.schema.styleSpecs[r.type.name].implementation.render(r.attrs.stringValue,t);n.contentDOM.appendChild(e),e=n.dom}else{let t=r.type.spec.toDOM(r,!0),n=a.DOMSerializer.renderSpec(document,t);n.contentDOM.appendChild(e),e=n.dom}c.appendChild(e)}else{let e=r.serializeFragment(a.Fragment.from([n]),o);c.appendChild(e)}return c}function oe(e,t,n,r){let i=e.pmSchema.nodes.blockContainer,a=t.props||{};for(let[n,r]of Object.entries(e.schema.blockSchema[t.type].propSchema))!(n in a)&&r.default!==void 0&&(a[n]=r.default);let o=t.children||[],s=e.blockImplementations[t.type].implementation.render.call({renderType:`dom`,props:void 0},{...t,props:a,children:o},e);if(s.contentDOM&&t.content){let i=ae(e,t.content,n,t.type,r);s.contentDOM.appendChild(i)}if(e.pmSchema.nodes[t.type].isInGroup(`bnBlock`)){if(t.children&&t.children.length>0){let i=se(e,t.children,n,r);s.contentDOM?.append(i)}return s.dom}let c=i.spec?.toDOM?.(i.create({id:t.id,...a}));return c.contentDOM?.appendChild(s.dom),t.children&&t.children.length>0&&c.contentDOM?.appendChild(ce(e,t.children,n,r)),c.dom}function se(e,t,n,r){let i=(r?.document??document).createDocumentFragment();for(let a of t){let t=oe(e,a,n,r);i.appendChild(t)}return i}var ce=(e,t,n,r)=>{let i=e.pmSchema.nodes.blockGroup,a=i.spec.toDOM(i.create({})),o=se(e,t,n,r);return a.contentDOM?.appendChild(o),a.dom},le=e=>(e.querySelectorAll(`[data-content-type="numberedListItem"]`).forEach(e=>{let t=e.closest(`.bn-block-outer`)?.previousElementSibling?.querySelector(`[data-content-type="numberedListItem"]`);if(!t)e.setAttribute(`data-index`,e.getAttribute(`data-start`)||`1`);else{let n=t.getAttribute(`data-index`);e.setAttribute(`data-index`,(parseInt(n||`0`)+1).toString())}}),e),ue=e=>(e.querySelectorAll(`[data-content-type="checkListItem"] input`).forEach(e=>{e.disabled=!0}),e),de=e=>(e.querySelectorAll(`.bn-toggle-wrapper[data-show-children="false"]`).forEach(e=>{e.setAttribute(`data-show-children`,`true`)}),e),fe=e=>(e.querySelectorAll(`[data-content-type="table"] table`).forEach(e=>{e.setAttribute(`style`,`--default-cell-min-width: 120px;`),e.setAttribute(`data-show-children`,`true`)}),e),pe=e=>(e.querySelectorAll(`[data-content-type="table"] table`).forEach(e=>{let t=document.createElement(`div`);t.className=`tableWrapper`;let n=document.createElement(`div`);n.className=`tableWrapper-inner`,t.appendChild(n),e.parentElement?.appendChild(t),t.appendChild(e)}),e),me=e=>(e.querySelectorAll(`.bn-inline-content:empty`).forEach(e=>{let t=document.createElement(`span`);t.className=`ProseMirror-trailingBreak`,t.setAttribute(`style`,`display: inline-block;`),e.appendChild(t)}),e),he=(e,t)=>{let n=a.DOMSerializer.fromSchema(e),r=[le,ue,de,fe,pe,me];return{serializeBlocks:(e,i)=>{let a=ce(t,e,n,i);for(let e of r)a=e(a);return a.outerHTML}}},ge=e=>{let t=0;for(let n=0;n<e.length;n++)t=Math.imul(31,t)+e.charCodeAt(n);return Math.abs(t)},C=[{light:`#fff0c2`,dark:`#8a6d1a`},{light:`#fcc9c3`,dark:`#8a2e24`},{light:`#d4e8eb`,dark:`#4a7178`},{light:`#c2eeff`,dark:`#1a6e8a`},{light:`#bef3ff`,dark:`#0a7a8a`}],_e=e=>C[ge(e)%C.length],ve=(e,t)=>{if(!t||t.length===0)return C[0];let n=t[0],r=e.getUser(n);return r?.color&&r.colorLight?{light:r.colorLight,dark:r.color}:_e(n)},ye=e=>(0,f.digestString)(e).toString(16).padStart(8,`0`),be=e=>{let t=ye(e);return{light:`--user-color-${t}-light`,dark:`--user-color-${t}-dark`}},w=class{callbacks={};on(e,t){return this.callbacks[e]||(this.callbacks[e]=[]),this.callbacks[e].push(t),()=>this.off(e,t)}emit(e,...t){let n=this.callbacks[e];n&&n.forEach(e=>e.apply(this,t))}off(e,t){let n=this.callbacks[e];n&&(t?this.callbacks[e]=n.filter(e=>e!==t):delete this.callbacks[e])}removeAllListeners(){this.callbacks={}}};function xe(t){return t.transact(t=>{let n=e.nr(t,t.selection.anchor),r=e.sr(n.bnBlock.node,t.doc);if(t.selection instanceof u.CellSelection)return{type:`cell`,anchorBlockId:r,anchorCellOffset:t.selection.$anchorCell.pos-n.bnBlock.beforePos,headCellOffset:t.selection.$headCell.pos-n.bnBlock.beforePos};if(t.selection instanceof c.NodeSelection)return{type:`node`,anchorBlockId:r};{let i=e.nr(t,t.selection.head);return{type:`text`,anchorBlockId:r,headBlockId:e.sr(i.bnBlock.node,t.doc),anchorOffset:t.selection.anchor-n.bnBlock.beforePos,headOffset:t.selection.head-i.bnBlock.beforePos}}})}function Se(t,n){let r=e.Nt(n.anchorBlockId,t.doc)?.posBeforeNode;if(r===void 0)throw Error(`Could not find block with ID ${n.anchorBlockId} to update selection`);let i;if(n.type===`cell`)i=u.CellSelection.create(t.doc,r+n.anchorCellOffset,r+n.headCellOffset);else if(n.type===`node`)i=c.NodeSelection.create(t.doc,r+1);else{let a=e.Nt(n.headBlockId,t.doc)?.posBeforeNode;if(a===void 0)throw Error(`Could not find block with ID ${n.headBlockId} to update selection`);i=c.TextSelection.create(t.doc,r+n.anchorOffset,a+n.headOffset)}t.setSelection(i)}function Ce(e){return e.flatMap(e=>e.type===`column`?e.children:[e])}function T(e,t,n,r){e.transact(e=>{S(e,t,[],{fixColumns:!1}),v(e,Ce(t),n,r)})}function we(e,t,n){e.transact(r=>{let i=e.getSelection()?.blocks||[e.getTextCursorPosition().block],a=xe(e);T(e,i,t,n),Se(r,a)})}function Te(e){return!e||e.type!==`columnList`}function E(e,t,n){let r,i;if(t?t.children.length>0?(r=t.children[t.children.length-1],i=`after`):(r=t,i=`before`):n&&(r=n,i=`before`),!r||!i)return;let a=e.getParentBlock(r);return Te(a)?{referenceBlock:r,placement:i}:E(e,i===`after`?r:e.getPrevBlock(r),a)}function Ee(e,t,n){let r,i;if(t?t.children.length>0?(r=t.children[0],i=`before`):(r=t,i=`after`):n&&(r=n,i=`after`),!r||!i)return;let a=e.getParentBlock(r);return Te(a)?{referenceBlock:r,placement:i}:Ee(e,i===`before`?r:e.getNextBlock(r),a)}function De(e,t){e.transact(()=>{let n;if(t){if(n=e.getBlock(t),!n)return}else n=e.getSelection()?.blocks[0]||e.getTextCursorPosition().block;let r=E(e,e.getPrevBlock(n),e.getParentBlock(n));r&&(t?T(e,[n],r.referenceBlock,r.placement):we(e,r.referenceBlock,r.placement))})}function Oe(e,t){e.transact(()=>{let n;if(t){if(n=e.getBlock(t),!n)return}else{let t=e.getSelection();n=t?.blocks[t?.blocks.length-1]||e.getTextCursorPosition().block}let r=Ee(e,e.getNextBlock(n),e.getParentBlock(n));r&&(t?T(e,[n],r.referenceBlock,r.placement):we(e,r.referenceBlock,r.placement))})}function ke(e,t,n){let{$from:r,$to:i}=e.selection,s=r.blockRange(i,e=>e.childCount>0&&(e.type.name===`blockGroup`||e.type.name===`column`));if(!s)return!1;let c=s.startIndex;if(c===0)return!1;let l=s.parent.child(c-1);if(l.type!==t)return!1;let u=l.lastChild&&l.lastChild.type===n,d=a.Fragment.from(u?t.create():null),f=new a.Slice(a.Fragment.from(t.create(null,a.Fragment.from(n.create(null,d)))),u?3:1,0),p=s.start,m=s.end;return e.step(new o.ReplaceAroundStep(p-(u?3:1),m,p,m,f,1,!0)).scrollIntoView(),!0}function Ae(e){return e.transact(t=>ke(t,e.pmSchema.nodes.blockContainer,e.pmSchema.nodes.blockGroup))}function je(e,t,n,r){let i=r.end,s=r.$to.end(r.depth);if(i<s){let c=r.parent.child(r.endIndex-1),l=c.lastChild&&c.lastChild.type===n;e.step(new o.ReplaceAroundStep(i-(l?2:1),s,i,s,new a.Slice(a.Fragment.from(t.create(null,n.create())),l?2:1,0),+!l,!0)),r=new a.NodeRange(e.doc.resolve(r.$from.pos),e.doc.resolve(s),r.depth)}let c=(0,o.liftTarget)(r);if(c==null)return!1;e.lift(r,c);let l=e.doc.resolve(e.mapping.map(i,-1)-1);return(0,o.canJoin)(e.doc,l.pos)&&l.nodeBefore.type===l.nodeAfter.type&&e.join(l.pos),e.scrollIntoView(),!0}function D(e,t,n){let{$from:r,$to:i}=e.selection,a=r.blockRange(i,e=>e.childCount>0&&(e.type.name===`blockGroup`||e.type.name===`column`));return a?r.node(a.depth-1).type===t&&je(e,t,n,a):!1}function Me(e){return e.transact(t=>D(t,e.pmSchema.nodes.blockContainer,e.pmSchema.nodes.blockGroup))}function Ne(t){return t.transact(t=>{let{bnBlock:n}=e.ir(t);return t.doc.resolve(n.beforePos).nodeBefore!==null})}function Pe(t){return t.transact(t=>{let{bnBlock:n}=e.ir(t);return t.doc.resolve(n.beforePos).depth>1})}function Fe(t,n){let r=typeof n==`string`?n:n.id,i=e.Nt(r,t);if(i)return e.wn(i.node,t)}function Ie(t,n){let r=typeof n==`string`?n:n.id,i=e.Nt(r,t);if(!i)return;let a=t.resolve(i.posBeforeNode).nodeBefore;if(a)return e.wn(a,t)}function Le(t,n){let r=typeof n==`string`?n:n.id,i=e.Nt(r,t);if(!i)return;let a=t.resolve(i.posBeforeNode+i.node.nodeSize).nodeAfter;if(a)return e.wn(a,t)}function Re(t,n){let r=typeof n==`string`?n:n.id,i=e.Nt(r,t);if(!i)return;let a=t.resolve(i.posBeforeNode),o=a.node(),s=a.node(-1),c=s.type.name===`doc`?void 0:o.type.name===`blockGroup`?s:o;if(c)return e.wn(c,t)}var ze=class{editor;constructor(e){this.editor=e}get document(){return this.editor.transact(t=>e.Cn(t.doc))}getBlock(e){return this.editor.transact(t=>Fe(t.doc,e))}getPrevBlock(e){return this.editor.transact(t=>Ie(t.doc,e))}getNextBlock(e){return this.editor.transact(t=>Le(t.doc,e))}getParentBlock(e){return this.editor.transact(t=>Re(t.doc,e))}forEachBlock(e,t=!1){let n=this.document.slice();t&&n.reverse();function r(n){for(let i of n)if(e(i)===!1||!r(t?i.children.slice().reverse():i.children))return!1;return!0}r(n)}insertBlocks(e,t,n=`before`){return this.editor.transact(r=>v(r,e,t,n))}updateBlock(t,n){return this.editor.transact(r=>e.At(r,t,n))}removeBlocks(e){return this.editor.transact(t=>S(t,e,[]).removedBlocks)}replaceBlocks(e,t){return this.editor.transact(n=>S(n,e,t))}canNestBlock(){return Ne(this.editor)}nestBlock(){Ae(this.editor)}canUnnestBlock(){return Pe(this.editor)}unnestBlock(){Me(this.editor)}moveBlocksUp(e){return De(this.editor,e)}moveBlocksDown(e){return Oe(this.editor,e)}},Be=class extends w{editor;constructor(e){super(),this.editor=e,e.on(`create`,()=>{e._tiptapEditor.on(`update`,({transaction:t,appendedTransactions:n})=>{this.emit(`onChange`,{editor:e,transaction:t,appendedTransactions:n})}),e._tiptapEditor.on(`selectionUpdate`,({transaction:t})=>{this.emit(`onSelectionChange`,{editor:e,transaction:t})}),e._tiptapEditor.on(`focus`,({event:t})=>{this.emit(`onFocusChange`,{editor:e,focused:!0,event:t})}),e._tiptapEditor.on(`blur`,({event:t})=>{this.emit(`onFocusChange`,{editor:e,focused:!1,event:t})}),e._tiptapEditor.on(`mount`,()=>{this.emit(`onMount`,{editor:e})}),e._tiptapEditor.on(`unmount`,()=>{this.emit(`onUnmount`,{editor:e})});let t;this.onMount(()=>{t=this.attachUIFocusTracker()}),this.onUnmount(()=>{t&&t()})})}attachUIFocusTracker(){if(typeof document>`u`)return()=>{};let e=this.editor.isFocused({includeEditorUI:!0}),t,n=t=>{let n=this.editor.isFocused({includeEditorUI:!0});n!==e&&(e=n,this.emit(`onFocusChangeWithinUI`,{editor:this.editor,focused:n,event:t}))},r=e=>n(e),i=e=>{clearTimeout(t),t=setTimeout(()=>n(e))};return document.addEventListener(`focusin`,r,!0),document.addEventListener(`focusout`,i,!0),()=>{clearTimeout(t),document.removeEventListener(`focusin`,r,!0),document.removeEventListener(`focusout`,i,!0)}}onChange(e,t=!0){return this.on(`onChange`,({transaction:r,appendedTransactions:i})=>{!t&&Ve(r)||e(this.editor,{getChanges(){return n.P(r,i)}})})}onSelectionChange(e,t=!1){return this.on(`onSelectionChange`,({transaction:n})=>{!t&&Ve(n)||e(this.editor)})}onFocusChange(e,t){return this.on(t?.includeEditorUI?`onFocusChangeWithinUI`:`onFocusChange`,({focused:t,event:n})=>e(this.editor,{focused:t,event:n}))}onMount(e){return this.on(`onMount`,e)}onUnmount(e){return this.on(`onUnmount`,e)}};function Ve(e){return!!e.getMeta(`y-sync$`)}function He(e){return Array.prototype.indexOf.call(e.parentElement.childNodes,e)}function Ue(e){return e.nodeType===3&&!/\S/.test(e.nodeValue||``)}function We(e){e.querySelectorAll(`li > ul, li > ol`).forEach(e=>{let t=He(e),n=e.parentElement,r=Array.from(n.childNodes).slice(t+1);e.remove(),r.forEach(e=>{e.remove()}),n.insertAdjacentElement(`afterend`,e),r.reverse().forEach(t=>{if(Ue(t))return;let n=document.createElement(`li`);n.append(t),e.insertAdjacentElement(`afterend`,n)}),n.childNodes.length===0&&n.remove()})}function Ge(e){e.querySelectorAll(`li + ul, li + ol`).forEach(e=>{let t=e.previousElementSibling,n=document.createElement(`div`);t.insertAdjacentElement(`afterend`,n),n.append(t);let r=document.createElement(`div`);for(r.setAttribute(`data-node-type`,`blockGroup`),n.append(r);n.nextElementSibling?.nodeName===`UL`||n.nextElementSibling?.nodeName===`OL`;)r.append(n.nextElementSibling)})}var Ke=null;function qe(){return Ke||=document.implementation.createHTMLDocument(`title`)}function Je(e){if(typeof e==`string`){let t=qe().createElement(`div`);t.innerHTML=e,e=t}return We(e),Ge(e),e}function Ye(e){let t=e.ownerDocument.createTreeWalker(e,128),n;for(;n=t.nextNode();)if(/^\s*notionvc:/.test(n.nodeValue||``))return!0;return!1}function Xe(e){let t=new Set([`PRE`,`CODE`]),n=e.ownerDocument.createTreeWalker(e,4,{acceptNode(n){let r=n.parentElement;for(;r&&r!==e;){if(t.has(r.tagName))return 2;r=r.parentElement}return 1}}),r=[],i;for(;i=n.nextNode();)r.push(i);for(let e of r)e.nodeValue&&/[\r\n]/.test(e.nodeValue)&&(e.nodeValue=e.nodeValue.replace(/[ \t\r\n\f]+/g,` `))}function Ze(e){Ye(e)||Xe(e)}function Qe(e){let t=[];for(let n of e)if(n.type===`text`){let e=n.text.split(`￼`).join(``);e.length>0&&t.push({...n,text:e})}else Array.isArray(n.content)?t.push({...n,content:Qe(n.content)}):t.push(n);return t}function $e(e){for(let t of e)Array.isArray(t.content)&&(t.content=Qe(t.content)),t.children.length>0&&$e(t.children)}function O(t,n){let r=Je(t);Ze(r);let i=a.DOMParser.fromSchema(n).parse(r,{topNode:n.nodes.blockGroup.create()}),o=[];for(let t=0;t<i.childCount;t++)o.push(e.wn(i.child(t),i));return $e(o),o}function k(e){return e.replace(/&/g,`&amp;`).replace(/</g,`&lt;`).replace(/>/g,`&gt;`).replace(/"/g,`&quot;`)}function A(e){return e?/\w/.test(e):!1}function j(e,t,n){let r=t>0?e[t-1]:void 0,i=t+n<e.length?e[t+n]:void 0;return A(r)&&A(i)}function et(e,t){if(e[t]!==`\\`||t+1>=e.length)return null;let n=e[t+1];return n===`
  `?{html:`<br>
  `,end:t+2}:"\\`*_{}[]()#+-.!~|>".includes(n)?{html:k(n),end:t+2}:null}function tt(e,t){return e[t]==="`"?gt(e,t):null}function nt(e,t){return e[t]!==`!`||e[t+1]!==`[`?null:_t(e,t)}function rt(e,t){return e[t]===`[`?vt(e,t):null}function it(e,t){return e[t]!==`~`||e[t+1]!==`~`?null:I(e,t,`~~`,`<del>`,`</del>`)}function at(e,t){return e[t]===`*`&&e[t+1]===`*`&&e[t+2]===`*`||e[t]===`_`&&e[t+1]===`_`&&e[t+2]===`_`&&!j(e,t,3)?I(e,t,e.substring(t,t+3),`<strong><em>`,`</em></strong>`):null}function ot(e,t){return e[t]===`*`&&e[t+1]===`*`||e[t]===`_`&&e[t+1]===`_`&&!j(e,t,2)?I(e,t,e.substring(t,t+2),`<strong>`,`</strong>`):null}function st(e,t){return e[t]===`*`||e[t]===`_`&&!j(e,t,1)?I(e,t,e[t],`<em>`,`</em>`):null}function ct(e,t){return e[t]===`
-@@ -14,7 +14,120 @@ const e=require("./blocks-DLgTreVu.cjs"),t=require("./BlockNoteExtension-BJCLnwr
+@@ -14,7 +14,148 @@ const e=require("./blocks-DLgTreVu.cjs"),t=require("./BlockNoteExtension-BJCLnwr
  `)}),i=!1;continue}let c=e.match(/^(\s*)([-*+]|\d+[.)])(\s+)(\[[ xX]\] )?(.*)$/);if(c){let e=c[1].length,a=c[2],o=c[3],s=c[4],l=c[5],u,d,f;s?(u=`task`,f=s.trim()!==`[ ]`):/^\d+[.)]$/.test(a)?(u=`ordered`,d=parseInt(a,10)):u=`bullet`;let p=e+a.length+o.length+(s?s.length:0),m=e+1,h=e=>{if(e.trim()===``)return!0;let t=e.match(/^\s*/)[0].length;return!!(t>=p||t>=m&&e.match(/^\s*([-*+]|\d+[.)])\s+/))};r++;let g=[];for(;r<t.length;){let e=t[r];if(e.trim()===``){let e=r+1;for(;e<t.length&&t[e].trim()===``;)e++;if(e<t.length&&h(t[e])){g.push(``),r++;continue}break}if(!h(e))break;e.match(/^\s*/)[0].length>=p?g.push(e.substring(p)):g.push(e.substring(m)),r++}let _=g.join(`
  `).replace(/^\n+|\n+$/g,``);n.push({type:`listItem`,listType:u,indent:e,content:l.trim(),start:d,checked:f,childContent:_||void 0}),i=!1;continue}if(L(e)){let e=[];for(;r<t.length&&t[r].trim()!==``;)e.push(t[r]),r++;n.push({type:`rawHtml`,content:e.join(`
  `)}),i=!1;continue}let l=[e];for(r++;r<t.length;){let e=t[r];if(e.trim()===``||/^(#{1,6})\s/.test(e)||/^(`{3,}|~{3,})/.test(e)||/^\s{0,3}>/.test(e)||/^(\s{0,3})([-*_])\s*(\2\s*){2,}$/.test(e)||/^\s*([-*+]|\d+[.)])\s+/.test(e)||/^\s*\|(.+\|)+\s*$/.test(e)||L(e)||r+1<t.length&&/^[=-]+\s*$/.test(t[r+1])&&e.trim().length>0)break;l.push(e),r++}n.push({type:`paragraph`,content:l.map(e=>e.replace(/^ {1,3}/,``)).join(`
 -`).replace(/[ \t]+$/,``)}),i=!1}return n}function xt(e,t){if(t+1>=e.length)return null;let n=e[t],r=e[t+1];if(!r.includes(`|`)||!/^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/.test(r)||!n.includes(`|`))return null;let i=z(n),a=St(r),o=[],s=t+2;for(;s<e.length;){let t=e[s];if(!t.includes(`|`))break;o.push(z(t)),s++}return{token:{type:`table`,headers:i,rows:o,alignments:a},nextLine:s}}function z(e){let t=e.trim(),n=t.startsWith(`|`)?t.substring(1):t,r=n.endsWith(`|`)?n.substring(0,n.length-1):n,i=[],a=``;for(let e=0;e<r.length;e++)r[e]===`\\`&&e+1<r.length&&r[e+1]===`|`?(a+=`|`,e++):r[e]===`|`?(i.push(a.trim()),a=``):a+=r[e];return i.push(a.trim()),i}function St(e){return z(e).map(e=>{let t=e.trim(),n=t.startsWith(`:`),r=t.endsWith(`:`);return n&&r?`center`:r?`right`:n?`left`:null})}function B(e){let t=``,n=0;for(;n<e.length;){let r=e[n];switch(r.type){case`heading`:{let e=r;t+=`<h${e.level}>${N(e.content)}</h${e.level}>`,n++;break}case`paragraph`:t+=`<p>${N(r.content)}</p>`,n++;break;case`codeBlock`:{let e=r,i=e.language?` data-language="${k(e.language)}"`:``;t+=`<pre><code${i}>${k(e.code)}</code></pre>`,n++;break}case`blockquote`:{let e=B(R(r.content));t+=`<blockquote>${e}</blockquote>`,n++;break}case`hr`:t+=`<hr>`,n++;break;case`listItem`:{let r=Ct(e,n);t+=r.html,n=r.nextIndex;break}case`table`:t+=Tt(r),n++;break;case`rawHtml`:t+=r.content,n++;break;default:n++}}return t}function Ct(e,t){let n=``,r=t,i=null;for(;r<e.length&&e[r].type===`listItem`;){let t=e[r],a=wt(t.listType);if(i!==null&&i!==a&&(n+=`</${i===`ordered`?`ol`:`ul`}>`,i=null),i===null){if(a===`ordered`){let e=t.start!==void 0&&t.start!==1?` start="${t.start}"`:``;n+=`<ol${e}>`}else n+=`<ul>`;i=a}if(t.listType===`task`){let e=t.checked?` checked`:``;n+=`<li><input type="checkbox" disabled${e}><p>${N(t.content)}</p>`}else n+=`<li><p>${N(t.content)}</p>`;if(t.childContent){let e=R(t.childContent);n+=B(e)}n+=`</li>`,r++}return i!==null&&(n+=`</${i===`ordered`?`ol`:`ul`}>`),{html:n,nextIndex:r}}function wt(e){return e===`ordered`?`ordered`:`bullet`}function Tt(e){let t=`<table>`,n=e.headers.every(e=>e.trim()===``),r=e.headers.length;if(!n){t+=`<thead><tr>`;for(let n=0;n<r;n++){let r=e.alignments[n],i=r?` align="${r}"`:``;t+=`<th${i}>${N(e.headers[n])}</th>`}t+=`</tr></thead>`}if(e.rows.length>0){t+=`<tbody>`;for(let n of e.rows){t+=`<tr>`;for(let i=0;i<r;i++){let r=i<n.length?n[i]:``,a=e.alignments[i],o=a?` align="${a}"`:``;t+=`<td${o}>${N(r)}</td>`}t+=`</tr>`}t+=`</tbody>`}return t+=`</table>`,t}function Et(e){return B(R(e))}function V(e){return Et(e)}function Dt(e,t){return O(V(e),t)}var Ot=class{editor;constructor(e){this.editor=e}blocksToHTMLLossy(e=this.editor.document){return n.F(this.editor.pmSchema,this.editor).exportBlocks(e,{})}blocksToFullHTML(e=this.editor.document){return he(this.editor.pmSchema,this.editor).serializeBlocks(e,{})}tryParseHTMLToBlocks(e){return O(e,this.editor.pmSchema)}blocksToMarkdownLossy(e=this.editor.document){return n.b(e,this.editor.pmSchema,this.editor,{})}tryParseMarkdownToBlocks(e){return Dt(e,this.editor.pmSchema)}pasteHTML(e,t=!1){let n=e;if(!t){let t=this.tryParseHTMLToBlocks(e);n=this.blocksToFullHTML(t)}n&&this.editor.prosemirrorView?.pasteHTML(n)}pasteText(e){return this.editor.prosemirrorView?.pasteText(e)}pasteMarkdown(e){let t=V(e);return this.pasteHTML(t)}};function kt(t){let{bnBlock:n}=e.ir(t),r=t.doc.resolve(n.beforePos),i=r.nodeBefore,a=t.doc.resolve(n.afterPos).nodeAfter,o;return r.depth>1&&(o=r.node(),o.type.isInGroup(`bnBlock`)||(o=r.node(r.depth-1))),{block:e.wn(n.node,t.doc),prevBlock:i===null?void 0:e.wn(i,t.doc),nextBlock:a===null?void 0:e.wn(a,t.doc),parentBlock:o===void 0?void 0:e.wn(o,t.doc)}}function H(t,n,r=`start`){let i=typeof n==`string`?n:n.id,a=e.jn(t.doc),o=e.On(a),s=e.Nt(i,t.doc);if(!s)throw Error(`Block with ID ${i} not found`);let l=e.tr(s),u=o.blockSchema[l.blockNoteType].content;if(l.isBlockContainer){let n=l.blockContent;if(u===`none`){t.setSelection(c.NodeSelection.create(t.doc,n.beforePos));return}if(u===`inline`||u===`plain`)r===`start`?t.setSelection(c.TextSelection.create(t.doc,n.beforePos+1)):t.setSelection(c.TextSelection.create(t.doc,n.afterPos-1));else if(u===`table`)r===`start`?t.setSelection(c.TextSelection.create(t.doc,n.beforePos+4)):t.setSelection(c.TextSelection.create(t.doc,n.afterPos-4));else throw new e.Wn(u)}else{let n=r===`start`?l.childContainer.node.firstChild:l.childContainer.node.lastChild;H(t,e.sr(n,t.doc),r)}}var U=[`vscode-editor-data`,`blocknote/html`,`text/markdown`,`text/html`,`text/plain`,`Files`];function At(e,t){if(!e.startsWith(`.`)||!t.startsWith(`.`))throw Error(`The strings provided are not valid file extensions.`);return e===t}function jt(e,t){let n=e.split(`/`),r=t.split(`/`);if(n.length!==2)throw Error(`The string ${e} is not a valid MIME type.`);if(r.length!==2)throw Error(`The string ${t} is not a valid MIME type.`);return n[1]===`*`||r[1]===`*`?n[0]===r[0]:(n[0]===`*`||r[0]===`*`||n[0]===r[0])&&n[1]===r[1]}function Mt(e,t,n,r=`after`){let i;return i=Array.isArray(t.content)&&t.content.length===0?e.updateBlock(t,n).id:e.insertBlocks([n],t,r)[0].id,i}async function Nt(t,n){if(!n.uploadFile){console.warn(`Attempted ot insert file, but uploadFile is not set in the BlockNote editor options`);return}let r=`dataTransfer`in t?t.dataTransfer:t.clipboardData;if(r===null)return;let i=null;for(let e of U)if(r.types.includes(e)){i=e;break}if(i!==`Files`)return;let a=r.items;if(a){t.preventDefault();for(let r=0;r<a.length;r++){let i=`file`;for(let e of Object.values(n.schema.blockSpecs))for(let t of e.implementation.meta?.fileBlockAccept||[]){let n=t.startsWith(`.`),o=a[r].getAsFile();if(o&&(!n&&o.type&&jt(a[r].type,t)||n&&At(`.`+o.name.split(`.`).pop(),t))){i=e.config.type;break}}let o=a[r].getAsFile();if(o){let r={type:i,props:{name:o.name}},a;if(t.type===`paste`){let e=n.getTextCursorPosition().block;a=Mt(n,e,r)}else if(t.type===`drop`){let i={left:t.clientX,top:t.clientY},o=n.prosemirrorView.posAtCoords(i);if(!o)return;a=n.transact(t=>{let a=e.nr(t,o.pos),s=e.sr(a.bnBlock.node,t.doc),c=(n.domElement?.querySelector(`[data-id="${s}"]`))?.getBoundingClientRect(),l=n.getBlock(s);if(l)return Mt(n,l,r,c&&(c.top+c.bottom)/2>i.top?`before`:`after`)})}else return;if(!a)return;let s=await n.uploadFile(o,a),c=typeof s==`string`?{props:{url:s}}:{...s};n.updateBlock(a,c)}}}}var Pt=e=>s.Extension.create({name:`dropFile`,addProseMirrorPlugins(){return[new c.Plugin({props:{handleDOMEvents:{drop(t,n){if(!e.isEditable)return;let r=null;for(let e of U)if(n.dataTransfer.types.includes(e)){r=e;break}return r===null||r===`Files`&&(Nt(n,e),!0)}}}})]}}),Ft=/(^|\n) {0,3}#{1,6} {1,8}[^\n]{1,64}\r?\n\r?\n\s{0,32}\S/,It=/(_|__|\*|\*\*|~~|==|\+\+)(?!\s)(?:[^\s](?:.{0,62}[^\s])?|\S)(?=\1)/,Lt=/\[[^\]]{1,128}\]\(https?:\/\/\S{1,999}\)/,Rt=/(?:\s|^)`(?!\s)(?:[^\s`](?:[^`]{0,46}[^\s`])?|[^\s`])`([^\w]|$)/,zt=/(?:^|\n)\s{0,5}-\s{1}[^\n]+\n\s{0,15}-\s/,Bt=/(?:^|\n)\s{0,5}\d+\.\s{1}[^\n]+\n\s{0,15}\d+\.\s/,Vt=/\n{2} {0,3}-{2,48}\n{2}/,Ht=/(?:\n|^)(```|~~~|\$\$)(?!`|~)[^\s]{0,64} {0,64}[^\n]{0,64}\n[\s\S]{0,9999}?\s*\1 {0,64}(?:\n+|$)/,Ut=/(?:\n|^)(?!\s)\w[^\n]{0,64}\r?\n(-|=)\1{0,64}\n\n\s{0,64}(\w|$)/,Wt=/(?:^|(\r?\n\r?\n))( {0,3}>[^\n]{1,333}\n){1,999}($|(\r?\n))/,Gt=/^\s*\|(.+\|)+\s*$/m,Kt=/^\s*\|(\s*[-:]+[-:]\s*\|)+\s*$/m,qt=/^\s*\|(.+\|)+\s*$/m,Jt=e=>Ft.test(e)||It.test(e)||Lt.test(e)||Rt.test(e)||zt.test(e)||Bt.test(e)||Vt.test(e)||Ht.test(e)||Ut.test(e)||Wt.test(e)||Gt.test(e)||Kt.test(e)||qt.test(e);function Yt(e,t){let{schema:n}=t.state;if(!e.clipboardData)return!1;let r=e.clipboardData.getData(`text/plain`);if(!r||!n.nodes.codeBlock)return!1;let i=e.clipboardData.getData(`vscode-editor-data`),a=(i?JSON.parse(i):void 0)?.mode;return a?(t.pasteHTML(`<pre><code class="language-${a}">${r.replace(/\r\n?/g,`
 +`).replace(/[ \t]+$/,``)}),i=!1}return n}function xt(e,t){if(t+1>=e.length)return null;let n=e[t],r=e[t+1];if(!r.includes(`|`)||!/^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/.test(r)||!n.includes(`|`))return null;let i=z(n),a=St(r),o=[],s=t+2;for(;s<e.length;){let t=e[s];if(!t.includes(`|`))break;o.push(z(t)),s++}return{token:{type:`table`,headers:i,rows:o,alignments:a},nextLine:s}}function z(e){let t=e.trim(),n=t.startsWith(`|`)?t.substring(1):t,r=n.endsWith(`|`)?n.substring(0,n.length-1):n,i=[],a=``;for(let e=0;e<r.length;e++)r[e]===`\\`&&e+1<r.length&&r[e+1]===`|`?(a+=`|`,e++):r[e]===`|`?(i.push(a.trim()),a=``):a+=r[e];return i.push(a.trim()),i}function St(e){return z(e).map(e=>{let t=e.trim(),n=t.startsWith(`:`),r=t.endsWith(`:`);return n&&r?`center`:r?`right`:n?`left`:null})}function B(e){let t=``,n=0;for(;n<e.length;){let r=e[n];switch(r.type){case`heading`:{let e=r;t+=`<h${e.level}>${N(e.content)}</h${e.level}>`,n++;break}case`paragraph`:t+=`<p>${N(r.content)}</p>`,n++;break;case`codeBlock`:{let e=r,i=e.language?` data-language="${k(e.language)}"`:``;t+=`<pre><code${i}>${k(e.code)}</code></pre>`,n++;break}case`blockquote`:{let e=B(R(r.content));t+=`<blockquote>${e}</blockquote>`,n++;break}case`hr`:t+=`<hr>`,n++;break;case`listItem`:{let r=Ct(e,n);t+=r.html,n=r.nextIndex;break}case`table`:t+=Tt(r),n++;break;case`rawHtml`:t+=r.content,n++;break;default:n++}}return t}function Ct(e,t){let n=``,r=t,i=null;for(;r<e.length&&e[r].type===`listItem`;){let t=e[r],a=wt(t.listType);if(i!==null&&i!==a&&(n+=`</${i===`ordered`?`ol`:`ul`}>`,i=null),i===null){if(a===`ordered`){let e=t.start!==void 0&&t.start!==1?` start="${t.start}"`:``;n+=`<ol${e}>`}else n+=`<ul>`;i=a}if(t.listType===`task`){let e=t.checked?` checked`:``;n+=`<li><input type="checkbox" disabled${e}><p>${N(t.content)}</p>`}else n+=`<li><p>${N(t.content)}</p>`;if(t.childContent){let e=R(t.childContent);n+=B(e)}n+=`</li>`,r++}return i!==null&&(n+=`</${i===`ordered`?`ol`:`ul`}>`),{html:n,nextIndex:r}}function wt(e){return e===`ordered`?`ordered`:`bullet`}function Tt(e){let t=`<table>`,n=e.headers.every(e=>e.trim()===``),r=e.headers.length;if(!n){t+=`<thead><tr>`;for(let n=0;n<r;n++){let r=e.alignments[n],i=r?` align="${r}"`:``;t+=`<th${i}>${N(e.headers[n])}</th>`}t+=`</tr></thead>`}if(e.rows.length>0){t+=`<tbody>`;for(let n of e.rows){t+=`<tr>`;for(let i=0;i<r;i++){let r=i<n.length?n[i]:``,a=e.alignments[i],o=a?` align="${a}"`:``;t+=`<td${o}>${N(r)}</td>`}t+=`</tr>`}t+=`</tbody>`}return t+=`</table>`,t}function Et(e){return B(R(e))}function V(e){return Et(e)}function Dt(e,t){return O(V(e),t)}var Ot=class{editor;constructor(e){this.editor=e}blocksToHTMLLossy(e=this.editor.document){return n.F(this.editor.pmSchema,this.editor).exportBlocks(e,{})}blocksToFullHTML(e=this.editor.document){return he(this.editor.pmSchema,this.editor).serializeBlocks(e,{})}tryParseHTMLToBlocks(e){return O(e,this.editor.pmSchema)}blocksToMarkdownLossy(e=this.editor.document){return n.b(e,this.editor.pmSchema,this.editor,{})}tryParseMarkdownToBlocks(e){return Dt(e,this.editor.pmSchema)}pasteHTML(e,t=!1){let n=e;if(!t){let t=this.tryParseHTMLToBlocks(e);n=this.blocksToFullHTML(t)}n&&this.editor.prosemirrorView?.pasteHTML(n)}pasteText(e){return this.editor.prosemirrorView?.pasteText(e)}pasteMarkdown(e){let t=V(e);return this.pasteHTML(t)}};function kt(t){let{bnBlock:n}=e.ir(t),r=t.doc.resolve(n.beforePos),i=r.nodeBefore,a=t.doc.resolve(n.afterPos).nodeAfter,o;return r.depth>1&&(o=r.node(),o.type.isInGroup(`bnBlock`)||(o=r.node(r.depth-1))),{block:e.wn(n.node,t.doc),prevBlock:i===null?void 0:e.wn(i,t.doc),nextBlock:a===null?void 0:e.wn(a,t.doc),parentBlock:o===void 0?void 0:e.wn(o,t.doc)}}function H(t,n,r=`start`){let i=typeof n==`string`?n:n.id,a=e.jn(t.doc),o=e.On(a),s=e.Nt(i,t.doc);if(!s)throw Error(`Block with ID ${i} not found`);let l=e.tr(s),u=o.blockSchema[l.blockNoteType].content;if(l.isBlockContainer){let n=l.blockContent;if(u===`none`){t.setSelection(c.NodeSelection.create(t.doc,n.beforePos));return}if(u===`inline`||u===`plain`)r===`start`?t.setSelection(c.TextSelection.create(t.doc,n.beforePos+1)):t.setSelection(c.TextSelection.create(t.doc,n.afterPos-1));else if(u===`table`)r===`start`?t.setSelection(c.TextSelection.create(t.doc,n.beforePos+4)):t.setSelection(c.TextSelection.create(t.doc,n.afterPos-4));else throw new e.Wn(u)}else{let n=r===`start`?l.childContainer.node.firstChild:l.childContainer.node.lastChild;H(t,e.sr(n,t.doc),r)}}var U=[`vscode-editor-data`,`blocknote/html`,`text/markdown`,`text/html`,`text/plain`,`Files`];function At(e,t){if(!e.startsWith(`.`)||!t.startsWith(`.`))throw Error(`The strings provided are not valid file extensions.`);return e===t}function jt(e,t){let n=e.split(`/`),r=t.split(`/`);if(n.length!==2)throw Error(`The string ${e} is not a valid MIME type.`);if(r.length!==2)throw Error(`The string ${t} is not a valid MIME type.`);return n[1]===`*`||r[1]===`*`?n[0]===r[0]:(n[0]===`*`||r[0]===`*`||n[0]===r[0])&&n[1]===r[1]}function Mt(e,t,n,r=`after`){let i;return i=Array.isArray(t.content)&&t.content.length===0?e.updateBlock(t,n).id:e.insertBlocks([n],t,r)[0].id,i}
++const { yUndoPluginKey: uploadHistoryKey } = require("y-prosemirror");
 +async function Nt(event, editor) {
 +  if (!editor.uploadFile) {
 +    console.warn(
@@ -337,8 +370,35 @@ index af3594d14c49195ff10c62ee2ac03606a6b4809a..7c7838fcb329c157f91cb62630202f94
 +    type: item.type
 +  }));
 +  const uploadView = editor.prosemirrorView;
++  const separately = (edit) => {
++    const history = uploadHistoryKey.getState(editor.prosemirrorState)?.undoManager;
++    history?.stopCapturing();
++    try {
++      return edit();
++    } finally {
++      history?.stopCapturing();
++    }
++  };
 +  const placed = [];
-+  let origin;
++  let destination;
++  const placeAtDestination = (target, fileBlock) => {
++    const anchor = placed.findLast((id) => editor.getBlock(id));
++    if (anchor) return editor.insertBlocks([fileBlock], anchor, "after")[0].id;
++    if (target.previous && editor.getBlock(target.previous)) {
++      return editor.insertBlocks([fileBlock], target.previous, "after")[0].id;
++    }
++    if (target.next && editor.getBlock(target.next)) {
++      return editor.insertBlocks([fileBlock], target.next, "before")[0].id;
++    }
++    const parent = target.parent ? editor.getBlock(target.parent) : void 0;
++    if (parent) {
++      if (parent.children.length) {
++        return editor.insertBlocks([fileBlock], parent.children[0], "before")[0].id;
++      }
++      return editor.updateBlock(parent, { children: [fileBlock] }).children[0].id;
++    }
++    return Mt(editor, editor.getTextCursorPosition().block, fileBlock);
++  };
 +  for (const { file, type } of files) {
 +    if (!file) continue;
 +    if (uploadView.isDestroyed || !editor.isEditable) return;
@@ -357,14 +417,12 @@ index af3594d14c49195ff10c62ee2ac03606a6b4809a..7c7838fcb329c157f91cb62630202f94
 +      props: { name: file.name }
 +    };
 +    let insertedBlockId;
-+    const anchor = placed.findLast((id) => editor.getBlock(id));
-+    if (anchor) {
-+      insertedBlockId = editor.insertBlocks([fileBlock], anchor, "after")[0].id;
-+    } else if (origin && editor.getBlock(origin.id)) {
-+      insertedBlockId = editor.insertBlocks([fileBlock], origin.id, origin.placement)[0].id;
++    if (destination) {
++      const target = destination;
++      insertedBlockId = separately(() => placeAtDestination(target, fileBlock));
 +    } else if (event.type === "paste") {
 +      const currentBlock2 = editor.getTextCursorPosition().block;
-+      insertedBlockId = Mt(editor, currentBlock2, fileBlock);
++      insertedBlockId = separately(() => Mt(editor, currentBlock2, fileBlock));
 +    } else if (event.type === "drop") {
 +      const coords = {
 +        left: event.clientX,
@@ -374,7 +432,7 @@ index af3594d14c49195ff10c62ee2ac03606a6b4809a..7c7838fcb329c157f91cb62630202f94
 +      if (!pos) {
 +        return;
 +      }
-+      insertedBlockId = editor.transact((tr) => {
++      insertedBlockId = separately(() => editor.transact((tr) => {
 +        const blockInfo = e.nr(tr, pos.pos);
 +        const id = e.sr(blockInfo.bnBlock.node, tr.doc);
 +        const blockElement = editor.domElement?.querySelector(
@@ -391,32 +449,34 @@ index af3594d14c49195ff10c62ee2ac03606a6b4809a..7c7838fcb329c157f91cb62630202f94
 +          fileBlock,
 +          blockRect && (blockRect.top + blockRect.bottom) / 2 > coords.top ? "before" : "after"
 +        );
-+      });
++      }));
 +    } else {
 +      return;
 +    }
 +    if (!insertedBlockId) return;
-+    if (!placed.length) {
-+      const previous = editor.getPrevBlock(insertedBlockId);
-+      const next = previous ? void 0 : editor.getNextBlock(insertedBlockId);
-+      origin = previous ? { id: previous.id, placement: "after" } : next ? { id: next.id, placement: "before" } : void 0;
-+    }
++    destination ??= {
++      previous: editor.getPrevBlock(insertedBlockId)?.id,
++      next: editor.getNextBlock(insertedBlockId)?.id,
++      parent: editor.getParentBlock(insertedBlockId)?.id
++    };
 +    placed.push(insertedBlockId);
 +    const updateData = await editor.uploadFile(file, insertedBlockId);
 +    if (uploadView.isDestroyed || !editor.isEditable) return;
 +    const currentBlock = editor.getBlock(insertedBlockId);
 +    if (!currentBlock || updateData === "") continue;
 +    if (typeof updateData === "string") {
-+      editor.updateBlock(insertedBlockId, {
++      const id2 = insertedBlockId;
++      separately(() => editor.updateBlock(id2, {
 +        props: { url: updateData }
-+      });
++      }));
 +      continue;
 +    }
 +    const { mediaBlockType, ...updatedFileBlock } = updateData;
 +    if ((mediaBlockType === "image" || mediaBlockType === "video") && currentBlock.type === "file" && "url" in currentBlock.props && currentBlock.props.url === "" && editor.schema.blockSpecs[mediaBlockType]) {
 +      updatedFileBlock.type = mediaBlockType;
 +    }
-+    editor.updateBlock(insertedBlockId, updatedFileBlock);
++    const id2 = insertedBlockId;
++    separately(() => editor.updateBlock(id2, updatedFileBlock));
 +  }
 +}
 +var Pt=e=>s.Extension.create({name:`dropFile`,addProseMirrorPlugins(){return[new c.Plugin({props:{handleDOMEvents:{drop(t,n){if(!e.isEditable)return;let r=null;for(let e of U)if(n.dataTransfer.types.includes(e)){r=e;break}return r===null||r===`Files`&&(Nt(n,e),!0)}}}})]}}),Ft=/(^|\n) {0,3}#{1,6} {1,8}[^\n]{1,64}\r?\n\r?\n\s{0,32}\S/,It=/(_|__|\*|\*\*|~~|==|\+\+)(?!\s)(?:[^\s](?:.{0,62}[^\s])?|\S)(?=\1)/,Lt=/\[[^\]]{1,128}\]\(https?:\/\/\S{1,999}\)/,Rt=/(?:\s|^)`(?!\s)(?:[^\s`](?:[^`]{0,46}[^\s`])?|[^\s`])`([^\w]|$)/,zt=/(?:^|\n)\s{0,5}-\s{1}[^\n]+\n\s{0,15}-\s/,Bt=/(?:^|\n)\s{0,5}\d+\.\s{1}[^\n]+\n\s{0,15}\d+\.\s/,Vt=/\n{2} {0,3}-{2,48}\n{2}/,Ht=/(?:\n|^)(```|~~~|\$\$)(?!`|~)[^\s]{0,64} {0,64}[^\n]{0,64}\n[\s\S]{0,9999}?\s*\1 {0,64}(?:\n+|$)/,Ut=/(?:\n|^)(?!\s)\w[^\n]{0,64}\r?\n(-|=)\1{0,64}\n\n\s{0,64}(\w|$)/,Wt=/(?:^|(\r?\n\r?\n))( {0,3}>[^\n]{1,333}\n){1,999}($|(\r?\n))/,Gt=/^\s*\|(.+\|)+\s*$/m,Kt=/^\s*\|(\s*[-:]+[-:]\s*\|)+\s*$/m,qt=/^\s*\|(.+\|)+\s*$/m,Jt=e=>Ft.test(e)||It.test(e)||Lt.test(e)||Rt.test(e)||zt.test(e)||Bt.test(e)||Vt.test(e)||Ht.test(e)||Ut.test(e)||Wt.test(e)||Gt.test(e)||Kt.test(e)||qt.test(e);function Yt(e,t){let{schema:n}=t.state;if(!e.clipboardData)return!1;let r=e.clipboardData.getData(`text/plain`);if(!r||!n.nodes.codeBlock)return!1;let i=e.clipboardData.getData(`vscode-editor-data`),a=(i?JSON.parse(i):void 0)?.mode;return a?(t.pasteHTML(`<pre><code class="language-${a}">${r.replace(/\r\n?/g,`
@@ -506,10 +566,15 @@ index 6e19d6f45efc1b4175a07483d93ac581c1b81594..5b84b358a2ca3730eb6854e2f46ecf55
  
      return getTableRowsFromOccupancyGrid(occupancyGrid);
 diff --git a/src/api/clipboard/fromClipboard/handleFileInsertion.ts b/src/api/clipboard/fromClipboard/handleFileInsertion.ts
-index aa422bb23a01b633c26db3da01d47d6537b2fc65..261acf2b62426fa921ff640b97e3a7cb7430e5d1 100644
+index aa422bb23a01b633c26db3da01d47d6537b2fc65..a7fbd78e3b35604e01459a13f089f04b23dbbac6 100644
 --- a/src/api/clipboard/fromClipboard/handleFileInsertion.ts
 +++ b/src/api/clipboard/fromClipboard/handleFileInsertion.ts
-@@ -98,112 +98,133 @@ export async function handleFileInsertion<
+@@ -1,3 +1,4 @@
++import { yUndoPluginKey } from "y-prosemirror";
+ import { Block, PartialBlock } from "../../../blocks/defaultBlocks.js";
+ import type { BlockNoteEditor } from "../../../editor/BlockNoteEditor";
+ import {
+@@ -98,112 +99,167 @@ export async function handleFileInsertion<
      return;
    }
  
@@ -529,10 +594,46 @@ index aa422bb23a01b633c26db3da01d47d6537b2fc65..261acf2b62426fa921ff640b97e3a7cb
 +    type: item.type,
 +  }));
 +  const uploadView = editor.prosemirrorView;
++  // Each edit the batch makes is its own undo step. Undoing a placeholder never also undoes nearby typing,
++  // and a finished upload never merges with the next file's placeholder.
++  const separately = <T>(edit: () => T): T => {
++    const history = yUndoPluginKey.getState(editor.prosemirrorState)?.undoManager;
++    history?.stopCapturing();
++    try {
++      return edit();
++    } finally {
++      history?.stopCapturing();
++    }
++  };
 +  // Placeholders this batch inserted, in order. Removing one drops only its own file.
 +  const placed: string[] = [];
-+  // The first placeholder's neighbour, used once every placeholder is gone.
-+  let origin: { id: string; placement: "before" | "after" } | undefined;
++  // The blocks around the first placeholder, used once every placeholder is gone.
++  let destination: { previous?: string; next?: string; parent?: string } | undefined;
++
++  // Later files follow the batch's own blocks rather than the caret or a drop's screen position, which have moved on
++  // since the batch started. Only a destination deleted outright sends them to the caret.
++  const placeAtDestination = (
++    target: NonNullable<typeof destination>,
++    fileBlock: PartialBlock<BSchema, I, S>,
++  ): string => {
++    const anchor = placed.findLast((id) => editor.getBlock(id));
++    if (anchor) return editor.insertBlocks([fileBlock], anchor, "after")[0].id;
++    if (target.previous && editor.getBlock(target.previous)) {
++      return editor.insertBlocks([fileBlock], target.previous, "after")[0].id;
++    }
++    if (target.next && editor.getBlock(target.next)) {
++      return editor.insertBlocks([fileBlock], target.next, "before")[0].id;
++    }
++    const parent = target.parent ? editor.getBlock(target.parent) : undefined;
++    if (parent) {
++      if (parent.children.length) {
++        return editor.insertBlocks([fileBlock], parent.children[0], "before")[0].id;
++      }
++      return editor.updateBlock(parent, { children: [fileBlock] } as PartialBlock<BSchema, I, S>).children[0].id;
++    }
++    // The whole destination was deleted, so the file goes where the user is working.
++    return insertOrUpdateBlock(editor, editor.getTextCursorPosition().block, fileBlock);
++  };
 +
 +  for (const { file, type } of files) {
 +    if (!file) continue;
@@ -595,7 +696,11 @@ index aa422bb23a01b633c26db3da01d47d6537b2fc65..261acf2b62426fa921ff640b97e3a7cb
 -        if (!pos) {
 -          return;
 -        }
--
++    const fileBlock = {
++      type: fileBlockType,
++      props: { name: file.name },
++    } as PartialBlock<BSchema, I, S>;
+ 
 -        insertedBlockId = editor.transact((tr) => {
 -          const blockInfo = getBlockInfoAtNearest(tr, pos.pos);
 -          const id = getNodeId(blockInfo.bnBlock.node, tr.doc);
@@ -623,20 +728,15 @@ index aa422bb23a01b633c26db3da01d47d6537b2fc65..261acf2b62426fa921ff640b97e3a7cb
 -          );
 -        });
 -      } else {
-+    const fileBlock = {
-+      type: fileBlockType,
-+      props: { name: file.name },
-+    } as PartialBlock<BSchema, I, S>;
-+
+-        return;
+-      }
 +    let insertedBlockId: string | undefined;
-+    const anchor = placed.findLast((id) => editor.getBlock(id));
-+    if (anchor) {
-+      insertedBlockId = editor.insertBlocks([fileBlock], anchor, "after")[0].id;
-+    } else if (origin && editor.getBlock(origin.id)) {
-+      insertedBlockId = editor.insertBlocks([fileBlock], origin.id, origin.placement)[0].id;
++    if (destination) {
++      const target = destination;
++      insertedBlockId = separately(() => placeAtDestination(target, fileBlock));
 +    } else if (event.type === "paste") {
 +      const currentBlock = editor.getTextCursorPosition().block;
-+      insertedBlockId = insertOrUpdateBlock(editor, currentBlock, fileBlock);
++      insertedBlockId = separately(() => insertOrUpdateBlock(editor, currentBlock, fileBlock));
 +    } else if (event.type === "drop") {
 +      const coords = {
 +        left: (event as DragEvent).clientX,
@@ -644,15 +744,14 @@ index aa422bb23a01b633c26db3da01d47d6537b2fc65..261acf2b62426fa921ff640b97e3a7cb
 +      };
 +
 +      const pos = editor.prosemirrorView.posAtCoords(coords);
-+
+ 
+-      if (!insertedBlockId) {
 +      if (!pos) {
          return;
        }
  
--      if (!insertedBlockId) {
--        return;
--      }
-+      insertedBlockId = editor.transact((tr) => {
+-      const updateData = await editor.uploadFile(file, insertedBlockId);
++      insertedBlockId = separately(() => editor.transact((tr) => {
 +        const blockInfo = getBlockInfoAtNearest(tr, pos.pos);
 +        const id = getNodeId(blockInfo.bnBlock.node, tr.doc);
 +        // TODO technically data-id will always be the non-rewritten id, so there might be multiple in the document.
@@ -661,9 +760,13 @@ index aa422bb23a01b633c26db3da01d47d6537b2fc65..261acf2b62426fa921ff640b97e3a7cb
 +        const blockElement = editor.domElement?.querySelector(
 +          `[data-id="${id}"]`,
 +        );
- 
--      const updateData = await editor.uploadFile(file, insertedBlockId);
++
 +        const blockRect = blockElement?.getBoundingClientRect();
++
++        const existingBlock = editor.getBlock(id);
++        if (!existingBlock) {
++          return;
++        }
  
 -      const updatedFileBlock =
 -        typeof updateData === "string"
@@ -673,11 +776,6 @@ index aa422bb23a01b633c26db3da01d47d6537b2fc65..261acf2b62426fa921ff640b97e3a7cb
 -              },
 -            } as PartialBlock<BSchema, I, S>)
 -          : { ...updateData };
-+        const existingBlock = editor.getBlock(id);
-+        if (!existingBlock) {
-+          return;
-+        }
-+
 +        return insertOrUpdateBlock(
 +          editor,
 +          existingBlock,
@@ -686,21 +784,17 @@ index aa422bb23a01b633c26db3da01d47d6537b2fc65..261acf2b62426fa921ff640b97e3a7cb
 +            ? "before"
 +            : "after",
 +        );
-+      });
++      }));
 +    } else {
 +      return;
 +    }
 +
 +    if (!insertedBlockId) return;
-+    if (!placed.length) {
-+      const previous = editor.getPrevBlock(insertedBlockId);
-+      const next = previous ? undefined : editor.getNextBlock(insertedBlockId);
-+      origin = previous
-+        ? { id: previous.id, placement: "after" }
-+        : next
-+          ? { id: next.id, placement: "before" }
-+          : undefined;
-+    }
++    destination ??= {
++      previous: editor.getPrevBlock(insertedBlockId)?.id,
++      next: editor.getNextBlock(insertedBlockId)?.id,
++      parent: editor.getParentBlock(insertedBlockId)?.id,
++    };
 +    placed.push(insertedBlockId);
 +
 +    const updateData = await editor.uploadFile(file, insertedBlockId);
@@ -710,9 +804,12 @@ index aa422bb23a01b633c26db3da01d47d6537b2fc65..261acf2b62426fa921ff640b97e3a7cb
 +    if (!currentBlock || updateData === "") continue;
 +
 +    if (typeof updateData === "string") {
-+      editor.updateBlock(insertedBlockId, {
-+        props: { url: updateData },
-+      } as PartialBlock<BSchema, I, S>);
++      const id = insertedBlockId;
++      separately(() =>
++        editor.updateBlock(id, {
++          props: { url: updateData },
++        } as PartialBlock<BSchema, I, S>),
++      );
 +      continue;
 +    }
  
@@ -728,7 +825,8 @@ index aa422bb23a01b633c26db3da01d47d6537b2fc65..261acf2b62426fa921ff640b97e3a7cb
 +    ) {
 +      updatedFileBlock.type = mediaBlockType;
      }
-+    editor.updateBlock(insertedBlockId, updatedFileBlock);
++    const id = insertedBlockId;
++    separately(() => editor.updateBlock(id, updatedFileBlock));
    }
  }
 diff --git a/src/api/nodeConversions/blockToNode.ts b/src/api/nodeConversions/blockToNode.ts
