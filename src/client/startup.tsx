@@ -1,7 +1,7 @@
-import { loadForegroundModule } from "./chunk-recovery";
+import { loadForegroundModule } from "../browser/chunk-recovery";
 import { useEffect, useState, type ComponentType } from "react";
 import { AlertSplash, LoadingSplash } from "./Splash";
-import { reportClientError } from "./telemetry";
+import { reportClientError } from "../browser/telemetry";
 
 export type SupportedAppModule = { default: ComponentType };
 export type SupportedAppLoader = () => Promise<SupportedAppModule>;

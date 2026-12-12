@@ -293,7 +293,7 @@ export default class PublicWorker extends WorkerEntrypoint<Env> {
     return operatorSnapshot(this.env, true);
   }
 
-  fetch(request: Request) {
+  override fetch(request: Request) {
     return withUsage(this.env, "http.public", async (bindings) => {
       addUsage({ requests: 1 });
       const response = await fetchPublic(request, bindings, this.ctx);

@@ -99,7 +99,7 @@ export function flowEdge(edge: DiagramEdge): FlowEdge {
     label: edge.label,
     // Matches the SVG export: "step" is orthogonal, not React Flow's default curve.
     type: edge.path,
-    markerEnd: edge.arrow ? { type: MarkerType.ArrowClosed } : undefined,
+    ...(edge.arrow ? { markerEnd: { type: MarkerType.ArrowClosed } } : {}),
     data: { record: edge },
   };
 }

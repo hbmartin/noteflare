@@ -10,7 +10,7 @@ import type { ClientMemberContext, Page, Space } from "../shared/types";
 import { api, ApiClientError } from "./api";
 import { OfflineStorageTimeoutError, waitForOfflinePersistence } from "./collaboration";
 import { EmbedFeatureContext } from "./editor-blocks";
-import { RenderBoundary } from "./RenderBoundary";
+import { RenderBoundary } from "../browser/RenderBoundary";
 import { tabsExtension, footnotesExtension } from "./editor-feature-blocks";
 import { notesSchema } from "./mentions";
 import {
@@ -20,7 +20,7 @@ import {
   offlineCopyMarkdown,
 } from "./offline-export";
 import { useEffectiveColorScheme } from "./ThemeControl";
-import { reportClientError } from "./telemetry";
+import { reportClientError } from "../browser/telemetry";
 import {
   compactDocumentUpdates,
   clearRevokedOfflinePages,

@@ -5,7 +5,7 @@ import { openResultSchema } from "../shared/plugin-contracts";
 import { ID_PATTERN } from "../shared/validation";
 import { pluginApi } from "./api";
 import { PluginApp, type PluginTarget } from "./PluginApp";
-import { RenderBoundary } from "../client/RenderBoundary";
+import { RenderBoundary } from "../browser/RenderBoundary";
 import "./style.css";
 
 const container = document.getElementById("root");

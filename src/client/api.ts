@@ -4,8 +4,8 @@ import { createAuthClient } from "better-auth/react";
 
 import { twoFactorClient } from "better-auth/client/plugins";
 import { passkeyClient } from "@better-auth/passkey/client";
-import { observeWorkerResponse, reportClientError } from "./telemetry";
-import { retainPendingWork } from "./pending-work";
+import { observeWorkerResponse, reportClientError } from "../browser/telemetry";
+import { retainPendingWork } from "../browser/pending-work";
 import { currentAuthorizationAttempt, type AuthorizationAttempt } from "./authorization-lifecycle";
 
 export const authClient = createAuthClient({
@@ -30,7 +30,7 @@ export interface ApiClientErrorDiagnostics {
   requestPath?: string;
   responseUrl?: string | null;
   contentType?: string | null;
-  responseBodyFailure?: ApiResponseBodyFailure;
+  responseBodyFailure?: ApiResponseBodyFailure | undefined;
   cause?: unknown;
   requestId?: string | null;
   workerVersion?: string | null;

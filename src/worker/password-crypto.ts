@@ -2,7 +2,7 @@ import { DurableObject, tracing } from "cloudflare:workers";
 import { hashPassword, verifyPassword } from "better-auth/crypto";
 import type { Env } from "./env";
 import { logger, recordMetric, traced, traceIdentifiers, withObservabilityContext } from "./observability";
-import { cryptoTelemetry, passwordShard, validPasswordInput, validPasswordHash } from "./password-format";
+import { cryptoTelemetry, passwordShard, validPasswordInput, validPasswordHash } from "../shared/password-format";
 
 // Stateless, private binding-only RPC. Never persist credentials or cache results.
 export class PasswordCrypto extends DurableObject<Env> {

@@ -930,7 +930,10 @@ describe("document editor features", () => {
       expect(rowIds()).toEqual(["row-a", "row-b", "row-c"]);
       editor.updateBlock(table(), { content: { ...table().content, headerRows: 1, headerCols: 1 } });
       expect(rowIds()).toEqual(["row-a", "row-b", "row-c"]);
-      const colored = table().content.rows.map((row) => ({ ...row, cells: row.cells.map(mapTableCell) }));
+      const colored = table().content.rows.map((row) => ({
+        ...row,
+        cells: row.cells.map(mapTableCell<typeof notesSchema.inlineContentSchema, typeof notesSchema.styleSchema>),
+      }));
       colored[0]!.cells[0]!.props.backgroundColor = "blue";
       editor.updateBlock(table(), { content: { ...table().content, rows: colored } } as never);
       expect(rowIds()).toEqual(["row-a", "row-b", "row-c"]);

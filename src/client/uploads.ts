@@ -70,7 +70,7 @@ async function uploadPart(uploadId: string, partNumber: number, slice: Blob, sig
   for (let attempt = 0; ; attempt += 1) {
     try {
       signal?.throwIfAborted();
-      await api(`/api/uploads/${uploadId}/parts/${partNumber}`, { method: "PUT", body: slice, signal });
+      await api(`/api/uploads/${uploadId}/parts/${partNumber}`, { method: "PUT", body: slice, signal: signal ?? null });
       return;
     } catch (error) {
       signal?.throwIfAborted();
@@ -82,7 +82,7 @@ async function uploadPart(uploadId: string, partNumber: number, slice: Blob, sig
 
 async function uploadStatus(uploadId: string, signal?: AbortSignal) {
   try {
-    return await api<UploadStatus>(`/api/uploads/${uploadId}`, { signal });
+    return await api<UploadStatus>(`/api/uploads/${uploadId}`, { signal: signal ?? null });
   } catch {
     // The completion error remains authoritative. Status is a best-effort way to
     // reconcile a response that may have been lost after the server committed.
@@ -96,7 +96,7 @@ async function completeUpload(uploadId: string, signal?: AbortSignal) {
     try {
       const result = await api<{ attachment: UploadedAttachment }>(`/api/uploads/${uploadId}/complete`, {
         method: "POST",
-        signal,
+        signal: signal ?? null,
       });
       return result.attachment;
     } catch (error) {
@@ -126,7 +126,7 @@ export async function uploadAttachment(
     const result = await api<{ attachment: UploadedAttachment }>(`/api/pages/${pageId}/attachments`, {
       method: "POST",
       body,
-      signal: options.signal,
+      signal: options.signal ?? null,
     });
     onProgress?.(1);
     return result.attachment;
@@ -138,7 +138,7 @@ export async function uploadAttachment(
     }
   >(`/api/pages/${pageId}/uploads`, {
     method: "POST",
-    signal: options.signal,
+    signal: options.signal ?? null,
     body: JSON.stringify({
       attachmentId,
       name: file.name,

@@ -8,8 +8,8 @@ export type CellDraft = {
   text: string;
   baseRevision: number;
   version?: string;
-  operationId?: string;
-  submissionRevision?: number;
+  operationId?: string | undefined;
+  submissionRevision?: number | undefined;
 };
 export type CellDraftScope = { account: string; host: string; tableId: string; generation: number };
 export type StoredCellDraft = CellDraft & { scope: CellDraftScope; version: string; durable: boolean };

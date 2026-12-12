@@ -400,11 +400,11 @@ test("HTML code imports preserve whitespace and reopen with plain text line brea
   await expect(page.getByLabel("Page title")).toHaveValue(title);
   const code = page.locator('.bn-editor [data-content-type="codeBlock"] code');
   await expect(code).toBeVisible();
-  expect(await code.textContent()).toBe("\n  first\nsecond\n\tend");
+  await expect.poll(() => code.textContent()).toBe("\n  first\nsecond\n\tend");
   await expect(code.locator("strong,em,a")).toHaveCount(0);
   await page.reload();
   await expect(code).toBeVisible();
-  expect(await code.textContent()).toBe("\n  first\nsecond\n\tend");
+  await expect.poll(() => code.textContent()).toBe("\n  first\nsecond\n\tend");
 });
 
 test("native API tables reopen and collaborative editing preserves stable row identities", async ({
@@ -648,6 +648,7 @@ test("slash conversion stays in place and deleting then undoing restores remote 
   await expect(other.locator(".bn-editor")).toContainText("Converted content");
   // Separate the typing group from removal using Yjs's documented 500ms
   // capture window, then exercise the native whole-block delete action.
+  // oxlint-disable-next-line playwright/no-wait-for-timeout -- Yjs groups edits by elapsed time; the next action must start a distinct undo group.
   await page.waitForTimeout(550);
   await inline.hover();
   await page.locator('[data-test="dragHandle"]').click();

@@ -79,7 +79,7 @@ Begin A immediately. B, C, and E are independent implementation tracks after the
 - Verify missing hashed assets return a real 404 and the right content type through Workers Assets and the service worker. Route navigations can still receive the app shell. Test an old open tab across a new deployment, including stylesheet failure.
 - Keep title saves bound to the original page ID and revision after navigation or editor unmount. Do not apply a late response to the newly selected page. Retain conflict drafts with an explicit retry. Apply the same generation/cancellation discipline to Writing targets and history snapshots.
 
-**Primary code.** [Startup](../../src/client/startup.tsx), [app shell](../../src/client/App.tsx), [render boundaries](../../src/client/RenderBoundary.tsx), [editor](../../src/client/EditorPage.tsx), [offline catalog](../../src/client/offline-catalog.ts), and the [offline worker build](../../scripts/build-offline-worker.mjs).
+**Primary code.** [Startup](../../src/client/startup.tsx), [app shell](../../src/client/App.tsx), [render boundaries](../../src/browser/RenderBoundary.tsx), [editor](../../src/client/EditorPage.tsx), [offline catalog](../../src/client/offline-catalog.ts), and the [offline worker build](../../scripts/build-offline-worker.mjs).
 
 **Acceptance.** Stale JavaScript, failed CSS, offline startup, reconnect, repeated failure, pending edits, title conflict, restored epoch, and runtime exceptions each produce their intended recovery behavior. Retry never repeats an ambiguous committed operation without its receipt.
 

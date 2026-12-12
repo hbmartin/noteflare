@@ -2,9 +2,9 @@ import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { notionOpenApi } from "../src/shared/notion-request-schemas.ts";
 import { format } from "oxfmt";
 
-for (const [name, edge] of [
-  ["notion.openapi.json", false],
-  ["notion.edge.openapi.json", true],
+for (const { name, edge } of [
+  { name: "notion.openapi.json", edge: false },
+  { name: "notion.edge.openapi.json", edge: true },
 ]) {
   const path = `docs/api/${name}`;
   const result = await format(path, JSON.stringify(notionOpenApi("https://notes.sparkedinnovations.training", edge)), {

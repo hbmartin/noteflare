@@ -84,8 +84,9 @@ export function NotificationsPanel({
   }
 
   useEffect(() => {
+    // oxlint-disable-next-line react/set-state-in-effect, react/exhaustive-effect-dependencies -- Begin the request for this filter and revision before the panel renders stale results.
     void load();
-    // `load` intentionally follows the current filter and server revision.
+    // The inline loader also serves click and paging events. This effect follows its input keys.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [revision, unreadOnly]);
 

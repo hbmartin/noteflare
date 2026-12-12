@@ -669,7 +669,7 @@ export class TableAuthority extends DurableObject<Env> {
     }
     return { ...actor, taskList: Boolean(page.is_task_list) };
   }
-  async fetch(request: Request): Promise<Response> {
+  override async fetch(request: Request): Promise<Response> {
     try {
       this.expireSockets();
       const url = new URL(request.url),
@@ -5439,7 +5439,7 @@ export class TableAuthority extends DurableObject<Env> {
     this.putDeadlines(deadlines);
     await this.project();
   }
-  async alarm() {
+  override async alarm() {
     await this.initializeDeadlines();
     if ((this.deadlines().taskRefresh?.nextAttemptAt ?? Infinity) <= Date.now()) await this.startDueTaskRefresh();
     if (this.env.AUDIT_ENABLED === "true") {
@@ -5521,7 +5521,7 @@ export class TableAuthority extends DurableObject<Env> {
     }
     return next;
   }
-  async webSocketMessage(socket: WebSocket) {
+  override async webSocketMessage(socket: WebSocket) {
     if (socket.readyState !== WebSocket.OPEN) return;
     const grant = socket.deserializeAttachment() as TableActor | null;
     if (!validSocketGrant(grant)) {

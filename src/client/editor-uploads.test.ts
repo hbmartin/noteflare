@@ -5,7 +5,7 @@ import { EditorState } from "prosemirror-state";
 import { EditorView } from "prosemirror-view";
 import { EditorUploads } from "./editor-uploads";
 import { uploadAttachment } from "./uploads";
-import { hasPendingWork } from "./pending-work";
+import { hasPendingWork } from "../browser/pending-work";
 vi.mock("./uploads", () => ({ uploadAttachment: vi.fn() }));
 // As in BlockNote, the block's ID sits on its container and its props on the container's first child.
 const schema = new Schema({

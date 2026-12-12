@@ -1,6 +1,10 @@
 import { defineConfig, devices } from "@playwright/test";
+import { join } from "node:path";
 
-process.env.NOTES_E2E_COOKIES = ".wrangler/e2e-production/owner-cookies.json";
+process.env.NOTES_E2E_COOKIES = join(
+  process.env.NOTES_PRODUCTION_E2E_STATE ?? ".wrangler/e2e-production",
+  "owner-cookies.json",
+);
 
 export default defineConfig({
   testDir: "tests/e2e",

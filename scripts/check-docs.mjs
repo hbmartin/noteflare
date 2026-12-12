@@ -436,10 +436,13 @@ function main() {
   const git = spawnSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf8" });
   if (git.status !== 0) throw new Error("Run check:docs inside the Git repository");
   const root = git.stdout.trim();
-  const listed = spawnSync("git", ["ls-files", "--cached", "--others", "--exclude-standard", "-z"], {
-    cwd: root,
-    encoding: "utf8",
-  });
+  // Keep tracked documentation in the inventory. Untracked local agent
+  // installations can contain links into other tool-managed directories.
+  const listed = spawnSync(
+    "git",
+    ["ls-files", "--cached", "--others", "--exclude-standard", "--exclude=/.agents/", "--exclude=/.claude/", "-z"],
+    { cwd: root, encoding: "utf8" },
+  );
   if (listed.status !== 0) throw new Error("Could not inventory repository files");
   const errors = checkDocs(root, listed.stdout.split("\0").filter(Boolean));
   if (errors.length) {

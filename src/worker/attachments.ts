@@ -18,12 +18,6 @@ import { FILE_SIGNATURE_BYTES, isGenericMediaType, resolveMediaType } from "../s
 export const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 
 /**
- * Sanity ceiling for a multipart upload. "No practical cap" should still be a number
- * an operator can reason about when forecasting R2 spend.
- */
-export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024 * 1024;
-
-/**
  * R2 requires every part except the last to be exactly the same size, so the server
  * dictates it rather than trusting whatever the client chunked to. The floor is R2's
  * own 5 MiB minimum for a non-final part; the ceiling stays under the 100 MB Workers

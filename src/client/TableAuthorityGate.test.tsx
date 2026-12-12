@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ClientMemberContext, Page } from "../shared/types";
 import { api, ApiClientError } from "./api";
@@ -49,7 +49,7 @@ describe("table authority rollout", () => {
       .mockResolvedValueOnce({ authority: { state: "do" } });
     show({ ...member, features: { expandedEmbeds: false, tableAuthority: true } });
     fireEvent.click(await screen.findByRole("button", { name: /Enable collaborative/ }));
-    await waitFor(() => expect(screen.getByText("Authoritative table reader")).toBeInTheDocument());
+    await screen.findByText("Authoritative table reader");
     expect(screen.queryByText("Legacy table")).toBeNull();
   });
 });

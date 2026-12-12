@@ -4,7 +4,7 @@ import { BlockNoteView } from "@blocknote/mantine";
 import { useCreateBlockNote } from "@blocknote/react";
 import { notesSchema } from "./mentions";
 import { tabsExtension, footnotesExtension } from "./editor-feature-blocks";
-import { RenderBoundary } from "./RenderBoundary";
+import { RenderBoundary } from "../browser/RenderBoundary";
 import { deckKeyAction, paginateBlocks, type SlideLayout } from "./presentation-layout";
 
 export function Presentation({

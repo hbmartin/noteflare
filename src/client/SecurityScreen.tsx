@@ -77,13 +77,17 @@ export function SecurityScreen({
     if (!expiresAt || !status?.serverNow) return undefined;
     const timer = window.setTimeout(
       () => {
-        setStatus((current) =>
-          current?.accessPrimary?.expiresAt === expiresAt
-            ? { ...current, accessPrimary: undefined }
-            : current?.slackPrimary?.expiresAt === expiresAt
-              ? { ...current, slackPrimary: undefined }
-              : current,
-        );
+        setStatus((current) => {
+          if (current?.accessPrimary?.expiresAt === expiresAt) {
+            const { accessPrimary: _expired, ...available } = current;
+            return available;
+          }
+          if (current?.slackPrimary?.expiresAt === expiresAt) {
+            const { slackPrimary: _expired, ...available } = current;
+            return available;
+          }
+          return current;
+        });
         void reload().catch((cause) => setError(apiErrorMessage(cause, "Unable to refresh security settings.")));
       },
       Math.max(1000, expiresAt - status.serverNow + 1),

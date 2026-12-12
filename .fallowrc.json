@@ -14,9 +14,11 @@
     "tests/tooling/*.test.mjs",
     "scripts/**/*.mjs",
     "src/plugin-ui/main.tsx",
-    "src/plugin-ui/diagram-main.tsx"
+    "src/plugin-ui/diagram-main.tsx",
+    "playwright.production.config.ts",
+    "vitest.property.config.ts"
   ],
-  "ignorePatterns": ["worker-configuration.d.ts", "reviews_triage/**"],
+  "ignorePatterns": [".claude/**", ".agents/**", "worker-configuration.d.ts", "reviews_triage/**"],
   "typeAware": {
     "enabled": true,
     "projects": [
@@ -24,7 +26,8 @@
       "tsconfig.worker.json",
       "tsconfig.unit-test.json",
       "tsconfig.worker-test.json",
-      "tsconfig.config.json"
+      "tsconfig.config.json",
+      "tsconfig.tooling.json"
     ],
     "require": "best-effort"
   },
@@ -33,7 +36,9 @@
     "unused-optional-dependencies": "error",
     "dev-dependencies-in-production": "off",
     "private-type-leaks": "warn",
-    "require-suppression-reason": "warn"
+    "require-suppression-reason": "warn",
+    "boundary-violation": "error",
+    "circular-dependencies": "error"
   },
   "usedClassMembers": ["options", "callbackOptions"],
   "ignoreBinaries": ["semgrep"],
@@ -51,5 +56,109 @@
   "audit": {
     "gate": "new-only",
     "typeAware": true
-  }
+  },
+  "boundaries": {
+    "zones": [
+      {
+        "name": "test-tooling",
+        "patterns": ["tests/tooling/{mutation-targets,test-impact}.mjs"]
+      },
+      {
+        "name": "tests",
+        "patterns": [
+          "tests/**",
+          "src/**/*.test.{ts,tsx}",
+          "scripts/**/*.test.mjs",
+          ".semgrep/**",
+          "src/client/test-setup.ts"
+        ]
+      },
+      {
+        "name": "app-entry",
+        "patterns": ["src/worker/index.ts"]
+      },
+      {
+        "name": "public-entry",
+        "patterns": ["src/worker/public-worker.ts"]
+      },
+      {
+        "name": "worker",
+        "patterns": ["src/worker/**"]
+      },
+      {
+        "name": "browser",
+        "patterns": ["src/browser/**"]
+      },
+      {
+        "name": "client",
+        "patterns": ["src/client/**"]
+      },
+      {
+        "name": "plugin",
+        "patterns": ["src/plugin-ui/**"]
+      },
+      {
+        "name": "shared",
+        "patterns": ["src/shared/**"]
+      },
+      {
+        "name": "tooling",
+        "patterns": ["scripts/**", "*.config.{ts,mjs}"]
+      }
+    ],
+    "rules": [
+      {
+        "from": "app-entry",
+        "allow": ["worker", "shared"]
+      },
+      {
+        "from": "public-entry",
+        "allow": ["worker", "shared"]
+      },
+      {
+        "from": "worker",
+        "allow": ["shared"]
+      },
+      {
+        "from": "client",
+        "allow": ["browser", "shared"]
+      },
+      {
+        "from": "plugin",
+        "allow": ["browser", "shared"]
+      },
+      {
+        "from": "browser",
+        "allow": ["shared"]
+      },
+      {
+        "from": "shared",
+        "allow": []
+      },
+      {
+        "from": "tooling",
+        "allow": ["shared", "test-tooling"]
+      },
+      {
+        "from": "tests",
+        "allow": [
+          "tests",
+          "app-entry",
+          "public-entry",
+          "worker",
+          "browser",
+          "client",
+          "plugin",
+          "shared",
+          "tooling",
+          "test-tooling"
+        ]
+      },
+      {
+        "from": "test-tooling",
+        "allow": ["shared"]
+      }
+    ]
+  },
+  "minimumVersion": "3.56.0"
 }

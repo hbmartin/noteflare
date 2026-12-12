@@ -3,7 +3,7 @@ import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 
 const root = process.cwd();
-const statePath = resolve(root, ".wrangler/e2e-production");
+const statePath = resolve(root, process.env.NOTES_PRODUCTION_E2E_STATE ?? ".wrangler/e2e-production");
 const environment = "notes-checks-e2e";
 const varsPath = resolve(root, `.dev.vars.${environment}`);
 const vars = [
@@ -22,7 +22,8 @@ const restoreVars = () => {
   else writeFileSync(varsPath, priorVars, { encoding: "utf8", mode: 0o600 });
 };
 writeFileSync(varsPath, vars, { encoding: "utf8", mode: 0o600 });
-if (process.env.NOTES_E2E_RESET === "1") rmSync(statePath, { recursive: true, force: true });
+if (!process.env.NOTES_PRODUCTION_E2E_STATE && process.env.NOTES_E2E_RESET === "1")
+  rmSync(statePath, { recursive: true, force: true });
 
 const pnpm = process.platform === "win32" ? "pnpm.cmd" : "pnpm";
 const buildEnv = {

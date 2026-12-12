@@ -4,7 +4,7 @@ import { Plugin, PluginKey } from "prosemirror-state";
 import { Decoration, DecorationSet, type EditorView } from "prosemirror-view";
 import { isGenericMediaType } from "../shared/file-signature";
 import { uploadAttachment } from "./uploads";
-import { retainPendingWork } from "./pending-work";
+import { retainPendingWork } from "../browser/pending-work";
 
 export type UploadResult =
   | string

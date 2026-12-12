@@ -1,3 +1,4 @@
+import { MAX_ATTACHMENT_BYTES } from "../shared/attachment-limits";
 import { canonicalOrigin, canonicalRedirect, invalidCanonicalOrigin } from "./canonical-redirect";
 import { queryPageList } from "./page-lists";
 import { backgroundUsage, withUsage, addUsage } from "./usage";
@@ -73,7 +74,6 @@ import {
   finalizeCompletedUpload,
   isInlineMime,
   isUnsafeMime,
-  MAX_ATTACHMENT_BYTES,
   MAX_UPLOAD_BYTES,
   processDueUploadReaps,
   resolvePartSize,

@@ -38,7 +38,7 @@ import { deferredSyntaxExtension } from "./deferred-syntax";
 import { FindReplace, findReplaceExtension } from "./find-replace";
 import { tabsExtension, footnotesExtension, insertFootnote, selectionInsideTabs } from "./editor-feature-blocks";
 import { Presentation } from "./Presentation";
-import { RenderBoundary } from "./RenderBoundary";
+import { RenderBoundary } from "../browser/RenderBoundary";
 import { EditorFeatureContext } from "./editor-feature-context";
 import { PageInfoPopover } from "./PageInfoPopover";
 import "./editor-features.css";
@@ -68,7 +68,7 @@ import {
 } from "./collaboration";
 import { downloadOfflineMarkdown, offlineCopyMarkdown, offlineCopyMarkdownFromKey } from "./offline-export";
 import { createDocumentCloseReconciler } from "./document-connection";
-import { reportClientError } from "./telemetry";
+import { reportClientError } from "../browser/telemetry";
 import { editorBlockFactories, EmbedFeatureContext, safeBookmarkUrl } from "./editor-blocks";
 import { requestPageListSettings } from "./PageListBlock";
 import { emojiUsageKey, rankEmojiItems } from "./emoji-frequency";
@@ -137,7 +137,12 @@ export function clearLiveRecoveryCopies(accountKey: string) {
       liveRecoveryEntries.delete(key);
     }
 }
-type RecoveryEntry = { key: string; epoch: number; reason?: "access" | "storage" | "epoch"; storageFailed?: boolean };
+type RecoveryEntry = {
+  key: string;
+  epoch: number;
+  reason?: "access" | "storage" | "epoch" | undefined;
+  storageFailed?: boolean;
+};
 function recoveryEntries(key: string): RecoveryEntry[] {
   try {
     const saved: unknown = JSON.parse(localStorage.getItem(key) ?? "null");
@@ -195,7 +200,7 @@ export type EditorPageProps = {
   onSelectPage: (pageId: string) => void;
   backlinksRevision: number;
   commentsRevision?: number;
-  writingLaunchRequest?: WritingLaunchRequest;
+  writingLaunchRequest?: WritingLaunchRequest | undefined;
   onWritingLaunchConsumed?: (id: string) => void;
 };
 
@@ -1664,7 +1669,7 @@ function MountedCollaborativeEditor({
   onError: (message: string) => void;
   contentEpoch: number;
   writingOpen: boolean;
-  writingLaunchRequest?: WritingLaunchRequest;
+  writingLaunchRequest?: WritingLaunchRequest | undefined;
   onWritingLaunchDelivered: (id: string) => void;
   onWritingOpen: () => void;
   onWritingClose: () => void;
@@ -2223,7 +2228,7 @@ function MountedCollaborativeEditor({
                 slashMenu={false}
                 emojiPicker={false}
                 formattingToolbar={false}
-                sideMenu={member.features?.blockLinks ? false : undefined}
+                {...(member.features?.blockLinks ? { sideMenu: false } : {})}
                 comments={false}
               >
                 <CommentDraftContext.Provider

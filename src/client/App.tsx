@@ -7,7 +7,7 @@ import { DiagramRestoreOwner } from "./diagram-restore-owner";
 import { useRealtimeAccessCoordinator } from "./RealtimeAccessCoordinator";
 import { preserveBeforeAuthorizationExit, trackAuthorization } from "./authorization-lifecycle";
 import { realtimeAccessAccount, setRealtimeAccessAccount } from "./realtime-access-status";
-import { loadForegroundModule } from "./chunk-recovery";
+import { loadForegroundModule } from "../browser/chunk-recovery";
 import { slackAuthErrorMessage } from "./slack-auth-errors";
 import { ActivityView } from "./ActivityView";
 import { PendingDeletions } from "./PendingDeletions";
@@ -1495,7 +1495,13 @@ function signInFailure(cause: unknown, fallback: string) {
     : apiErrorMessage(cause, fallback);
 }
 
-function SignInScreen({ onComplete, initialError = "" }: { onComplete: () => Promise<void>; initialError?: string }) {
+function SignInScreen({
+  onComplete,
+  initialError = "",
+}: {
+  onComplete: () => Promise<void>;
+  initialError?: string | undefined;
+}) {
   const challenge = usePublicChallenge("sign_in");
   const [error, setError] = useState(() => consumeSlackAuthError() || initialError);
   const [busy, setBusy] = useState(false);
@@ -5415,7 +5421,7 @@ function PendingPage({
 }: {
   title: string;
   message: string;
-  onRetry?: () => void;
+  onRetry?: (() => void) | undefined;
   onCancel?: () => void;
   retrying?: boolean;
   retryLabel?: string;

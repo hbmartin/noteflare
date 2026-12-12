@@ -12,6 +12,7 @@ export default defineConfig({
       reportsDirectory: "coverage/unit",
       include: [
         "src/client/**/*.{ts,tsx}",
+        "src/browser/**/*.{ts,tsx}",
         "src/plugin-ui/**/*.{ts,tsx}",
         "src/shared/**/*.ts",
         "src/worker/{archive,cleanup,http,r2}.ts",

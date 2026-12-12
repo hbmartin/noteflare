@@ -37,6 +37,9 @@ export function relationEventRelevant(detail: unknown, pages: ReadonlySet<string
     case "task-list-invalidated":
     case "projection-updated":
       return pages.has(event.pageId);
+    case "organization-invalidated":
+    case "tasks-invalidated":
+    case "workspace-invalidated":
     default:
       return true;
   }

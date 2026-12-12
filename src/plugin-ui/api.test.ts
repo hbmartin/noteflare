@@ -142,6 +142,12 @@ describe("MCP Apps data bridge", () => {
     });
     host.callServerTool.mockResolvedValueOnce({ content: [], structuredContent: {} });
     await expect(api.spaces()).rejects.toThrow(/Invalid input/);
+    host.callServerTool.mockResolvedValueOnce({
+      content: [{ type: "text", text: "Try again" }],
+      isError: true,
+      structuredContent: { error: { code: "sync_pending", retryable: true } },
+    });
+    await expect(api.document("doc")).rejects.toMatchObject({ code: "sync_pending", retryable: true });
   });
   it("shares only identity and selected text even if passed a whole draft document", async () => {
     const { host, api } = bridge();

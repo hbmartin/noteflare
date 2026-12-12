@@ -15,7 +15,12 @@ export type WritingTarget = {
   toOffset: number;
   text: string;
 };
-export type WritingLaunchRequest = { id: string; pageId: string; target?: WritingTarget; conversationId?: string };
+export type WritingLaunchRequest = {
+  id: string;
+  pageId: string;
+  target?: WritingTarget | undefined;
+  conversationId?: string;
+};
 function positions(doc: Node): BlockPosition[] {
   const output: BlockPosition[] = [];
   doc.descendants((node, pos) => {

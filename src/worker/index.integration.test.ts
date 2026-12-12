@@ -1,4 +1,5 @@
 import { bindingMember } from "../../tests/helpers/binding-member";
+import { measureD1Query } from "../../tests/helpers/d1-cost";
 import { enrollAccount } from "../../tests/helpers/security";
 import {
   applyD1Migrations,
@@ -196,6 +197,46 @@ async function readTable(cookie: string, pageId: string, query = "") {
     body: await response.json<{ table: TableData; error?: { code: string } }>(),
   };
 }
+
+it("keeps cursor-page reads bounded as a different table grows", async () => {
+  const installed = await bootstrap();
+  const table = await createPage(installed.cookie, "table");
+  const unrelated = await createPage(installed.cookie, "table");
+  const rows = await seedRows(installed, table.id, 12);
+  const grow = (from: number, to: number) =>
+    env.DB.prepare(`WITH RECURSIVE numbers(n) AS (SELECT ? UNION ALL SELECT n + 1 FROM numbers WHERE n < ?)
+      INSERT INTO table_rows(id,page_id,position,created_by,created_at,updated_at)
+      SELECT 'cost-other-' || n, ?, n, ?, 1, 1 FROM numbers`)
+      .bind(from, to, unrelated.id, installed.userId)
+      .run();
+  const sample = () =>
+    measureD1Query(
+      env.DB,
+      (sql) => sql.includes("WITH page_rows AS"),
+      /SEARCH r.*idx_table_rows_page/i,
+      async (DB) => {
+        const bindings = new Proxy(env, {
+          get(target, key) {
+            return key === "DB" ? DB : bindingMember(target, key);
+          },
+        });
+        const response = await worker.fetch(
+          authenticatedRequest(installed.cookie, `/api/tables/${table.id}?limit=4&afterPosition=2&afterId=${rows[2]}`),
+          bindings,
+          createExecutionContext(),
+        );
+        expect(response.status).toBe(200);
+        return (await response.json<{ table: TableData }>()).table.rows.map(({ id }) => id);
+      },
+    );
+  await grow(1, 32);
+  const small = await sample();
+  await grow(33, 1024);
+  const large = await sample();
+  expect(small.result).toEqual(rows.slice(3, 7));
+  expect(large.result).toEqual(small.result);
+  expect(large.rowsRead).toBeLessThanOrEqual(2 * small.rowsRead + 32);
+});
 
 // Posts a bulk table write, returning the parsed body either way.
 async function bulkWrite(cookie: string, pageId: string, body: Record<string, unknown>) {

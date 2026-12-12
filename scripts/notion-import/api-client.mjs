@@ -14,7 +14,7 @@ import { open, readFile } from "node:fs/promises";
 import { normalizeFilename } from "../../src/shared/filename.ts";
 import { jitteredBackoff } from "../../src/shared/retry.ts";
 import { canonicalJson, sha256Hex } from "../../src/shared/import-integrity.ts";
-import { MAX_ATTACHMENT_BYTES } from "../../src/worker/attachments.ts";
+import { MAX_ATTACHMENT_BYTES } from "../../src/shared/attachment-limits.ts";
 
 const RETRYABLE_ATTEMPTS = 5;
 const REQUEST_TIMEOUT_MS = 120_000;

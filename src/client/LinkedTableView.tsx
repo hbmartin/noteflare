@@ -4,7 +4,7 @@ import { CollaborativeTablePage } from "./CollaborativeTablePage";
 import { api, apiErrorMessage } from "./api";
 import { useNearViewport } from "./near-viewport";
 import type { SearchTitleSuggestion } from "../shared/types";
-import { RenderBoundary } from "./RenderBoundary";
+import { RenderBoundary } from "../browser/RenderBoundary";
 
 export function LinkedTableView({
   tablePageId,

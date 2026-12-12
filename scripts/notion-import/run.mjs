@@ -21,7 +21,7 @@ import {
   TABLE_TEXT_CELL_MAX,
 } from "../../src/shared/table-limits.ts";
 import { PAGE_TITLE_MAX } from "../../src/shared/validation.ts";
-import { MAX_ATTACHMENT_BYTES } from "../../src/worker/attachments.ts";
+import { MAX_ATTACHMENT_BYTES } from "../../src/shared/attachment-limits.ts";
 import { documentProjectionHash, tableContentHash } from "../../src/shared/import-integrity.ts";
 import { assignStableIds, createImportEditor, htmlToBlocks } from "./blocks.mjs";
 import { readPageHtml, resolveLink } from "./export-tree.mjs";

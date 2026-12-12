@@ -3,7 +3,7 @@ import { readTableCoverage, type TableCoverage } from "../shared/table-coverage"
 
 export type TableWorkspaceChange =
   | { kind: "ignore" }
-  | { kind: "content"; coverage?: TableCoverage; force: boolean }
+  | { kind: "content"; coverage?: TableCoverage | undefined; force: boolean }
   | { kind: "verification" };
 
 /** Projection freshness is independent of access; unknown/lifecycle changes remain conservative. */

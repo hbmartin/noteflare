@@ -9,7 +9,15 @@ export function LoadingSplash() {
   );
 }
 
-export function AlertSplash({ title, message, onRetry }: { title: string; message: string; onRetry?: () => void }) {
+export function AlertSplash({
+  title,
+  message,
+  onRetry,
+}: {
+  title: string;
+  message: string;
+  onRetry?: (() => void) | undefined;
+}) {
   return (
     <main className="startup-splash">
       <div role="alert">

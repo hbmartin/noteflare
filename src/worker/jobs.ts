@@ -1688,7 +1688,7 @@ export async function claimJobWorkflowRun(
 }
 
 export class NotesJobWorkflow extends WorkflowEntrypoint<Env, JobWorkflowParams> {
-  async run(event: Readonly<WorkflowEvent<JobWorkflowParams>>, step: WorkflowStep) {
+  override async run(event: Readonly<WorkflowEvent<JobWorkflowParams>>, step: WorkflowStep) {
     const correlationId = event.payload.correlationId ?? event.payload.jobId;
     return withObservabilityContext(this.env, { trigger: "workflow", correlationId }, () =>
       traced(
@@ -1718,21 +1718,21 @@ export class NotesJobWorkflow extends WorkflowEntrypoint<Env, JobWorkflowParams>
       const job = await step.do("load job", async () => claimJobWorkflowRun(requestEnv, event, attempt));
       if (!job) return;
       setAuditActor({ type: "user", id: job.requested_by, workspaceId: job.workspace_id });
-      if (job.type === "template_clone") {
-        await runTemplateClone(requestEnv, job, step);
-        return;
-      }
-      if (job.type === "comment_migration") {
-        await runCommentMigration(requestEnv, job, step);
-        return;
-      }
-      if (job.type === "export") {
-        await runExport(requestEnv, job, step);
-        return;
-      }
-      if (job.type === "import") {
-        await runImport(requestEnv, job, step);
-        return;
+      switch (job.type) {
+        case "template_clone":
+          await runTemplateClone(requestEnv, job, step);
+          return;
+        case "comment_migration":
+          await runCommentMigration(requestEnv, job, step);
+          return;
+        case "export":
+          await runExport(requestEnv, job, step);
+          return;
+        case "import":
+          await runImport(requestEnv, job, step);
+          return;
+        case "search_reindex":
+          break;
       }
       const total = await step.do("count pages", async () => {
         await assertJobActive(requestEnv, identity);

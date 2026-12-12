@@ -8,8 +8,8 @@ import {
   PASSWORD_CRYPTO_SHARDS,
   validPasswordInput,
   validPasswordHash,
-} from "./password-format";
-export { PASSWORD_CRYPTO_PREFIX, PASSWORD_CRYPTO_SHARDS } from "./password-format";
+} from "../shared/password-format";
+export { PASSWORD_CRYPTO_PREFIX, PASSWORD_CRYPTO_SHARDS } from "../shared/password-format";
 
 function validatePassword(password: unknown): asserts password is string {
   if (!validPasswordInput(password))
