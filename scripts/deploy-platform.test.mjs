@@ -39,20 +39,28 @@ beforeEach(() => {
     configuration(config.endsWith("publicWorker.jsonc")),
   );
 });
-it("builds both prepared Workers before any upload and supports pre-migration dry builds", async () => {
-  const execute = vi.fn(() => ({ status: 0 }));
-  await deployPlatform("production", execute, { dryRun: true });
-  expect(execute).toHaveBeenCalledTimes(2);
-  expect(execute.mock.calls.every(([, args]) => args.includes("--dry-run"))).toBe(true);
-  execute.mockClear();
-  const paired = activeSitekey("replacement-sitekey");
-  await deployPlatform("production", execute, {
-    connect: async () => ({ api: async () => paired }),
-    readFingerprints: () =>
-      Object.fromEntries([profile.name, profile.publicName].map((name) => [name, settingsFingerprint(paired)])),
-  });
-  expect(execute.mock.calls.map(([, args]) => args.includes("--dry-run"))).toEqual([true, true, false, false]);
-});
+it.each(["true", "false"])(
+  "builds both prepared Workers before uploads with canonical redirects set to %s",
+  async (redirects) => {
+    vi.mocked(unstable_readConfig).mockImplementation(({ config }) => {
+      const worker = configuration(config.endsWith("publicWorker.jsonc"));
+      worker.vars.CANONICAL_REDIRECTS_ENABLED = redirects;
+      return worker;
+    });
+    const execute = vi.fn(() => ({ status: 0 }));
+    await deployPlatform("production", execute, { dryRun: true });
+    expect(execute).toHaveBeenCalledTimes(2);
+    expect(execute.mock.calls.every(([, args]) => args.includes("--dry-run"))).toBe(true);
+    execute.mockClear();
+    const paired = activeSitekey("replacement-sitekey");
+    await deployPlatform("production", execute, {
+      connect: async () => ({ api: async () => paired }),
+      readFingerprints: () =>
+        Object.fromEntries([profile.name, profile.publicName].map((name) => [name, settingsFingerprint(paired)])),
+    });
+    expect(execute.mock.calls.map(([, args]) => args.includes("--dry-run"))).toEqual([true, true, false, false]);
+  },
+);
 it("never uploads either Worker if the second dry build fails", async () => {
   const execute = vi.fn().mockReturnValueOnce({ status: 0 }).mockReturnValueOnce({ status: 1 });
   await expect(deployPlatform("production", execute)).rejects.toThrow("dry build failed");
@@ -87,6 +95,18 @@ it("rejects drift between prepared shared flags before building either Worker", 
   await expect(deployPlatform("production", execute)).rejects.toThrow(
     "TABLE_AUTHORITY_ENABLED (application true, public false)",
   );
+  expect(execute).not.toHaveBeenCalled();
+});
+
+it("rejects mismatched canonical redirect settings before either build", async () => {
+  vi.mocked(unstable_readConfig).mockImplementation(({ config }) => {
+    const publicWorker = config.endsWith("publicWorker.jsonc");
+    const worker = configuration(publicWorker);
+    if (publicWorker) worker.vars.CANONICAL_REDIRECTS_ENABLED = "false";
+    return worker;
+  });
+  const execute = vi.fn();
+  await expect(deployPlatform("production", execute)).rejects.toThrow("CANONICAL_REDIRECTS_ENABLED");
   expect(execute).not.toHaveBeenCalled();
 });
 

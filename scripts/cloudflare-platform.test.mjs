@@ -210,6 +210,8 @@ describe("Cloudflare platform provisioning", () => {
     expect(() => validatePlatformConfiguration(configs.publicWorker, { publicWorker: true })).not.toThrow();
     expect(configs.application.vars.AUTH_MODE).toBe("local");
     expect(configs.application.vars.SEMANTIC_DAILY_QUERY_LIMIT).toBe("2000");
+    expect(configs.application.vars.CANONICAL_REDIRECTS_ENABLED).toBe("true");
+    expect(configs.publicWorker.vars.CANONICAL_REDIRECTS_ENABLED).toBe("true");
     expect(configs.publicWorker).not.toHaveProperty("ai");
     expect(configs.publicWorker.r2_buckets.map((item) => item.binding)).toEqual(["BUCKET", "PUBLICATIONS_BUCKET"]);
     expect(configs.publicWorker.durable_objects.bindings.every((item) => item.script_name === base.name)).toBe(true);
@@ -221,8 +223,13 @@ describe("Cloudflare platform provisioning", () => {
         AUDIT_ARCHIVE_DAYS: "730",
         AUDIT_ARCHIVE_LOCK_DAYS: "1",
         BETTER_AUTH_URL: "https://old.example.com",
+        CANONICAL_REDIRECTS_ENABLED: "false",
       },
-      publicVars: { PUBLIC_PUBLISHING_ENABLED: "false", FORMS_DAILY_LIMIT: "22" },
+      publicVars: {
+        PUBLIC_PUBLISHING_ENABLED: "false",
+        FORMS_DAILY_LIMIT: "22",
+        CANONICAL_REDIRECTS_ENABLED: "false",
+      },
       enable: parseActivation("--enable= semantic, ,costs, semantic "),
     });
     expect(stage.application.vars).toMatchObject({
@@ -234,11 +241,13 @@ describe("Cloudflare platform provisioning", () => {
       SEMANTIC_SEARCH_ENABLED: "true",
       COST_REPORTING_ENABLED: "true",
       FORMS_ENABLED: "false",
+      CANONICAL_REDIRECTS_ENABLED: "false",
     });
     expect(stage.publicWorker.vars).toMatchObject({
       PUBLIC_PUBLISHING_ENABLED: "false",
       FORMS_DAILY_LIMIT: "22",
       COST_REPORTING_ENABLED: "true",
+      CANONICAL_REDIRECTS_ENABLED: "false",
     });
     for (const worker of ["application", "publicWorker"]) {
       const productionIds = new Set(configs[worker].ratelimits.map((binding) => binding.namespace_id));

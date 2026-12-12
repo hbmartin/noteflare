@@ -71,7 +71,7 @@ export async function deployPlatform(
       config.name !== (index ? profile.publicName : profile.name) ||
       config.workers_dev !== true ||
       config.preview_urls !== false ||
-      config.vars.CANONICAL_REDIRECTS_ENABLED !== "true" ||
+      !["true", "false"].includes(config.vars.CANONICAL_REDIRECTS_ENABLED) ||
       (!index &&
         (config.assets?.run_worker_first !== true ||
           config.assets.binding !== "ASSETS" ||

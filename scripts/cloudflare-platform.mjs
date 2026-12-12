@@ -126,7 +126,7 @@ export function parseActivation(option) {
   return [...new Set(names)];
 }
 export function assertSharedReleaseFlags(application, publicWorker) {
-  const mismatched = [...publicFlags].flatMap((flag) => {
+  const mismatched = [...publicFlags, "CANONICAL_REDIRECTS_ENABLED"].flatMap((flag) => {
     const app = application[flag] ?? "false";
     const pub = publicWorker[flag] ?? "false";
     if (![app, pub].every((value) => value === "true" || value === "false"))
@@ -201,7 +201,7 @@ function releaseVars(profile, sitekey, baseline, live, enable, publicWorker = fa
     PUBLIC_BASE_URL: profile.publicOrigin,
     TURNSTILE_SITE_KEY: sitekey,
     OBSERVABILITY_DATASET: profile.dataset,
-    CANONICAL_REDIRECTS_ENABLED: "true",
+    CANONICAL_REDIRECTS_ENABLED: vars.CANONICAL_REDIRECTS_ENABLED ?? "true",
   });
   if (publicWorker) {
     // Read back only public settings that this Worker uses.
