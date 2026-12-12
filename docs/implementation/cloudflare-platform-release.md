@@ -51,6 +51,17 @@ shares and form submissions. The application signs its Durable Object requests w
 Configure Turnstile for Forms and password-protected shares. Standalone public Workers using the legacy direct
 Durable Object bindings still require the matching application `BETTER_AUTH_SECRET`.
 
+A public Worker bootstrapped before this binding may still hold `BETTER_AUTH_SECRET`. The first coordinated
+release after the change accepts it, because the public version being replaced still uses it, and prepare prints
+the removal command. Once that release is live, run
+`pnpm exec wrangler secret delete BETTER_AUTH_SECRET --name <public Worker>`. Later releases refuse to prepare
+while the key remains. Never copy the key back to a public Worker that uses `PUBLIC_CONTENT`.
+
+Shares and form submissions depend on the application's `PublicContent` entry point. An application rollback must
+target a build that exports it. If the application is rolled back further, the public Worker answers those routes
+with 503 until a forward deployment restores the entry point; published sites and form pages keep working. Do not
+restore the signing key to run an older public Worker build.
+
 Public delivery performs current primary-D1 checks before looking up an internally cached body. Browser responses
 remain `no-store`. Cache keys include the hostname and content/access generations. Access changes invalidate
 eligibility synchronously; cache deletion is only cleanup. An optional zone-scoped Cache Purge token enables durable, coalesced global cleanup, bounded to one batch per maintenance invocation and at least 60 seconds apart. Without it, internal cache entries expire after 24 hours. Immutable publication manifests switch atomically after
@@ -356,9 +367,10 @@ cancellation generations. Existing disabled Forms remain disabled until an owner
 
 For an application-code rollback, disable `PUBLIC_PUBLISHING_ENABLED` on the application Worker before restoring
 pre-0111 application code. Keep the updated public Worker running so delivery continues using per-share cache
-versions and current access checks. Rolling back the public Worker additionally requires a maintenance window,
-a forward compatibility migration restoring workspace-wide share invalidation, and invalidating the old cache
-namespace before traffic resumes. Retain D1 checkpoints, dependencies, private publication storage and
+versions and current access checks. Pre-0111 code has no `PublicContent` entry point, so shares and form
+submissions stay unavailable until a forward deployment. Rolling back the public Worker additionally requires a
+maintenance window, a forward compatibility migration restoring workspace-wide share invalidation, and
+invalidating the old cache namespace before traffic resumes. Retain D1 checkpoints, dependencies, private publication storage and
 TableAuthority snapshot tables. Do not run the old
 publication builder against new checkpoints or reset generation counters. Resume with a forward deployment,
 then re-enable publishing after checking a completed manifest and live access revocation. Existing attachment

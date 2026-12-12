@@ -2,7 +2,9 @@ display_information:
   name: NoteFlare
   description: Capture messages, manage tasks, search notes, and follow team discussions.
   background_color: "#5452a8"
-# Production integration endpoints use the canonical application hostname.
+# Import this manifest right after the production cutover deployment: Slack's event, command and interaction
+# URLs each take one origin, and the live Worker serves the workers.dev origin until cutover. Both OAuth redirect
+# origins stay listed through the transition; remove the workers.dev pair once cutover is verified.
 features:
   app_home:
     home_tab_enabled: true
@@ -30,6 +32,8 @@ oauth_config:
   redirect_urls:
     - https://notes.sparkedinnovations.training/api/slack/oauth/callback
     - https://notes.sparkedinnovations.training/api/auth/callback/slack
+    - https://cloudflare-realtime-notes.harold-martin.workers.dev/api/slack/oauth/callback
+    - https://cloudflare-realtime-notes.harold-martin.workers.dev/api/auth/callback/slack
   scopes:
     bot:
       - commands

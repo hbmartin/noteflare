@@ -1,6 +1,6 @@
 import { expect, it, vi } from "vitest";
 import type { Env } from "./env";
-import { withUsage, backgroundUsage, setUsageIdentity, addUsage, usageBindings } from "./usage";
+import { withUsage, backgroundUsage, setUsageIdentity, addUsage, delegateUsage, usageBindings } from "./usage";
 import { USAGE_COUNTERS } from "../shared/platform-costs";
 
 function fixture() {
@@ -97,6 +97,20 @@ it("does not wrap twice, emit nested duplicate events, or fail work when telemet
   ).resolves.toBe("ok");
   expect(f.writeDataPoint).toHaveBeenCalledTimes(1);
   expect(counters(f.writeDataPoint.mock.calls[0]![0]).r2ClassB).toBe(1);
+});
+it("writes nothing for a request another Worker records and keeps the callback result", async () => {
+  const { env, writeDataPoint } = fixture();
+  const result = await withUsage(env, "http.public", async () => {
+    addUsage({ requests: 1 });
+    delegateUsage();
+    return "delegated";
+  });
+  expect(result).toBe("delegated");
+  expect(writeDataPoint).not.toHaveBeenCalled();
+  await withUsage(env, "http.public", async () => addUsage({ requests: 1 }));
+  expect(writeDataPoint).toHaveBeenCalledTimes(1);
+  // Outside a usage scope the marker is a no-op.
+  expect(() => delegateUsage()).not.toThrow();
 });
 it("preserves the disabled portable path without allocating proxies or events", async () => {
   const f = fixture();

@@ -5,6 +5,7 @@ import { emptyUsage, USAGE_COUNTERS, USAGE_SCHEMA, type UsageCounters } from "..
 export type UsageIdentity = { workspaceId?: string | undefined; pageId?: string | undefined };
 type UsageContext = UsageIdentity & {
   crossWorkspace?: boolean;
+  delegated?: boolean;
   shared: boolean;
   operation: string;
   usage: UsageCounters;
@@ -25,6 +26,11 @@ export function setUsageIdentity(workspaceId: string, pageId?: string) {
     if (context.pageId && context.pageId !== pageId) context.shared = true;
     context.pageId = context.shared ? undefined : pageId;
   }
+}
+/** Another Worker records this request, with its identity: the current scope writes no data point. */
+export function delegateUsage() {
+  const context = storage.getStore();
+  if (context) context.delegated = true;
 }
 export function addUsage(values: Partial<UsageCounters>) {
   const context = storage.getStore();
@@ -135,11 +141,12 @@ export async function withUsage<T>(
       context.usage.durationMs = Math.max(0, performance.now() - startedAt);
       context.usage.operations = 1;
       try {
-        env.OBSERVABILITY?.writeDataPoint({
-          indexes: [`usage:${context.workspaceId ?? "installation"}`],
-          blobs: [USAGE_SCHEMA, context.workspaceId ?? "", context.shared ? "" : (context.pageId ?? ""), operation],
-          doubles: USAGE_COUNTERS.map((key) => context.usage[key]),
-        });
+        if (!context.delegated)
+          env.OBSERVABILITY?.writeDataPoint({
+            indexes: [`usage:${context.workspaceId ?? "installation"}`],
+            blobs: [USAGE_SCHEMA, context.workspaceId ?? "", context.shared ? "" : (context.pageId ?? ""), operation],
+            doubles: USAGE_COUNTERS.map((key) => context.usage[key]),
+          });
       } catch {
         /* Telemetry must never fail an application operation. */
       }

@@ -16,11 +16,12 @@ import { cleanupPublicationArtifacts, putPublicationObject } from "./publication
 import { cleanupPublicCache } from "./public-cache";
 import { liveForm } from "./forms";
 import { fetchPublic } from "./public-worker";
-import { fetchPublicContent } from "./public-routing";
+import { fetchPublicContent, servePublic } from "./public-routing";
 import { imageDerivative } from "./images";
 import { enableTableAuthority, tableCommand, tableInternal, queryTable } from "./table-service";
 import { tableActorSignature, type TableActor } from "./table-authority";
 import { formFields } from "../shared/public-forms";
+import { USAGE_COUNTERS } from "../shared/platform-costs";
 import type { TableQueryResult } from "../shared/table-protocol";
 import { publicTablePage } from "./public-table";
 import { countedD1 } from "../../tests/helpers/count-d1";
@@ -869,6 +870,65 @@ describe("anonymous TableAuthority forms", () => {
     );
     expect((await submit("test-challenge")).status).toBe(200);
     expect((await queryTable(application, member, tableId, "limit=1")).rows).toHaveLength(1);
+    await waitOnExecutionContext(context);
+  });
+  it("books a delegated request once, in the application, with its workspace and page", async () => {
+    await formFixture();
+    const writeDataPoint = vi.fn();
+    const application = {
+      ...configured(),
+      FORMS_ENABLED: "true",
+      TURNSTILE_ENABLED: "true",
+      TURNSTILE_SITE_KEY: "site-key",
+      TURNSTILE_SECRET_KEY: "test-key",
+      COST_REPORTING_ENABLED: "true",
+      OBSERVABILITY: { writeDataPoint } as unknown as AnalyticsEngineDataset,
+    } satisfies Env;
+    const origin = application.PUBLIC_BASE_URL!;
+    const submission = () =>
+      new Request(origin + "/forms/key", {
+        method: "POST",
+        headers: { origin, "content-type": "application/json" },
+        body: JSON.stringify({
+          submissionId: crypto.randomUUID(),
+          values: { title: "Metered" },
+          turnstileToken: "test-challenge",
+        }),
+      });
+    vi.stubGlobal("fetch", async () =>
+      Response.json({ success: true, hostname: new URL(origin).hostname, action: "form-submit" }),
+    );
+    const context = createExecutionContext();
+    // The application's PublicContent entry point runs in its own Worker, outside any public usage scope.
+    expect((await fetchPublicContent(submission(), application, context)).status).toBe(200);
+    expect(writeDataPoint).toHaveBeenCalledTimes(1);
+    const [point] = writeDataPoint.mock.calls[0]!;
+    expect(point.indexes).toEqual(["usage:workspace"]);
+    expect(point.blobs.slice(1)).toEqual(["workspace", tableId, "http.public"]);
+    expect(point.doubles[USAGE_COUNTERS.indexOf("requests")]).toBe(1);
+    // The public Worker hands the same request over and writes nothing of its own.
+    writeDataPoint.mockClear();
+    const publicWorker = {
+      ...application,
+      BETTER_AUTH_SECRET: "",
+      PUBLIC_CONTENT: { fetch: async () => new Response("Submitted.") } as unknown as Fetcher,
+    };
+    expect((await servePublic(submission(), publicWorker, context)).status).toBe(200);
+    expect(writeDataPoint).not.toHaveBeenCalled();
+    // A failed handoff, such as a rolled-back application, is a retryable outage counted by the public Worker.
+    const unavailable = {
+      ...publicWorker,
+      PUBLIC_CONTENT: {
+        fetch: async () => {
+          throw new Error("Entrypoint PublicContent not found");
+        },
+      } as unknown as Fetcher,
+    };
+    const failed = await servePublic(submission(), unavailable, context);
+    expect(failed.status).toBe(503);
+    expect(failed.headers.get("retry-after")).toBe("30");
+    expect(writeDataPoint).toHaveBeenCalledTimes(1);
+    expect(writeDataPoint.mock.calls[0]![0].indexes).toEqual(["usage:installation"]);
     await waitOnExecutionContext(context);
   });
   it("excludes archived task details before pagination for legacy and canonical public tables", async () => {

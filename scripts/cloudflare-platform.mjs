@@ -7,7 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { resolve } from "node:path";
 import { unstable_readConfig } from "wrangler";
 import { cloudflare } from "./deploy.mjs";
-import { validatePlatformConfiguration } from "./platform-config.mjs";
+import { delegatesToApplication, validatePlatformConfiguration } from "./platform-config.mjs";
 import { notionOpenApi } from "../src/shared/notion-request-schemas.ts";
 
 const ACCOUNT = "940db9a80e285cf3f700d5d903d8e182";
@@ -152,6 +152,9 @@ function workerSettings(profile, api) {
 function hasInstalledSecret(settings, name) {
   return settings?.bindings.some((binding) => binding.name === name && binding.type === "secret_text");
 }
+function hasLiveBinding(settings, name) {
+  return settings?.bindings.some((binding) => binding.name === name);
+}
 export function turnstilePairing(settings, sitekey) {
   const vars = liveVars(settings);
   if (vars.TURNSTILE_SITE_KEY === sitekey) return "matched";
@@ -264,7 +267,6 @@ export function deploymentConfigs(
   publicBase = Object.fromEntries(Object.entries(publicBase).filter(([key]) => allowed.has(key)));
   const shared = {
     account_id: profile.account,
-    workers_dev: true,
     preview_urls: false,
     ai: { binding: "AI" },
     images: { binding: "IMAGES" },
@@ -326,6 +328,9 @@ export function deploymentConfigs(
   };
   delete publicWorker.ai;
   delete publicWorker.durable_objects;
+  // workers.dev only redirects; with redirects off it would serve traffic outside the zone's edge rules.
+  for (const worker of [application, publicWorker])
+    worker.workers_dev = worker.vars.CANONICAL_REDIRECTS_ENABLED === "true";
   if (profile.environment === "staging") {
     for (const worker of [application, publicWorker])
       worker.ratelimits = (worker.ratelimits ?? []).map((binding) => ({
@@ -587,10 +592,18 @@ export async function prepare(profile, api, directory, cutoverReady = false, ena
     ...(workerState?.bindings ?? []).filter((binding) => binding.type === "secret_text").map((binding) => binding.name),
     ...(replaceTurnstile || firstPair.includes(name) ? ["TURNSTILE_SECRET_KEY"] : []),
   ];
+  // A public Worker set up before the private binding still runs code that needs the signing key.
+  // Its operator removes the key after this release; once PUBLIC_CONTENT is live, validation refuses it.
+  const retiringAuthSecret =
+    delegatesToApplication(configs.publicWorker) &&
+    hasInstalledSecret(publicSettings, "BETTER_AUTH_SECRET") &&
+    !hasLiveBinding(publicSettings, "PUBLIC_CONTENT");
   validatePlatformConfiguration(configs.application, { secretNames: secretNames(settings, profile.name) });
   validatePlatformConfiguration(configs.publicWorker, {
     publicWorker: true,
-    secretNames: secretNames(publicSettings, profile.publicName),
+    secretNames: secretNames(publicSettings, profile.publicName).filter(
+      (name) => !retiringAuthSecret || name !== "BETTER_AUTH_SECRET",
+    ),
   });
   mkdirSync(directory, { recursive: true });
   for (const [name, config] of Object.entries(configs))
@@ -607,6 +620,11 @@ export async function prepare(profile, api, directory, cutoverReady = false, ena
   return {
     application: resolve(directory, "application.jsonc"),
     publicWorker: resolve(directory, "publicWorker.jsonc"),
+    ...(retiringAuthSecret
+      ? {
+          publicAuthSecretRemoval: `After deploying, run: pnpm exec wrangler secret delete BETTER_AUTH_SECRET --name ${profile.publicName}`,
+        }
+      : {}),
   };
 }
 export async function configureEdges(

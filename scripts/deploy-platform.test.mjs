@@ -47,6 +47,7 @@ it.each(["true", "false"])(
     vi.mocked(unstable_readConfig).mockImplementation(({ config }) => {
       const worker = configuration(config.endsWith("publicWorker.jsonc"));
       worker.vars.CANONICAL_REDIRECTS_ENABLED = redirects;
+      worker.workers_dev = redirects === "true";
       return worker;
     });
     const execute = vi.fn(() => ({ status: 0 }));
@@ -104,11 +105,31 @@ it("rejects mismatched canonical redirect settings before either build", async (
   vi.mocked(unstable_readConfig).mockImplementation(({ config }) => {
     const publicWorker = config.endsWith("publicWorker.jsonc");
     const worker = configuration(publicWorker);
-    if (publicWorker) worker.vars.CANONICAL_REDIRECTS_ENABLED = "false";
+    if (publicWorker) {
+      worker.vars.CANONICAL_REDIRECTS_ENABLED = "false";
+      worker.workers_dev = false;
+    }
     return worker;
   });
   const execute = vi.fn();
   await expect(deployPlatform("production", execute)).rejects.toThrow("CANONICAL_REDIRECTS_ENABLED");
+  expect(execute).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["true", false],
+  ["false", true],
+])("rejects workers.dev ingress that disagrees with canonical redirects %s", async (redirects, workersDev) => {
+  vi.mocked(unstable_readConfig).mockImplementation(({ config }) => {
+    const worker = configuration(config.endsWith("publicWorker.jsonc"));
+    worker.vars.CANONICAL_REDIRECTS_ENABLED = redirects;
+    worker.workers_dev = workersDev;
+    return worker;
+  });
+  const execute = vi.fn();
+  await expect(deployPlatform("production", execute, { dryRun: true })).rejects.toThrow(
+    "Prepared deployment identity changed",
+  );
   expect(execute).not.toHaveBeenCalled();
 });
 
