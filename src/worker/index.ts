@@ -47,6 +47,7 @@ import { DOCX_MIME } from "../shared/docx-metadata";
 import { NORMALIZED_FILENAME_MAX_LENGTH, filenameWithSuffix, sanitizeFilename } from "../shared/filename";
 import { EXPORT_CAPABILITIES, exportDownloadFilename } from "../shared/export-format";
 import { dueRound2Digests } from "./slack-digests";
+import { runnableOutboxSql } from "./slack-delivery-contracts";
 import { verifySlackMapping } from "./slack-verification";
 import { listActivity } from "./activity";
 import { CHANNEL_EVENT_TYPES, type ChannelEventType } from "../shared/activity";
@@ -7701,6 +7702,27 @@ export async function runSlackMaintenance(env: Env) {
   ]);
 }
 
+export async function runSlackDigestMaintenance(env: Env) {
+  const scheduling = dueRound2Digests(env);
+  await runMaintenance("Slack digest", "scheduled.slack_digest_maintenance.failed", [
+    ["schedule", () => scheduling],
+    [
+      "outbox_wake",
+      async () => {
+        // The regular sweep runs independently. Check again after scheduling, even if a later batch failed.
+        await scheduling.catch(() => undefined);
+        const ready = await env.DB.prepare(
+          `SELECT 1 FROM outbox WHERE topic='slack_digest' AND enqueued_at IS NULL
+            AND available_at <= ? AND ${runnableOutboxSql(env)} LIMIT 1`,
+        )
+          .bind(Date.now())
+          .first();
+        if (ready) await sweepOutbox(env);
+      },
+    ],
+  ]);
+}
+
 export async function runSecurityMaintenance(env: Env) {
   await runMaintenance("Security", "scheduled.security_maintenance.failed", [
     ["comment_expiry", () => expireCommentSubmissions(env)],
@@ -7861,9 +7883,7 @@ export default {
           notification_digests: () => sendDueNotificationDigests(scheduledEnv),
           document_changes: () => pruneDocumentChanges(scheduledEnv),
           date_reminders: () => processDueDateReminders(scheduledEnv),
-          slack_digests: async () => {
-            await dueRound2Digests(scheduledEnv);
-          },
+          slack_digests: () => runSlackDigestMaintenance(scheduledEnv),
           slack_security_records: async () => {
             await scheduledEnv.DB.prepare("DELETE FROM workspace_activity WHERE created_at<?")
               .bind(Date.now() - 30 * 86400_000)

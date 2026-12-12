@@ -23,7 +23,8 @@ import {
 } from "./slack-delivery-contracts";
 import { activityMutationStart, activityMutationEnd } from "./activity-mutations";
 import { deliverBulkSummary, cleanupPendingBulkEvents } from "./slack-bulk";
-import { consumeDeliveryMessage, sweepOutbox, redriveStaleSlackOutbox } from "./jobs";
+import { consumeDeliveryMessage, sweepOutbox, redriveStaleSlackOutbox, type DeliveryQueueMessage } from "./jobs";
+import worker, { runSlackDigestMaintenance } from "./index";
 import {
   recordDeliveryError,
   wakeRound2Mapping,
@@ -33,7 +34,14 @@ import {
 } from "./slack-delivery";
 import { StaleSlackValidationError, validateMapping } from "./slack-channels";
 import { digestWindow } from "./slack-schedule";
-import { applyD1Migrations, env, reset } from "cloudflare:test";
+import {
+  applyD1Migrations,
+  createExecutionContext,
+  createScheduledController,
+  env,
+  reset,
+  waitOnExecutionContext,
+} from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CHANNEL_EVENT_TYPES } from "../shared/activity";
 import type { Env, MemberContext } from "./env";
@@ -945,6 +953,150 @@ describe("channel validation and scheduling", () => {
       { window_start: Date.parse("2026-10-02T14:00:00Z"), window_end: Date.parse("2026-10-03T14:00:00Z") },
     ]);
   });
+});
+
+describe("scheduled Slack digest outbox handoff", () => {
+  it("queues the digest in the same cron run when the regular sweep finishes before it is scheduled", async () => {
+    const subscription = await mapping();
+    await page();
+    const window = digestWindow(Date.now(), "09:00", "America/Chicago");
+    await event(subscription.id, "page", window.start + 1000);
+    await env.DB.prepare(
+      `INSERT INTO outbox(id,workspace_id,topic,payload_json,available_at,created_at)
+       VALUES('independent-notification','workspace','notification','{}',0,0)`,
+    ).run();
+
+    let finishInitialSweep!: () => void;
+    const initialSweep = new Promise<void>((resolve) => {
+      finishInitialSweep = resolve;
+    });
+    const database = afterD1(
+      afterD1(
+        env.DB,
+        (sql, method) => method === "first" && sql.includes("AND lease_token = ? AND rescan_requested = 0"),
+        async () => {
+          finishInitialSweep();
+        },
+      ),
+      (sql, method) => method === "all" && sql.includes("SELECT m.id,i.generation FROM slack_channel_subscriptions"),
+      () => initialSweep,
+    );
+    const send = vi.fn(async (_body: DeliveryQueueMessage) => {});
+    const bindings = { ...runtime(), DB: database, DELIVERY_QUEUE: { send } } as unknown as Env;
+    const context = createExecutionContext();
+
+    await worker.scheduled(createScheduledController(), bindings, context);
+    await waitOnExecutionContext(context);
+
+    expect(send.mock.calls[0]?.[0]).toMatchObject({ outboxId: "independent-notification" });
+    const digest = await env.DB.prepare("SELECT id,enqueued_at FROM outbox WHERE topic='slack_digest'").first<{
+      id: string;
+      enqueued_at: number | null;
+    }>();
+    expect(digest).toMatchObject({ enqueued_at: expect.any(Number) });
+    const [queued] = send.mock.calls.filter(([body]) => "outboxId" in body && body.outboxId === digest?.id);
+    expect(queued).toBeDefined();
+    expect(send).toHaveBeenCalledTimes(2);
+
+    const message = { body: queued![0], ack: vi.fn(), retry: vi.fn() } as unknown as Message<DeliveryQueueMessage>;
+    await consumeDeliveryMessage(bindings, message);
+    await consumeDeliveryMessage(bindings, message);
+    expect(calls.filter(({ method }) => method === "chat.postMessage")).toHaveLength(1);
+    expect(
+      await env.DB.prepare("SELECT state FROM slack_digest_receipts WHERE subscription_id=?")
+        .bind(subscription.id)
+        .first("state"),
+    ).toBe("sent");
+  });
+
+  it.each(["no digest", "already queued", "scope paused", "in backoff", "disabled"] as const)(
+    "skips the follow-up sweep when the digest work is %s",
+    async (scenario) => {
+      if (scenario !== "no digest") {
+        await mapping();
+        await dueRound2Digests(runtime());
+        await env.DB.prepare(
+          "UPDATE outbox SET enqueued_at=?, slack_scope_paused_at=?, available_at=? WHERE topic='slack_digest'",
+        )
+          .bind(
+            scenario === "already queued" ? Date.now() : null,
+            scenario === "scope paused" ? Date.now() : null,
+            scenario === "in backoff" ? Date.now() + 600_000 : 0,
+          )
+          .run();
+      }
+      const sweepStarted = vi.fn(async () => {});
+      const database = afterD1(
+        env.DB,
+        (sql, method) => method === "first" && sql.includes("SET lease_token = ?, lease_until = ?"),
+        sweepStarted,
+      );
+      const bindings = {
+        ...runtime(),
+        DB: database,
+        SLACK_CHANNEL_VALIDATION_ENABLED: scenario === "disabled" ? "false" : "true",
+      } satisfies Env;
+
+      await runSlackDigestMaintenance(bindings);
+
+      expect(sweepStarted).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([false, true])(
+    "wakes committed digest rows after a scheduling failure with queue publication failure %s",
+    async (queueFailure) => {
+      await mapping();
+      const schedulingFailure = new Error("Digest scheduling interrupted after commit");
+      let firstBatch = true;
+      const database = new Proxy(env.DB, {
+        get(target, property) {
+          if (property === "batch")
+            return async (statements: D1PreparedStatement[]) => {
+              const result = await target.batch(statements);
+              if (firstBatch) {
+                firstBatch = false;
+                throw schedulingFailure;
+              }
+              return result;
+            };
+          const value = Reflect.get(target, property, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+      const send = vi.fn(async (_body: DeliveryQueueMessage) => {});
+      if (queueFailure) send.mockRejectedValueOnce(new Error("Queue unavailable"));
+      const bindings = { ...runtime(), DELIVERY_QUEUE: { send } } as unknown as Env;
+      const startedAt = Date.now();
+
+      await expect(runSlackDigestMaintenance({ ...bindings, DB: database })).rejects.toMatchObject({
+        errors: [schedulingFailure],
+      });
+
+      const digest = (await env.DB.prepare(
+        "SELECT id,enqueued_at,available_at,slack_enqueue_failure_count FROM outbox WHERE topic='slack_digest'",
+      ).first<{
+        id: string;
+        enqueued_at: number | null;
+        available_at: number;
+        slack_enqueue_failure_count: number;
+      }>())!;
+      const queuedAt = expect.any(Number);
+      expect(send.mock.calls).toEqual([[expect.objectContaining({ outboxId: digest.id })]]);
+      expect(digest).toMatchObject({
+        enqueued_at: queueFailure ? null : queuedAt,
+        slack_enqueue_failure_count: Number(queueFailure),
+      });
+      expect(digest.available_at).toBeGreaterThanOrEqual(startedAt + Number(queueFailure));
+
+      if (queueFailure) await env.DB.prepare("UPDATE outbox SET available_at=0 WHERE id=?").bind(digest.id).run();
+      await sweepOutbox(bindings);
+      expect(send).toHaveBeenCalledTimes(queueFailure ? 2 : 1);
+      expect(
+        await env.DB.prepare("SELECT enqueued_at FROM outbox WHERE id=?").bind(digest.id).first("enqueued_at"),
+      ).toEqual(queuedAt);
+    },
+  );
 });
 
 describe("round-two recovery boundaries", () => {
