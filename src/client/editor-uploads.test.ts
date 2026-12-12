@@ -7,11 +7,19 @@ import { EditorUploads } from "./editor-uploads";
 import { uploadAttachment } from "./uploads";
 import { hasPendingWork } from "./pending-work";
 vi.mock("./uploads", () => ({ uploadAttachment: vi.fn() }));
+// As in BlockNote, the block's ID sits on its container and its props on the container's first child.
 const schema = new Schema({
   nodes: {
     doc: { content: "block*" },
     text: { group: "inline" },
-    block: { group: "block", content: "inline*", attrs: { id: { default: "media" } }, toDOM: () => ["div", 0] },
+    block: {
+      group: "block",
+      content: "file | paragraph",
+      attrs: { id: { default: "media" } },
+      toDOM: () => ["div", 0],
+    },
+    file: { attrs: { url: { default: "" } }, toDOM: () => ["figure"] },
+    paragraph: { content: "inline*", toDOM: () => ["p", 0] },
   },
 });
 let view: EditorView, unbind: () => void;
@@ -20,7 +28,10 @@ function fixture() {
   const manager = new EditorUploads("page");
   manager.setReady(true);
   view = new EditorView(document.body.appendChild(document.createElement("div")), {
-    state: EditorState.create({ schema, doc: schema.node("doc", null, [schema.node("block")]) }),
+    state: EditorState.create({
+      schema,
+      doc: schema.node("doc", null, [schema.node("block", null, schema.node("file"))]),
+    }),
     decorations: (state) => manager.decorations(state.doc),
   });
   unbind = manager.bind(view);
@@ -109,6 +120,18 @@ describe("block-local uploads", () => {
     expect(await result).toBe("");
     expect(vi.mocked(uploadAttachment).mock.calls[0]![3]!.signal!.aborted).toBe(true);
     expect(URL.revokeObjectURL).toHaveBeenCalled();
+    expect(hasPendingWork()).toBe(false);
+  });
+  it("aborts and settles cancellation when undo turns the block back into a paragraph under the same ID", async () => {
+    vi.mocked(uploadAttachment).mockImplementation(() => new Promise(() => {}));
+    const manager = fixture();
+    const result = manager.upload(file(), "media");
+    expect(document.querySelector(".local-upload")).not.toBeNull();
+    // Position 1 is the file node inside the "media" block.
+    view.dispatch(view.state.tr.setNodeMarkup(1, schema.nodes.paragraph));
+    expect(await result).toBe("");
+    expect(vi.mocked(uploadAttachment).mock.calls[0]![3]!.signal!.aborted).toBe(true);
+    expect(document.querySelector(".local-upload")).toBeNull();
     expect(hasPendingWork()).toBe(false);
   });
   it("settles replacement and disposal once while ignoring both late transfers", async () => {

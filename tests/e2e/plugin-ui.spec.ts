@@ -1121,7 +1121,7 @@ async function observeNavigationKeys(root: Locator) {
 
 for (const timing of ["before", "after"] as const) {
   for (const key of ["Tab", "Shift+Tab"] as const) {
-    test(`${key} follows native tab order ${timing} the final batch`, async ({ page, request }) => {
+    test(`${key} follows native tab order ${timing} the final batch`, async ({ browserName, page, request }) => {
       const { ui, preview, last } = await startPagingFromPreview(page, request);
       if (timing === "after") {
         await completeHostAction(page, "Complete listing");
@@ -1131,10 +1131,15 @@ for (const timing of ["before", "after"] as const) {
       await settlePluginFocus(preview);
       expect(await preview.evaluate(() => document.activeElement === document.body)).toBe(true);
       await page.keyboard.press(key);
-      // The preview is the frame's last content. Tab therefore continues to the host's next control after the frame,
-      // as Chromium 160 does (Chromium 156 wrapped to the frame's first control). Shift+Tab reaches the frame's last one.
+      // The app leaves Tab to the browser, and the preview is the frame's last content. Shift+Tab reaches the frame's
+      // last control. For Tab, Chromium 160 continues to the host's next control after the frame, while Firefox (like
+      // Chromium 156) goes to the frame's first control.
       const expected =
-        key === "Tab" ? page.locator("#fail-next-load") : ui.getByRole("button", { name: "Refresh", exact: true });
+        key === "Shift+Tab"
+          ? ui.getByRole("button", { name: "Refresh", exact: true })
+          : browserName === "firefox"
+            ? ui.getByRole("button", { name: "New document", exact: true })
+            : page.locator("#fail-next-load");
       await expect(expected).toBeFocused();
       if (timing === "before") {
         await completeHostAction(page, "Complete listing");
