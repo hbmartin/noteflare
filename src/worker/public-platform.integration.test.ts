@@ -922,7 +922,11 @@ describe("anonymous TableAuthority forms", () => {
     expect(table.rows[0]!.createdBy).toBe("form-principal");
     expect(await env.DB.prepare("SELECT 1 FROM workspace_members WHERE user_id='form-principal'").first()).toBeNull();
     expect(
-      await env.DB.prepare("SELECT count(*) count FROM audit_events WHERE actor_type='public_form'").first("count"),
+      await env.DB.prepare(
+        "SELECT count(*) count FROM audit_events WHERE actor_type='public_form' AND target_type='table' AND target_id=?",
+      )
+        .bind(tableId)
+        .first("count"),
     ).toBe(1);
   });
   it("enforces daily limits across sources and safely closes on schema changes", async () => {
