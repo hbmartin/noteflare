@@ -321,12 +321,11 @@ export function deploymentConfigs(
     main: resolve("src/worker/public-worker.ts"),
     routes: [{ pattern: new URL(profile.publicOrigin).hostname, custom_domain: true }],
     r2_buckets: application.r2_buckets.filter((binding) => binding.binding !== "AUDIT_BUCKET"),
-    durable_objects: {
-      bindings: publicBase.durable_objects.bindings.map((binding) => ({ ...binding, script_name: profile.name })),
-    },
+    services: [{ binding: "PUBLIC_CONTENT", service: profile.name, entrypoint: "PublicContent" }],
     vars: releaseVars(profile, sitekey, publicBase.vars, publicVars, enable, true),
   };
   delete publicWorker.ai;
+  delete publicWorker.durable_objects;
   if (profile.environment === "staging") {
     for (const worker of [application, publicWorker])
       worker.ratelimits = (worker.ratelimits ?? []).map((binding) => ({
@@ -763,17 +762,16 @@ async function configureFreeManaged(profile, api, apply) {
 export async function bootstrap(profile, api, directory, environment = process.env, execute = spawnSync) {
   const secretsPath = resolve(directory, "bootstrap.env");
   const staging = profile.environment === "staging";
-  let authSecret = staging ? environment.PLATFORM_STAGING_BETTER_AUTH_SECRET : environment.BETTER_AUTH_SECRET;
+  let authSecret = environment.PLATFORM_STAGING_BETTER_AUTH_SECRET;
   const names = staging ? [profile.name, profile.publicName] : [profile.publicName];
   const [applicationSettings, publicSettings] = await workerSettings(profile, api);
   const states = staging ? [applicationSettings, publicSettings] : [publicSettings];
   if (!staging && !applicationSettings) throw new Error("Production application Worker is missing.");
   for (const settings of [applicationSettings, publicSettings]) liveVars(settings);
-  const needsAuthSecret = states.some((settings) => !hasInstalledSecret(settings, "BETTER_AUTH_SECRET"));
-  if (!staging && needsAuthSecret && !authSecret)
-    throw new Error(
-      "BETTER_AUTH_SECRET must be supplied from the existing production installation; it is never generated or replaced.",
-    );
+  const applicationHasAuthSecret = hasInstalledSecret(applicationSettings, "BETTER_AUTH_SECRET");
+  if (!staging && !applicationHasAuthSecret)
+    throw new Error("The production application Worker must already have BETTER_AUTH_SECRET.");
+  const needsAuthSecret = staging && !applicationHasAuthSecret;
   let bootstrapToken = environment.PLATFORM_STAGING_BOOTSTRAP_TOKEN;
   let persistIdentity = false;
   const stagingSetupPending = staging && !liveVars(states[0]).BETTER_AUTH_URL;
@@ -847,7 +845,7 @@ export async function bootstrap(profile, api, directory, environment = process.e
       if (result.status !== 0) throw new Error("Private Worker shell deployment failed.");
     }
     for (const [key, value] of [
-      ["BETTER_AUTH_SECRET", authSecret],
+      ...(name === profile.name ? [["BETTER_AUTH_SECRET", authSecret]] : []),
       ...(name === profile.name && stagingSetupPending ? [["BOOTSTRAP_TOKEN", bootstrapToken]] : []),
     ])
       if (!hasInstalledSecret(settings, key)) await putSecret(name, key, value);
@@ -883,7 +881,9 @@ export async function bootstrap(profile, api, directory, environment = process.e
   }
   return {
     publicIngress: states.at(-1) ? "unchanged; unverified" : "private shell; ingress disabled",
-    secrets: "installed without changing production application identity",
+    secrets: staging
+      ? "staging application identity preserved or initialized"
+      : "production application identity preserved",
     awaitingTurnstileReplacement,
     awaitingTurnstileFirstPair,
   };

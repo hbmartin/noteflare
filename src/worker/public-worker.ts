@@ -236,7 +236,21 @@ async function publishedResponse(
     });
   });
 }
-export async function fetchPublic(request: Request, env: Env, context: ExecutionContext): Promise<Response> {
+function usesPrivatePublicContent(parts: string[], method: string) {
+  const [route, key] = parts;
+  return (
+    !!key &&
+    ((route === "share" && ["GET", "HEAD", "POST"].includes(method)) ||
+      (route === "forms" && parts.length === 2 && method === "POST"))
+  );
+}
+
+async function routePublicRequest(
+  request: Request,
+  env: Env,
+  context: ExecutionContext,
+  publicContent?: Fetcher,
+): Promise<Response> {
   try {
     const url = new URL(request.url);
     const managed = env.CANONICAL_REDIRECTS_ENABLED === "true";
@@ -247,6 +261,8 @@ export async function fetchPublic(request: Request, env: Env, context: Execution
       const redirect = canonicalRedirect(request, origin);
       if (redirect) return redirect;
     }
+    const parts = url.pathname.split("/").filter(Boolean);
+    if (publicContent && usesPrivatePublicContent(parts, request.method)) return await publicContent.fetch(request);
     const host = canonical
       ? null
       : await env.DB.prepare(
@@ -255,7 +271,6 @@ export async function fetchPublic(request: Request, env: Env, context: Execution
           .bind(url.hostname)
           .first<Publication>();
     if (!canonical && !host) return missing();
-    const parts = url.pathname.split("/").filter(Boolean);
     if (parts[0] === "share") return await shareResponse(request, env, context, parts, canonical);
     if (canonical && parts[0] === "forms" && parts.length === 2) {
       if (request.method === "POST") return await submitPublicForm(request, env, parts[1]!);
@@ -288,6 +303,16 @@ export async function fetchPublic(request: Request, env: Env, context: Execution
     return Response.json(classified.body, { status: classified.status, headers: { "cache-control": "no-store" } });
   }
 }
+export function fetchPublic(request: Request, env: Env, context: ExecutionContext) {
+  return routePublicRequest(request, env, context, env.PUBLIC_CONTENT);
+}
+
+export function fetchPublicContent(request: Request, env: Env, context: ExecutionContext) {
+  const parts = new URL(request.url).pathname.split("/").filter(Boolean);
+  if (!usesPrivatePublicContent(parts, request.method)) return missing();
+  return withUsage(env, "http.public.content", (bindings) => routePublicRequest(request, bindings, context));
+}
+
 export default class PublicWorker extends WorkerEntrypoint<Env> {
   getOperatorSettings() {
     return operatorSnapshot(this.env, true);

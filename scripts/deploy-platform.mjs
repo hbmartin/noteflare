@@ -78,6 +78,13 @@ export async function deployPlatform(
           !config.services?.some(
             (binding) => binding.binding === "PUBLIC_OPERATOR_SETTINGS" && binding.service === profile.publicName,
           ))) ||
+      (index === 1 &&
+        !config.services?.some(
+          (binding) =>
+            binding.binding === "PUBLIC_CONTENT" &&
+            binding.service === profile.name &&
+            binding.entrypoint === "PublicContent",
+        )) ||
       config.vars.BETTER_AUTH_URL !== profile.appOrigin ||
       config.vars.PUBLIC_BASE_URL !== profile.publicOrigin ||
       config.routes?.length !== 1 ||

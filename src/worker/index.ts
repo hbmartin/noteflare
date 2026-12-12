@@ -293,6 +293,7 @@ import {
   consumeShareExchange,
 } from "./share-access";
 export { PlatformCoordinator } from "./platform-coordinator";
+export { PublicContent } from "./public-content";
 import { refreshPageSearchV2Statements, refreshPageSearchV2SubtreeStatements } from "./search-index";
 import {
   createShare,

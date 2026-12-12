@@ -46,9 +46,10 @@ separate entry point in [the public Worker template](../../wrangler.public.examp
 public shares, Forms and published sites. Both original attachments and publication storage remain private R2
 buckets. Never expose the mixed-use original bucket through R2 public access.
 
-Set the public Worker's `BETTER_AUTH_SECRET` to the matching application installation value: signed internal
-Durable Object requests and share grant verification require it. Add its Turnstile keys for Forms or protected
-shares. Do not copy bootstrap, OAuth, Slack, webhook or AI credentials to the public Worker.
+The coordinated deploy binds the public Worker to the application's private `PublicContent` entry point for
+shares and form submissions. The application signs its Durable Object requests with its installed key.
+Configure Turnstile for Forms and password-protected shares. Standalone public Workers using the legacy direct
+Durable Object bindings still require the matching application `BETTER_AUTH_SECRET`.
 
 Public delivery performs current primary-D1 checks before looking up an internally cached body. Browser responses
 remain `no-store`. Cache keys include the hostname and content/access generations. Access changes invalidate
