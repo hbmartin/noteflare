@@ -37,12 +37,30 @@ pnpm test:e2e:nightly      # Chromium, Firefox, WebKit, and mobile Chromium
 pnpm load:realtime         # 30 authenticated local realtime connections
 ```
 
-`pnpm lint` uses Oxlint with type-aware rules, `pnpm format:check` uses Oxfmt, and `pnpm analyze` uses
-Fallow for unused dependencies and dead code. `pnpm analyze:audit` adds a changed-code review of duplication and
-maintainability findings without treating the repository's inherited complexity as a new gate. TypeScript is checked
-separately for the browser, Worker, unit tests, Worker integration tests, and build configuration. Coverage thresholds are
+`pnpm lint` uses Oxlint with type-aware rules, `pnpm format:check` uses Oxfmt, and `pnpm analyze` checks
+import boundaries, runtime cycles, unused dependencies, and dead code. Browser and plugin code share browser
+support through `src/browser/`. Runtime-neutral modules live in `src/shared/`. `pnpm analyze:audit` reviews
+changed-code complexity and duplication. `pnpm analyze:types` reports the completeness of each TypeScript
+project in Fallow and writes its detailed results under `.wrangler/quality/`. TypeScript is checked
+separately for the browser, Worker, unit tests, Worker integration tests, build configuration, and selected Node scripts. Coverage thresholds are
 enforced by `pnpm test:coverage` and `pnpm test:worker:coverage`. Semgrep and its Python dependencies are version- and
 hash-locked in `requirements-semgrep.txt`; keep the virtual environment active when running `pnpm check`.
+
+`pnpm check:routes` checks that the portable and production asset configurations send application routes to
+the Worker. `pnpm api:compat --base origin/main` reports breaking changes in both generated Notion
+OpenAPI descriptions as advisory findings. For changed descriptions, install
+[oasdiff 1.43.0](https://github.com/oasdiff/oasdiff/releases/tag/v1.43.0) on PATH or point `OASDIFF_BIN` at it.
+PR CI uses the pull request's base commit and publishes the comparison in its job summary.
+
+`pnpm build` writes the frontend size report to `.wrangler/quality/frontend-assets.json`.
+`pnpm perf:browser` uses the pinned Playwright Chromium to sample built-app startup and the editor fixture.
+It keeps the report and test artifacts in a dedicated directory under `.wrangler/quality/`. Run it with ports
+4173 and 4174 available. After building the app, sample each Worker's startup locally with Wrangler.
+
+```sh
+pnpm exec wrangler check startup --env production --args='--env production' --outfile .wrangler/app-startup.cpuprofile
+pnpm exec wrangler check startup --config wrangler.public.jsonc --args='--config wrangler.public.jsonc' --outfile .wrangler/public-startup.cpuprofile
+```
 
 The E2E server deletes only `.wrangler/e2e`, reapplies every D1 migration, and injects dedicated local test bindings.
 Fresh local realtime load checks enroll their own authenticator automatically. To run the realtime load check against a

@@ -2,7 +2,7 @@
 import { useState } from "react";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import { RenderBoundary } from "./RenderBoundary";
+import { RenderBoundary } from "../browser/RenderBoundary";
 import { PageInfoPopover } from "./PageInfoPopover";
 import { subscribeCardPreview } from "./card-preview-pool";
 import { useNearViewport } from "./near-viewport";
@@ -11,7 +11,7 @@ import { EditorFeatureContext } from "./editor-feature-context";
 
 const mocks = vi.hoisted(() => ({ api: vi.fn(), report: vi.fn() }));
 vi.mock("./api", async (original) => ({ ...(await original<typeof import("./api")>()), api: mocks.api }));
-vi.mock("./telemetry", () => ({ reportClientError: mocks.report }));
+vi.mock("../browser/telemetry", () => ({ reportClientError: mocks.report }));
 vi.mock("./CollaborativeTablePage", () => ({
   CollaborativeTablePage: ({ onViewChanged }: { onViewChanged: (id: string) => void }) => {
     const [pending, setPending] = useState("");

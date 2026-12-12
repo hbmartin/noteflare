@@ -2685,7 +2685,7 @@ describe("writing synchronization races", () => {
             connected: false,
             quota: {
               ...available.quota,
-              checkedAt: ordering === "legacy" ? undefined : now + (ordering === "greater" ? 1000 : 0),
+              ...(ordering === "legacy" ? {} : { checkedAt: now + (ordering === "greater" ? 1000 : 0) }),
             },
           }),
         );
@@ -2837,7 +2837,7 @@ describe("writing refresh ownership", () => {
             quota: {
               ...available.quota,
               remaining: 0,
-              checkedAt: ordering === "legacy" ? undefined : now + (ordering === "greater" ? 1000 : 500),
+              ...(ordering === "legacy" ? {} : { checkedAt: now + (ordering === "greater" ? 1000 : 500) }),
             },
           }),
         );

@@ -4,6 +4,7 @@ import { join, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
+/** @satisfies {import("esbuild").BuildOptions} */
 const options = {
   absWorkingDir: root,
   entryPoints: { noteflare: "src/plugin-ui/main.tsx", "noteflare-diagram": "src/plugin-ui/diagram-main.tsx" },
@@ -16,7 +17,9 @@ const options = {
   minify: true,
   define: { "process.env.NODE_ENV": '"production"' },
 };
+/** @param {import("esbuild").BuildResult} result */
 async function writeBundle(result) {
+  if (!result.outputFiles) throw new Error("Plugin build did not return outputs.");
   await mkdir(join(root, "public/plugin-ui"), { recursive: true });
   for (const name of Object.keys(options.entryPoints)) {
     const script = result.outputFiles.find((file) => win32.basename(file.path) === `${name}.js`);

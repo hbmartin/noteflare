@@ -38,6 +38,7 @@ function savedViewLabel(status?: ViewMetadata["status"]) {
       return "Loading saved view…";
     case "error":
       return "Saved view (metadata could not be loaded)";
+    case undefined:
     default:
       return "Saved view (metadata unavailable)";
   }

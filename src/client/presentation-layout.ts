@@ -3,7 +3,7 @@
 export type MeasuredBlock = {
   index: number;
   type: string;
-  headingLevel?: number;
+  headingLevel?: number | undefined;
   blank: boolean;
   top: number;
   bottom: number;

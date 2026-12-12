@@ -1,5 +1,5 @@
 // Adapted from Docmost c1305f002e47ece4d40f0aebba75d8d0f762d8ea, packages/base-formula/src/parser.ts; AGPL-3.0.
-import { tokenize, Token, TokenKind } from "./tokenizer";
+import { tokenize, type Token, TokenKind } from "./tokenizer";
 import { FormulaParseError } from "./error";
 import { MAX_PARSE_DEPTH } from "./types";
 import type { OpCode } from "./ast";
@@ -225,6 +225,21 @@ class Parser {
         if (head === "or") return { t: "or", args };
         return { t: "call", fn: tok.text, args };
       }
+      case TokenKind.NOT:
+      case TokenKind.PLUS:
+      case TokenKind.MINUS:
+      case TokenKind.STAR:
+      case TokenKind.SLASH:
+      case TokenKind.PERCENT:
+      case TokenKind.EQ:
+      case TokenKind.NEQ:
+      case TokenKind.LT:
+      case TokenKind.GT:
+      case TokenKind.LTE:
+      case TokenKind.GTE:
+      case TokenKind.RPAREN:
+      case TokenKind.COMMA:
+      case TokenKind.EOF:
       default:
         throw new FormulaParseError([
           {

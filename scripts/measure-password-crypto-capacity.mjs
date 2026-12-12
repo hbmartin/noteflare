@@ -10,7 +10,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { once } from "node:events";
 import WebSocket from "ws";
 import { cloudflare } from "./deploy.mjs";
-import { PASSWORD_CRYPTO_SHARDS } from "../src/worker/password-format.ts";
+import { PASSWORD_CRYPTO_SHARDS } from "../src/shared/password-format.ts";
 import { CapacityError, bounded, abortable, createProcessManager, portReleased } from "./capacity-process.mjs";
 
 export const CAPACITY_TARGET = Object.freeze({
@@ -97,7 +97,7 @@ const source = `
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { tracing } from "cloudflare:workers";
 import { passwordService } from ${JSON.stringify(resolvePath("src/worker/password-service.ts"))};
-import { PASSWORD_CRYPTO_PREFIX } from ${JSON.stringify(resolvePath("src/worker/password-format.ts"))};
+import { PASSWORD_CRYPTO_PREFIX } from ${JSON.stringify(resolvePath("src/shared/password-format.ts"))};
 import { traceIdentifiers } from ${JSON.stringify(resolvePath("src/worker/observability.ts"))};
 export default class extends WorkerEntrypoint {
   fetch() { return new Response(null, {status:404}); }

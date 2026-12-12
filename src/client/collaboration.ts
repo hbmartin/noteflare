@@ -10,7 +10,7 @@ import type {
 import { parseWorkspaceEvent, parseWorkspaceStreamHello, workspaceEventPosition } from "../shared/validation";
 import { CollaborationDurability } from "./collaboration-durability";
 import { connectionRetryDelay } from "./retry";
-import { reportClientError } from "./telemetry";
+import { reportClientError } from "../browser/telemetry";
 import {
   hasOfflineDocument,
   offlineDocumentKey,

@@ -1,0 +1,21 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "types": ["node"],
+    "lib": ["ES2023"],
+    "allowJs": true,
+    "checkJs": true
+  },
+  "include": [
+    "scripts/analyze-fallow-types.mjs",
+    "scripts/browser-performance.mjs",
+    "scripts/build-offline-worker.mjs",
+    "scripts/build-plugin-ui.mjs",
+    "scripts/check-api-compat.mjs",
+    "scripts/check-route-ownership.mjs",
+    "scripts/check-worker-types.mjs",
+    "scripts/generate-openapi.mjs"
+  ]
+}

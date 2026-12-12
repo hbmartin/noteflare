@@ -25,8 +25,8 @@ type SavedView = SaveResult & { source: PluginSource | null };
 type SaveMode = "standalone" | "navigation";
 type Navigation = {
   token: number;
-  pageId?: string;
-  noticeTrigger?: HTMLButtonElement;
+  pageId?: string | undefined;
+  noticeTrigger?: HTMLButtonElement | undefined;
   run: (view: SavedView, discardSelection?: boolean) => Promise<void>;
 };
 type CreationOutcome = { operationId: string; title: string } & (
@@ -35,7 +35,7 @@ type CreationOutcome = { operationId: string; title: string } & (
 );
 type NoticeFocus = { token: number; trigger: HTMLElement } & (
   | { target: "heading" | "trigger" }
-  | { target: "next"; index: number; outcomeId?: string }
+  | { target: "next"; index: number; outcomeId?: string | undefined }
 );
 type SidebarFocus = { trigger: HTMLElement; waitForReturn: boolean; ownedFocusWhenQueued: boolean };
 type FocusAttempt = "layout" | "return" | "keyboard";
@@ -219,14 +219,14 @@ export function PluginApp({
   navigationRequest = 0,
 }: {
   api: PluginApi;
-  initialPageId?: string;
+  initialPageId?: string | undefined;
   target?: PluginTarget;
   navigationRequest?: number;
 }) {
   const morePagesButton = useRef<HTMLButtonElement>(null);
   const pageList = useRef<HTMLUListElement>(null);
   const pagerOrigin = useRef<PagerOrigin | null>(null);
-  const paginationFocus = useRef<(SidebarFocus & ListingVersion & { pageId?: string }) | null>(null);
+  const paginationFocus = useRef<(SidebarFocus & ListingVersion & { pageId?: string | undefined }) | null>(null);
   const {
     listingSnapshot,
     listingNotice,
@@ -354,6 +354,7 @@ export function PluginApp({
     inFlight.current = null;
     setSaveMode(null);
     setRecovery(null);
+    // oxlint-disable-next-line react/preserve-manual-memoization -- Host context reporting must keep its lifetime guard across renders.
   }, [nextSession]);
   const share = useCallback(
     async (
@@ -634,6 +635,7 @@ export function PluginApp({
     loadedApi.current = null;
     initialHandled.current = undefined;
     const token = nextToken();
+    // oxlint-disable-next-line react/set-state-in-effect -- Changing hosts clears the previous host draft before the new bootstrap request.
     abandonDraft();
     setPage(null);
     setSource(null);
@@ -692,6 +694,7 @@ export function PluginApp({
       invalidateListing();
     };
     // Load spaces once; the navigation effect uses the latest host page after bootstrap.
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- Reset helpers are scoped to the host connection lifetime.
   }, [api, current, nextToken, nextSession, abandonDraft, resetListing, invalidateListing]);
 
   useEffect(() => {
@@ -707,6 +710,7 @@ export function PluginApp({
     const open = () => {
       if (typeof intent === "string") openPage(intent);
       else if (intent) navigateTo(intent);
+      // oxlint-disable-next-line react/exhaustive-effect-dependencies -- Choose the initial browse destination only when host intent changes.
       else navigate((token) => browse(spaces.spaces[0]?.id ?? "", [], token));
     };
     if (initializing.current) {
@@ -1350,6 +1354,7 @@ export function PluginApp({
     if (pendingAnnouncements.size === 0) return;
     // Focus restoration runs first. Let the focused row's name announce its result.
     const focused = document.hasFocus() ? document.activeElement?.getAttribute("data-creation-outcome") : null;
+    // oxlint-disable-next-line react/set-state-in-effect -- Record the focus-dependent announcement before the first paint of these outcomes.
     setCreationOutcomes((previous) =>
       previous.map((outcome) =>
         pendingAnnouncements.has(outcome.operationId) && outcome.announce === undefined
@@ -1576,6 +1581,7 @@ export function PluginApp({
     setDiscardedSaveNotice(null);
     try {
       if (!mutation.acknowledgement) {
+        // oxlint-disable-next-line react/immutability -- This pending mutation belongs to a ref; store its receipt to prevent repeating the write on refresh retries.
         mutation.acknowledgement =
           mutation.kind === "create" ? await submitCreate(mutation.input) : await submitUpdate(mutation.input, session);
         if (!currentSession(session)) return null;
@@ -1642,6 +1648,7 @@ export function PluginApp({
     await next.run({ ...saved, source }, discard && editing && !!page);
   }
   async function find(more = false) {
+    // oxlint-disable-next-line react/immutability -- A new search retires pagination focus from the previous generation.
     if (!more) searchGeneration.current++;
     await task(
       async (token) => {

@@ -75,6 +75,31 @@ async function expectCodeSynced(page: Page, text: string, language: string) {
     .toContainEqual({ text, language });
 }
 
+test("routes Worker endpoints separately from production assets and SPA fallback", async ({ request }) => {
+  const navigation = { headers: { accept: "text/html" } };
+  const shell = await request.get("/workspace/route-ownership-check", navigation);
+  expect(shell.status()).toBe(200);
+  expect(await shell.text()).toContain('<div id="root"></div>');
+  const asset = await request.get("/theme-init.js", navigation);
+  expect(asset.status()).toBe(200);
+  expect(asset.headers()["content-type"]).toMatch(/javascript/i);
+
+  const health = await request.get("/api/health", navigation);
+  expect(health.status()).toBe(200);
+  expect(health.headers()["content-type"]).toMatch(/json/i);
+  for (const path of [
+    "/v1/users/me",
+    "/mcp",
+    "/.well-known/oauth-protected-resource/mcp",
+    "/share/route-probe",
+    "/parties/document/route-probe",
+  ]) {
+    const response = await request.get(path, { ...navigation, maxRedirects: 0 });
+    expect(await response.text(), path).not.toContain('<div id="root"></div>');
+    expect(response.status(), path).toBeLessThan(500);
+  }
+});
+
 test("serves the built app with frame policy and editor shortcuts", async ({ page }) => {
   await watchCsp(page);
   const response = await page.request.get("/");

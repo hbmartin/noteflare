@@ -4,6 +4,7 @@ import {
   defaultBlockSpecs,
   defaultInlineContentSpecs,
   defaultStyleSpecs,
+  type BlockSpec,
   type Extension,
 } from "@blocknote/core";
 import { Menu } from "@mantine/core";
@@ -457,10 +458,11 @@ const codeBlock = {
   },
 };
 
-function extendTableRowIdentity(extension: Extension) {
+function extendTableRowIdentity(extension: Extension): Extension {
+  if (!extension.tiptapExtensions) return extension;
   return {
     ...extension,
-    tiptapExtensions: extension.tiptapExtensions?.map((node) =>
+    tiptapExtensions: extension.tiptapExtensions.map((node) =>
       node.name === "tableRow"
         ? node.extend({
             addAttributes(this: { parent?: () => Record<string, unknown> }) {
@@ -472,16 +474,43 @@ function extendTableRowIdentity(extension: Extension) {
   };
 }
 
+const tableExtensions = defaultBlockSpecs.table.extensions?.map((factory) =>
+  typeof factory === "function"
+    ? (...args: Parameters<typeof factory>) => extendTableRowIdentity(factory(...args))
+    : extendTableRowIdentity(factory),
+);
 const tableBlock = {
   ...defaultBlockSpecs.table,
-  extensions: defaultBlockSpecs.table.extensions?.map((factory) => {
-    return typeof factory === "function"
-      ? (...args: Parameters<typeof factory>) => extendTableRowIdentity(factory(...args))
-      : extendTableRowIdentity(factory);
-  }),
+  ...(tableExtensions ? { extensions: tableExtensions } : {}),
+};
+// The default heading factory enables toggles. Materialize the optional prop
+// in its declaration so the schema satisfies BlockNote's exact prop index type.
+const heading = defaultBlockSpecs.heading;
+const headingConfig = {
+  ...heading.config,
+  propSchema: {
+    ...heading.config.propSchema,
+    isToggleable: heading.config.propSchema.isToggleable ?? ({ default: false, optional: true } as const),
+  },
+};
+const headingBlock = {
+  ...heading,
+  config: headingConfig,
+  implementation: heading.implementation as BlockSpec<
+    "heading",
+    typeof headingConfig.propSchema,
+    "inline"
+  >["implementation"],
 };
 export const notesSchema = BlockNoteSchema.create({
-  blockSpecs: { ...defaultBlockSpecs, table: tableBlock, codeBlock, ...coreBlockSpecs, ...featureBlockSpecs },
+  blockSpecs: {
+    ...defaultBlockSpecs,
+    heading: headingBlock,
+    table: tableBlock,
+    codeBlock,
+    ...coreBlockSpecs,
+    ...featureBlockSpecs,
+  },
   inlineContentSpecs: {
     ...defaultInlineContentSpecs,
     mention: mentionInlineSpec,

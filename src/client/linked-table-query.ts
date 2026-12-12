@@ -54,7 +54,7 @@ export async function readLinkedTable(
   signal?: AbortSignal,
   queryIdentity = "",
   options: {
-    networkRequired?: boolean;
+    networkRequired?: boolean | undefined;
     verify?: boolean;
     refresh?: "first-page" | "visible";
     verifyCoverage?: () => Promise<TableQueryCoverage>;

@@ -5,6 +5,7 @@
     { "path": "./tsconfig.worker.json" },
     { "path": "./tsconfig.unit-test.json" },
     { "path": "./tsconfig.worker-test.json" },
-    { "path": "./tsconfig.config.json" }
+    { "path": "./tsconfig.config.json" },
+    { "path": "./tsconfig.tooling.json" }
   ]
 }

@@ -1,4 +1,5 @@
 import { enrollAccount } from "../../tests/helpers/security";
+import { measureD1Query } from "../../tests/helpers/d1-cost";
 import { applyD1Migrations, env, reset, SELF } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
 import type { Page, SearchResponse, SearchTitleSuggestion, Space, Tag } from "../shared/types";
@@ -89,6 +90,42 @@ beforeEach(async () => {
 });
 
 describe("search v2", () => {
+  it("keeps selective lexical search reads bounded as unrelated documents grow", async () => {
+    const installed = await bootstrap();
+    const target = await createPage(installed.cookie, "Quasar notebook", installed.generalId);
+    await replaceSearchBody(target, "quasar project notes");
+    const sample = () =>
+      measureD1Query(
+        env.DB,
+        (sql) => sql.includes("bm25(page_search_v2"),
+        /page_search_v2.*VIRTUAL TABLE INDEX/i,
+        async (DB) =>
+          searchPages(
+            DB,
+            {
+              user: { id: installed.userId, name: "Owner", email: "search-owner@example.test" },
+              workspace: { id: installed.workspaceId, name: "Search Notes", locationHint: null },
+              role: "owner",
+              session: { id: "cost-test", expiresAt: new Date(Date.now() + 60_000) },
+            },
+            parseSearchRequest("http://example.test/api/search?q=quasar"),
+          ),
+      );
+    const grow = (from: number, to: number) =>
+      env.DB.prepare(`WITH RECURSIVE numbers(n) AS (SELECT ? UNION ALL SELECT n + 1 FROM numbers WHERE n < ?)
+        INSERT INTO page_search_v2(page_id, workspace_id, space_id, title, tags, body, comments, attachments)
+        SELECT 'cost-search-' || n, ?, ?, 'Unrelated', '', 'pencil', '', '' FROM numbers`)
+        .bind(from, to, installed.workspaceId, installed.generalId)
+        .run();
+    await grow(1, 32);
+    const small = await sample();
+    await grow(33, 1024);
+    const large = await sample();
+    expect(small.result.results.map(({ page }) => page.id)).toEqual([target.id]);
+    expect(large.result).toEqual(small.result);
+    expect(large.rowsRead).toBeLessThanOrEqual(2 * small.rowsRead + 32);
+  });
+
   it("ranks heading matches ahead of ordinary body matches and preserves permission filtering", async () => {
     const installed = await bootstrap();
     const body = await createPage(installed.cookie, "Reference", installed.generalId);

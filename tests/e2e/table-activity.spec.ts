@@ -65,6 +65,7 @@ test("@table-activity native focus/input survives effect reconnection without a 
   await input.pressSequentially("needle");
   await page.getByRole("button", { name: "Toggle effects" }).click();
   await expect(page.locator("html")).toHaveAttribute("data-effects", "disconnected");
+  // oxlint-disable-next-line playwright/no-wait-for-timeout -- Stay disconnected past the search debounce deadline before checking recovery.
   await page.waitForTimeout(300);
   await page.getByRole("button", { name: "Toggle effects" }).click();
   await expect(input).toHaveValue("needle");
@@ -93,6 +94,7 @@ test("@table-activity synthetic late composition is rejected and pending text re
     (node as HTMLInputElement).value = "late composition";
     node.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "late composition" }));
   });
+  // oxlint-disable-next-line playwright/no-wait-for-timeout -- Stay disconnected past the search debounce deadline before checking recovery.
   await page.waitForTimeout(300);
   await page.getByRole("button", { name: "Toggle effects" }).click();
   await expect(input).toHaveValue("partial");

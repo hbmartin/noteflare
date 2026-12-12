@@ -37,7 +37,7 @@ function taskOrder(a: Task, b: Task, list: boolean) {
 
 function matchesTask(
   task: Task,
-  filters: { pageId?: string; status: string; due: string; query: string; userId: string },
+  filters: { pageId?: string | undefined; status: string; due: string; query: string; userId: string },
 ) {
   if (filters.pageId ? task.listId !== filters.pageId : task.assigneeId !== filters.userId) return false;
   if (filters.status && task.status !== filters.status) return false;
@@ -112,24 +112,26 @@ function LegacyTasksView({
   const filterKey = JSON.stringify([pageId, status, due, query.trim()]);
   const filterKeyRef = useRef(filterKey);
   const viewEpoch = useRef(0);
+  /* oxlint-disable react/refs -- Retire stale reads as soon as the filter changes, before an async completion can publish. */
   if (filterKeyRef.current !== filterKey) {
     filterKeyRef.current = filterKey;
     viewEpoch.current++;
   }
   const filtersRef = useRef({ pageId, status, due, query: query.trim(), userId: member.user.id });
   filtersRef.current = { pageId, status, due, query: query.trim(), userId: member.user.id };
+  /* oxlint-enable react/refs */
   const editable = page ? member.role !== "viewer" : true;
   const key = `notes:tasks-view:${member.user.id}:${page?.id ?? "mine"}`;
   useEffect(() => {
     savePreference(key, mode);
   }, [key, mode]);
   const load = useCallback(
-    async (cursor?: string): Promise<void> => {
+    async function loadPage(cursor?: string): Promise<void> {
       if (cursor && paginationDirty.current) {
-        await load();
+        await loadPage();
         if (paginationDirty.current) return;
         const next = dataRef.current.nextCursor;
-        if (next && filterKeyRef.current === filterKey) await load(next);
+        if (next && filterKeyRef.current === filterKey) await loadPage(next);
         return;
       }
       const request = ++generation.current;
@@ -227,6 +229,7 @@ function LegacyTasksView({
     [pageId, status, due, query, filterKey],
   );
   const loadRef = useRef(load);
+  // oxlint-disable-next-line react/refs -- Refresh callbacks use the current loader without rebuilding the interval or event subscription.
   loadRef.current = load;
   useEffect(() => {
     active.current = true;
@@ -665,6 +668,7 @@ function LegacyTasksView({
         <button className="quiet-button" disabled={loading} onClick={() => void load()}>
           Refresh
         </button>
+        {/* oxlint-disable-next-line react/refs -- The load completion schedules a render after updating the pagination count. */}
         {(loadedPageCount.current > AUTO_REFRESH_PAGE_LIMIT || updatesAvailable) && (
           <output className="muted">
             {updatesAvailable

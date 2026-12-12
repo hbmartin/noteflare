@@ -1,4 +1,5 @@
 import { bindingMember } from "../../tests/helpers/binding-member";
+import { measureD1Query } from "../../tests/helpers/d1-cost";
 import { evictDurableObject } from "cloudflare:test";
 import { enrollAccount } from "../../tests/helpers/security";
 import { docxDocument, docxPng } from "../../tests/helpers/docx";
@@ -5684,6 +5685,41 @@ describe("job execution", () => {
 });
 
 describe("delivery outbox", () => {
+  it("keeps the due batch bounded while future outbox work grows", async () => {
+    const installed = await bootstrap();
+    const now = Date.now();
+    const grow = (from: number, to: number) =>
+      env.DB.prepare(`WITH RECURSIVE numbers(n) AS (SELECT ? UNION ALL SELECT n + 1 FROM numbers WHERE n < ?)
+        INSERT INTO outbox(id,workspace_id,topic,payload_json,available_at,created_at)
+        SELECT 'cost-future-' || n, ?, 'notification', '{}', ?, ? FROM numbers`)
+        .bind(from, to, installed.workspaceId, now + 3_600_000, now)
+        .run();
+    const sample = async () => {
+      await env.DB.prepare("DELETE FROM outbox WHERE id = 'cost-due'").run();
+      await env.DB.prepare(`INSERT INTO outbox(id,workspace_id,topic,payload_json,available_at,created_at)
+        VALUES('cost-due',?,'notification','{}',?,?)`)
+        .bind(installed.workspaceId, now - 1, now)
+        .run();
+      const send = vi.fn().mockResolvedValue(undefined);
+      return measureD1Query(
+        env.DB,
+        (sql) => sql.includes("ORDER BY available_at, created_at, id LIMIT"),
+        /SEARCH outbox.*idx_outbox_pending/i,
+        async (DB) => {
+          expect(await sweepOutbox(bindingsWith({ DB, DELIVERY_QUEUE: { send } }))).toBe("completed");
+          return send.mock.calls;
+        },
+      );
+    };
+    await grow(1, 32);
+    const small = await sample();
+    await grow(33, 1024);
+    const large = await sample();
+    expect(small.result).toEqual([[expect.objectContaining({ outboxId: "cost-due" })]]);
+    expect(large.result).toEqual(small.result);
+    expect(large.rowsRead).toBeLessThanOrEqual(2 * small.rowsRead + 32);
+  });
+
   it("does not schedule sweep continuations for disabled thumbnails after a full sweep", async () => {
     const installed = await bootstrap();
     const timestamp = Date.now();

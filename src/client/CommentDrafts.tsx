@@ -15,11 +15,8 @@ import {
   useLayoutEffect,
   type ComponentProps,
 } from "react";
-import {
-  CommentsExtension,
-  CommentEditorSubmitExtension as commentEditorSubmitExtension,
-} from "@blocknote/core/comments";
-import type { BlockNoteEditor } from "@blocknote/core";
+import { CommentsExtension, CommentEditorSubmitExtension } from "@blocknote/core/comments";
+import type { BlockNoteEditor, ExtensionFactoryInstance } from "@blocknote/core";
 import {
   FloatingComposer,
   PositionPopover,
@@ -173,6 +170,12 @@ export function DraftThreadsSidebar() {
     </div>
   );
 }
+
+// BlockNote omits the optional Enter binding when disabled. Its inferred factory
+// type includes an undefined key that its broader shortcut index type disallows.
+const commentEditorSubmitExtension = CommentEditorSubmitExtension as (
+  options: Parameters<typeof CommentEditorSubmitExtension>[0],
+) => ExtensionFactoryInstance;
 
 function draftText(value: unknown): string {
   if (!value || typeof value !== "object") return "";

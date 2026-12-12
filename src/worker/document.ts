@@ -678,8 +678,8 @@ async function addCommentMark(
 }
 
 export class Document extends YServer {
-  static options = { hibernate: true };
-  static callbackOptions = { debounceWait: 1_000, debounceMaxWait: 5_000 };
+  static override options = { hibernate: true };
+  static override callbackOptions = { debounceWait: 1_000, debounceMaxWait: 5_000 };
 
   private readonly state: DurableObjectState;
   private readonly bindings: Env;
@@ -734,7 +734,7 @@ export class Document extends YServer {
     };
   }
 
-  async onStart() {
+  override async onStart() {
     this.state.storage.sql.exec(
       "CREATE TABLE IF NOT EXISTS realtime_access_fence(id INTEGER PRIMARY KEY,generation INTEGER NOT NULL); INSERT OR IGNORE INTO realtime_access_fence VALUES(1,0)",
     );
@@ -942,7 +942,7 @@ export class Document extends YServer {
     }
   }
 
-  async onLoad() {
+  override async onLoad() {
     const { pageId, epoch } = this.ids;
     const doc = new Y.Doc();
     const snapshot = await this.bindings.BUCKET.get(this.snapshotKey(pageId, epoch));
@@ -961,7 +961,7 @@ export class Document extends YServer {
     return doc;
   }
 
-  async onConnect(connection: Connection<ConnectionAuth>, context: ConnectionContext) {
+  override async onConnect(connection: Connection<ConnectionAuth>, context: ConnectionContext) {
     const connections = Array.from(this.getConnections());
     if (connections.length > 30) {
       connection.close(4429, "This page already has 30 collaborators.");
@@ -1007,7 +1007,7 @@ export class Document extends YServer {
     }
   }
 
-  isReadOnly(connection: Connection<ConnectionAuth>) {
+  override isReadOnly(connection: Connection<ConnectionAuth>) {
     return Boolean(
       this.metadata.retired ||
       this.metadata.restore_pending ||
@@ -1059,7 +1059,7 @@ export class Document extends YServer {
     );
   }
 
-  onMessage(connection: Connection<ConnectionAuth>, message: WSMessage) {
+  override onMessage(connection: Connection<ConnectionAuth>, message: WSMessage) {
     const state = connection.state;
     if (!state || state.expiresAt <= Date.now()) {
       connection.close(4401, "Authorization expired. Reconnect to continue.");
@@ -1084,7 +1084,7 @@ export class Document extends YServer {
     return super.onMessage(connection, message);
   }
 
-  onCustomMessage(connection: Connection<ConnectionAuth>, message: string) {
+  override onCustomMessage(connection: Connection<ConnectionAuth>, message: string) {
     let value: { type?: unknown; generation?: unknown };
     try {
       value = JSON.parse(message);
@@ -1111,13 +1111,13 @@ export class Document extends YServer {
     );
   }
 
-  async onSave() {
+  override async onSave() {
     if (this.purged) return;
     this.flushPendingUpdates();
     if (this.metadata.dirty) await this.scheduleAlarm(Date.now() + COMPACTION_DELAY_MS);
   }
 
-  async onAlarm() {
+  override async onAlarm() {
     if (this.purged) return;
     // Audit forwarding is independent of compaction and retirement. A failed
     // D1 delivery leaves the original local transaction evidence available.
@@ -1192,7 +1192,7 @@ export class Document extends YServer {
     if (nextExpiry) await this.scheduleAlarm(nextExpiry);
   }
 
-  async onRequest(request: Request) {
+  override async onRequest(request: Request) {
     return withDurableObjectContext(this.bindings, request, () => this.onRequestObserved(request));
   }
 

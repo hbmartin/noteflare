@@ -17,11 +17,11 @@ type Folder = {
   id: symbol;
   revision: number;
   spaceId: string;
-  parentId?: string;
+  parentId?: string | undefined;
   window: ListingWindow;
   loadingMore: boolean;
-  refresh?: RefreshRequest;
-  retryRefresh?: RefreshRequest;
+  refresh?: RefreshRequest | undefined;
+  retryRefresh?: RefreshRequest | undefined;
 };
 
 function appendPages(earlierPages: PluginPages["pages"], next: PluginPages): PluginPages {

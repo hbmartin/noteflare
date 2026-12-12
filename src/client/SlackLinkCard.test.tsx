@@ -2,7 +2,7 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import { SlackLinkCard } from "./SlackLinkCard";
-import { hasPendingWork } from "./pending-work";
+import { hasPendingWork } from "../browser/pending-work";
 
 it("loads a private Slack preview without retaining pending authoring work", async () => {
   let finish!: (response: Response) => void;

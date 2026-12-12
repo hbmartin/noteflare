@@ -9,12 +9,12 @@ export class CommentSubmissionOwner {
   private active = true;
   private pending = false;
   private mounted = true;
-  private stopMount?: () => void;
-  private stopUnmount?: () => void;
+  private stopMount: (() => void) | undefined;
+  private stopUnmount: (() => void) | undefined;
   constructor(
     private readonly scope: {
       editor: BlockNoteEditor<any, any, any>;
-      anchor?: CommentDraftAnchor;
+      anchor?: CommentDraftAnchor | undefined;
       account: string;
       pageId: string;
       epoch: number;

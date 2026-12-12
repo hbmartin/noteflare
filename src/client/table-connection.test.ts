@@ -195,6 +195,25 @@ it("jitters fenced reconnects and does not bypass the pending delay on visibilit
   expect(Socket.all).toHaveLength(3);
 });
 
+it.each(["{", "null", "42"])("ignores malformed socket input %s without verifying it", async (data) => {
+  Socket.all[0]!.dispatchEvent(new MessageEvent("message", { data }));
+  await settle();
+  expect(query).not.toHaveBeenCalled();
+  expect(stop.authorized()).toBe(false);
+});
+
+it("verifies an older ready frame without trusting malformed grant fields", async () => {
+  query.mockResolvedValueOnce({ state: "pending" });
+  Socket.all[0]!.dispatchEvent(
+    new MessageEvent("message", {
+      data: '{"type":"table-ready","generation":"1","authorizationRemainingMs":1000}',
+    }),
+  );
+  await settle();
+  expect(query).toHaveBeenCalledOnce();
+  expect(stop.authorized()).toBe(false);
+});
+
 it("records verified generation independently of hidden readiness and never from a failed query", async () => {
   stop();
   const verified = vi.fn();

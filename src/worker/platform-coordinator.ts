@@ -606,7 +606,7 @@ export class PlatformCoordinator extends DurableObject<Env> {
     });
   }
   // Called by the Cloudflare Durable Object alarm runtime.
-  async alarm() {
+  override async alarm() {
     const phase = (await this.ctx.storage.get<number>("phase")) ?? 0;
     const ready = await this.ctx.blockConcurrencyWhile(async () => {
       if (await this.pauseForCooldownReset()) return false;

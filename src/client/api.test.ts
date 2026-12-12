@@ -14,9 +14,9 @@ import {
   unauthorizedResolution,
   UnreadableApiResponseError,
 } from "./api";
-import { installClientTelemetry, observeWorkerResponse, resetClientTelemetryForTests } from "./telemetry";
-import { hasPendingWork } from "./pending-work";
-import { claimChunkRecovery } from "./chunk-recovery";
+import { installClientTelemetry, observeWorkerResponse, resetClientTelemetryForTests } from "../browser/telemetry";
+import { hasPendingWork } from "../browser/pending-work";
+import { claimChunkRecovery } from "../browser/chunk-recovery";
 
 afterEach(() => {
   vi.unstubAllGlobals();

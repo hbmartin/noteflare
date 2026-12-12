@@ -15,7 +15,7 @@ export type TableReadContext = {
   acceptsGeneration: (coverage: TableCoverage) => boolean;
   networkRequired: boolean;
   /** Full freshness recovery retains rows; it must not become a coverage-only probe. */
-  preserveExtent?: boolean;
+  preserveExtent?: boolean | undefined;
 };
 export type LinkedTableReadOutcome<T> =
   | { state: "success"; value: T; verification: "network" | "buffer" }
@@ -35,8 +35,8 @@ type Batch<T> = {
   attempt: number;
   retryAt: number;
   manual: boolean;
-  networkRequired?: boolean;
-  preserveExtent?: boolean;
+  networkRequired?: boolean | undefined;
+  preserveExtent?: boolean | undefined;
   failures?: number;
   scope?: unknown;
 };
@@ -72,7 +72,7 @@ export function linkedTableReads<T>(options: {
     freshnessAttempt = 0;
   let verification: { fullQuery: boolean } | undefined;
   let active: { batch: Batch<T>; controller: AbortController } | undefined;
-  let completed: { value: T; sequence: number; coverage?: TableCoverage; scope?: unknown } | undefined;
+  let completed: { value: T; sequence: number; coverage?: TableCoverage | undefined; scope?: unknown } | undefined;
   const watermarks = new Map<number, { revision: number; sequence: number }>();
   const observers = new Set<(receipt: TableReadReceipt<T>) => void>();
   const queued = new Map<string, Batch<T>>();

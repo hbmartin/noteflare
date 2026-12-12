@@ -2260,7 +2260,7 @@ describe("TablePage", () => {
       await Promise.resolve();
     });
     await waitFor(() => expect(loads).toBe(2));
-    await waitFor(() => expect(screen.getByText("Table temporarily unavailable.")).toBeInTheDocument());
+    await screen.findByText("Table temporarily unavailable.");
 
     expect(screen.getByDisplayValue("Ready")).toBeInTheDocument();
     expect(screen.queryByText("Loading table…")).not.toBeInTheDocument();

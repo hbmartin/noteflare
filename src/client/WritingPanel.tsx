@@ -115,7 +115,7 @@ export function WritingPanel({
 }: {
   pageId: string;
   initialTarget: WritingTarget;
-  launchRequest?: WritingLaunchRequest;
+  launchRequest?: WritingLaunchRequest | undefined;
   visible?: boolean;
   onBusyChange?: (busy: boolean) => void;
   onCapture: (kind?: WritingTarget["kind"]) => WritingTarget;
@@ -178,7 +178,7 @@ export function WritingPanel({
     quotaSample = useRef<{ quota: AiStatus["quota"]; receivedAt: number } | null>(null),
     quotaWasActive = useRef<boolean | null>(null),
     quotaSchedule = useRef({ retry: 0, retryAt: 0, request: null as Promise<void> | null }),
-    accessContext = useRef<{ id?: string }>({}),
+    accessContext = useRef<{ id?: string | undefined }>({}),
     opening = useRef<{ owner: symbol; touch: boolean } | null>(null),
     accessOwner = useRef<symbol | null>(null),
     accessGate = useRef({ visible, foreground, verify: false }),
@@ -285,6 +285,7 @@ export function WritingPanel({
   useEffect(() => {
     if (!visible || !funding || (!configuredFast && !configuredBest)) return undefined;
     const abort = new AbortController();
+    // oxlint-disable-next-line react/set-state-in-effect -- Clear the previous funding model result when a new availability request begins.
     setModelPending(true);
     setAvailability(null);
     setModelError("");
@@ -641,6 +642,7 @@ export function WritingPanel({
         finishAccess(owner);
       }
     },
+    // oxlint-disable-next-line react/memo-dependencies -- The hook dependency rule tracks the stable access cleanup callback.
     [pageId, clearPrivateContent, showLatest, accessFailure, finishAccess, requestHistoryRefresh],
   );
   const drainHistory = useCallback(async () => {
@@ -667,6 +669,7 @@ export function WritingPanel({
     }
     const savedId = launchRequest?.conversationId;
     if (savedId) {
+      // oxlint-disable-next-line react/set-state-in-effect -- A new host launch opens its saved conversation immediately.
       void open(savedId);
       return;
     }

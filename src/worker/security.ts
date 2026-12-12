@@ -1,5 +1,5 @@
 import { accessConfiguration, accessPrimaryProof, verifyAccessAssertion } from "./access-identity";
-import { validPasswordInput } from "./password-format";
+import { validPasswordInput } from "../shared/password-format";
 import { trackRealtimeUser } from "./realtime-access";
 import type { GenericEndpointContext } from "@better-auth/core";
 import { createOTP } from "@better-auth/utils/otp";

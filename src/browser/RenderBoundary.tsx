@@ -5,7 +5,7 @@ import { isChunkLoadFailure } from "./chunk-recovery";
 export class RenderBoundary extends Component<
   {
     children: ReactNode;
-    resetKey?: string | number;
+    resetKey?: string | number | undefined;
     label?: string;
     onHistory?: () => void;
     onExport?: () => void;
@@ -13,17 +13,17 @@ export class RenderBoundary extends Component<
   },
   { failed: boolean; chunkFailed: boolean; resetKey: string | number | undefined }
 > {
-  state = { failed: false, chunkFailed: false, resetKey: this.props.resetKey };
+  override state = { failed: false, chunkFailed: false, resetKey: this.props.resetKey };
   static getDerivedStateFromProps(props: RenderBoundary["props"], state: RenderBoundary["state"]) {
     return props.resetKey !== state.resetKey ? { failed: false, chunkFailed: false, resetKey: props.resetKey } : null;
   }
   static getDerivedStateFromError(error: unknown) {
     return { failed: true, chunkFailed: isChunkLoadFailure(error) };
   }
-  componentDidCatch(error: Error, _info: ErrorInfo) {
+  override componentDidCatch(error: Error, _info: ErrorInfo) {
     void reportClientError("client.render_failed", error);
   }
-  render() {
+  override render() {
     if (!this.state.failed) return this.props.children;
     return (
       <section className="notice notice-danger" role="alert">

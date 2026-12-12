@@ -1,4 +1,4 @@
-import { loadForegroundModule } from "./chunk-recovery";
+import { loadForegroundModule } from "../browser/chunk-recovery";
 import { EditorFeatureContext } from "./editor-feature-context";
 import { SlackLinkCard } from "./SlackLinkCard";
 import { slackMessageLink } from "../shared/slack-links";
@@ -99,7 +99,7 @@ const callout = createReactBlockSpec(
   },
 )();
 
-function MathBlock({ formula, update }: { formula: string; update?: (formula: string) => void }) {
+function MathBlock({ formula, update }: { formula: string; update?: ((formula: string) => void) | undefined }) {
   const { ref: viewportRef, ready } = useNearViewport();
   return (
     <div className="editor-math-block" ref={viewportRef}>
@@ -143,7 +143,7 @@ const math = createReactBlockSpec(
   },
 )();
 
-export function MermaidBlock({ source, update }: { source: string; update?: (source: string) => void }) {
+export function MermaidBlock({ source, update }: { source: string; update?: ((source: string) => void) | undefined }) {
   const { ref: viewportRef, ready } = useNearViewport();
   const [colorScheme, setColorScheme] = useState<"light" | "dark">(() =>
     document.documentElement.getAttribute("data-mantine-color-scheme") === "dark" ? "dark" : "light",
@@ -286,7 +286,15 @@ export function safePdfUrl(value: string) {
   }
 }
 
-function EmbedBlock({ url, title, update }: { url: string; title: string; update?: (url: string) => void }) {
+function EmbedBlock({
+  url,
+  title,
+  update,
+}: {
+  url: string;
+  title: string;
+  update?: ((url: string) => void) | undefined;
+}) {
   const expanded = useContext(EmbedFeatureContext);
   const embedded = resolveEmbed(url, expanded);
   const bookmark = safeBookmarkUrl(url);
@@ -340,7 +348,15 @@ const embed = createReactBlockSpec(
   },
 )();
 
-export function BookmarkBlock({ url, title, update }: { url: string; title: string; update?: (url: string) => void }) {
+export function BookmarkBlock({
+  url,
+  title,
+  update,
+}: {
+  url: string;
+  title: string;
+  update?: ((url: string) => void) | undefined;
+}) {
   const { ref: viewportRef, ready } = useNearViewport();
   const expanded = useContext(EmbedFeatureContext);
   const host = useContext(EditorFeatureContext);
@@ -674,7 +690,7 @@ export function LinkedDiagramView({
 }: {
   pageId: string;
   title: string;
-  update?: (page: Pick<Page, "id" | "title">) => void;
+  update?: ((page: Pick<Page, "id" | "title">) => void) | undefined;
 }) {
   const { ref: viewportRef, ready } = useNearViewport();
   const liveAccount = useContext(DiagramEmbedContext);

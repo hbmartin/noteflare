@@ -23,8 +23,8 @@ test("block links remain usable through fragment history and clipboard denial", 
   await page.keyboard.insertText("Linked target");
   const block = editor.locator("[data-id]").filter({ hasText: "Linked target" }).first();
   await expect(block).toContainText("Linked target");
+  await expect(block).toHaveAttribute("data-id", /.+/);
   const id = await block.getAttribute("data-id");
-  expect(id).toBeTruthy();
   await page.getByRole("button", { name: "Block actions", exact: true }).click();
   await page.evaluate(() => {
     const outside = document.createElement("div");

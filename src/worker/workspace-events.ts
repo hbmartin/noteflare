@@ -70,7 +70,7 @@ export async function eventForCurrentWorkspaceState(
 }
 
 export class WorkspaceEvents extends YServer {
-  static options = { hibernate: true };
+  static override options = { hibernate: true };
 
   private readonly state: DurableObjectState;
   private readonly bindings: Env;
@@ -184,7 +184,7 @@ export class WorkspaceEvents extends YServer {
     return count === 0;
   }
 
-  async onConnect(connection: Connection<EventConnectionAuth>, context: ConnectionContext) {
+  override async onConnect(connection: Connection<EventConnectionAuth>, context: ConnectionContext) {
     const userId = context.request.headers.get("x-notes-user-id");
     const expiresAt = Number(context.request.headers.get("x-notes-expires-at"));
     const authGeneration = Number(context.request.headers.get("x-notes-auth-generation") ?? 0);
@@ -204,11 +204,11 @@ export class WorkspaceEvents extends YServer {
     await super.onConnect(connection, context);
   }
 
-  isReadOnly() {
+  override isReadOnly() {
     return true;
   }
 
-  onMessage(connection: Connection<EventConnectionAuth>, message: WSMessage) {
+  override onMessage(connection: Connection<EventConnectionAuth>, message: WSMessage) {
     if (!connection.state || (connection.state.authGeneration ?? 0) < this.authGeneration()) {
       connection.close(4403, "Access changed. Reconnect to continue.");
       return;
@@ -220,7 +220,7 @@ export class WorkspaceEvents extends YServer {
     return super.onMessage(connection, message);
   }
 
-  async onAlarm() {
+  override async onAlarm() {
     const generation = this.authGeneration();
     const legacy = this.state.storage.sql
       .exec<{ complete: number }>("SELECT complete FROM realtime_legacy_scan WHERE id=1")
@@ -254,7 +254,7 @@ export class WorkspaceEvents extends YServer {
     if (nextExpiry) await this.scheduleAlarm(nextExpiry);
   }
 
-  async onRequest(request: Request) {
+  override async onRequest(request: Request) {
     return withDurableObjectContext(this.bindings, request, () => this.onRequestObserved(request));
   }
 

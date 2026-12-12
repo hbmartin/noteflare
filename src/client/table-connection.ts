@@ -6,6 +6,47 @@ import { jitteredBackoff } from "../shared/retry";
 
 export type TableSocketVerification = TableReadReceipt<TableQueryResult>;
 type VerificationWork = () => Promise<TableSocketVerification>;
+type TableSocketMessage =
+  | { type: "table-ready"; grant: { generation: number; remaining: number; renewalDelay: number | null } | null }
+  | { type: "table-changed"; coverage: (TableCoverage & { operationId?: string }) | undefined };
+
+function readSocketMessage(data: unknown): TableSocketMessage | undefined {
+  if (typeof data !== "string") return undefined;
+  let message: unknown;
+  try {
+    message = JSON.parse(data);
+  } catch {
+    return undefined;
+  }
+  if (!message || typeof message !== "object" || !("type" in message)) return undefined;
+  if (message.type === "table-changed") {
+    const coverage = readTableCoverage(message);
+    const operationId = "operationId" in message ? message.operationId : undefined;
+    return {
+      type: "table-changed",
+      coverage: coverage && { ...coverage, ...(typeof operationId === "string" ? { operationId } : {}) },
+    };
+  }
+  if (message.type !== "table-ready") return undefined;
+  const generation = "generation" in message ? message.generation : undefined;
+  const remaining = "authorizationRemainingMs" in message ? message.authorizationRemainingMs : undefined;
+  const delay = "renewalDelayMs" in message ? message.renewalDelayMs : undefined;
+  const grant =
+    typeof generation === "number" &&
+    Number.isSafeInteger(generation) &&
+    generation > 0 &&
+    typeof remaining === "number" &&
+    remaining > 0 &&
+    remaining <= REALTIME_GRANT_MS
+      ? {
+          generation,
+          remaining,
+          renewalDelay: typeof delay === "number" && delay >= 0 && delay < remaining ? delay : null,
+        }
+      : null;
+  return { type: "table-ready", grant };
+}
+
 type Slot = {
   socket: WebSocket;
   started: number;
@@ -16,7 +57,7 @@ type Slot = {
   waiting: boolean;
   trailing: VerificationWork | null;
   expiry?: ReturnType<typeof setTimeout>;
-  unsubscribe?: () => void;
+  unsubscribe?: (() => void) | undefined;
   retired: boolean;
   handshake?: ReturnType<typeof setTimeout>;
 };
@@ -183,48 +224,33 @@ export function tableConnection(options: {
     const handshake = (slot.handshake = setTimeout(() => failed(slot), 15_000));
     slot.socket.addEventListener("message", (event) => {
       if (stopped || slot.retired) return;
-      let message: Record<string, unknown>;
-      try {
-        message = JSON.parse(event.data);
-      } catch {
-        return;
-      }
-      if (message?.type === "table-ready") {
-        clearTimeout(handshake);
-        const remaining = message.authorizationRemainingMs;
-        if (
-          Number.isSafeInteger(message.generation) &&
-          Number(message.generation) > 0 &&
-          typeof remaining === "number" &&
-          Number.isFinite(remaining) &&
-          remaining > 0 &&
-          remaining <= REALTIME_GRANT_MS
-        ) {
-          slot.generation = Number(message.generation);
-          slot.deadline = Math.min(slot.deadline, (active === slot ? Date.now() : slot.started) + remaining);
-          const delay = message.renewalDelayMs;
-          slot.renewAt =
-            typeof delay === "number" && Number.isFinite(delay) && delay >= 0 && delay < remaining
-              ? Math.min(slot.renewAt ?? Infinity, Date.now() + delay)
-              : null;
+      const message = readSocketMessage(event.data);
+      if (!message) return;
+      switch (message.type) {
+        case "table-ready": {
+          clearTimeout(handshake);
+          if (message.grant) {
+            const { generation, remaining, renewalDelay } = message.grant;
+            slot.generation = generation;
+            slot.deadline = Math.min(slot.deadline, (active === slot ? Date.now() : slot.started) + remaining);
+            slot.renewAt = renewalDelay === null ? null : Math.min(slot.renewAt ?? Infinity, Date.now() + renewalDelay);
+          }
+          // Older ready frames carry no grant. The query still verifies access
+          // using the existing bounded lifetime for this connection.
+          clearTimeout(slot.expiry);
+          if (active === slot) schedule();
+          else slot.expiry = setTimeout(() => failed(slot, true), Math.max(0, slot.deadline - Date.now()));
+          void verify(slot);
+          break;
         }
-        clearTimeout(slot.expiry);
-        if (active === slot) schedule();
-        else slot.expiry = setTimeout(() => failed(slot, true), Math.max(0, slot.deadline - Date.now()));
-        void verify(slot);
-      } else if (message?.type === "table-changed" && active === slot) {
-        if (options.invalidate) {
-          const coverage = readTableCoverage(message);
-          const pending = options.invalidate(
-            coverage
-              ? {
-                  ...coverage,
-                  ...(typeof message.operationId === "string" ? { operationId: message.operationId } : {}),
-                }
-              : undefined,
-          );
-          if (pending) void verify(slot, () => pending);
-        } else void verify(slot);
+        case "table-changed": {
+          if (active !== slot) return;
+          if (options.invalidate) {
+            const pending = options.invalidate(message.coverage);
+            if (pending) void verify(slot, () => pending);
+          } else void verify(slot);
+          break;
+        }
       }
     });
     slot.socket.addEventListener("close", (event) => {

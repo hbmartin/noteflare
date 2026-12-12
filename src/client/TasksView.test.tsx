@@ -799,7 +799,7 @@ describe("task views", () => {
     await act(async () => {
       activePolls.forEach(({ callback }) => (callback as () => void)());
     });
-    await waitFor(() => expect(screen.getByText("New editor is editing")).toBeInTheDocument());
+    await screen.findByText("New editor is editing");
     expect(leaseReads).toBeGreaterThan(0);
     expect(taskReads).toBe(before);
   });

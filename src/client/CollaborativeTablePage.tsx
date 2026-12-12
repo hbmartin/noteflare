@@ -79,7 +79,7 @@ export type CollaborativeTableProps = {
   member: ClientMemberContext;
   metadata?: ReactNode;
   onSelectPage: (id: string) => void;
-  queryBase?: string;
+  queryBase?: string | undefined;
   initialViewId?: string;
   onViewChanged?: (id: string) => void;
   embedded?: boolean;
@@ -102,17 +102,22 @@ type AppliedTableRead = {
   verification: number;
   request: number;
 };
-type CommitVerification = { operation: MutationNotice; coverage?: TableCoverage; afterRequest: number };
+type CommitVerification = { operation: MutationNotice; coverage?: TableCoverage | undefined; afterRequest: number };
 type MutationNotice = {
   sequence: number;
   owner: TableOwner;
   operationId: string;
   target: string;
   message: string;
-  submission?: CellDraftSubmission;
+  submission?: CellDraftSubmission | undefined;
 };
 type MutationOutcome =
-  | { kind: "success"; coverage?: TableCoverage; message?: string; result?: Record<string, unknown> }
+  | {
+      kind: "success";
+      coverage?: TableCoverage | undefined;
+      message?: string | undefined;
+      result?: Record<string, unknown>;
+    }
   | { kind: "failure"; error?: { status: number; code: string; message: string; fallback: boolean; notSent: boolean } };
 type MutationResult = "committed" | "rejected" | "uncertain" | "suspended" | "retired";
 type MutationSuccessIntent = {
@@ -152,10 +157,13 @@ function mutationFailure(cause: unknown): MutationOutcome {
 }
 type SavedRetry = {
   owner: TableOwner;
-  submission?: CellDraftSubmission;
+  submission?: CellDraftSubmission | undefined;
   success: MutationSuccessIntent;
   message: string;
-} & ({ kind: "command"; command: TableCommand } | { kind: "task"; body: Record<string, unknown>; rowId?: string });
+} & (
+  | { kind: "command"; command: TableCommand }
+  | { kind: "task"; body: Record<string, unknown>; rowId?: string | undefined }
+);
 const busyMessage = "A save is already in progress. Wait for it to finish.";
 const readinessMessage =
   "Editing is temporarily unavailable. Your changes are preserved. Wait for verification or refresh the table.";
@@ -174,7 +182,7 @@ type CellDraftSubmission = {
   key: string;
   version: string;
   operationId: string;
-  submissionRevision?: number;
+  submissionRevision?: number | undefined;
 };
 type CellSaveContext = CellDraftSubmission | { kind: "independent"; operationId: string };
 function captureSubmission(map: CellDraftMap, key: string, draft?: CellDraft): CellDraftSubmission | undefined {
