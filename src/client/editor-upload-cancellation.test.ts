@@ -4,25 +4,37 @@ import { BlockNoteEditor, type Block, type PartialBlock } from "@blocknote/core"
 import { withCollaboration } from "@blocknote/core/yjs";
 import { yUndoPluginKey } from "y-prosemirror";
 import * as Y from "yjs";
+import { EditorUploads, editorUploadsExtension, type UploadResult } from "./editor-uploads";
+import { uploadAttachment } from "./uploads";
+
+vi.mock("./uploads", () => ({ uploadAttachment: vi.fn() }));
 
 /**
  * An editor whose uploads stay pending until the test settles each one by file name. With `collaboration`, history
- * runs through the Yjs undo manager, as in the app.
+ * runs through the Yjs undo manager, as in the app. With `manager`, uploads go through the app's `EditorUploads`
+ * instead, and the test holds each request through the mocked `uploadAttachment`.
  */
-function editorWithHeldUploads(initialContent: PartialBlock[], { collaboration }: { collaboration?: Y.Doc } = {}) {
+function editorWithHeldUploads(
+  initialContent: PartialBlock[],
+  { collaboration, manager }: { collaboration?: Y.Doc; manager?: EditorUploads } = {},
+) {
   const finishes = new Map<string, (url: string) => void>();
-  const upload = vi.fn((file: File) => new Promise<string>((resolve) => finishes.set(file.name, resolve)));
+  const upload = vi.fn((file: File, blockId?: string): Promise<UploadResult> =>
+    manager ? manager.upload(file, blockId) : new Promise<string>((resolve) => finishes.set(file.name, resolve)),
+  );
+  const extensions = manager ? [editorUploadsExtension({ manager })] : [];
   const editor = collaboration
     ? BlockNoteEditor.create(
         withCollaboration({
           uploadFile: upload,
+          extensions,
           collaboration: {
             fragment: collaboration.getXmlFragment("document-store"),
             user: { name: "Test", color: "#123456" },
           },
         }),
       )
-    : BlockNoteEditor.create({ initialContent, uploadFile: upload });
+    : BlockNoteEditor.create({ initialContent, uploadFile: upload, extensions });
   const host = document.body.appendChild(document.createElement("div"));
   editor.mount(host);
   if (collaboration) editor.replaceBlocks(editor.document, initialContent);
@@ -348,6 +360,55 @@ describe("shipped native upload callers", () => {
       expect(outline()).toEqual(["Original destination and notes", "New caret position"]);
       expect(editor.undo()).toBe(true);
       expect(outline()).toEqual(["Original destination", "New caret position"]);
+    } finally {
+      close();
+    }
+  });
+
+  it("undoing a placeholder that took over an empty paragraph cancels its upload and starts the next file", async () => {
+    const requests: Array<{ signal: AbortSignal; finish: (id: string) => void }> = [];
+    vi.mocked(uploadAttachment).mockImplementation(
+      (_pageId, file, _progress, options) =>
+        new Promise((resolve) =>
+          requests.push({
+            signal: options!.signal!,
+            finish: (id) =>
+              resolve({ id, pageId: "page", name: file.name, mime: "application/octet-stream", size: file.size }),
+          }),
+        ),
+    );
+    const manager = new EditorUploads("page");
+    manager.setReady(true);
+    const { editor, paste, uploadedId, outline, close } = editorWithHeldUploads(
+      [
+        { id: "origin", type: "paragraph" },
+        { id: "after", type: "paragraph", content: "Next" },
+      ],
+      { collaboration: new Y.Doc(), manager },
+    );
+    try {
+      yUndoPluginKey.getState(editor.prosemirrorState)!.undoManager.clear();
+      editor.setTextCursorPosition("origin", "end");
+      paste(["one", "two"]);
+      await vi.waitFor(() => expect(requests).toHaveLength(1));
+      expect(uploadedId(0)).toBe("origin");
+      expect(outline()).toEqual(["file:one", "Next"]);
+
+      // Undo turns the placeholder back into the empty paragraph it took over, under the same ID.
+      expect(editor.undo()).toBe(true);
+      expect(outline()).toEqual(["", "Next"]);
+      expect(requests[0]!.signal.aborted).toBe(true);
+      expect(document.querySelector('[aria-label="Uploading one"]')).toBeNull();
+      // The next file starts without anyone retrying or cancelling the undone one.
+      await vi.waitFor(() => expect(requests).toHaveLength(2));
+
+      requests[0]!.finish("one");
+      requests[1]!.finish("two");
+      await vi.waitFor(() =>
+        expect(editor.getBlock(uploadedId(1))?.props).toMatchObject({ url: "/api/attachments/two" }),
+      );
+      expect(editor.getBlock("origin")?.type).toBe("paragraph");
+      expect(outline()).toEqual(["", "file:two", "Next"]);
     } finally {
       close();
     }

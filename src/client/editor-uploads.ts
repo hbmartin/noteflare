@@ -29,6 +29,8 @@ type Entry = {
   completed?: UploadResult;
 };
 const key = new PluginKey("notesLocalUploads");
+/** Whether a block still holds a file. Its first child carries the block's props, and every file block has a `url`. */
+const holdsFile = (block: PMNode) => block.firstChild !== null && "url" in block.firstChild.attrs;
 
 /** Device-local upload state. No File, blob URL, or progress enters the document. */
 export class EditorUploads {
@@ -177,12 +179,13 @@ export class EditorUploads {
     doc.descendants((node, pos) => {
       const id = node.attrs.id as string;
       const entry = this.entries.get(id);
-      if (!entry) return true;
+      if (!entry || !holdsFile(node)) return true;
       remaining.delete(id);
       decorations.push(Decoration.widget(pos + 1, () => entry.element, { key: entry.attachmentId, side: -1 }));
       return false;
     });
-    // Deletion/undo never lets a late upload recreate the removed block.
+    // A deleted block, or one that undo turned back into the block its placeholder took over under the same ID,
+    // never receives a late upload.
     for (const id of remaining) this.forget(id);
     return DecorationSet.create(doc, decorations);
   }
