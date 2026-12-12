@@ -34,15 +34,16 @@ export async function openNavigation(page: Page) {
 
 export async function completeEnrollment(page: Page, trust = false) {
   await expect(page.getByRole("heading", { name: "Protect your account" })).toBeVisible();
-  await page.getByLabel("Account password", { exact: true }).fill("password123");
   await page.getByRole("button", { name: "Set up authenticator app" }).click();
+  await page.getByLabel("Account password", { exact: true }).fill("password123");
+  await page.getByRole("button", { name: "Continue to authenticator setup" }).click();
   await expect(page.getByLabel("Setup key")).toBeVisible();
   const secret = new TextDecoder().decode(base32.decode(await page.getByLabel("Setup key").inputValue()));
   await page.getByLabel("Authenticator code").fill(await createOTP(secret).totp());
   if (trust) await page.getByLabel("Trust this browser for 30 days").check();
   await page.getByRole("button", { name: "Verify authenticator", exact: true }).click();
   await page.getByLabel("I saved my recovery codes").check();
-  await page.getByRole("button", { name: "Continue", exact: true }).click();
+  await page.getByRole("button", { name: "Finish setup", exact: true }).click();
 }
 
 export async function signInOwner(page: Page) {
@@ -73,7 +74,7 @@ export async function signInOwner(page: Page) {
     if (await heading.isVisible()) {
       await page.getByLabel("Email", { exact: true }).fill("owner@example.test");
       await page.getByLabel("Password", { exact: true }).fill("password123");
-      await page.getByRole("button", { name: "Continue", exact: true }).click();
+      await page.getByRole("button", { name: "Sign in with password", exact: true }).click();
     }
   }
   await expect(page.getByRole("button", { name: "Home", exact: true, includeHidden: true })).toBeAttached({

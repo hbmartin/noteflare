@@ -1538,74 +1538,47 @@ function SignInScreen({
       challenge.reset();
     }
   }
+  const accessFirst = challenge.access.available && challenge.access.required;
+  const accessButton = (
+    <button
+      type="button"
+      className={accessFirst ? "primary-button" : "auth-text-action"}
+      disabled={busy || !challenge.ready}
+      onClick={() => {
+        setBusy(true);
+        setError("");
+        void finishPendingServerSignOut()
+          .then(() =>
+            api("/api/auth/access/sign-in", {
+              method: "POST",
+              headers: { "x-turnstile-token": challenge.token },
+              body: json({}),
+            }),
+          )
+          .then(onComplete)
+          .catch((cause) => setError(signInFailure(cause, "Access sign-in failed.")))
+          .finally(() => {
+            setBusy(false);
+            challenge.reset();
+          });
+      }}
+    >
+      Sign in with Cloudflare Access
+    </button>
+  );
   return (
     <AuthLayout
       eyebrow="Private workspace"
       title="Pick up where your team left off."
       copy="Documents sync in realtime, remain available offline, and persist on Cloudflare’s edge."
     >
-      <form className="auth-form" onSubmit={submit}>
+      <div className="sign-in-methods">
         <h2>Sign in</h2>
-        {challenge.access.available && (
-          <button
-            type="button"
-            disabled={busy || !challenge.ready}
-            onClick={() => {
-              setBusy(true);
-              setError("");
-              void finishPendingServerSignOut()
-                .then(() =>
-                  api("/api/auth/access/sign-in", {
-                    method: "POST",
-                    headers: { "x-turnstile-token": challenge.token },
-                    body: json({}),
-                  }),
-                )
-                .then(onComplete)
-                .catch((cause) => setError(signInFailure(cause, "Access sign-in failed.")))
-                .finally(() => {
-                  setBusy(false);
-                  challenge.reset();
-                });
-            }}
-          >
-            Sign in with Cloudflare Access
-          </button>
-        )}
-
         {purgeNotice && <output>{purgeNotice}</output>}
-        {slackAvailable && (
-          <button
-            type="button"
-            disabled={busy || !challenge.ready}
-            onClick={() => {
-              setBusy(true);
-              setError("");
-              void finishPendingServerSignOut()
-                .then(() =>
-                  withAuthChallenge(challenge.token, () =>
-                    authClient.signIn.social({
-                      provider: "slack",
-                      callbackURL: "/",
-                      errorCallbackURL: "/?slackAuth=callback",
-                    }),
-                  ),
-                )
-                .then((result) => {
-                  if (result.error) throw new Error(result.error.message || "Slack sign-in failed.");
-                })
-                .catch((cause) => {
-                  setError(signInFailure(cause, "Slack sign-in failed."));
-                  setBusy(false);
-                  challenge.reset();
-                });
-            }}
-          >
-            Sign in with Slack
-          </button>
-        )}
+        {accessFirst && accessButton}
         <button
           type="button"
+          className={accessFirst ? "auth-text-action" : "primary-button"}
           disabled={busy || !challenge.ready}
           onClick={() => {
             setBusy(true);
@@ -1626,20 +1599,65 @@ function SignInScreen({
         >
           Sign in with a passkey
         </button>
-        <label>
-          Email
-          <input name="email" type="email" required autoFocus />
-        </label>
-        <label>
-          Password
-          <input name="password" type="password" required />
-        </label>
-        {challenge.element}
-        {error && <p className="form-error">{error}</p>}
-        <button className="primary-button" disabled={busy || !challenge.ready}>
-          {busy ? "Signing in…" : "Continue"}
-        </button>
-      </form>
+        <form className="auth-form sign-in-password" onSubmit={submit}>
+          <label htmlFor="sign-in-email">
+            Email
+            <input id="sign-in-email" name="email" type="email" autoComplete="username" spellCheck={false} required />
+          </label>
+          <label htmlFor="sign-in-password">
+            Password
+            <input id="sign-in-password" name="password" type="password" autoComplete="current-password" required />
+          </label>
+          {challenge.element}
+          <button className="sign-in-password-button" disabled={busy || !challenge.ready}>
+            Sign in with password
+          </button>
+        </form>
+        {(slackAvailable || (challenge.access.available && !accessFirst)) && (
+          <details className="auth-alternatives">
+            <summary>Other ways to sign in</summary>
+            <div>
+              {slackAvailable && (
+                <button
+                  type="button"
+                  className="auth-text-action"
+                  disabled={busy || !challenge.ready}
+                  onClick={() => {
+                    setBusy(true);
+                    setError("");
+                    void finishPendingServerSignOut()
+                      .then(() =>
+                        withAuthChallenge(challenge.token, () =>
+                          authClient.signIn.social({
+                            provider: "slack",
+                            callbackURL: "/",
+                            errorCallbackURL: "/?slackAuth=callback",
+                          }),
+                        ),
+                      )
+                      .then((result) => {
+                        if (result.error) throw new Error(result.error.message || "Slack sign-in failed.");
+                      })
+                      .catch((cause) => {
+                        setError(signInFailure(cause, "Slack sign-in failed."));
+                        setBusy(false);
+                        challenge.reset();
+                      });
+                  }}
+                >
+                  Sign in with Slack
+                </button>
+              )}
+              {challenge.access.available && !accessFirst && accessButton}
+            </div>
+          </details>
+        )}
+        {error && (
+          <p className="form-error" role="alert">
+            {error}
+          </p>
+        )}
+      </div>
     </AuthLayout>
   );
 }

@@ -48,7 +48,11 @@ describe("account protection screens", () => {
     render(<SecurityScreen initialStatus={status} />);
     expect(screen.getByRole("button", { name: "Create a passkey" })).toBeVisible();
     expect(screen.getByRole("button", { name: "Set up authenticator app" })).toBeVisible();
+    expect(screen.queryByLabelText("Account password")).not.toBeInTheDocument();
     expect(screen.getByLabelText("Trust this browser for 30 days")).not.toBeChecked();
+    fireEvent.click(screen.getByRole("button", { name: "Set up authenticator app" }));
+    expect(screen.getByLabelText("Account password")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Create a passkey" })).not.toBeInTheDocument();
     await act(async () => {});
     expect(api).not.toHaveBeenCalled();
   });
@@ -76,9 +80,10 @@ describe("account protection screens", () => {
       path === "/api/security/setup-totp" ? { totpURI: "otpauth://totp/NoteFlare?secret=SLACKPRIMARY" } : slackStatus,
     );
     render(<SecurityScreen initialStatus={slackStatus} />);
+    fireEvent.click(screen.getByRole("button", { name: "Set up authenticator app" }));
     expect(screen.queryByLabelText("Account password")).not.toBeInTheDocument();
     expect(screen.getByText(/recent Slack sign-in confirms the primary factor/)).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Set up authenticator app" }));
+    fireEvent.click(screen.getByRole("button", { name: "Continue to authenticator setup" }));
     await screen.findByLabelText("Setup key");
     expect(api).toHaveBeenCalledWith("/api/security/setup-totp", { method: "POST", body: "{}" });
   });
@@ -96,6 +101,7 @@ describe("account protection screens", () => {
     );
     vi.mocked(authClient.signIn.social).mockResolvedValue({ data: null, error: null } as never);
     render(<SecurityScreen initialStatus={slackStatus} />);
+    fireEvent.click(screen.getByRole("button", { name: "Set up authenticator app" }));
     await act(async () => {});
     expect(screen.queryByLabelText("Account password")).not.toBeInTheDocument();
     await act(async () => {
@@ -128,6 +134,7 @@ describe("account protection screens", () => {
     };
     vi.mocked(api).mockRejectedValue(new Error("Refresh unavailable"));
     render(<SecurityScreen initialStatus={slackStatus} />);
+    fireEvent.click(screen.getByRole("button", { name: "Set up authenticator app" }));
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1_001);
     });
@@ -148,6 +155,7 @@ describe("account protection screens", () => {
     });
     render(<SecurityScreen initialStatus={slackStatus} />);
     fireEvent.click(screen.getByRole("button", { name: "Set up authenticator app" }));
+    fireEvent.click(screen.getByRole("button", { name: "Continue to authenticator setup" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("Enter your password");
     expect(screen.getByLabelText("Account password")).toBeVisible();
     expect(api).toHaveBeenCalledWith("/api/security/status");
@@ -165,6 +173,7 @@ describe("account protection screens", () => {
     });
     render(<SecurityScreen initialStatus={slackStatus} />);
     fireEvent.click(screen.getByRole("button", { name: "Set up authenticator app" }));
+    fireEvent.click(screen.getByRole("button", { name: "Continue to authenticator setup" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("Verification required");
     expect(screen.queryByLabelText("Account password")).not.toBeInTheDocument();
   });
@@ -179,6 +188,7 @@ describe("account protection screens", () => {
     };
     vi.mocked(api).mockResolvedValue(status);
     render(<SecurityScreen initialStatus={slackStatus} />);
+    fireEvent.click(screen.getByRole("button", { name: "Set up authenticator app" }));
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1_001);
     });
@@ -195,15 +205,18 @@ describe("account protection screens", () => {
     render(<SecurityScreen initialStatus={{ ...status, passkeys: 1, fresh: true }} />);
     fireEvent.click(screen.getByRole("button", { name: "Generate recovery codes to finish setup" }));
     const acknowledgment = await screen.findByLabelText("I saved my recovery codes");
-    expect(screen.getByRole("button", { name: "Continue" })).toBeDisabled();
+    expect(screen.getByRole("heading", { name: "Save your recovery codes" })).toHaveFocus();
+    expect(screen.queryByRole("button", { name: "Verify with passkey" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Use a recovery code or operator reset" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Finish setup" })).toBeDisabled();
     fireEvent.click(acknowledgment);
-    expect(screen.getByRole("button", { name: "Continue" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Finish setup" })).toBeEnabled();
   });
 });
 
 describe("protection recovery flows", () => {
   it("reports resume-key clipboard failure and confirms a later successful copy", async () => {
-    const recovery: SecurityStatus = { ...status, state: "recovery_required", recoveryCanResume: true };
+    const recovery: SecurityStatus = { ...status, state: "challenge_required", passkeys: 1 };
     vi.mocked(api).mockImplementation(async (path) =>
       path === "/api/security/recover" ? { success: true, resumeKey: "save-this-key" } : recovery,
     );
@@ -219,6 +232,8 @@ describe("protection recovery flows", () => {
       fireEvent.change(code, { target: { value: "valid-code" } });
       fireEvent.submit(form);
       const copy = await screen.findByRole("button", { name: "Copy resume key" });
+      expect(screen.queryByRole("button", { name: "Verify with passkey" })).not.toBeInTheDocument();
+      expect(screen.getByRole("heading", { name: "Save your recovery resume key" })).toHaveFocus();
       fireEvent.click(copy);
       expect(await screen.findByRole("alert")).toHaveTextContent("Clipboard unavailable");
       expect(screen.queryByText("Recovery resume key copied.")).not.toBeInTheDocument();
@@ -261,13 +276,13 @@ describe("protection recovery flows", () => {
   });
   it("allows re-verification while codes are displayed without replacing the batch", async () => {
     let acknowledged = false;
-    let fresh = false;
+    let fresh = true;
     const complete = vi.fn();
     const enrolled = { ...status, totp: true, fresh: true };
     vi.mocked(api).mockImplementation(async (path) => {
       if (path === "/api/security/recovery-codes") return { codes: ["keep-this-code"], receipt: "same-batch" };
       if (path === "/api/security/acknowledge-codes") {
-        if (!fresh) throw new Error("Verify again to continue.");
+        if (!fresh) throw new ApiClientError(403, "SECURITY_REQUIRED", "Verify again to continue.");
         acknowledged = true;
         return { success: true };
       }
@@ -282,20 +297,53 @@ describe("protection recovery flows", () => {
     render(<SecurityScreen initialStatus={enrolled} onComplete={complete} />);
     fireEvent.click(screen.getByRole("button", { name: "Generate recovery codes to finish setup" }));
     fireEvent.click(await screen.findByLabelText("I saved my recovery codes"));
-    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    expect(screen.queryByLabelText("Authenticator code")).not.toBeInTheDocument();
+    fresh = false;
+    fireEvent.click(screen.getByRole("button", { name: "Finish setup" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("Verify again");
+    expect(screen.getByRole("heading", { name: "Verify to finish saving your recovery codes" })).toBeVisible();
+    expect(screen.queryByText("keep-this-code")).not.toBeInTheDocument();
     const input = screen.getByLabelText("Authenticator code");
     fireEvent.change(input, { target: { value: "123456" } });
     fireEvent.submit(input.closest("form")!);
-    await screen.findByText("Account protection verified. Continue to confirm your saved recovery codes.");
+    await screen.findByText("Account protection verified.");
+    expect(screen.getByLabelText("I saved my recovery codes")).toBeChecked();
     expect(screen.getByText("keep-this-code")).toBeVisible();
     expect(vi.mocked(api).mock.calls.filter(([path]) => path === "/api/security/recovery-codes")).toHaveLength(1);
-    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    fireEvent.click(screen.getByRole("button", { name: "Finish setup" }));
     await waitFor(() => expect(complete).toHaveBeenCalledOnce());
     expect(api).toHaveBeenCalledWith("/api/security/acknowledge-codes", {
       method: "POST",
       body: JSON.stringify({ receipt: "same-batch" }),
     });
+  });
+
+  it("offers a new batch after the server confirms the displayed codes expired", async () => {
+    const enrolled = { ...status, passkeys: 1, fresh: true };
+    let generated = 0;
+    vi.mocked(api).mockImplementation(async (path) => {
+      if (path === "/api/security/recovery-codes") {
+        generated++;
+        return { codes: [generated === 1 ? "old-batch-code" : "new-batch-code"], receipt: String(generated) };
+      }
+      if (path === "/api/security/acknowledge-codes") {
+        throw new ApiClientError(
+          403,
+          "SECURITY_REQUIRED",
+          "Those recovery codes were replaced or expired. Generate a new set.",
+        );
+      }
+      return enrolled;
+    });
+    render(<SecurityScreen initialStatus={enrolled} />);
+    fireEvent.click(screen.getByRole("button", { name: "Generate recovery codes to finish setup" }));
+    fireEvent.click(await screen.findByLabelText("I saved my recovery codes"));
+    fireEvent.click(screen.getByRole("button", { name: "Finish setup" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("replaced or expired");
+    expect(screen.queryByText("old-batch-code")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Generate new codes" }));
+    expect(await screen.findByText("new-batch-code")).toBeVisible();
+    expect(screen.getByLabelText("I saved my recovery codes")).not.toBeChecked();
   });
 
   it("offers password-protected resumption only when the server allows it", async () => {
@@ -305,19 +353,23 @@ describe("protection recovery flows", () => {
       recoveryCanResume: true,
       recoveryEnrollmentAllowed: true,
     };
-    vi.mocked(api).mockImplementation(async (path) =>
-      path === "/api/security/setup-totp"
-        ? { totpURI: "otpauth://totp/NoteFlare?secret=EXPIRED" }
-        : path === "/api/security/resume-recovery"
-          ? { success: true, resumeKey: "rotated-key" }
-          : recovery,
-    );
+    let current = recovery;
+    vi.mocked(api).mockImplementation(async (path) => {
+      if (path === "/api/security/setup-totp") return { totpURI: "otpauth://totp/NoteFlare?secret=EXPIRED" };
+      if (path === "/api/security/resume-recovery") return { success: true, resumeKey: "rotated-key" };
+      if (path === "/api/security/acknowledge-resume-key") current = recovery;
+      return current;
+    });
     render(<SecurityScreen initialStatus={recovery} />);
+    expect(screen.queryByRole("button", { name: "Resume recovery" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Set up authenticator app" }));
     const setup = screen.getByLabelText("Account password");
     fireEvent.change(setup, { target: { value: "password123" } });
     fireEvent.submit(setup.closest("form")!);
     await screen.findByLabelText("Setup key");
-    const input = screen.getByLabelText("Password to resume recovery");
+    current = { ...recovery, recoveryEnrollmentAllowed: false };
+    fireEvent(window, new Event("focus"));
+    const input = await screen.findByLabelText("Password to resume recovery");
     fireEvent.change(input, { target: { value: "password123" } });
     fireEvent.submit(input.closest("form")!);
     await screen.findByText("Recovery resumed. Save your new one-time resume key before continuing.");
@@ -395,7 +447,7 @@ describe("protection recovery flows", () => {
       />,
     );
     expect(screen.queryByRole("button", { name: "Resume recovery" })).not.toBeInTheDocument();
-    expect(screen.getByText(/Another recovery key is awaiting acknowledgment/)).toBeVisible();
+    expect(screen.getByRole("heading", { name: "Recovery is open on another device" })).toBeVisible();
     expect(screen.getByRole("button", { name: "Refresh status" })).toBeVisible();
     expect(screen.queryByText(/Use a recovery code or operator reset token/)).not.toBeInTheDocument();
   });
@@ -455,6 +507,7 @@ describe("protection recovery flows", () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("Bad gateway", { status: 502 })));
     vi.spyOn(console, "error").mockImplementation(() => {});
     render(<SecurityScreen initialStatus={status} />);
+    fireEvent.click(screen.getByRole("button", { name: "Set up authenticator app" }));
     const input = screen.getByLabelText("Account password");
     fireEvent.change(input, { target: { value: "password123" } });
     fireEvent.submit(input.closest("form")!);

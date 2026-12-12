@@ -903,6 +903,13 @@ describe("App error handling", () => {
     render(<App />);
     expect(await screen.findByText("Sign in normally, then connect Slack from Settings.")).toBeInTheDocument();
     expect(window.location.search).toBe("");
+    const passkey = screen.getByRole("button", { name: "Sign in with a passkey" });
+    const email = screen.getByLabelText("Email");
+    const other = await screen.findByText("Other ways to sign in");
+    expect(passkey.compareDocumentPosition(email) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(email.compareDocumentPosition(other) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(other.closest("details")).not.toHaveAttribute("open");
+    fireEvent.click(other);
     fireEvent.click(await screen.findByRole("button", { name: "Sign in with Slack" }));
     await waitFor(() =>
       expect(mocks.signInSocial).toHaveBeenCalledWith({
@@ -911,6 +918,22 @@ describe("App error handling", () => {
         errorCallbackURL: "/?slackAuth=callback",
       }),
     );
+  });
+
+  it("puts Cloudflare Access first when the installation requires it", async () => {
+    vi.mocked(api).mockImplementation(async (path) => {
+      if (path === "/api/install") return { initialized: true, access: { available: true, required: true } };
+      if (path === "/api/security/status") return { state: "signed_out" };
+      throw new Error(`Unexpected API request: ${path}`);
+    });
+    render(<App />);
+    const access = await screen.findByRole("button", { name: "Sign in with Cloudflare Access" });
+    const passkey = screen.getByRole("button", { name: "Sign in with a passkey" });
+    expect(access.compareDocumentPosition(passkey) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(access).toHaveClass("primary-button");
+    expect(passkey).not.toHaveClass("primary-button");
+    expect(screen.getByRole("button", { name: "Sign in with password" })).toBeVisible();
+    expect(screen.queryByText("Other ways to sign in")).not.toBeInTheDocument();
   });
 
   it("falls back from a stale explicit token to the server-owned pending claim", async () => {
@@ -1140,8 +1163,8 @@ describe("App error handling", () => {
     const email = await screen.findByLabelText("Email");
     fireEvent.change(email, { target: { value: "next@example.test" } });
     fireEvent.change(screen.getByLabelText("Password"), { target: { value: "password" } });
-    await waitFor(() => expect(screen.getByRole("button", { name: "Continue" })).toBeEnabled());
-    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Sign in with password" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Sign in with password" }));
     expect(
       await screen.findByText("Server sign-out could not be confirmed. Connect and try again."),
     ).toBeInTheDocument();
@@ -1149,7 +1172,7 @@ describe("App error handling", () => {
     expect(localStorage.getItem("notes:local-signout")).toBe("user\u0000workspace");
 
     mocks.signOut.mockResolvedValueOnce({ error: null });
-    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    fireEvent.click(screen.getByRole("button", { name: "Sign in with password" }));
     await waitFor(() => expect(mocks.signInEmail).toHaveBeenCalledOnce());
     expect(localStorage.getItem("notes:local-signout")).toBeNull();
   });
@@ -1587,8 +1610,8 @@ describe("App error handling", () => {
 
     fireEvent.change(await screen.findByLabelText("Email"), { target: { value: "editor@example.test" } });
     fireEvent.change(screen.getByLabelText("Password"), { target: { value: "password" } });
-    await waitFor(() => expect(screen.getByRole("button", { name: "Continue" })).toBeEnabled());
-    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Sign in with password" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Sign in with password" }));
 
     expect(await screen.findByText("Sign in failed.")).toBeInTheDocument();
   });
