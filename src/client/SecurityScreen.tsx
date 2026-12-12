@@ -1,6 +1,6 @@
 import { usePublicChallenge } from "./PublicChallenge";
 import { withAuthChallenge } from "./public-challenge-token";
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import QRCode from "react-qr-code";
 import type { SecurityStatus } from "../shared/security";
 import { ApiClientError, api, apiErrorMessage, authClient, json } from "./api";
@@ -19,6 +19,58 @@ type Methods = {
   browsers: Array<{ id: string; name: string; expires_at: number }>;
 };
 
+function SecretConfirmation({
+  value,
+  copyLabel,
+  savedLabel,
+  confirmLabel,
+  saved,
+  onCopy,
+  onSaved,
+  onConfirm,
+}: {
+  value: string;
+  copyLabel: string;
+  savedLabel: string;
+  confirmLabel: string;
+  saved: boolean;
+  onCopy: () => void;
+  onSaved: (saved: boolean) => void;
+  onConfirm: () => void;
+}) {
+  return (
+    <>
+      <pre className="recovery-codes">{value}</pre>
+      <button type="button" className="auth-text-action" onClick={onCopy}>
+        {copyLabel}
+      </button>
+      <label>
+        <input type="checkbox" checked={saved} onChange={(event) => onSaved(event.target.checked)} /> {savedLabel}
+      </label>
+      <button type="button" className="primary-button" disabled={!saved} onClick={onConfirm}>
+        {confirmLabel}
+      </button>
+    </>
+  );
+}
+
+const stepTitles = {
+  "save-resume-key": "Save your recovery resume key",
+  "save-codes": "Save your recovery codes",
+  "verify-codes": "Verify to finish saving your recovery codes",
+  "expired-codes": "Generate new recovery codes",
+  "enroll-factor": "Choose an authenticator app or passkey",
+  "enroll-authenticator": "Set up an authenticator app",
+  "confirm-authenticator": "Verify your authenticator",
+  "resume-recovery": "Resume recovery",
+  "wait-for-recovery": "Recovery is open on another device",
+  "use-recovery-code": "Recover your account",
+  "generate-codes": "Finish setting up account protection",
+  verify: "Verify your account",
+  "link-access": "Link Cloudflare Access",
+  settings: "",
+} as const;
+
 export function SecurityScreen({
   initialStatus,
   onComplete,
@@ -34,17 +86,21 @@ export function SecurityScreen({
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
-  const [setup, setSetup] = useState(false);
+  const [setupAuthenticator, setSetupAuthenticator] = useState(false);
+  const [verifyWithAuthenticator, setVerifyWithAuthenticator] = useState(false);
   const [uri, setUri] = useState("");
   const [codes, setCodes] = useState<string[]>([]);
   const [resumeKey, setResumeKey] = useState("");
   const [resumeKeySaved, setResumeKeySaved] = useState(false);
   const [receipt, setReceipt] = useState("");
   const [saved, setSaved] = useState(false);
+  const [codesNeedVerification, setCodesNeedVerification] = useState(false);
+  const [codesExpired, setCodesExpired] = useState(false);
   const [trust, setTrust] = useState(false);
   const [recover, setRecover] = useState(false);
   const [reset, setReset] = useState(false);
   const [hadSlackPrimary, setHadSlackPrimary] = useState(initialStatus?.slackPrimary?.available === true);
+  const stepHeading = useRef<HTMLHeadingElement>(null);
 
   const reload = useCallback(async () => {
     const next = await api<SecurityStatus>("/api/security/status");
@@ -102,7 +158,11 @@ export function SecurityScreen({
     try {
       await action();
     } catch (cause) {
-      if (hadSlackPrimary && cause instanceof ApiClientError && cause.code === "SECURITY_REQUIRED") {
+      if (
+        (hadSlackPrimary || status?.state === "recovery_required" || step === "generate-codes") &&
+        cause instanceof ApiClientError &&
+        cause.code === "SECURITY_REQUIRED"
+      ) {
         await reload().catch(() => undefined);
       }
       setError(cause instanceof Error ? cause.message : "Security request failed.");
@@ -111,20 +171,59 @@ export function SecurityScreen({
     }
   }
 
-  async function verified(preserveCodes = true) {
-    const next = await reload();
-    setRecover(false);
-    setSetup(false);
-    setUri("");
-    if (preserveCodes && codes.length > 0) {
-      setNotice("Account protection verified. Continue to confirm your saved recovery codes.");
-      return;
-    }
-    if (!next.codesSaved) {
+  async function updateCodeStep(cause: unknown) {
+    if (!(cause instanceof ApiClientError) || cause.code !== "SECURITY_REQUIRED") return;
+    const next = await reload().catch(() => undefined);
+    if (next && !next.fresh) setCodesNeedVerification(true);
+  }
+
+  async function generateCodes() {
+    try {
       const generated = await securityAction<{ codes: string[]; receipt: string }>("recovery-codes");
       setCodes(generated.codes);
       setReceipt(generated.receipt);
       setSaved(false);
+      setCodesExpired(false);
+      setCodesNeedVerification(false);
+    } catch (cause) {
+      if (codes.length > 0) await updateCodeStep(cause);
+      throw cause;
+    }
+  }
+
+  async function acknowledgeCodes() {
+    try {
+      await securityAction("acknowledge-codes", { receipt });
+    } catch (cause) {
+      // The server uses the same error code for expired proof and an unavailable batch.
+      if (
+        cause instanceof ApiClientError &&
+        cause.code === "SECURITY_REQUIRED" &&
+        cause.message === "Those recovery codes were replaced or expired. Generate a new set."
+      ) {
+        setCodesExpired(true);
+      }
+      await updateCodeStep(cause);
+      throw cause;
+    }
+    setCodes([]);
+    setReceipt("");
+    setSaved(false);
+    await verified(false);
+  }
+
+  async function verified(preserveCodes = true) {
+    const next = await reload();
+    setRecover(false);
+    setSetupAuthenticator(false);
+    setUri("");
+    if (preserveCodes && codes.length > 0) {
+      setCodesNeedVerification(!next.fresh);
+      if (next.fresh) setNotice("Account protection verified.");
+      return;
+    }
+    if (!next.codesSaved) {
+      await generateCodes();
       return;
     }
     if (trust) await securityAction("trust");
@@ -141,10 +240,12 @@ export function SecurityScreen({
 
   async function addPasskey() {
     const result = await authClient.passkey.addPasskey({ name: "My passkey" });
-    if (result.error)
+    if (result.error) {
+      if (status?.state === "recovery_required") await reload().catch(() => undefined);
       throw new Error(
         result.error.message || "Passkey setup was cancelled or is unavailable. Try an authenticator app.",
       );
+    }
     await verified();
   }
 
@@ -154,133 +255,101 @@ export function SecurityScreen({
     void run(() => action(values));
   }
 
-  if (!status) return <output>Loading account protection…</output>;
-  const enrollment = status.state === "enrollment_required" && !status.totp && !status.passkeys;
-  const recoveryEnrollment = status.state === "recovery_required";
-  const canManage =
-    (recoveryEnrollment ? status.recoveryEnrollmentAllowed === true : status.fresh || enrollment) &&
-    !status.recoveryKeyAcknowledgmentRequired;
-  const slackPrimary = status.slackPrimary?.available === true || status.accessPrimary?.available === true;
-  const identityProvider = status.accessPrimary?.available ? "Cloudflare Access" : "Slack";
-  const primaryFactorFormVisible =
-    codes.length === 0 &&
-    resumeKey.length === 0 &&
-    ((recoveryEnrollment && status.recoveryCanResume) ||
-      ((enrollment || setup || recoveryEnrollment) && !uri) ||
-      (!settings && !enrollment && recover));
+  const recoveryEnrollment = status?.state === "recovery_required";
+  const enrollment = status?.state === "enrollment_required" && !status.totp && !status.passkeys;
+  const canEnroll = Boolean(
+    (recoveryEnrollment ? status?.recoveryEnrollmentAllowed : enrollment || setupAuthenticator) &&
+    !status?.recoveryKeyAcknowledgmentRequired,
+  );
+  const canResume = recoveryEnrollment && status?.recoveryCanResume && !canEnroll;
+  const pendingElsewhere = recoveryEnrollment && status?.recoveryKeyPendingElsewhere;
+  const slackPrimary = status?.slackPrimary?.available === true || status?.accessPrimary?.available === true;
+  const identityProvider = status?.accessPrimary?.available ? "Cloudflare Access" : "Slack";
+  const accessLinkNeeded =
+    status?.accessIdentity?.available && !status.accessIdentity.linked && status.state === "ready";
+
+  let step: keyof typeof stepTitles = "verify";
+  if (resumeKey) step = "save-resume-key";
+  else if (codes.length > 0) {
+    if (codesNeedVerification) step = "verify-codes";
+    else step = codesExpired ? "expired-codes" : "save-codes";
+  } else if (canEnroll) {
+    if (uri) step = "confirm-authenticator";
+    else step = setupAuthenticator ? "enroll-authenticator" : "enroll-factor";
+  } else if (canResume) step = "resume-recovery";
+  else if (pendingElsewhere) step = "wait-for-recovery";
+  else if (recover || recoveryEnrollment) step = "use-recovery-code";
+  else if (status?.fresh && !status.codesSaved) step = "generate-codes";
+  else if (settings) step = "settings";
+  else if (accessLinkNeeded) step = "link-access";
+
+  const showSettings = step === "settings";
+  const showVerification =
+    step === "verify" || step === "verify-codes" || ((showSettings || step === "link-access") && !status?.fresh);
+  const passkeySelected = showVerification && Boolean(status?.passkeys && (!status.totp || !verifyWithAuthenticator));
+  const primaryFactorForm =
+    step === "enroll-authenticator" || step === "resume-recovery" || step === "use-recovery-code";
+  const offerSlackProof = primaryFactorForm && !slackPrimary && hadSlackPrimary;
+  const offerAccessProof = primaryFactorForm && status?.accessIdentity?.available && !status.accessPrimary?.available;
+  const showTrust =
+    !settings &&
+    (step === "enroll-factor" ||
+      step === "enroll-authenticator" ||
+      step === "confirm-authenticator" ||
+      step === "verify");
+
+  const visibleStep = status ? step : undefined;
+  useEffect(() => {
+    if (visibleStep && visibleStep !== "settings") stepHeading.current?.focus();
+  }, [visibleStep, passkeySelected]);
+
+  useEffect(() => {
+    if (!recoveryEnrollment || !canEnroll || busy) return undefined;
+    const refreshRecovery = () => void reload().catch(() => undefined);
+    window.addEventListener("focus", refreshRecovery);
+    return () => window.removeEventListener("focus", refreshRecovery);
+  }, [busy, canEnroll, recoveryEnrollment, reload]);
+
+  if (!status) return error ? <p role="alert">{error}</p> : <output>Loading account protection…</output>;
+  const canManage = status.fresh && !status.recoveryKeyAcknowledgmentRequired;
+  const showAccessLink =
+    status.accessIdentity?.available && status.state === "ready" && (step === "link-access" || showSettings);
+  const showBackToVerification = !settings && !recoveryEnrollment && step === "use-recovery-code";
+
   return (
     <section className={settings ? "security-settings" : "security-gate"} aria-label="Account protection">
       <h2>{settings ? "Security" : "Protect your account"}</h2>
-      <p>Every account requires an authenticator app or a passkey. Passkeys use your device PIN or biometrics.</p>
       <div aria-live="polite">{notice && <p>{notice}</p>}</div>
       {error && (
         <p className="form-error" role="alert">
           {error}
         </p>
       )}
-      {challenge.element}
-      {status.accessIdentity?.available && status.state === "ready" && (
-        <div>
-          <h3>Cloudflare Access</h3>
-          {status.accessIdentity.linked ? (
-            <p>This account is linked to Cloudflare Access. Account protection is still required.</p>
-          ) : (
-            <>
-              <p>Explicitly link the identity signed in at your installation’s Access gateway to this account.</p>
-              <button
-                disabled={busy || !status.fresh}
-                onClick={() =>
-                  void run(async () => {
-                    await api("/api/auth/access/link", { method: "POST", body: json({}) });
-                    await reload();
-                    if (!settings) await onComplete?.();
-                  })
-                }
-              >
-                Link current Access identity
-              </button>
-              {!status.fresh && <p>Verify account protection again to link your identity.</p>}
-            </>
-          )}
-        </div>
-      )}
+      <div hidden={!passkeySelected && !offerSlackProof && !offerAccessProof}>{challenge.element}</div>
       <fieldset disabled={busy} className="security-controls">
-        {!slackPrimary && hadSlackPrimary && primaryFactorFormVisible && (
-          <div>
-            <p>Your recent Slack sign-in expired. Enter your password below or sign in with Slack again.</p>
-            <button
-              type="button"
-              onClick={() =>
-                void run(async () => {
-                  const result = await withAuthChallenge(challenge.token, () =>
-                    authClient.signIn.social({
-                      provider: "slack",
-                      callbackURL: settings ? "/?view=settings" : "/",
-                      errorCallbackURL: settings ? "/?view=settings&slackAuth=callback" : "/?slackAuth=callback",
-                    }),
-                  );
-                  challenge.reset();
-                  if (result.error) throw new Error(result.error.message || "Slack sign-in failed.");
-                })
-              }
-            >
-              Sign in with Slack again
-            </button>
-          </div>
+        {stepTitles[step] && (
+          <h3 ref={stepHeading} tabIndex={-1}>
+            {stepTitles[step]}
+          </h3>
         )}
-        {status.accessIdentity?.available && primaryFactorFormVisible && !status.accessPrimary?.available && (
-          <button
-            type="button"
-            disabled={!challenge.ready}
-            onClick={() =>
-              void run(async () => {
-                try {
-                  await api("/api/auth/access/sign-in", {
-                    method: "POST",
-                    headers: { "x-turnstile-token": challenge.token },
-                    body: json({}),
-                  });
-                  await reload();
-                } finally {
-                  challenge.reset();
-                }
-              })
-            }
-          >
-            Verify primary factor with Cloudflare Access
-          </button>
-        )}
-        {resumeKey ? (
+
+        {step === "save-resume-key" && (
           <>
-            <h3>Save your recovery resume key</h3>
-            <p>
-              Store this key privately. It appears only now and is needed with your password or a fresh Slack sign-in if
-              this recovery session is lost. It expires 24 hours after recovery started.
-            </p>
-            <pre className="recovery-codes">{resumeKey}</pre>
-            <button
-              type="button"
-              onClick={() =>
+            <p>Save this key privately. You may need it to resume recovery within 24 hours.</p>
+            <SecretConfirmation
+              value={resumeKey}
+              copyLabel="Copy resume key"
+              savedLabel="I saved my recovery resume key"
+              confirmLabel="Continue"
+              saved={resumeKeySaved}
+              onSaved={setResumeKeySaved}
+              onCopy={() =>
                 void run(async () => {
                   await navigator.clipboard.writeText(resumeKey);
                   setNotice("Recovery resume key copied.");
                 })
               }
-            >
-              Copy resume key
-            </button>
-            <label>
-              <input
-                type="checkbox"
-                checked={resumeKeySaved}
-                onChange={(event) => setResumeKeySaved(event.target.checked)}
-              />{" "}
-              I saved my recovery resume key
-            </label>
-            <button
-              type="button"
-              disabled={!resumeKeySaved}
-              onClick={() =>
+              onConfirm={() =>
                 void run(async () => {
                   try {
                     await securityAction("acknowledge-resume-key", { resumeKey });
@@ -298,337 +367,243 @@ export function SecurityScreen({
                   setNotice("Recovery resume key saved.");
                 })
               }
-            >
-              Continue
-            </button>
+            />
           </>
-        ) : codes.length > 0 ? (
+        )}
+
+        {step === "save-codes" && (
           <>
-            <h3>Save your recovery codes</h3>
-            <p>
-              Each code works once after a fresh primary sign-in. These codes are shown only here; store them somewhere
-              safe.
-            </p>
-            <pre className="recovery-codes">{codes.join("\n")}</pre>
-            <button
-              type="button"
-              onClick={() =>
+            <p>Save these codes somewhere safe. Each code works once and appears only here.</p>
+            <SecretConfirmation
+              value={codes.join("\n")}
+              copyLabel="Copy codes"
+              savedLabel="I saved my recovery codes"
+              confirmLabel={settings ? "Save recovery codes" : "Finish setup"}
+              saved={saved}
+              onSaved={setSaved}
+              onCopy={() =>
                 void run(async () => {
                   await navigator.clipboard.writeText(codes.join("\n"));
                   setNotice("Recovery codes copied.");
                 })
               }
-            >
-              Copy recovery codes
+              onConfirm={() => void run(acknowledgeCodes)}
+            />
+          </>
+        )}
+
+        {(step === "generate-codes" || step === "expired-codes") && (
+          <button type="button" className="primary-button" onClick={() => void run(generateCodes)}>
+            {step === "expired-codes" ? "Generate new codes" : "Generate recovery codes to finish setup"}
+          </button>
+        )}
+
+        {step === "enroll-factor" && (
+          <>
+            <p>Passkeys use your device PIN or biometrics.</p>
+            <button type="button" className="primary-button" onClick={() => void run(addPasskey)}>
+              Create a passkey
             </button>
+            <button type="button" className="auth-text-action" onClick={() => setSetupAuthenticator(true)}>
+              Set up authenticator app
+            </button>
+          </>
+        )}
+
+        {step === "enroll-authenticator" && (
+          <form
+            className="auth-form"
+            onSubmit={(event) =>
+              submit(event, async (values) => {
+                const result = await securityAction<{ totpURI: string }>(
+                  "setup-totp",
+                  slackPrimary ? {} : { password: values.get("password") },
+                );
+                setUri(result.totpURI);
+              })
+            }
+          >
+            {slackPrimary ? (
+              <p>Your recent {identityProvider} sign-in confirms the primary factor for authenticator setup.</p>
+            ) : (
+              <label>
+                Account password
+                <input name="password" type="password" autoComplete="current-password" required />
+              </label>
+            )}
+            <button className="primary-button">Continue to authenticator setup</button>
+          </form>
+        )}
+
+        {step === "confirm-authenticator" && (
+          <form
+            className="auth-form"
+            onSubmit={(event) =>
+              submit(event, async (values) => {
+                await securityAction("confirm-totp", { code: values.get("code") });
+                await verified();
+              })
+            }
+          >
+            <p>Scan this QR code in your authenticator app, or enter the setup key manually.</p>
+            <div className="security-qr">
+              <QRCode value={uri} size={192} />
+            </div>
             <label>
-              <input type="checkbox" checked={saved} onChange={(event) => setSaved(event.target.checked)} /> I saved my
-              recovery codes
+              Setup key
+              <input value={new URL(uri).searchParams.get("secret") ?? ""} readOnly />
             </label>
+            <label>
+              Authenticator code
+              <input
+                name="code"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                pattern="[0-9]{6}"
+                maxLength={6}
+                required
+              />
+            </label>
+            <button className="primary-button">Verify authenticator</button>
+          </form>
+        )}
+
+        {(step === "enroll-authenticator" || step === "confirm-authenticator") && (
+          <button
+            type="button"
+            className="auth-text-action"
+            onClick={() => {
+              setSetupAuthenticator(false);
+              setUri("");
+            }}
+          >
+            {settings ? "Cancel setup" : "Back to passkey setup"}
+          </button>
+        )}
+
+        {step === "resume-recovery" && (
+          <form
+            className="auth-form"
+            onSubmit={(event) =>
+              submit(event, async (values) => {
+                const result = await securityAction<{ success: boolean; resumeKey: string }>("resume-recovery", {
+                  ...(slackPrimary ? {} : { password: values.get("password") }),
+                  ...(status.recoveryResumeRequiresKey ? { resumeKey: values.get("resumeKey") } : {}),
+                });
+                setUri("");
+                setSetupAuthenticator(false);
+                setResumeKey(result.resumeKey);
+                setResumeKeySaved(false);
+                await reload();
+                setNotice("Recovery resumed. Save your new one-time resume key before continuing.");
+              })
+            }
+          >
+            <p>
+              {status.recoveryKeyAcknowledgmentRequired
+                ? "The resume key for this session was not saved. Verify again to get a new one."
+                : "Resume recovery with fresh proof and save your recovery resume key before restoring account protection."}
+            </p>
+            {slackPrimary ? (
+              <p>Your recent {identityProvider} sign-in confirms the primary factor for this recovery step.</p>
+            ) : (
+              <label>
+                Password to resume recovery
+                <input name="password" type="password" autoComplete="current-password" required />
+              </label>
+            )}
+            {status.recoveryResumeRequiresKey && (
+              <label>
+                Recovery resume key
+                <input name="resumeKey" autoComplete="off" required />
+              </label>
+            )}
+            <button className="primary-button">Resume recovery</button>
+          </form>
+        )}
+
+        {step === "wait-for-recovery" && (
+          <>
+            <p>Refresh after saving the recovery resume key in the other session.</p>
             <button
               type="button"
-              disabled={!saved}
+              className="primary-button"
               onClick={() =>
                 void run(async () => {
-                  await securityAction("acknowledge-codes", { receipt });
-                  setCodes([]);
-                  await verified(false);
+                  await reload();
                 })
               }
             >
-              Continue
+              Refresh status
             </button>
           </>
-        ) : (
-          <>
-            {!status.codesSaved && status.fresh && (
-              <button type="button" onClick={() => void run(verified)}>
-                Generate recovery codes to finish setup
-              </button>
-            )}
-            {recoveryEnrollment && status.recoveryCanResume && (
-              <form
-                className="auth-form"
-                onSubmit={(event) =>
-                  submit(event, async (values) => {
-                    const result = await securityAction<{ success: boolean; resumeKey: string }>("resume-recovery", {
-                      ...(slackPrimary ? {} : { password: values.get("password") }),
-                      ...(status.recoveryResumeRequiresKey ? { resumeKey: values.get("resumeKey") } : {}),
-                    });
-                    setUri("");
-                    setResumeKey(result.resumeKey);
-                    setResumeKeySaved(false);
-                    await reload();
-                    setNotice("Recovery resumed. Save your new one-time resume key before continuing.");
-                  })
-                }
-              >
-                <p>If your ten-minute setup session expires, resume here within 24 hours of recovery.</p>
-                {slackPrimary ? (
-                  <p>Your recent {identityProvider} sign-in confirms the primary factor for this recovery step.</p>
-                ) : (
-                  <label>
-                    Password to resume recovery
-                    <input name="password" type="password" autoComplete="current-password" required />
-                  </label>
-                )}
-                {status.recoveryResumeRequiresKey && (
-                  <label>
-                    Recovery resume key
-                    <input name="resumeKey" autoComplete="off" required />
-                  </label>
-                )}
-                <button>Resume recovery</button>
-              </form>
-            )}
-            {status.recoveryKeyAcknowledgmentRequired && (
-              <p>
-                {status.recoveryCanResume
-                  ? "The key shown for this session was not saved. Resume recovery with fresh proof to issue another key."
-                  : "The unsaved recovery key expired. Use a recovery code or operator reset token to recover again."}
-              </p>
-            )}
-            {recoveryEnrollment && !status.recoveryEnrollmentAllowed && !status.recoveryKeyAcknowledgmentRequired && (
-              <>
-                <p>
-                  {status.recoveryKeyPendingElsewhere
-                    ? "Another recovery key is awaiting acknowledgment. Refresh status after it is saved or expires."
-                    : status.recoveryCanResume
-                      ? "Resume recovery with fresh proof and save your recovery resume key before restoring account protection."
-                      : "Use a recovery code or operator reset token to recover account protection."}
-                </p>
-                {status.recoveryKeyPendingElsewhere && (
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() =>
-                      void run(async () => {
-                        await reload();
-                      })
-                    }
-                  >
-                    Refresh status
-                  </button>
-                )}
-              </>
-            )}
-            {(recoveryEnrollment ? status.recoveryEnrollmentAllowed : enrollment || setup) &&
-              !status.recoveryKeyAcknowledgmentRequired && (
-                <>
-                  <h3>
-                    {recoveryEnrollment ? "Restore account protection" : "Choose an authenticator app or passkey"}
-                  </h3>
-                  <button type="button" onClick={() => void run(addPasskey)}>
-                    Create a passkey
-                  </button>
-                  {!uri ? (
-                    <form
-                      className="auth-form"
-                      onSubmit={(event) =>
-                        submit(event, async (values) => {
-                          const result = await securityAction<{ totpURI: string }>(
-                            "setup-totp",
-                            slackPrimary ? {} : { password: values.get("password") },
-                          );
-                          setUri(result.totpURI);
-                        })
-                      }
-                    >
-                      {slackPrimary ? (
-                        <p>
-                          Your recent {identityProvider} sign-in confirms the primary factor for authenticator setup.
-                        </p>
-                      ) : (
-                        <label>
-                          Account password
-                          <input name="password" type="password" autoComplete="current-password" required />
-                        </label>
-                      )}
-                      <button>Set up authenticator app</button>
-                    </form>
-                  ) : (
-                    <form
-                      className="auth-form"
-                      onSubmit={(event) =>
-                        submit(event, async (values) => {
-                          await securityAction("confirm-totp", { code: values.get("code") });
-                          await verified();
-                        })
-                      }
-                    >
-                      <p>Scan this QR code in your authenticator app, or enter the setup key manually.</p>
-                      <div className="security-qr">
-                        <QRCode value={uri} size={192} />
-                      </div>
-                      <label>
-                        Setup key
-                        <input value={new URL(uri).searchParams.get("secret") ?? ""} readOnly />
-                      </label>
-                      <label>
-                        Authenticator code
-                        <input
-                          name="code"
-                          inputMode="numeric"
-                          autoComplete="one-time-code"
-                          pattern="[0-9]{6}"
-                          maxLength={6}
-                          required
-                        />
-                      </label>
-                      <button>Verify authenticator</button>
-                    </form>
-                  )}
-                  {settings && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSetup(false);
-                        setUri("");
-                      }}
-                    >
-                      Cancel setup
-                    </button>
-                  )}
-                </>
-              )}
-            {!settings && (
+        )}
+
+        {step === "use-recovery-code" && (
+          <form
+            className="auth-form"
+            onSubmit={(event) =>
+              submit(event, async (values) => {
+                const result = await securityAction<{ success: boolean; resumeKey: string }>("recover", {
+                  ...(slackPrimary ? {} : { password: values.get("password") }),
+                  code: values.get("code"),
+                  reset,
+                });
+                setResumeKey(result.resumeKey);
+                setResumeKeySaved(false);
+                setRecover(false);
+                setReset(false);
+                await reload();
+              })
+            }
+          >
+            <p>Use a recovery code or operator reset token to recover account protection.</p>
+            {slackPrimary ? (
+              <p>Your recent {identityProvider} sign-in confirms the primary factor for recovery.</p>
+            ) : (
               <label>
-                <input type="checkbox" checked={trust} onChange={(event) => setTrust(event.target.checked)} /> Trust
-                this browser for 30 days
+                Account password
+                <input name="password" type="password" autoComplete="current-password" required />
               </label>
             )}
-            {settings && (
-              <>
-                <p>Verify a factor again before changing security settings. At least one active method must remain.</p>
-                <button type="button" disabled={!canManage} onClick={() => setSetup(true)}>
-                  Add or replace an authenticator
-                </button>
-                <button type="button" disabled={!canManage} onClick={() => void run(addPasskey)}>
-                  Add passkey
-                </button>
-                {status.totp && (
-                  <button
-                    type="button"
-                    disabled={!status.fresh}
-                    onClick={() =>
-                      void run(async () => {
-                        await securityAction("remove-factor", { kind: "totp" });
-                        await reload();
-                      })
-                    }
-                  >
-                    Remove authenticator app
-                  </button>
-                )}
-                {methods.passkeys.map((key) => (
-                  <p key={key.id}>
-                    {key.name || "Passkey"}{" "}
-                    <button
-                      type="button"
-                      disabled={!status.fresh}
-                      onClick={() =>
-                        void run(async () => {
-                          await securityAction("remove-factor", { kind: "passkey", id: key.id });
-                          await reload();
-                        })
-                      }
-                    >
-                      Remove passkey
-                    </button>
-                  </p>
-                ))}
-                <button
-                  type="button"
-                  disabled={!status.fresh}
-                  onClick={() =>
-                    void run(async () => {
-                      const result = await securityAction<{ codes: string[]; receipt: string }>("recovery-codes");
-                      setCodes(result.codes);
-                      setReceipt(result.receipt);
-                      setSaved(false);
-                    })
-                  }
-                >
-                  Replace recovery codes
-                </button>
-                <h3>Trusted browsers</h3>
-                {methods.browsers.length === 0 && <p>No trusted browsers.</p>}
-                {methods.browsers.map((browser) => (
-                  <p key={browser.id}>
-                    {browser.name} — expires {new Date(browser.expires_at).toLocaleDateString()}{" "}
-                    <button
-                      type="button"
-                      disabled={!status.fresh}
-                      onClick={() =>
-                        void run(async () => {
-                          await securityAction("revoke-trust", { id: browser.id });
-                          await reload();
-                        })
-                      }
-                    >
-                      Revoke browser
-                    </button>
-                  </p>
-                ))}
-              </>
-            )}
-            {!settings && !enrollment && (
-              <>
-                <button type="button" onClick={() => setRecover(!recover)}>
-                  Use a recovery code or operator reset
-                </button>
-                {recover && (
-                  <form
-                    className="auth-form"
-                    onSubmit={(event) =>
-                      submit(event, async (values) => {
-                        const result = await securityAction<{ success: boolean; resumeKey: string }>("recover", {
-                          ...(slackPrimary ? {} : { password: values.get("password") }),
-                          code: values.get("code"),
-                          reset,
-                        });
-                        setResumeKey(result.resumeKey);
-                        setResumeKeySaved(false);
-                        setRecover(false);
-                        await reload();
-                      })
-                    }
-                  >
-                    {slackPrimary ? (
-                      <p>Your recent {identityProvider} sign-in confirms the primary factor for recovery.</p>
-                    ) : (
-                      <label>
-                        Account password
-                        <input name="password" type="password" autoComplete="current-password" required />
-                      </label>
-                    )}
-                    <label>
-                      {reset ? "Operator reset token" : "Recovery code"}
-                      <input name="code" autoComplete="off" required />
-                    </label>
-                    <label>
-                      <input type="checkbox" checked={reset} onChange={(event) => setReset(event.target.checked)} /> I
-                      have an operator reset token
-                    </label>
-                    <p>
-                      Recovery signs out other sessions and revokes trusted browsers. You must restore account
-                      protection before entering the workspace.
-                    </p>
-                    <button>Recover account</button>
-                  </form>
-                )}
-              </>
-            )}
-          </>
+            <label>
+              {reset ? "Operator reset token" : "Recovery code"}
+              <input name="code" autoComplete="off" required />
+            </label>
+            <label className="security-checkbox">
+              <input type="checkbox" checked={reset} onChange={(event) => setReset(event.target.checked)} /> I have an
+              operator reset token
+            </label>
+            <p>Recovery signs out other sessions and revokes trusted browsers.</p>
+            <button className="primary-button">Recover account</button>
+          </form>
         )}
-        {!enrollment && !setup && (
+        {showBackToVerification && (
+          <button
+            type="button"
+            className="auth-text-action"
+            onClick={() => {
+              setRecover(false);
+              setReset(false);
+            }}
+          >
+            Back to verification
+          </button>
+        )}
+
+        {showVerification && (
           <>
-            {status.passkeys > 0 && (
-              <button type="button" disabled={!challenge.ready} onClick={() => void run(passkeySignIn)}>
+            {passkeySelected && (
+              <button
+                type="button"
+                className="primary-button"
+                disabled={!challenge.ready}
+                onClick={() => void run(passkeySignIn)}
+              >
                 Verify with passkey
               </button>
             )}
-            {status.totp && (
+            {!passkeySelected && status.totp && (
               <form
                 className="auth-form"
                 onSubmit={(event) =>
@@ -653,26 +628,192 @@ export function SecurityScreen({
                     required
                   />
                 </label>
-                <button>Verify code</button>
+                <button className="primary-button">Verify code</button>
               </form>
             )}
+            {Boolean(status.passkeys && status.totp) && (
+              <button
+                type="button"
+                className="auth-text-action"
+                onClick={() => setVerifyWithAuthenticator(passkeySelected)}
+              >
+                {passkeySelected ? "Use an authenticator code" : "Use a passkey"}
+              </button>
+            )}
+          </>
+        )}
+        {step === "verify" && (
+          <button type="button" className="auth-text-action" onClick={() => setRecover(true)}>
+            Use a recovery code or operator reset
+          </button>
+        )}
+
+        {offerSlackProof && (
+          <div>
+            <p>Your recent Slack sign-in expired. Enter your password or sign in with Slack again.</p>
+            <button
+              type="button"
+              className="auth-text-action"
+              disabled={!challenge.ready}
+              onClick={() =>
+                void run(async () => {
+                  const result = await withAuthChallenge(challenge.token, () =>
+                    authClient.signIn.social({
+                      provider: "slack",
+                      callbackURL: settings ? "/?view=settings" : "/",
+                      errorCallbackURL: settings ? "/?view=settings&slackAuth=callback" : "/?slackAuth=callback",
+                    }),
+                  );
+                  challenge.reset();
+                  if (result.error) throw new Error(result.error.message || "Slack sign-in failed.");
+                })
+              }
+            >
+              Sign in with Slack again
+            </button>
+          </div>
+        )}
+        {offerAccessProof && (
+          <button
+            type="button"
+            className="auth-text-action"
+            disabled={!challenge.ready}
+            onClick={() =>
+              void run(async () => {
+                try {
+                  await api("/api/auth/access/sign-in", {
+                    method: "POST",
+                    headers: { "x-turnstile-token": challenge.token },
+                    body: json({}),
+                  });
+                  await reload();
+                } finally {
+                  challenge.reset();
+                }
+              })
+            }
+          >
+            Verify primary factor with Cloudflare Access
+          </button>
+        )}
+
+        {showTrust && (
+          <label>
+            <input type="checkbox" checked={trust} onChange={(event) => setTrust(event.target.checked)} /> Trust this
+            browser for 30 days
+          </label>
+        )}
+
+        {showAccessLink && (
+          <div>
+            {showSettings && <h3>Cloudflare Access</h3>}
+            {status.accessIdentity?.linked ? (
+              <p>This account is linked to Cloudflare Access. Account protection is still required.</p>
+            ) : (
+              <>
+                <p>Explicitly link the identity signed in at your installation’s Access gateway to this account.</p>
+                <button
+                  type="button"
+                  className={step === "link-access" ? "primary-button" : undefined}
+                  disabled={!status.fresh}
+                  onClick={() =>
+                    void run(async () => {
+                      await api("/api/auth/access/link", { method: "POST", body: json({}) });
+                      await reload();
+                      if (!settings) await onComplete?.();
+                    })
+                  }
+                >
+                  Link current Access identity
+                </button>
+                {!status.fresh && <p>Verify account protection again to link your identity.</p>}
+              </>
+            )}
+          </div>
+        )}
+
+        {showSettings && (
+          <>
+            <p>Verify a factor again before changing security settings. At least one active method must remain.</p>
+            <button type="button" disabled={!canManage} onClick={() => setSetupAuthenticator(true)}>
+              Add or replace an authenticator
+            </button>
+            <button type="button" disabled={!canManage} onClick={() => void run(addPasskey)}>
+              Add passkey
+            </button>
+            {status.totp && (
+              <button
+                type="button"
+                disabled={!status.fresh}
+                onClick={() =>
+                  void run(async () => {
+                    await securityAction("remove-factor", { kind: "totp" });
+                    await reload();
+                  })
+                }
+              >
+                Remove authenticator app
+              </button>
+            )}
+            {methods.passkeys.map((key) => (
+              <p key={key.id}>
+                {key.name || "Passkey"}{" "}
+                <button
+                  type="button"
+                  disabled={!status.fresh}
+                  onClick={() =>
+                    void run(async () => {
+                      await securityAction("remove-factor", { kind: "passkey", id: key.id });
+                      await reload();
+                    })
+                  }
+                >
+                  Remove passkey
+                </button>
+              </p>
+            ))}
+            <button type="button" disabled={!status.fresh} onClick={() => void run(generateCodes)}>
+              Replace recovery codes
+            </button>
+            <h3>Trusted browsers</h3>
+            {methods.browsers.length === 0 && <p>No trusted browsers.</p>}
+            {methods.browsers.map((browser) => (
+              <p key={browser.id}>
+                {browser.name} — expires {new Date(browser.expires_at).toLocaleDateString()}{" "}
+                <button
+                  type="button"
+                  disabled={!status.fresh}
+                  onClick={() =>
+                    void run(async () => {
+                      await securityAction("revoke-trust", { id: browser.id });
+                      await reload();
+                    })
+                  }
+                >
+                  Revoke browser
+                </button>
+              </p>
+            ))}
           </>
         )}
       </fieldset>
       {!settings && (
-        <button
-          type="button"
-          disabled={busy}
-          onClick={() =>
-            void run(async () => {
-              const result = await authClient.signOut();
-              if (result.error) throw new Error(result.error.message || "Sign out failed.");
-              await onComplete?.();
-            })
-          }
-        >
-          Sign out
-        </button>
+        <footer className="security-footer">
+          <button
+            type="button"
+            className="auth-text-action"
+            disabled={busy}
+            onClick={() =>
+              void run(async () => {
+                const result = await authClient.signOut();
+                if (result.error) throw new Error(result.error.message || "Sign out failed.");
+                await onComplete?.();
+              })
+            }
+          >
+            Sign out
+          </button>
+        </footer>
       )}
     </section>
   );

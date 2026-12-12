@@ -136,7 +136,8 @@ select:focus-visible {
   display: grid;
   gap: 18px;
 }
-.auth-form h2 {
+.auth-form h2,
+.sign-in-methods h2 {
   font-family: Georgia, serif;
   font-size: 32px;
   font-weight: 400;
@@ -158,6 +159,49 @@ select:focus-visible {
   padding: 12px 13px;
   color: var(--ink);
   box-shadow: inset 0 1px 2px #25231f08;
+}
+
+.sign-in-methods {
+  display: grid;
+  gap: 16px;
+  width: min(400px, 100%);
+  min-width: 0;
+}
+.sign-in-password {
+  width: 100%;
+  padding-block-start: 16px;
+  border-block-start: 1px solid var(--line);
+  gap: 12px;
+}
+.sign-in-password-button {
+  min-block-size: 42px;
+  padding: 8px 14px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--surface);
+  color: var(--ink);
+  cursor: pointer;
+}
+.sign-in-password-button:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+.sign-in-password-button:disabled,
+.auth-text-action:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+.auth-alternatives summary {
+  display: list-item;
+  width: fit-content;
+  min-block-size: 32px;
+  padding-block: 5px;
+  cursor: pointer;
+}
+.auth-alternatives > div {
+  display: grid;
+  justify-items: start;
+  gap: 4px;
+  padding-inline-start: 12px;
 }
 
 .theme-compact {
@@ -3525,9 +3569,9 @@ span.date-mention-chip {
 }
 
 .security-gate {
-  max-width: 520px;
-  margin: 5vh auto;
-  padding: 28px;
+  width: min(520px, calc(100% - 24px));
+  margin: clamp(12px, 5vh, 44px) auto;
+  padding: clamp(16px, 4vw, 28px);
 }
 .security-settings {
   margin-block: 24px;
@@ -3553,6 +3597,20 @@ span.date-mention-chip {
   flex-direction: column;
   align-items: stretch;
 }
+.security-controls .auth-form .security-checkbox {
+  flex-direction: row;
+  align-items: center;
+}
+.security-controls .auth-form input[type="checkbox"] {
+  width: auto;
+}
+.security-controls h3,
+.security-controls p {
+  margin: 0;
+}
+.security-controls p {
+  line-height: 1.5;
+}
 .security-qr {
   background: white;
   padding: 16px;
@@ -3560,7 +3618,11 @@ span.date-mention-chip {
 }
 .recovery-codes {
   padding: 16px;
-  overflow-x: auto;
+  margin: 0;
+  background: var(--surface-muted);
+  border-radius: 8px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   user-select: all;
 }
 
@@ -3570,31 +3632,55 @@ span.date-mention-chip {
   border-radius: 16px;
   box-shadow: 0 8px 30px var(--shadow);
 }
-.security-controls button,
-.security-gate > button {
+.security-controls button {
   border: 1px solid var(--line);
   border-radius: 8px;
   background: var(--surface-muted);
   padding: 10px 14px;
   cursor: pointer;
 }
-.security-controls button:hover:not(:disabled),
-.security-gate > button:hover:not(:disabled) {
+.security-controls button:hover:not(:disabled) {
   background: var(--surface-hover);
 }
 .security-controls button:disabled {
   cursor: default;
   opacity: 0.55;
 }
-.security-controls .auth-form button {
+.security-controls button.primary-button {
   background: var(--ink);
   color: var(--paper);
+  border-color: transparent;
+  margin: 0;
+}
+.security-controls button.primary-button:hover:not(:disabled) {
+  background: var(--accent);
+}
+.sign-in-methods .auth-text-action,
+.security-controls .auth-text-action,
+.security-footer .auth-text-action {
+  justify-self: start;
+  align-self: flex-start;
+  min-block-size: 36px;
+  padding: 6px 2px;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+  cursor: pointer;
+}
+:is(.sign-in-methods, .security-controls, .security-footer) .auth-text-action:hover:not(:disabled) {
+  color: var(--accent);
+  background: transparent;
 }
 .security-controls .auth-form {
   width: 100%;
 }
-.security-gate > button {
-  margin-top: 16px;
+.security-footer {
+  margin-top: 14px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
 }
 .security-settings p {
   overflow-wrap: anywhere;
