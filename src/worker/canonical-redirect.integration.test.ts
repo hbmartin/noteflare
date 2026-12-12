@@ -1,5 +1,6 @@
 import { createExecutionContext, env } from "cloudflare:test";
 import { expect, it, vi } from "vitest";
+import type { Env } from "./env";
 import worker from "./index";
 import { fetchPublic } from "./public-worker";
 
@@ -66,3 +67,44 @@ it("redirects public aliases and leaves canonical and unknown customer hosts to 
   const reply = await fetchPublic(new Request("https://public.example.com/"), config, ctx);
   expect(reply.status).toBe(404);
 });
+
+it.each(["false", undefined] as const)(
+  "keeps managed workers.dev ingress closed with redirect flag %s",
+  async (flag) => {
+    const assetFetch = vi.fn();
+    const contentFetch = vi.fn();
+    const config: Env = {
+      ...env,
+      BETTER_AUTH_URL: "https://app.example.com",
+      PUBLIC_BASE_URL: "https://public.example.com",
+      PUBLIC_OPERATOR_SETTINGS: { getOperatorSettings: vi.fn() },
+      PUBLIC_CONTENT: { fetch: contentFetch } as unknown as Fetcher,
+      ASSETS: { fetch: assetFetch } as unknown as Fetcher,
+    };
+    if (flag === undefined) delete config.CANONICAL_REDIRECTS_ENABLED;
+    else config.CANONICAL_REDIRECTS_ENABLED = flag;
+    const ctx = createExecutionContext();
+    const responses = await Promise.all([
+      worker.fetch(new Request("https://app.account.workers.dev/assets/app.js"), config, ctx),
+      worker.fetch(new Request("https://app.account.workers.dev/api/health"), config, ctx),
+      fetchPublic(new Request("https://public.account.workers.dev/forms/key", { method: "POST" }), config, ctx),
+    ]);
+    for (const response of responses) {
+      expect(response.status).toBe(404);
+      expect(response.headers.get("cache-control")).toBe("no-store");
+    }
+    expect(assetFetch).not.toHaveBeenCalled();
+    expect(contentFetch).not.toHaveBeenCalled();
+
+    const canonical = await worker.fetch(new Request("https://app.example.com/api/health"), config, ctx);
+    expect(canonical.status).toBe(200);
+    const standaloneConfig = { ...config, BETTER_AUTH_URL: "https://standalone.account.workers.dev" };
+    delete standaloneConfig.PUBLIC_OPERATOR_SETTINGS;
+    const standalone = await worker.fetch(
+      new Request("https://standalone.account.workers.dev/api/health"),
+      standaloneConfig,
+      ctx,
+    );
+    expect(standalone.status).toBe(200);
+  },
+);

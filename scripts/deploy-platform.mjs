@@ -6,11 +6,13 @@ import { unstable_readConfig } from "wrangler";
 import { validatePlatformConfiguration } from "./platform-config.mjs";
 import {
   assertSharedReleaseFlags,
+  assertWorkersDevDisabled,
   firstTurnstilePairWorkers,
   platformConnection,
   platformProfile,
   settingsFingerprint,
   turnstileReplacementSecret,
+  validatePublicRelease,
 } from "./cloudflare-platform.mjs";
 import { runWrangler } from "./wrangler-process.mjs";
 
@@ -62,7 +64,7 @@ export async function deployPlatform(
     resolve(`.wrangler/platform/${environment}/application.jsonc`),
     resolve(`.wrangler/platform/${environment}/publicWorker.jsonc`),
   ];
-  let databaseId, sitekey, applicationVars;
+  let databaseId, sitekey, applicationVars, publicConfig;
   for (const [index, path] of files.entries()) {
     const config = unstable_readConfig({ config: path, env: "" }, { hideWarnings: true });
     validatePlatformConfiguration(config, { publicWorker: index === 1 });
@@ -100,8 +102,10 @@ export async function deployPlatform(
     if (!workerSitekey || (index && workerSitekey !== sitekey))
       throw new Error("Prepared Workers must use the same Turnstile sitekey; repeat platform preflight.");
     sitekey = workerSitekey;
-    if (index) assertSharedReleaseFlags(applicationVars, config.vars);
-    else applicationVars = config.vars;
+    if (index) {
+      assertSharedReleaseFlags(applicationVars, config.vars);
+      publicConfig = config;
+    } else applicationVars = config.vars;
   }
   // Both bundles must build before either Worker is uploaded.
   const wrangler = createRequire(import.meta.url).resolve("wrangler");
@@ -132,7 +136,9 @@ export async function deployPlatform(
   const firstPair = fingerprints.turnstileFirstPair;
   const { api } = await connect(profile, { signal });
   const names = [profile.name, profile.publicName];
+  const requirePrivateSubdomains = applicationVars.CANONICAL_REDIRECTS_ENABLED === "false";
   async function verifyLiveSettings(name) {
+    if (requirePrivateSubdomains) await assertWorkersDevDisabled(api, name);
     const settings = await api(`/workers/scripts/${name}/settings`, { allowMissing: true });
     if (!settings) throw new Error(`Worker shell missing for ${name}. Run platform bootstrap first.`);
     if (settingsFingerprint(settings) !== fingerprints[name])
@@ -152,6 +158,7 @@ export async function deployPlatform(
     (firstPair === undefined && !replacement && pairWorkers.length)
   )
     throw new Error("Prepared Turnstile first pairing differs from the live Workers; repeat platform preflight.");
+  validatePublicRelease(publicConfig, settings[1], pairWorkers.includes(profile.publicName));
   const secret = pairWorkers.length ? await turnstileReplacementSecret(profile, api, sitekey) : undefined;
   signal?.throwIfAborted();
   if (dryRun) return;
@@ -172,9 +179,10 @@ export async function deployPlatform(
     for (const [index, path] of files.entries()) {
       const name = names[index];
       try {
-        await verifyLiveSettings(name);
-        signal?.throwIfAborted();
+        const live = await verifyLiveSettings(name);
         const pairing = pairWorkers.includes(name);
+        if (index === 1) validatePublicRelease(publicConfig, live, pairing);
+        signal?.throwIfAborted();
         const result = await execute(
           process.execPath,
           [wrangler, "deploy", "--config", path, ...(pairing ? secretArgs : [])],
@@ -190,6 +198,7 @@ export async function deployPlatform(
         }
         uploaded.push(name);
         signal?.throwIfAborted();
+        if (requirePrivateSubdomains) await assertWorkersDevDisabled(api, name);
       } catch (error) {
         const progress = uploaded.length ? `Confirmed uploads: ${uploaded.join(", ")}.` : "No upload confirmed.";
         throw new Error(

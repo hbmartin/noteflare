@@ -51,16 +51,24 @@ shares and form submissions. The application signs its Durable Object requests w
 Configure Turnstile for Forms and password-protected shares. Standalone public Workers using the legacy direct
 Durable Object bindings still require the matching application `BETTER_AUTH_SECRET`.
 
-A public Worker bootstrapped before this binding may still hold `BETTER_AUTH_SECRET`. The first coordinated
-release after the change accepts it, because the public version being replaced still uses it, and prepare prints
-the removal command. Once that release is live, run
-`pnpm exec wrangler secret delete BETTER_AUTH_SECRET --name <public Worker>`. Later releases refuse to prepare
-while the key remains. Never copy the key back to a public Worker that uses `PUBLIC_CONTENT`.
+A public Worker bootstrapped before this binding may still hold `BETTER_AUTH_SECRET`. Prepare and deploy allow
+the key only while the live public Worker lacks the binding. Prepare prints the removal command. After verifying
+`PUBLIC_CONTENT` on the deployed public Worker, run
+`pnpm exec wrangler secret delete BETTER_AUTH_SECRET --name <public Worker>`. The command creates and deploys a
+new version. Verify the binding and absence of the key on that version. Prepare again to verify that the live
+settings pass release validation.
 
-Shares and form submissions depend on the application's `PublicContent` entry point. An application rollback must
-target a build that exports it. If the application is rolled back further, the public Worker answers those routes
-with 503 until a forward deployment restores the entry point; published sites and form pages keep working. Do not
-restore the signing key to run an older public Worker build.
+On the first upgrade from PR #425, delegated request and byte totals can be low between the application and
+public uploads. Record the interval in the release notes. If the public upload fails, prepare again from live
+settings and finish that rollout. In staging, verify that a delegated share and form submission each record once
+with their workspace and page when cost reporting is enabled.
+
+Record the verified application and public Worker version IDs for each environment in its release record. Both
+rollback targets must support the private usage handoff introduced in this release. For a public rollback, verify
+the selected version has the expected `PUBLIC_CONTENT` binding and lacks `BETTER_AUTH_SECRET`. Check the target
+version's bindings, since a version from before secret deletion can carry the key. If a compatible target is
+unavailable, deploy a compatible build forward. Shares and form submissions return 503 if the application
+entry point is unavailable. Published sites and form pages continue to work.
 
 Public delivery performs current primary-D1 checks before looking up an internally cached body. Browser responses
 remain `no-store`. Cache keys include the hostname and content/access generations. Access changes invalidate
@@ -365,17 +373,12 @@ Ordinary content uses logical generation keys without hostname-wide purge reques
 content generations. Disabled semantic indexing retains one coalesced dirty record; active work still receives
 cancellation generations. Existing disabled Forms remain disabled until an owner reviews and republishes them.
 
-For an application-code rollback, disable `PUBLIC_PUBLISHING_ENABLED` on the application Worker before restoring
-pre-0111 application code. Keep the updated public Worker running so delivery continues using per-share cache
-versions and current access checks. Pre-0111 code has no `PublicContent` entry point, so shares and form
-submissions stay unavailable until a forward deployment. Rolling back the public Worker additionally requires a
-maintenance window, a forward compatibility migration restoring workspace-wide share invalidation, and
-invalidating the old cache namespace before traffic resumes. Retain D1 checkpoints, dependencies, private publication storage and
-TableAuthority snapshot tables. Do not run the old
-publication builder against new checkpoints or reset generation counters. Resume with a forward deployment,
-then re-enable publishing after checking a completed manifest and live access revocation. Existing attachment
-shares preserve original raster delivery when Images is disabled; explicit derivative routes retain their safe
-cached-derivative/placeholder fallback. Old manifests and active build generations remain protected from cleanup.
+Use the verified Worker rollback targets described above. If recovery requires changes from older publication
+code, carry those changes forward into a compatible build. Retain D1 checkpoints, dependencies, private
+publication storage, TableAuthority snapshot tables, and generation counters. Keep publishing paused through
+recovery and verify a completed manifest and live access revocation before re-enabling it. Existing attachment
+shares preserve original raster delivery when Images is disabled. Explicit derivative routes retain their
+cached-derivative or placeholder fallback. Old manifests and active build generations remain protected from cleanup.
 
 The member response advertises ready `images` and `semanticSearch` capabilities. Missing fields mean unavailable.
 Keyword search remains the default when semantic search is disabled or missing bindings. Related pages run only

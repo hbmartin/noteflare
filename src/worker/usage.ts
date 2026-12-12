@@ -130,6 +130,7 @@ export async function withUsage<T>(
   operation: string,
   callback: (bindings: Env) => Promise<T>,
   identity: UsageIdentity = {},
+  onRecorded?: () => void,
 ): Promise<T> {
   if (env.COST_REPORTING_ENABLED !== "true" || storage.getStore()) return callback(env);
   const context: UsageContext = { ...identity, shared: false, operation, usage: emptyUsage() };
@@ -141,12 +142,14 @@ export async function withUsage<T>(
       context.usage.durationMs = Math.max(0, performance.now() - startedAt);
       context.usage.operations = 1;
       try {
-        if (!context.delegated)
-          env.OBSERVABILITY?.writeDataPoint({
+        if (!context.delegated && env.OBSERVABILITY) {
+          env.OBSERVABILITY.writeDataPoint({
             indexes: [`usage:${context.workspaceId ?? "installation"}`],
             blobs: [USAGE_SCHEMA, context.workspaceId ?? "", context.shared ? "" : (context.pageId ?? ""), operation],
             doubles: USAGE_COUNTERS.map((key) => context.usage[key]),
           });
+          onRecorded?.();
+        }
       } catch {
         /* Telemetry must never fail an application operation. */
       }
