@@ -1,6 +1,12 @@
 const need = (condition, message) => {
   if (!condition) throw new Error(`Platform configuration: ${message}`);
 };
+/** A public Worker that reaches the application through its private PublicContent entry point. */
+export function delegatesToApplication(config) {
+  return !!config.services?.some(
+    (service) => service.binding === "PUBLIC_CONTENT" && service.entrypoint === "PublicContent" && service.service,
+  );
+}
 /** Validate explicit optional configuration without creating or subscribing to products. */
 export function validatePlatformConfiguration(config, { secretNames, publicWorker = false } = {}) {
   const vars = config.vars ?? {},
@@ -11,17 +17,17 @@ export function validatePlatformConfiguration(config, { secretNames, publicWorke
     if (secretNames) need(names.has(name), `set the ${name} Worker secret before enabling this capability`);
   };
   need(!Object.hasOwn(vars, "TURNSTILE_SECRET_KEY"), "configure TURNSTILE_SECRET_KEY as a Worker secret");
-  if (
-    publicWorker &&
-    !config.services?.some(
-      (service) => service.binding === "PUBLIC_CONTENT" && service.entrypoint === "PublicContent" && service.service,
-    )
-  )
-    secret("BETTER_AUTH_SECRET");
+  const delegated = publicWorker && delegatesToApplication(config);
+  if (delegated)
+    need(
+      !names.has("BETTER_AUTH_SECRET") && !Object.hasOwn(vars, "BETTER_AUTH_SECRET"),
+      `BETTER_AUTH_SECRET must not be configured on a public Worker that uses PUBLIC_CONTENT; remove it with \`pnpm exec wrangler secret delete BETTER_AUTH_SECRET --name ${config.name ?? "<public Worker>"}\``,
+    );
+  else if (publicWorker) secret("BETTER_AUTH_SECRET");
   if (publicWorker) {
     for (const name of names)
       need(
-        ["BETTER_AUTH_SECRET", "TURNSTILE_SECRET_KEY"].includes(name),
+        (delegated ? ["TURNSTILE_SECRET_KEY"] : ["BETTER_AUTH_SECRET", "TURNSTILE_SECRET_KEY"]).includes(name),
         `${name} must not be configured on the public Worker`,
       );
     for (const name of [

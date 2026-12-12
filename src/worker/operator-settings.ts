@@ -25,7 +25,9 @@ export function operatorSnapshot(env: Env, publicWorker = false): OperatorSnapsh
       TURNSTILE_ENABLED: env.TURNSTILE_ENABLED === "true",
       PUBLIC_BASE_URL: !!env.PUBLIC_BASE_URL,
     },
-    TABLE_AUTHORITY_ENABLED: { TABLE: !!env.TABLE },
+    // A managed public Worker reaches TableAuthority through the application's PublicContent entry point.
+    TABLE_AUTHORITY_ENABLED:
+      publicWorker && !env.TABLE ? { PUBLIC_CONTENT: !!env.PUBLIC_CONTENT } : { TABLE: !!env.TABLE },
     COST_REPORTING_ENABLED: {
       OBSERVABILITY: !!env.OBSERVABILITY,
       ...(!publicWorker && {

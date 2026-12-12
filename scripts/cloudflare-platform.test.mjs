@@ -19,6 +19,63 @@ import {
 } from "./cloudflare-platform.mjs";
 import { validatePlatformConfiguration } from "./platform-config.mjs";
 
+/** Live provider state for prepare: resources are ready; Worker settings follow the mutable state. */
+function preparePlatformApi(profile, state) {
+  const base = unstable_readConfig({ config: "wrangler.jsonc", env: "production" }, { hideWarnings: true });
+  const rules = retentionRules();
+  const widget = {
+    name: `${profile.name}-platform`,
+    sitekey: "managed-widget",
+    domains: [new URL(profile.appOrigin).hostname, new URL(profile.publicOrigin).hostname],
+    secret: "test-secret-must-stay-out-of-prepared-files",
+  };
+  const api = vi.fn(async (path) => {
+    if (path.startsWith("/r2/buckets?"))
+      return {
+        result: { buckets: [profile.original, profile.publications, profile.audit].map((name) => ({ name })) },
+      };
+    if (path.endsWith("/domains/managed")) return { enabled: false };
+    if (path.endsWith("/domains/custom")) return { domains: [] };
+    if (path.endsWith("/lock")) return { rules: [rules.lock] };
+    if (path.endsWith("/lifecycle")) return { rules: rules.lifecycle };
+    if (path.endsWith("/metadata_index/list"))
+      return { metadataIndexes: [{ propertyName: "spaceId", indexType: "String" }] };
+    if (path.startsWith("/vectorize")) return { config: { dimensions: 384, metric: "cosine" } };
+    if (path.startsWith("/challenges/widgets?")) return { result: [widget] };
+    if (path.startsWith("/d1/database?"))
+      return { result: [{ name: profile.name, uuid: base.d1_databases[0].database_id }] };
+    if (path.endsWith("/settings")) {
+      const publicWorker = path.endsWith("-public/settings");
+      const sitekey = publicWorker ? state.publicWidget : state.appWidget;
+      return {
+        bindings: [
+          { type: "plain_text", name: "BETTER_AUTH_URL", text: profile.appOrigin },
+          ...(sitekey && sitekey !== "unpaired"
+            ? [{ type: "plain_text", name: "TURNSTILE_SITE_KEY", text: sitekey }]
+            : []),
+          ...(sitekey === "unpaired" || sitekey === widget.sitekey
+            ? [{ type: "secret_text", name: "TURNSTILE_SECRET_KEY" }]
+            : []),
+          ...(!publicWorker || state.publicAuthSecret !== false
+            ? [{ type: "secret_text", name: "BETTER_AUTH_SECRET" }]
+            : []),
+          ...(publicWorker && state.publicContentBound
+            ? [{ type: "service", name: "PUBLIC_CONTENT", service: profile.name, entrypoint: "PublicContent" }]
+            : []),
+          ...(state.partialActivation && path === `/workers/scripts/${profile.name}/settings`
+            ? [
+                { type: "plain_text", name: "FORMS_ENABLED", text: "true" },
+                { type: "plain_text", name: "TABLE_AUTHORITY_ENABLED", text: "true" },
+              ]
+            : []),
+        ],
+      };
+    }
+    throw new Error(`Unexpected request ${path}`);
+  });
+  return { api, widget };
+}
+
 describe("Cloudflare platform provisioning", () => {
   it("keeps staging resources and hostnames separate", () => {
     const production = platformProfile(),
@@ -212,6 +269,7 @@ describe("Cloudflare platform provisioning", () => {
     expect(configs.application.vars.SEMANTIC_DAILY_QUERY_LIMIT).toBe("2000");
     expect(configs.application.vars.CANONICAL_REDIRECTS_ENABLED).toBe("true");
     expect(configs.publicWorker.vars.CANONICAL_REDIRECTS_ENABLED).toBe("true");
+    expect([configs.application.workers_dev, configs.publicWorker.workers_dev]).toEqual([true, true]);
     expect(configs.publicWorker).not.toHaveProperty("ai");
     expect(configs.publicWorker.r2_buckets.map((item) => item.binding)).toEqual(["BUCKET", "PUBLICATIONS_BUCKET"]);
     expect(configs.publicWorker).not.toHaveProperty("durable_objects");
@@ -255,6 +313,8 @@ describe("Cloudflare platform provisioning", () => {
       COST_REPORTING_ENABLED: "true",
       CANONICAL_REDIRECTS_ENABLED: "false",
     });
+    // Without redirects, workers.dev would serve the Workers outside the zone's edge rules.
+    expect([stage.application.workers_dev, stage.publicWorker.workers_dev]).toEqual([false, false]);
     for (const worker of ["application", "publicWorker"]) {
       const productionIds = new Set(configs[worker].ratelimits.map((binding) => binding.namespace_id));
       expect(stage[worker].ratelimits.every((binding) => !productionIds.has(binding.namespace_id))).toBe(true);
@@ -519,59 +579,12 @@ describe("Cloudflare platform provisioning", () => {
   it("pins an explicit widget replacement in the prepared release without writing its secret", async () => {
     const profile = platformProfile();
     const directory = mkdtempSync(join(tmpdir(), "noteflare-replace-widget-"));
-    const base = unstable_readConfig({ config: "wrangler.jsonc", env: "production" }, { hideWarnings: true });
-    const rules = retentionRules();
-    let partialActivation = false;
-    let appWidget = "previous-widget";
-    let publicWidget = "previous-widget";
-    const widget = {
-      name: `${profile.name}-platform`,
-      sitekey: "managed-widget",
-      domains: [new URL(profile.appOrigin).hostname, new URL(profile.publicOrigin).hostname],
-      secret: "test-secret-must-stay-out-of-prepared-files",
-    };
-    const api = vi.fn(async (path) => {
-      if (path.startsWith("/r2/buckets?"))
-        return {
-          result: { buckets: [profile.original, profile.publications, profile.audit].map((name) => ({ name })) },
-        };
-      if (path.endsWith("/domains/managed")) return { enabled: false };
-      if (path.endsWith("/domains/custom")) return { domains: [] };
-      if (path.endsWith("/lock")) return { rules: [rules.lock] };
-      if (path.endsWith("/lifecycle")) return { rules: rules.lifecycle };
-      if (path.endsWith("/metadata_index/list"))
-        return { metadataIndexes: [{ propertyName: "spaceId", indexType: "String" }] };
-      if (path.startsWith("/vectorize")) return { config: { dimensions: 384, metric: "cosine" } };
-      if (path.startsWith("/challenges/widgets?")) return { result: [widget] };
-      if (path.startsWith("/d1/database?"))
-        return { result: [{ name: profile.name, uuid: base.d1_databases[0].database_id }] };
-      if (path.endsWith("/settings")) {
-        const sitekey = path.endsWith("-public/settings") ? publicWidget : appWidget;
-        return {
-          bindings: [
-            { type: "plain_text", name: "BETTER_AUTH_URL", text: profile.appOrigin },
-            ...(sitekey && sitekey !== "unpaired"
-              ? [{ type: "plain_text", name: "TURNSTILE_SITE_KEY", text: sitekey }]
-              : []),
-            ...(sitekey === "unpaired" || sitekey === widget.sitekey
-              ? [{ type: "secret_text", name: "TURNSTILE_SECRET_KEY" }]
-              : []),
-            { type: "secret_text", name: "BETTER_AUTH_SECRET" },
-            ...(partialActivation && path === `/workers/scripts/${profile.name}/settings`
-              ? [
-                  { type: "plain_text", name: "FORMS_ENABLED", text: "true" },
-                  { type: "plain_text", name: "TABLE_AUTHORITY_ENABLED", text: "true" },
-                ]
-              : []),
-          ],
-        };
-      }
-      throw new Error(`Unexpected request ${path}`);
-    });
+    const state = { partialActivation: false, appWidget: "previous-widget", publicWidget: "previous-widget" };
+    const { api, widget } = preparePlatformApi(profile, state);
     try {
       await expect(prepare(profile, api, directory)).rejects.toThrow("--replace-turnstile");
       expect(readdirSync(directory)).toEqual([]);
-      partialActivation = true;
+      state.partialActivation = true;
       await expect(prepare(profile, api, directory, false, [], true)).rejects.toThrow(
         "FORMS_ENABLED (application true, public false)",
       );
@@ -579,32 +592,58 @@ describe("Cloudflare platform provisioning", () => {
       const prepared = await prepare(profile, api, directory, false, ["forms", "tables", "turnstile"], true);
       const manifest = readFileSync(join(directory, "settings-fingerprints.json"), "utf8");
       expect(JSON.parse(manifest).turnstileReplacementSitekey).toBe(widget.sitekey);
-      for (const path of Object.values(prepared)) {
+      for (const path of [prepared.application, prepared.publicWorker]) {
         const content = readFileSync(path, "utf8");
         expect(JSON.parse(content).vars.TURNSTILE_SITE_KEY).toBe(widget.sitekey);
         expect(JSON.parse(content).vars.FORMS_ENABLED).toBe("true");
         expect(content).not.toContain(widget.secret);
       }
       expect(manifest).not.toContain(widget.secret);
-      partialActivation = false;
-      appWidget = "unpaired";
-      publicWidget = "";
+      state.partialActivation = false;
+      state.appWidget = "unpaired";
+      state.publicWidget = "";
       await expect(prepare(profile, api, directory)).rejects.toThrow("--replace-turnstile");
-      appWidget = "";
+      state.appWidget = "";
       await prepare(profile, api, directory, false, ["turnstile"]);
       const latest = () => JSON.parse(readFileSync(join(directory, "settings-fingerprints.json"), "utf8"));
       expect(latest().turnstileFirstPair).toEqual({
         sitekey: widget.sitekey,
         workers: [profile.name, profile.publicName],
       });
-      appWidget = widget.sitekey;
+      state.appWidget = widget.sitekey;
       await prepare(profile, api, directory, false, ["turnstile"]);
       expect(latest().turnstileFirstPair).toEqual({ sitekey: widget.sitekey, workers: [profile.publicName] });
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
   });
-  it("rejects public Worker secrets beyond its two required purposes", () => {
+  it("allows the signing key on a public Worker only until its private binding is live", async () => {
+    const profile = platformProfile();
+    const directory = mkdtempSync(join(tmpdir(), "noteflare-retire-public-secret-"));
+    const state = { appWidget: "managed-widget", publicWidget: "managed-widget" };
+    const { api } = preparePlatformApi(profile, state);
+    const removal = `After deploying, run: pnpm exec wrangler secret delete BETTER_AUTH_SECRET --name ${profile.publicName}`;
+    try {
+      // The live public Worker still runs code that signs Durable Object requests itself.
+      const transition = await prepare(profile, api, directory);
+      expect(transition.publicAuthSecretRemoval).toBe(removal);
+      expect(JSON.parse(readFileSync(transition.publicWorker, "utf8"))).not.toHaveProperty("durable_objects");
+      // Once the delegating version is live, a leftover key stops the release.
+      state.publicContentBound = true;
+      await expect(prepare(profile, api, directory)).rejects.toThrow(
+        `wrangler secret delete BETTER_AUTH_SECRET --name ${profile.publicName}`,
+      );
+      state.publicAuthSecret = false;
+      const clean = await prepare(profile, api, directory);
+      expect(clean).not.toHaveProperty("publicAuthSecretRemoval");
+      // A bootstrapped shell without the key never needs a removal step.
+      state.publicContentBound = false;
+      expect(await prepare(profile, api, directory)).not.toHaveProperty("publicAuthSecretRemoval");
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+  it("rejects public Worker secrets beyond its challenge secret", () => {
     const config = deploymentConfigs(
       platformProfile(),
       "database",
@@ -616,8 +655,8 @@ describe("Cloudflare platform provisioning", () => {
       expect(() =>
         validatePlatformConfiguration(config, {
           publicWorker: true,
-          secretNames: ["BETTER_AUTH_SECRET", "TURNSTILE_SECRET_KEY", name],
+          secretNames: ["TURNSTILE_SECRET_KEY", name],
         }),
-      ).toThrow("must not be configured");
+      ).toThrow(`${name} must not be configured`);
   });
 });

@@ -69,9 +69,9 @@ export async function deployPlatform(
     if (
       config.account_id !== profile.account ||
       config.name !== (index ? profile.publicName : profile.name) ||
-      config.workers_dev !== true ||
-      config.preview_urls !== false ||
       !["true", "false"].includes(config.vars.CANONICAL_REDIRECTS_ENABLED) ||
+      config.workers_dev !== (config.vars.CANONICAL_REDIRECTS_ENABLED === "true") ||
+      config.preview_urls !== false ||
       (!index &&
         (config.assets?.run_worker_first !== true ||
           config.assets.binding !== "ASSETS" ||

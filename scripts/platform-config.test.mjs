@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { validatePlatformConfiguration } from "./platform-config.mjs";
+const validatePublic = (config, secretNames) => () =>
+  validatePlatformConfiguration(config, { publicWorker: true, secretNames });
 describe("optional platform deployment", () => {
   it("accepts an installation without optional services", () =>
     expect(() => validatePlatformConfiguration({ vars: { AUTH_MODE: "local" } })).not.toThrow());
@@ -25,6 +27,33 @@ describe("optional platform deployment", () => {
         { secretNames: [] },
       ),
     ).toThrow("Worker secret"));
+  it("keeps the signing key off a delegating public Worker and on a standalone one", () => {
+    const standalone = {
+      name: "public-delivery",
+      vars: { PUBLIC_BASE_URL: "https://public.example.com" },
+      r2_buckets: [
+        { binding: "BUCKET", bucket_name: "private-originals" },
+        { binding: "PUBLICATIONS_BUCKET", bucket_name: "private-publications" },
+      ],
+    };
+    const delegating = {
+      ...standalone,
+      services: [{ binding: "PUBLIC_CONTENT", service: "application", entrypoint: "PublicContent" }],
+    };
+    expect(validatePublic(standalone, [])).toThrow("set the BETTER_AUTH_SECRET Worker secret");
+    expect(validatePublic(standalone, ["BETTER_AUTH_SECRET", "TURNSTILE_SECRET_KEY"])).not.toThrow();
+    expect(validatePublic(delegating, ["TURNSTILE_SECRET_KEY"])).not.toThrow();
+    expect(validatePublic(delegating, ["BETTER_AUTH_SECRET"])).toThrow(
+      "`pnpm exec wrangler secret delete BETTER_AUTH_SECRET --name public-delivery`",
+    );
+    expect(validatePublic({ ...delegating, vars: { ...delegating.vars, BETTER_AUTH_SECRET: "x" } })).toThrow(
+      "must not be configured on a public Worker that uses PUBLIC_CONTENT",
+    );
+    // A binding without the PublicContent entry point cannot carry signed operations.
+    expect(
+      validatePublic({ ...delegating, services: [{ binding: "PUBLIC_CONTENT", service: "application" }] }, []),
+    ).toThrow("set the BETTER_AUTH_SECRET Worker secret");
+  });
   it("requires Forms authority and a challenge", () =>
     expect(() =>
       validatePlatformConfiguration({ vars: { FORMS_ENABLED: "true", TABLE_AUTHORITY_ENABLED: "true" } }),

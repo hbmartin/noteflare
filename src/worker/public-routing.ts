@@ -1,5 +1,6 @@
 import { canonicalOrigin, canonicalRedirect, invalidCanonicalOrigin } from "./canonical-redirect";
-import { withUsage, setUsageIdentity } from "./usage";
+import { withUsage, setUsageIdentity, addUsage, delegateUsage } from "./usage";
+import { logger } from "./observability";
 import type { Env } from "./env";
 import { classifyError } from "./http";
 import { liveForm, formDocument, submitPublicForm, FORM_SCRIPT } from "./forms";
@@ -260,7 +261,24 @@ async function routePublicRequest(
       if (redirect) return redirect;
     }
     const parts = url.pathname.split("/").filter(Boolean);
-    if (publicContent && usesPrivatePublicContent(parts, request.method)) return await publicContent.fetch(request);
+    if (publicContent && usesPrivatePublicContent(parts, request.method)) {
+      try {
+        const response = await publicContent.fetch(request);
+        // The application recorded this request with its workspace and page.
+        delegateUsage();
+        return response;
+      } catch (error) {
+        // For example, an application rolled back to a build without the PublicContent entry point.
+        logger.error(
+          "public.content.unavailable",
+          "http",
+          "The application's public content entry point failed",
+          { operation: parts[0] },
+          error,
+        );
+        return unavailable();
+      }
+    }
     const host = canonical
       ? null
       : await env.DB.prepare(
@@ -301,12 +319,28 @@ async function routePublicRequest(
     return Response.json(classified.body, { status: classified.status, headers: { "cache-control": "no-store" } });
   }
 }
+/** One usage data point per public request, with its declared response size. */
+function meteredPublic(env: Env, respond: (bindings: Env) => Promise<Response>) {
+  return withUsage(env, "http.public", async (bindings) => {
+    addUsage({ requests: 1 });
+    const response = await respond(bindings);
+    const length = response.headers.get("content-length");
+    if (length && /^\d+$/.test(length)) addUsage({ bytes: Number(length) });
+    return response;
+  });
+}
+
 export function fetchPublic(request: Request, env: Env, context: ExecutionContext) {
   return routePublicRequest(request, env, context, env.PUBLIC_CONTENT);
+}
+
+/** The public Worker's request handler. */
+export function servePublic(request: Request, env: Env, context: ExecutionContext) {
+  return meteredPublic(env, (bindings) => fetchPublic(request, bindings, context));
 }
 
 export function fetchPublicContent(request: Request, env: Env, context: ExecutionContext) {
   const parts = new URL(request.url).pathname.split("/").filter(Boolean);
   if (!usesPrivatePublicContent(parts, request.method)) return missing();
-  return withUsage(env, "http.public.content", (bindings) => routePublicRequest(request, bindings, context));
+  return meteredPublic(env, (bindings) => routePublicRequest(request, bindings, context));
 }
