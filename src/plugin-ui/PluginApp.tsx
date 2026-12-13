@@ -92,7 +92,7 @@ type PendingMutation = {
 } & ({ kind: "create"; input: CreateInput } | { kind: "update"; input: SaveInput });
 type DiscardedApproval = {
   checking?: boolean;
-  recoveryExpired?: boolean;
+  recoveryDeadline?: number;
   recoveryTimer?: ReturnType<typeof setTimeout>;
 } & ({ kind: "create"; input: CreateInput } | { kind: "update"; input: SaveInput });
 const APPROVAL_POLL_MS = 30_000;
@@ -102,6 +102,10 @@ const SAVED_UNAVAILABLE = "Saved in NoteFlare. This connection can no longer ope
 
 function isUnverifiableApproval(code: string | undefined) {
   return code === "operation_receipt_unverifiable" || code === "save_expired";
+}
+
+function approvalRecoveryExpired(entry: DiscardedApproval) {
+  return entry.recoveryDeadline !== undefined && performance.now() >= entry.recoveryDeadline;
 }
 
 function discardBlocked(mode: SaveMode | null | undefined, staysOnPage: boolean) {
@@ -1690,15 +1694,20 @@ export function PluginApp({
   }
 
   function startApprovalRecovery(approvalId: string, entry: DiscardedApproval) {
-    entry.recoveryTimer ??= setTimeout(() => {
-      if (discardedApprovals.current.get(approvalId) !== entry) return;
+    if (entry.recoveryDeadline !== undefined) return;
+    entry.recoveryDeadline = performance.now() + APPROVAL_RECOVERY_MS;
+    entry.recoveryTimer = setTimeout(() => {
       // A check that started inside the window settles the outcome when it returns.
-      if (entry.checking) entry.recoveryExpired = true;
-      else finishDiscardedApproval(approvalId, entry, UNVERIFIABLE_APPROVAL);
+      if (discardedApprovals.current.get(approvalId) !== entry || entry.checking) return;
+      finishDiscardedApproval(approvalId, entry, UNVERIFIABLE_APPROVAL);
     }, APPROVAL_RECOVERY_MS);
   }
 
   async function settleDiscardedApproval(approvalId: string, entry: DiscardedApproval) {
+    if (approvalRecoveryExpired(entry)) {
+      finishDiscardedApproval(approvalId, entry, UNVERIFIABLE_APPROVAL);
+      return;
+    }
     const checkedOn = connection.current;
     entry.checking = true;
     // Retryable and transport errors leave the status open.
@@ -1719,7 +1728,7 @@ export function PluginApp({
     const unverifiable = recoverable && status?.state === "failed" && isUnverifiableApproval(status.errorCode);
     if (status && status.state !== "pending" && status.state !== "approved" && !unverifiable) {
       finishDiscardedApproval(approvalId, entry, status);
-    } else if (entry.recoveryExpired) {
+    } else if (approvalRecoveryExpired(entry)) {
       // The window ended during this check, and its result is still inconclusive.
       finishDiscardedApproval(approvalId, entry, UNVERIFIABLE_APPROVAL);
     } else if (unverifiable) {

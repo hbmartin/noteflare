@@ -374,7 +374,7 @@ describe("NoteFlare embedded editor", () => {
     await screen.findByText(/NoteFlare could not confirm the prior save/);
     fireEvent.click(screen.getByRole("button", { name: "Review current version" }));
     const reconcile = await screen.findByRole("button", { name: "I’ve reconciled my draft" });
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
     try {
       const late = deferred<Awaited<ReturnType<PluginApi["sidebarSaveStatus"]>>>();
       fireEvent.click(reconcile);
@@ -568,7 +568,7 @@ describe("NoteFlare embedded editor", () => {
             : { state: "saved", errorCode: "page_unavailable" },
         );
       fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
       try {
         const late = deferred<Awaited<ReturnType<PluginApi["sidebarSaveStatus"]>>>();
         const retrying = outcome === "unverifiable receipt";
@@ -601,6 +601,52 @@ describe("NoteFlare embedded editor", () => {
   );
 
   it.each([
+    { timing: "at the idle deadline", pollDelay: 30_000, expiryDelay: 120_000, settledAt: 120_000, checks: 4 },
+    {
+      timing: "when a poll runs after the deadline",
+      pollDelay: 120_001,
+      expiryDelay: 120_002,
+      settledAt: 120_001,
+      checks: 1,
+    },
+  ])("settles a discarded creation $timing", async ({ pollDelay, expiryDelay, settledAt, checks }) => {
+    const { api } = await sidebarFixture();
+    render(<PluginApp api={api} initialPageId="doc" />);
+    await screen.findByRole("button", { name: "Edit Markdown" });
+    await createDraft("Discarded draft");
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await screen.findByRole("button", { name: "Review in NoteFlare" });
+    api.sidebarSaveStatus.mockResolvedValue({ state: "failed", errorCode: "operation_receipt_unverifiable" });
+    fireEvent.click(screen.getByRole("button", { name: "Check save status" }));
+    await screen.findByText(/NoteFlare could not confirm the prior save/);
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    const setFakeTimeout = globalThis.setTimeout;
+    const timer = vi.spyOn(globalThis, "setTimeout").mockImplementation((handler, delay, ...args) => {
+      if (delay === 30_000) return setFakeTimeout(handler, pollDelay, ...args);
+      if (delay === 120_000) return setFakeTimeout(handler, expiryDelay, ...args);
+      return setFakeTimeout(handler, delay, ...args);
+    });
+    try {
+      const warning = /The submitted creation may still complete/;
+      fireEvent.click(screen.getByRole("button", { name: "Discard and continue" }));
+      await act(async () => vi.advanceTimersByTimeAsync(119_999));
+      expect(screen.getByText(warning)).toBeVisible();
+      expect(api.sidebarSaveStatus).toHaveBeenCalledTimes(checks);
+
+      await act(async () => vi.advanceTimersByTimeAsync(settledAt - 119_999));
+      expect(api.sidebarSaveStatus).toHaveBeenCalledTimes(checks);
+      expect(screen.queryByText(warning)).not.toBeInTheDocument();
+      expect(screen.getByRole("group", { name: /^Couldn’t confirm whether “Discarded draft”/ })).toBeVisible();
+      await act(async () => vi.advanceTimersByTimeAsync(60_000));
+      expect(api.sidebarSaveStatus).toHaveBeenCalledTimes(checks);
+    } finally {
+      timer.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
     {
       result: "a saved page",
       settle: (late: StatusCheck) => late.resolve({ state: "saved", errorCode: "page_unavailable" }),
@@ -627,7 +673,7 @@ describe("NoteFlare embedded editor", () => {
       await screen.findByRole("button", { name: "Review in NoteFlare" });
       api.sidebarSaveStatus.mockResolvedValue({ state: "failed", errorCode: "save_expired" });
       fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
       try {
         const late = deferred<Awaited<ReturnType<PluginApi["sidebarSaveStatus"]>>>();
         const warning = /The submitted creation may still complete/;
