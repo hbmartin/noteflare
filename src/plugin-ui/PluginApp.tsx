@@ -86,6 +86,8 @@ type PendingMutation = {
   acknowledgement?: MutationReceipt;
   approval?: SidebarApproval;
 } & ({ kind: "create"; input: CreateInput } | { kind: "update"; input: SaveInput });
+type DiscardedApproval = { kind: "create"; input: CreateInput } | { kind: "update"; input: SaveInput };
+const APPROVAL_POLL_MS = 30_000;
 
 function discardBlocked(mode: SaveMode | null | undefined, staysOnPage: boolean) {
   return mode === "navigation" || (mode === "standalone" && staysOnPage);
@@ -306,6 +308,11 @@ export function PluginApp({
   const unconfirmedUpdates = useRef(new Map<string, Map<string, UpdateRecovery>>());
   const discardedCreates = useRef(new Set<string>());
   const discardedSaveResults = useRef(new Map<string, DiscardedSaveResult>());
+  // Approval links stay valid after their draft is discarded, so their outcome is followed until it settles.
+  const discardedApprovals = useRef(new Map<string, DiscardedApproval>());
+  const approvalPoll = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const settleApprovals = useRef<(pageId?: string) => Promise<void>>(async () => {});
+  const shownPage = useRef<PluginDocument | null>(null);
   const connection = useRef(Symbol());
   const draftSession = useRef(0);
   const contextRequest = useRef<symbol | null>(null);
@@ -412,6 +419,11 @@ export function PluginApp({
     const write = updateWrites.current.get(id);
     if (write) await write.catch(() => {});
     if (!current(token)) return null;
+    const approvals = [...discardedApprovals.current.values()];
+    if (approvals.some((entry) => entry.kind === "update" && entry.input.page_id === id)) {
+      await settleDiscardedApprovals(id);
+      if (!current(token)) return null;
+    }
     const document = await api.document(id);
     if (!current(token)) return null;
     const operations = unconfirmedUpdates.current.get(id);
@@ -474,10 +486,25 @@ export function PluginApp({
       const saveNotice =
         view.saveNotice ??
         (discardedCreate?.acknowledgement ? { text: "Document created.", clearOnPaging: true } : null);
-      if (discardedCreate && !discardedCreate.acknowledgement) {
+      const discarded = pending.current;
+      // A create whose approval request never reached NoteFlare cannot complete, so it needs no warning.
+      if (
+        discardedCreate &&
+        !discardedCreate.acknowledgement &&
+        (!discardedCreate.approvalRequired || discardedCreate.approval)
+      ) {
         const operation = discardedCreate.input.operation_id;
         discardedCreates.current.add(operation);
         setCreationWarnings((previous) => new Set(previous).add(operation));
+      }
+      if (discarded?.approval && !discarded.acknowledgement) {
+        discardedApprovals.current.set(
+          discarded.approval.approvalId,
+          discarded.kind === "create"
+            ? { kind: "create", input: discarded.input }
+            : { kind: "update", input: discarded.input },
+        );
+        scheduleApprovalPoll();
       }
       abandonDraft();
       changeDraft(creatingNew ? "" : (view.page?.markdown ?? ""));
@@ -692,6 +719,9 @@ export function PluginApp({
       unconfirmedUpdates.current = new Map();
       discardedCreates.current = new Set();
       discardedSaveResults.current = new Map();
+      discardedApprovals.current = new Map();
+      if (approvalPoll.current) clearTimeout(approvalPoll.current);
+      approvalPoll.current = null;
       noticeFocus.current = null;
       lastSidebarFocus.current = null;
       paginationFocus.current = null;
@@ -702,6 +732,11 @@ export function PluginApp({
     // Load spaces once; the navigation effect uses the latest host page after bootstrap.
     // oxlint-disable-next-line react/exhaustive-effect-dependencies -- Reset helpers are scoped to the host connection lifetime.
   }, [api, current, nextToken, nextSession, abandonDraft, resetListing, invalidateListing]);
+
+  useEffect(() => {
+    shownPage.current = page;
+    settleApprovals.current = settleDiscardedApprovals;
+  });
 
   useEffect(() => {
     if (!spaces || loadedApi.current !== api) return;
@@ -1509,19 +1544,74 @@ export function PluginApp({
     else setCreationOutcomes((previous) => [...previous, creation]);
   }
 
+  function settleCreationWarning(operation: string) {
+    if (!discardedCreates.current.delete(operation)) return false;
+    restoreFocusAfterDismiss(warningDismiss.current, operation);
+    setCreationWarnings((previous) => {
+      if (!previous.has(operation)) return previous;
+      const next = new Set(previous);
+      next.delete(operation);
+      return next;
+    });
+    return true;
+  }
+
+  function scheduleApprovalPoll() {
+    if (approvalPoll.current || discardedApprovals.current.size === 0) return;
+    approvalPoll.current = setTimeout(() => {
+      approvalPoll.current = null;
+      void settleApprovals.current().finally(scheduleApprovalPoll);
+    }, APPROVAL_POLL_MS);
+  }
+
+  /** Ask NoteFlare how each discarded approval ended, for one page or for all of them. */
+  async function settleDiscardedApprovals(pageId?: string) {
+    const tracked = discardedApprovals.current;
+    const checkedOn = connection.current;
+    await Promise.all(
+      [...tracked].map(async ([approvalId, entry]) => {
+        if (pageId && !(entry.kind === "update" && entry.input.page_id === pageId)) return;
+        let status: Awaited<ReturnType<PluginApi["sidebarSaveStatus"]>>;
+        try {
+          status = await api.sidebarSaveStatus(approvalId);
+        } catch (cause) {
+          // A definite refusal will not change on another attempt. Other failures are checked again later.
+          if (cause instanceof PluginToolError && !cause.retryable) tracked.delete(approvalId);
+          return;
+        }
+        if (connection.current !== checkedOn || !tracked.has(approvalId)) return;
+        if (status.state === "pending" || status.state === "approved") return;
+        tracked.delete(approvalId);
+        const receipt = status.state === "saved" ? status.receipt : undefined;
+        const unconfirmed =
+          (status.state === "saved" && !receipt) || status.errorCode === "operation_receipt_unverifiable";
+        if (entry.kind === "create") {
+          const { operation_id: operation, title: discardedTitle } = entry.input;
+          if (receipt) void submitCreate(entry.input, receipt).catch(() => {});
+          else if (!unconfirmed && settleCreationWarning(operation))
+            announceCreation({ kind: "rejected", title: discardedTitle, operationId: operation });
+          return;
+        }
+        if (!receipt && !unconfirmed) return;
+        const { page_id: id, operation_id: operation } = entry.input;
+        const baseline = { revision: entry.input.expected_revision, contentEpoch: entry.input.expected_content_epoch };
+        const operations = unconfirmedUpdates.current.get(id) ?? new Map<string, UpdateRecovery>();
+        operations.set(
+          operation,
+          receipt
+            ? { ...baseline, revision: receipt.revision, acknowledged: true }
+            : { ...baseline, acknowledged: false },
+        );
+        unconfirmedUpdates.current.set(id, operations);
+        // The save was approved after its draft was discarded, so the open preview needs a reload.
+        if (shownPage.current?.id === id) setReadStatus(reconcileUpdates(shownPage.current));
+      }),
+    );
+  }
+
   async function submitCreate(input: CreateInput, approvedReceipt?: MutationReceipt) {
     const submittedOn = connection.current;
-    function settleWarning() {
-      if (!discardedCreates.current.delete(input.operation_id)) return false;
-      restoreFocusAfterDismiss(warningDismiss.current, input.operation_id);
-      setCreationWarnings((previous) => {
-        if (!previous.has(input.operation_id)) return previous;
-        const next = new Set(previous);
-        next.delete(input.operation_id);
-        return next;
-      });
-      return true;
-    }
+    const settleWarning = () => settleCreationWarning(input.operation_id);
     try {
       const receipt = approvedReceipt ?? (await api.create(input));
       if (connection.current === submittedOn) {
@@ -1552,9 +1642,23 @@ export function PluginApp({
 
   async function checkSidebarSave(mutation: PendingMutation) {
     if (!mutation.approval) {
-      const approval = await (mutation.kind === "create"
-        ? api.prepareSidebarSave({ kind: "create", input: mutation.input })
-        : api.prepareSidebarSave({ kind: "update", input: mutation.input }));
+      let approval: SidebarApproval;
+      try {
+        approval = await (mutation.kind === "create"
+          ? api.prepareSidebarSave({ kind: "create", input: mutation.input })
+          : api.prepareSidebarSave({ kind: "update", input: mutation.input }));
+      } catch (cause) {
+        // Requesting approval never writes a document. A refused request leaves nothing to recover.
+        if (
+          currentSession(mutation.session) &&
+          cause instanceof PluginToolError &&
+          (!cause.retryable || cause.code === "too_many_pending_saves")
+        ) {
+          pending.current = null;
+          setRecovery(null);
+        }
+        throw cause;
+      }
       if (!currentSession(mutation.session)) return null;
       mutation.approval = approval;
       setRecovery(approval);
@@ -1579,6 +1683,8 @@ export function PluginApp({
     const messages: Record<string, string> = {
       declined: "Save declined. Your draft is still here.",
       expired: "The approval expired. Save again to request a new approval.",
+      save_expired: "The approval expired. Save again to request a new approval.",
+      page_unavailable: "NoteFlare can no longer open this page for this connection.",
       page_changed: "The document changed before approval. Review the current document and reconcile your draft.",
       operation_receipt_unverifiable:
         "The prior save could not be confirmed. Check the document before submitting another save.",

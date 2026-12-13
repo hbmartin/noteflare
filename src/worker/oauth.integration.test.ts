@@ -3100,6 +3100,9 @@ describe("ChatGPT plugin contracts", () => {
     const review = await SELF.fetch(pending.reviewUrl, { headers: { cookie } });
     expect(review.status).toBe(200);
     expect(review.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
+    // Under no-referrer a browser would send "Origin: null" on the approval POST, which is rejected.
+    expect(review.headers.get("referrer-policy")).toBe("same-origin");
+    expect((await decision(pending.reviewUrl, "approve", "null")).status).toBe(403);
     expect(await review.text()).toContain("Initial sidebar draft");
     expect(await env.DB.prepare("SELECT id FROM pages WHERE title=?").bind(create.title).first()).toBeNull();
     const approvals = await Promise.all([decision(pending.reviewUrl), decision(pending.reviewUrl)]);
@@ -3265,6 +3268,62 @@ describe("ChatGPT plugin contracts", () => {
       ).status,
     ).toBe(410);
     expect(await env.DB.prepare("SELECT id FROM pages WHERE title='Approval guard'").first()).toBeNull();
+  });
+
+  it("refuses stale sidebar drafts and settles saves whose page changed or became unavailable", async () => {
+    const cookie = await bootstrap();
+    const connection = await connect(cookie, "pages:read pages:write:sidebar");
+    const call = (name: string, args: Record<string, unknown>) =>
+      toolCall(connection.token, name, args, env, APPS_UI_CAPABILITIES);
+    const prepare = async (change: Record<string, unknown>) =>
+      (await call(PREPARE_SIDEBAR_SAVE, { change })).result.structuredContent;
+    const approval = async (change: Record<string, unknown>) =>
+      pluginToolContracts[PREPARE_SIDEBAR_SAVE].outputSchema.parse(await prepare(change));
+    const status = async (approvalId: string) =>
+      pluginToolContracts[SIDEBAR_SAVE_STATUS].outputSchema.parse(
+        (await call(SIDEBAR_SAVE_STATUS, { approval_id: approvalId })).result.structuredContent,
+      );
+    const approve = (url: string) =>
+      SELF.fetch(`${url}?decision=approve`, { method: "POST", headers: { cookie, origin: ORIGIN } });
+    const saves = () => env.DB.prepare("SELECT COUNT(*) count FROM mcp_sidebar_saves").first<{ count: number }>();
+
+    const before = documentResultSchema.parse(
+      (await call("fetch_page", { page_id: connection.page.id })).result.structuredContent,
+    );
+    const update = (operation: string, changes: Record<string, unknown> = {}) => ({
+      kind: "update",
+      input: {
+        page_id: connection.page.id,
+        command: { type: "replace_content", replace_content: { new_str: `Draft ${operation}` } },
+        operation_id: operation,
+        expected_revision: before.revision,
+        expected_content_epoch: before.contentEpoch,
+        ...changes,
+      },
+    });
+    expect(await prepare(update("stale-revision", { expected_revision: before.revision + 1 }))).toMatchObject({
+      error: { code: "page_changed" },
+    });
+    expect(await prepare(update("unknown-epoch", { expected_content_epoch: 999_999 }))).toMatchObject({
+      error: { code: "page_changed" },
+    });
+    expect(await saves()).toEqual({ count: 0 });
+
+    const first = await approval(update("first"));
+    const overtaken = await approval(update("overtaken"));
+    expect((await approve(first.reviewUrl)).status).toBe(200);
+    const preview = await SELF.fetch(overtaken.reviewUrl, { headers: { cookie } });
+    expect(preview.status).toBe(409);
+    const previewText = await preview.text();
+    expect(previewText).toContain("The document changed");
+    expect(previewText).not.toContain("<form");
+    expect(await status(overtaken.approvalId)).toEqual({ state: "failed", errorCode: "page_changed" });
+
+    expect(await status(first.approvalId)).toMatchObject({ state: "saved" });
+    await env.DB.prepare("UPDATE pages SET archived_at=? WHERE id=?").bind(Date.now(), connection.page.id).run();
+    expect(await status(first.approvalId)).toEqual({ state: "failed", errorCode: "page_unavailable" });
+    expect(await status(overtaken.approvalId)).toEqual({ state: "failed", errorCode: "page_changed" });
+    expect((await SELF.fetch(first.reviewUrl, { headers: { cookie } })).status).toBe(409);
   });
 
   it("discovers composer mentions and resolves page references with current authorization", async () => {

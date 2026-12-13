@@ -129,6 +129,83 @@ describe("NoteFlare embedded editor", () => {
     expect(api.prepareSidebarSave).toHaveBeenCalledTimes(1);
     expect(api.save).not.toHaveBeenCalled();
   });
+  it("lets a refused approval request be saved again without submitted-save recovery", async () => {
+    const { api } = fixture();
+    const spaces = await api.spaces();
+    api.spaces.mockResolvedValue({ ...spaces, scopes: ["pages:read", "pages:write:sidebar"] });
+    api.prepareSidebarSave.mockRejectedValue(
+      new PluginToolError("Review or decline a pending sidebar save first.", "too_many_pending_saves", true),
+    );
+    render(<PluginApp api={api} initialPageId="doc" />);
+    await screen.findByRole("button", { name: "Edit Markdown" });
+    await createDraft("Refused draft");
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByText("Review or decline a pending sidebar save first.")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Retry previous save" })).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Title")).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(api.prepareSidebarSave).toHaveBeenCalledTimes(2));
+    const [first, second] = api.prepareSidebarSave.mock.calls;
+    expect(first![0].input.operation_id).not.toBe(second![0].input.operation_id);
+    await screen.findByText("Review or decline a pending sidebar save first.");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByText(/cannot undo a save that has already been submitted/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Discard and continue" }));
+    await waitFor(() => expect(screen.queryByLabelText("Title")).not.toBeInTheDocument());
+    expect(screen.queryByText(/The submitted creation may still complete/)).not.toBeInTheDocument();
+    expect(api.sidebarSaveStatus).not.toHaveBeenCalled();
+  });
+  it.each(["update", "create"] as const)("follows a discarded %s approval until it settles", async (kind) => {
+    const { api, page } = fixture();
+    const spaces = await api.spaces();
+    api.spaces.mockResolvedValue({ ...spaces, scopes: ["pages:read", "pages:write:sidebar"] });
+    const approval = {
+      approvalId: "5c654a17-8513-4aa9-bdd9-665b2662ca47",
+      reviewUrl: "https://notes.example/oauth/sidebar-saves/5c654a17-8513-4aa9-bdd9-665b2662ca47",
+      expiresAt: Date.now() + 600_000,
+    };
+    api.prepareSidebarSave.mockResolvedValue(approval);
+    api.sidebarSaveStatus.mockResolvedValue({ state: "pending" });
+    if (kind === "update") await edit(api);
+    else {
+      render(<PluginApp api={api} initialPageId="doc" />);
+      await screen.findByRole("button", { name: "Edit Markdown" });
+      await createDraft("Declined later");
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await screen.findByRole("button", { name: "Review in NoteFlare" });
+    const operation = api.prepareSidebarSave.mock.calls[0]![0].input.operation_id;
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      fireEvent.click(screen.getByRole("button", { name: "Discard and continue" }));
+      await act(async () => vi.advanceTimersByTimeAsync(30_000));
+      expect(api.sidebarSaveStatus).toHaveBeenLastCalledWith(approval.approvalId);
+      const refresh = /Refresh the document before editing/;
+      const warning = /The submitted creation may still complete/;
+      expect(screen.queryByText(refresh)).not.toBeInTheDocument();
+      expect(screen.queryByText(warning) !== null).toBe(kind === "create");
+      api.sidebarSaveStatus.mockResolvedValue(
+        kind === "update"
+          ? {
+              state: "saved",
+              receipt: { id: page.id, url: page.url, title: page.title, revision: 5, operationId: operation },
+            }
+          : { state: "declined" },
+      );
+      const checks = api.sidebarSaveStatus.mock.calls.length;
+      await act(async () => vi.advanceTimersByTimeAsync(30_000));
+      expect(api.sidebarSaveStatus).toHaveBeenCalledTimes(checks + 1);
+      expect(screen.queryByText(refresh) !== null).toBe(kind === "update");
+      expect(screen.queryByText(warning)).not.toBeInTheDocument();
+      await act(async () => vi.advanceTimersByTimeAsync(60_000));
+      expect(api.sidebarSaveStatus).toHaveBeenCalledTimes(checks + 1);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(api.save).not.toHaveBeenCalled();
+    expect(api.create).not.toHaveBeenCalled();
+  });
   it("clears a table preview when a continuation changes snapshot", async () => {
     const { api } = fixture();
     const table = {

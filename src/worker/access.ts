@@ -6,6 +6,7 @@ import { setSessionCookie } from "better-auth/cookies";
 import { z } from "zod";
 import type { Env } from "./env";
 import { HttpError, sha256 } from "./http";
+import { SIDEBAR_REVIEW_PATH } from "./mcp-sidebar-saves";
 import { freshSecurityAuthorization } from "./security";
 import { trackRealtimeUser, deleteRejectedSession } from "./realtime-access";
 
@@ -183,7 +184,12 @@ export function accessProtectedRequest(request: Request) {
     ].includes(path)
   )
     return false;
-  return path.startsWith("/api/") || path === "/oauth/authorize" || path.startsWith("/parties/");
+  return (
+    path.startsWith("/api/") ||
+    path === "/oauth/authorize" ||
+    path.startsWith(SIDEBAR_REVIEW_PATH) ||
+    path.startsWith("/parties/")
+  );
 }
 export async function enforceAccessBoundary(request: Request, env: Env) {
   if (env.AUTH_MODE !== "access_required" || !accessProtectedRequest(request)) return;

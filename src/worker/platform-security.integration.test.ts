@@ -342,6 +342,9 @@ describe("Cloudflare Access", () => {
     ).resolves.toBeUndefined();
     expect(accessProtectedRequest(post("https://app.example/api/slack/events", {}))).toBe(false);
     expect(accessProtectedRequest(post("https://app.example/api/slack/disconnect", {}))).toBe(true);
+    const review = "https://app.example/oauth/sidebar-saves/00000000-0000-4000-8000-000000000000";
+    expect(accessProtectedRequest(new Request(review))).toBe(true);
+    expect(accessProtectedRequest(post(`${review}?decision=approve`, {}))).toBe(true);
   });
 });
 
