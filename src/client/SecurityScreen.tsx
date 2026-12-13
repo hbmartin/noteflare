@@ -88,6 +88,7 @@ export function SecurityScreen({
   const [busy, setBusy] = useState(false);
   const [setupAuthenticator, setSetupAuthenticator] = useState(false);
   const [verifyWithAuthenticator, setVerifyWithAuthenticator] = useState(false);
+  const [verificationPanel, setVerificationPanel] = useState<"management" | "recovery" | null>(null);
   const [uri, setUri] = useState("");
   const [codes, setCodes] = useState<string[]>([]);
   const [resumeKey, setResumeKey] = useState("");
@@ -158,12 +159,15 @@ export function SecurityScreen({
     try {
       await action();
     } catch (cause) {
-      if (
-        (hadSlackPrimary || status?.state === "recovery_required" || step === "generate-codes") &&
-        cause instanceof ApiClientError &&
-        cause.code === "SECURITY_REQUIRED"
-      ) {
-        await reload().catch(() => undefined);
+      if (cause instanceof ApiClientError && cause.code === "SECURITY_REQUIRED") {
+        const next = await reload().catch(() => undefined);
+        if (next && !next.fresh) {
+          if (codes.length > 0) setCodesNeedVerification(true);
+          if (settings && setupAuthenticator && status?.state === "ready") {
+            setSetupAuthenticator(false);
+            setUri("");
+          }
+        }
       }
       setError(cause instanceof Error ? cause.message : "Security request failed.");
     } finally {
@@ -171,24 +175,13 @@ export function SecurityScreen({
     }
   }
 
-  async function updateCodeStep(cause: unknown) {
-    if (!(cause instanceof ApiClientError) || cause.code !== "SECURITY_REQUIRED") return;
-    const next = await reload().catch(() => undefined);
-    if (next && !next.fresh) setCodesNeedVerification(true);
-  }
-
   async function generateCodes() {
-    try {
-      const generated = await securityAction<{ codes: string[]; receipt: string }>("recovery-codes");
-      setCodes(generated.codes);
-      setReceipt(generated.receipt);
-      setSaved(false);
-      setCodesExpired(false);
-      setCodesNeedVerification(false);
-    } catch (cause) {
-      if (codes.length > 0) await updateCodeStep(cause);
-      throw cause;
-    }
+    const generated = await securityAction<{ codes: string[]; receipt: string }>("recovery-codes");
+    setCodes(generated.codes);
+    setReceipt(generated.receipt);
+    setSaved(false);
+    setCodesExpired(false);
+    setCodesNeedVerification(false);
   }
 
   async function acknowledgeCodes() {
@@ -203,7 +196,6 @@ export function SecurityScreen({
       ) {
         setCodesExpired(true);
       }
-      await updateCodeStep(cause);
       throw cause;
     }
     setCodes([]);
@@ -214,6 +206,7 @@ export function SecurityScreen({
 
   async function verified(preserveCodes = true) {
     const next = await reload();
+    setVerificationPanel(null);
     setRecover(false);
     setSetupAuthenticator(false);
     setUri("");
@@ -239,12 +232,15 @@ export function SecurityScreen({
   }
 
   async function addPasskey() {
-    const result = await authClient.passkey.addPasskey({ name: "My passkey" });
-    if (result.error) {
-      if (status?.state === "recovery_required") await reload().catch(() => undefined);
-      throw new Error(
-        result.error.message || "Passkey setup was cancelled or is unavailable. Try an authenticator app.",
-      );
+    try {
+      const result = await authClient.passkey.addPasskey({ name: "My passkey" });
+      if (result.error)
+        throw new Error(
+          result.error.message || "Passkey setup was cancelled or is unavailable. Try an authenticator app.",
+        );
+    } catch (cause) {
+      if (settings || status?.state === "recovery_required") await reload().catch(() => undefined);
+      throw cause;
     }
     await verified();
   }
@@ -284,9 +280,20 @@ export function SecurityScreen({
   else if (accessLinkNeeded) step = "link-access";
 
   const showSettings = step === "settings";
+  const canVerifyWithAuthenticator = Boolean(status?.totp && !status.recoveryKeyAcknowledgmentRequired);
+  const hasVerificationFactor = Boolean(status?.passkeys) || canVerifyWithAuthenticator;
+  const managementVerification = (showSettings || step === "link-access") && hasVerificationFactor;
+  const recoveryVerification =
+    recoveryEnrollment &&
+    hasVerificationFactor &&
+    (step === "resume-recovery" || step === "wait-for-recovery" || step === "use-recovery-code");
+  const verificationContext = managementVerification ? "management" : recoveryVerification ? "recovery" : null;
+  const verificationExpanded = verificationContext !== null && verificationPanel === verificationContext;
+  const showVerificationToggle = recoveryVerification || (managementVerification && status?.fresh);
   const showVerification =
-    step === "verify" || step === "verify-codes" || ((showSettings || step === "link-access") && !status?.fresh);
-  const passkeySelected = showVerification && Boolean(status?.passkeys && (!status.totp || !verifyWithAuthenticator));
+    step === "verify" || step === "verify-codes" || (managementVerification && !status?.fresh) || verificationExpanded;
+  const passkeySelected =
+    showVerification && Boolean(status?.passkeys && (!canVerifyWithAuthenticator || !verifyWithAuthenticator));
   const primaryFactorForm =
     step === "enroll-authenticator" || step === "resume-recovery" || step === "use-recovery-code";
   const offerSlackProof = primaryFactorForm && !slackPrimary && hadSlackPrimary;
@@ -301,7 +308,7 @@ export function SecurityScreen({
   const visibleStep = status ? step : undefined;
   useEffect(() => {
     if (visibleStep && visibleStep !== "settings") stepHeading.current?.focus();
-  }, [visibleStep, passkeySelected]);
+  }, [visibleStep, verifyWithAuthenticator]);
 
   useEffect(() => {
     if (!recoveryEnrollment || !canEnroll || busy) return undefined;
@@ -591,6 +598,17 @@ export function SecurityScreen({
           </button>
         )}
 
+        {showVerificationToggle && (
+          <button
+            type="button"
+            className="auth-text-action"
+            aria-expanded={verificationExpanded}
+            onClick={() => setVerificationPanel(verificationExpanded ? null : verificationContext)}
+          >
+            {recoveryVerification ? "Verify with an existing factor" : "Verify again"}
+          </button>
+        )}
+
         {showVerification && (
           <>
             {passkeySelected && (
@@ -603,7 +621,7 @@ export function SecurityScreen({
                 Verify with passkey
               </button>
             )}
-            {!passkeySelected && status.totp && (
+            {!passkeySelected && canVerifyWithAuthenticator && (
               <form
                 className="auth-form"
                 onSubmit={(event) =>
@@ -631,7 +649,7 @@ export function SecurityScreen({
                 <button className="primary-button">Verify code</button>
               </form>
             )}
-            {Boolean(status.passkeys && status.totp) && (
+            {Boolean(status.passkeys && canVerifyWithAuthenticator) && (
               <button
                 type="button"
                 className="auth-text-action"

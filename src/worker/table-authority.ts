@@ -1934,8 +1934,8 @@ export class TableAuthority extends DurableObject<Env> {
       if (!previous && this.rows<{ count: number }>("SELECT count(*) count FROM views")[0]!.count >= 100)
         return fail("This table has reached its saved-view limit.");
       if (this.rows("SELECT id FROM views WHERE id=?", viewId).length && !previous) return fail("View not found.", 404);
-      const kind = p.kind ?? previous?.kind ?? "grid";
-      if (!["grid", "board", "calendar", "gallery", "timeline"].includes(String(kind)))
+      const kind = p.kind === undefined ? (previous?.kind ?? "grid") : p.kind;
+      if (typeof kind !== "string" || !["grid", "board", "calendar", "gallery", "timeline"].includes(kind))
         return fail("Unknown view kind.");
       if (
         previous?.kind !== kind &&
