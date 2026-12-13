@@ -324,6 +324,42 @@ describe("NoteFlare embedded editor", () => {
     expect(second.input.operation_id).not.toBe(first.operation_id);
   });
 
+  it("recovers a late receipt after inconclusive background checks and preserves the reconciled draft", async () => {
+    const { api, page, approval } = await sidebarFixture();
+    const unverifiable = { state: "failed", errorCode: "operation_receipt_unverifiable" };
+    await edit(api);
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await screen.findByRole("button", { name: "Review in NoteFlare" });
+    const operation = api.prepareSidebarSave.mock.calls[0]![0].input.operation_id;
+    api.sidebarSaveStatus.mockResolvedValue(unverifiable);
+    fireEvent.click(screen.getByRole("button", { name: "Check save status" }));
+    await screen.findByText(/NoteFlare could not confirm the prior save/);
+    fireEvent.click(screen.getByRole("button", { name: "Review current version" }));
+    const reconcile = await screen.findByRole("button", { name: "I’ve reconciled my draft" });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      fireEvent.click(reconcile);
+      fireEvent.change(screen.getByLabelText("Markdown draft"), { target: { value: "A newer draft" } });
+      const save = screen.getByRole("button", { name: "Save" });
+      await act(async () => vi.advanceTimersByTimeAsync(30_000));
+      expect(save).toBeEnabled();
+      api.sidebarSaveStatus.mockRejectedValueOnce(new PluginToolError("Try again", "tool_failed", true));
+      await act(async () => vi.advanceTimersByTimeAsync(30_000));
+      api.sidebarSaveStatus.mockResolvedValueOnce({
+        state: "saved",
+        receipt: { id: page.id, title: page.title, url: page.url, revision: 5, operationId: operation },
+      });
+      await act(async () => vi.advanceTimersByTimeAsync(30_000));
+      expect(api.sidebarSaveStatus.mock.calls).toEqual(Array.from({ length: 4 }, () => [approval.approvalId]));
+      expect(save).toBeDisabled();
+      expect(screen.getByLabelText("Markdown draft")).toHaveValue("A newer draft");
+      await act(async () => vi.advanceTimersByTimeAsync(90_000));
+      expect(api.sidebarSaveStatus).toHaveBeenCalledTimes(4);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps following an approval through reconciliation while its outcome is still open", async () => {
     const { api, page } = await sidebarFixture();
     await edit(api);
@@ -341,28 +377,123 @@ describe("NoteFlare embedded editor", () => {
     expect(api.prepareSidebarSave).toHaveBeenCalledTimes(1);
   });
 
-  it("requires a refresh after discarding a replacement that was saved without a receipt", async () => {
+  it.each(["changed revision", "same revision"])(
+    "requires a fresh read after discarding a replacement saved without a receipt at the %s",
+    async (version) => {
+      const { api, page } = await sidebarFixture();
+      await edit(api);
+      if (version === "same revision") {
+        fireEvent.change(screen.getByLabelText("Markdown draft"), { target: { value: `${page.markdown}\n` } });
+      }
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await screen.findByRole("button", { name: "Review in NoteFlare" });
+      api.sidebarSaveStatus.mockResolvedValueOnce({ state: "failed", errorCode: "operation_receipt_unverifiable" });
+      fireEvent.click(screen.getByRole("button", { name: "Check save status" }));
+      await screen.findByText(/NoteFlare could not confirm the prior save/);
+      fireEvent.click(screen.getByRole("button", { name: "Review current version" }));
+      await screen.findByRole("button", { name: "I’ve reconciled my draft" });
+
+      api.sidebarSaveStatus.mockResolvedValueOnce({ state: "saved", errorCode: "page_unavailable" });
+      fireEvent.click(screen.getByRole("button", { name: "Check save status" }));
+      const saved = "Saved in NoteFlare. This connection can no longer open the saved document.";
+      expect(await screen.findByText(saved)).toBeVisible();
+      expect(screen.queryByRole("button", { name: "I’ve reconciled my draft" })).not.toBeInTheDocument();
+      api.document.mockRejectedValue(new PluginToolError("This document is unavailable.", "page_not_found", false));
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      fireEvent.click(screen.getByRole("button", { name: "Discard and continue" }));
+      expect(await screen.findByText("This document is unavailable.")).toBeVisible();
+      expect(screen.getByText(saved)).toBeVisible();
+      expect(screen.getByText(/Refresh the document before editing/)).toBeVisible();
+      expect(screen.queryByText(/The submitted save may still complete/)).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Edit Markdown" })).toBeDisabled();
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: "Refresh" })));
+      expect(screen.getByText(saved)).toBeVisible();
+      expect(screen.getByRole("button", { name: "Edit Markdown" })).toBeDisabled();
+
+      api.document.mockResolvedValue(
+        version === "same revision" ? page : { ...page, revision: 5, markdown: "My unsaved draft" },
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+      await waitFor(() => expect(screen.getByRole("button", { name: "Edit Markdown" })).toBeEnabled());
+      expect(screen.queryByText(/Refresh the document before editing/)).not.toBeInTheDocument();
+      expect(screen.queryByText(/The submitted save may still complete/)).not.toBeInTheDocument();
+      expect(api.prepareSidebarSave).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("releases a confirmed approval after the editor reconciles against a fresh comparison", async () => {
     const { api, page } = await sidebarFixture();
     await edit(api);
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await screen.findByRole("button", { name: "Review in NoteFlare" });
-    api.sidebarSaveStatus.mockResolvedValue({ state: "saved", errorCode: "page_unavailable" });
+    fireEvent.change(screen.getByLabelText("Markdown draft"), { target: { value: "A newer draft" } });
+    api.sidebarSaveStatus.mockResolvedValueOnce({ state: "saved", errorCode: "page_unavailable" });
     fireEvent.click(screen.getByRole("button", { name: "Check save status" }));
-    const saved = "Saved in NoteFlare. This connection can no longer open the saved document.";
-    expect(await screen.findByText(saved)).toBeVisible();
-    api.document.mockRejectedValueOnce(new PluginToolError("This document is unavailable.", "page_not_found", false));
-    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    fireEvent.click(screen.getByRole("button", { name: "Discard and continue" }));
-    expect(await screen.findByText("This document is unavailable.")).toBeVisible();
-    expect(screen.getByText(saved)).toBeVisible();
-    expect(screen.getByText(/Refresh the document before editing/)).toBeVisible();
-    expect(screen.queryByText(/The submitted save may still complete/)).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Edit Markdown" })).toBeDisabled();
+    await screen.findByText(/Saved in NoteFlare/);
     api.document.mockResolvedValue({ ...page, revision: 5, markdown: "My unsaved draft" });
-    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
-    await waitFor(() => expect(screen.getByRole("button", { name: "Edit Markdown" })).toBeEnabled());
-    expect(screen.queryByText(/Refresh the document before editing/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Review current version" }));
+    fireEvent.click(await screen.findByRole("button", { name: "I’ve reconciled my draft" }));
+    expect(screen.getByLabelText("Markdown draft")).toHaveValue("A newer draft");
+    expect(screen.queryByRole("button", { name: "Check save status" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(api.prepareSidebarSave).toHaveBeenCalledTimes(2));
+    const [first, second] = api.prepareSidebarSave.mock.calls;
+    expect(second![0].input.operation_id).not.toBe(first![0].input.operation_id);
+    expect(second![0]).toMatchObject({
+      input: { expected_revision: 5, command: { replace_content: { new_str: "A newer draft" } } },
+    });
+  });
+
+  it("blocks reconciliation during a foreground status check", async () => {
+    const { api, approval } = await sidebarFixture();
+    const unverifiable = { state: "failed", errorCode: "operation_receipt_unverifiable" };
+    await edit(api);
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await screen.findByRole("button", { name: "Review in NoteFlare" });
+    api.sidebarSaveStatus.mockResolvedValueOnce(unverifiable);
+    fireEvent.click(screen.getByRole("button", { name: "Check save status" }));
+    await screen.findByText(/NoteFlare could not confirm the prior save/);
+    fireEvent.click(screen.getByRole("button", { name: "Review current version" }));
+    const reconcile = await screen.findByRole("button", { name: "I’ve reconciled my draft" });
+    const check = deferred<typeof unverifiable>();
+    api.sidebarSaveStatus.mockReturnValueOnce(check.promise);
+    fireEvent.click(screen.getByRole("button", { name: "Check save status" }));
+    expect(reconcile).toBeDisabled();
+    fireEvent.click(reconcile);
+    await act(async () => check.resolve(unverifiable));
+    expect(reconcile).toBeEnabled();
+    expect(api.sidebarSaveStatus.mock.calls).toEqual([[approval.approvalId], [approval.approvalId]]);
+    fireEvent.click(reconcile);
+    expect(screen.queryByRole("button", { name: "Check save status" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
     expect(api.prepareSidebarSave).toHaveBeenCalledTimes(1);
+  });
+
+  it("hands an in-flight status check to the background without changing the next draft", async () => {
+    const { api, approval } = await sidebarFixture();
+    const check = deferred<Awaited<ReturnType<PluginApi["sidebarSaveStatus"]>>>();
+    api.sidebarSaveStatus.mockReturnValueOnce(check.promise);
+    await edit(api);
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await screen.findByRole("button", { name: "Review in NoteFlare" });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      fireEvent.click(screen.getByRole("button", { name: "Check save status" }));
+      fireEvent.click(screen.getByRole("button", { name: "New document" }));
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: "Discard and continue" })));
+      fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Another document" } });
+      await act(async () => vi.advanceTimersByTimeAsync(30_000));
+      expect(api.sidebarSaveStatus.mock.calls).toEqual([[approval.approvalId]]);
+      await act(async () => check.resolve({ state: "failed", errorCode: "operation_receipt_unverifiable" }));
+      expect(screen.getByLabelText("Title")).toHaveValue("Another document");
+      expect(screen.queryByRole("button", { name: "Check save status" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(api.prepareSidebarSave).toHaveBeenCalledTimes(1);
+      await act(async () => vi.advanceTimersByTimeAsync(30_000));
+      expect(api.sidebarSaveStatus.mock.calls).toEqual([[approval.approvalId], [approval.approvalId]]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("retries the same prepare input after a host loses the approval response", async () => {
@@ -392,16 +523,30 @@ describe("NoteFlare embedded editor", () => {
       else
         api.sidebarSaveStatus.mockResolvedValue(
           outcome === "unverifiable receipt"
-            ? { state: "failed", errorCode: "operation_receipt_unverifiable" }
+            ? { state: "failed", errorCode: "save_expired" }
             : { state: "saved", errorCode: "page_unavailable" },
         );
       fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       try {
+        const late = deferred<Awaited<ReturnType<PluginApi["sidebarSaveStatus"]>>>();
+        const retrying = outcome === "unverifiable receipt";
+        const warning = /The submitted creation may still complete/;
         fireEvent.click(screen.getByRole("button", { name: "Discard and continue" }));
-        expect(screen.getByText(/The submitted creation may still complete/)).toBeVisible();
+        expect(screen.getByText(warning)).toBeVisible();
         await act(async () => vi.advanceTimersByTimeAsync(30_000));
-        expect(screen.queryByText(/The submitted creation may still complete/)).not.toBeInTheDocument();
+        if (retrying) {
+          await act(async () => vi.advanceTimersByTimeAsync(60_000));
+          api.sidebarSaveStatus.mockReturnValueOnce(late.promise);
+          await act(async () => vi.advanceTimersByTimeAsync(30_000));
+        }
+        expect(api.sidebarSaveStatus).toHaveBeenCalledTimes(retrying ? 4 : 1);
+        expect(screen.queryByText(warning) !== null).toBe(retrying);
+        if (retrying) {
+          await act(async () => vi.advanceTimersByTimeAsync(30_000));
+          await act(async () => late.resolve({ state: "saved", errorCode: "page_unavailable" }));
+        }
+        expect(screen.queryByText(warning)).not.toBeInTheDocument();
         const message =
           outcome === "unavailable saved page"
             ? /^Created “Discarded draft”/
@@ -409,12 +554,81 @@ describe("NoteFlare embedded editor", () => {
         expect(screen.getByRole("group", { name: message })).toBeVisible();
         expect(screen.queryByRole("button", { name: "Open document Discarded draft" })).not.toBeInTheDocument();
         await act(async () => vi.advanceTimersByTimeAsync(60_000));
-        expect(api.sidebarSaveStatus).toHaveBeenCalledTimes(1);
+        expect(api.sidebarSaveStatus).toHaveBeenCalledTimes(retrying ? 4 : 1);
       } finally {
         vi.useRealTimers();
       }
     },
   );
+
+  it("keeps a receiptless save locked while another approval settles on the same page", async () => {
+    const { api, page, approval } = await sidebarFixture();
+    const second = { ...approval, approvalId: "90f8c36a-c4de-4f36-9aba-c1d72b0b717a" };
+    api.prepareSidebarSave.mockResolvedValueOnce(approval).mockResolvedValueOnce(second);
+    await edit(api);
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await screen.findByRole("button", { name: "Review in NoteFlare" });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: "Discard and continue" })));
+      api.document.mockResolvedValue({ ...page, revision: 5, markdown: "First saved draft" });
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: "Refresh" })));
+      fireEvent.click(screen.getByRole("button", { name: "Edit Markdown" }));
+      fireEvent.change(screen.getByLabelText("Markdown draft"), { target: { value: "Second saved draft" } });
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: "Save" })));
+      api.sidebarSaveStatus.mockResolvedValue({ state: "saved", errorCode: "page_unavailable" });
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: "Check save status" })));
+      expect(api.sidebarSaveStatus).toHaveBeenLastCalledWith(second.approvalId);
+
+      api.document.mockRejectedValue(new PluginToolError("This document is unavailable.", "page_not_found", false));
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: "Discard and continue" })));
+      const editButton = screen.getByRole("button", { name: "Edit Markdown" });
+      expect(editButton).toBeDisabled();
+      const reads = api.document.mock.calls.length;
+      await act(async () => vi.advanceTimersByTimeAsync(30_000));
+      expect(api.sidebarSaveStatus).toHaveBeenLastCalledWith(approval.approvalId);
+      expect(api.document).toHaveBeenCalledTimes(reads);
+      expect(editButton).toBeDisabled();
+      expect(screen.getByText(/Saved in NoteFlare/)).toBeVisible();
+      expect(screen.queryByText(/The submitted save may still complete/)).not.toBeInTheDocument();
+
+      api.document.mockResolvedValue({ ...page, revision: 6, markdown: "Second saved draft" });
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: "Refresh" })));
+      expect(editButton).toBeEnabled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("requires a read started after the background approval confirms the save", async () => {
+    const { api, page } = await sidebarFixture();
+    const check = deferred<Awaited<ReturnType<PluginApi["sidebarSaveStatus"]>>>();
+    api.sidebarSaveStatus.mockReturnValueOnce(check.promise);
+    await edit(api);
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await screen.findByRole("button", { name: "Review in NoteFlare" });
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      fireEvent.click(screen.getByRole("button", { name: "Discard and continue" }));
+      await act(async () => vi.advanceTimersByTimeAsync(30_000));
+      const read = deferred<PluginDocument>();
+      api.document.mockReturnValueOnce(read.promise);
+      fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+      await act(async () => check.resolve({ state: "saved", errorCode: "page_unavailable" }));
+      await act(async () => read.resolve(page));
+      const editButton = screen.getByRole("button", { name: "Edit Markdown" });
+      expect(editButton).toBeDisabled();
+      expect(screen.getByText(/Saved in NoteFlare/)).toBeVisible();
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: "Refresh" })));
+      expect(editButton).toBeEnabled();
+      expect(screen.queryByText(/The submitted save may still complete/)).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it("refreshes a document while its discarded approval status check is still running", async () => {
     const { api, page } = await sidebarFixture();
