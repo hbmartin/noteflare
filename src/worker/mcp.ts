@@ -73,6 +73,14 @@ const TOOL_SCOPES: Record<string, readonly McpScope[]> = {
   list_notifications: ["notifications:read"],
   update_notifications: ["notifications:write"],
 };
+type PageWriteScope = "pages:write" | "pages:write:sidebar";
+
+function pageWriteScope(scopes: ReadonlySet<McpScope>): PageWriteScope | undefined {
+  if (scopes.has("pages:write")) return "pages:write";
+  if (scopes.has("pages:write:sidebar")) return "pages:write:sidebar";
+  return undefined;
+}
+
 const NOTIFICATION_EXCERPT_LENGTH = 280;
 
 function citation(env: Env, pageId: string) {
@@ -285,8 +293,14 @@ type CreatePageInput = {
   operation_id: string;
 };
 
-async function createPageTool(request: Request, env: Env, context: BackgroundContext, input: CreatePageInput) {
-  let access = await currentAccess(request, env, ["pages:write"]);
+async function createPageTool(
+  request: Request,
+  env: Env,
+  context: BackgroundContext,
+  writeScope: PageWriteScope,
+  input: CreatePageInput,
+) {
+  let access = await currentAccess(request, env, [writeScope]);
   const parentId = input.parent_id ?? null;
   await writableDestination(env, access, input.space_id, parentId);
   const inputHash = await sha256(JSON.stringify({ ...input, parent_id: parentId }));
@@ -309,7 +323,7 @@ async function createPageTool(request: Request, env: Env, context: BackgroundCon
     const position = generateJitteredKeyBetween(previous?.position ?? null, null);
     const staged: Staged = { status: "staged", pageId, children };
     const timestamp = Date.now();
-    access = await currentAccess(request, env, ["pages:write"]);
+    access = await currentAccess(request, env, [writeScope]);
     await writableDestination(env, access, input.space_id, parentId);
     try {
       await env.DB.batch([
@@ -354,7 +368,7 @@ async function createPageTool(request: Request, env: Env, context: BackgroundCon
     .all<{ id: string }>();
   if (reserved.results.length !== 1)
     throw new HttpError(409, "page_create_unknown", "The staged page was changed before content could be saved.");
-  access = await currentAccess(request, env, ["pages:write"]);
+  access = await currentAccess(request, env, [writeScope]);
   await writableDestination(env, access, input.space_id, parentId);
   let sequence = 0;
   if (staged.children.length) {
@@ -397,7 +411,7 @@ async function createPageTool(request: Request, env: Env, context: BackgroundCon
     }
     sequence = (await response.json<{ sequence: number }>()).sequence;
   }
-  access = await currentAccess(request, env, ["pages:write"]);
+  access = await currentAccess(request, env, [writeScope]);
   await writableDestination(env, access, input.space_id, parentId);
   const value = {
     id: staged.pageId,
@@ -491,6 +505,7 @@ async function roomMutationReceipt(env: Env, page: PageRow, operationId: string,
 async function updatePageTool(
   request: Request,
   env: Env,
+  writeScope: PageWriteScope,
   input: {
     page_id: string;
     command: Record<string, unknown>;
@@ -499,7 +514,7 @@ async function updatePageTool(
     expected_content_epoch?: number | undefined;
   },
 ) {
-  let access = await currentAccess(request, env, ["pages:write"]);
+  let access = await currentAccess(request, env, [writeScope]);
   let page = await pageForMember(env, access.member, input.page_id);
   requirePageEditor(page);
   requirePageUnlocked(page);
@@ -509,7 +524,7 @@ async function updatePageTool(
   if (cached) return cached;
   const operationId = `mcp:v2:${access.grantId}:${input.operation_id}`;
   const complete = async (sequence: number) => {
-    access = await currentAccess(request, env, ["pages:write"]);
+    access = await currentAccess(request, env, [writeScope]);
     page = await pageForMember(env, access.member, input.page_id);
     requirePageEditor(page);
     const value = {
@@ -562,7 +577,7 @@ async function updatePageTool(
     protectedIds,
   );
   if (!operations.length) return complete(envelope.sequence);
-  access = await currentAccess(request, env, ["pages:write"]);
+  access = await currentAccess(request, env, [writeScope]);
   page = await pageForMember(env, access.member, input.page_id);
   requirePageEditor(page);
   requirePageUnlocked(page);
@@ -902,7 +917,7 @@ async function fetchPageTool(request: Request, env: Env, input: FetchDocumentInp
     spaceId: page.space_id ?? `${access.member.workspace.id}-general`,
     parentId: page.parent_id,
     canEdit:
-      access.scopes.has("pages:write") &&
+      pageWriteScope(access.scopes) !== undefined &&
       page.effective_role !== "viewer" &&
       env.NOTION_MARKDOWN_WRITES_ENABLED === "true",
     unknownBlockIds: projected.unknownBlockIds,
@@ -937,7 +952,7 @@ async function fetchPageTool(request: Request, env: Env, input: FetchDocumentInp
       const authorized = {
         ...value,
         canEdit:
-          current.scopes.has("pages:write") &&
+          pageWriteScope(current.scopes) !== undefined &&
           latest.effective_role !== "viewer" &&
           env.NOTION_MARKDOWN_WRITES_ENABLED === "true",
       };
@@ -960,7 +975,7 @@ async function listSpacesTool(request: Request, env: Env) {
       id: space.id,
       name: space.name,
       canEdit:
-        access.scopes.has("pages:write") &&
+        pageWriteScope(access.scopes) !== undefined &&
         env.NOTION_MARKDOWN_WRITES_ENABLED === "true" &&
         effectiveSpaceRole(access.member.role, space.visibility, space.space_role) !== "viewer",
     })),
@@ -1010,7 +1025,7 @@ async function listPagesTool(
   const visible = rows.results.slice(0, 50);
   const last = visible.at(-1);
   const canEdit =
-    access.scopes.has("pages:write") &&
+    pageWriteScope(access.scopes) !== undefined &&
     env.NOTION_MARKDOWN_WRITES_ENABLED === "true" &&
     effectiveSpaceRole(access.member.role, space.visibility, space.space_role) !== "viewer";
   return {
@@ -1035,10 +1050,11 @@ function toolMetadata(
   readOnly: boolean,
   destructive = false,
   visibility = isModelTool(name) ? ["model", "app"] : ["app"],
+  scopes = TOOL_SCOPES[name],
 ) {
   return {
     annotations: { readOnlyHint: readOnly, destructiveHint: destructive, idempotentHint: true, openWorldHint: false },
-    _meta: { securitySchemes: [{ type: "oauth2", scopes: TOOL_SCOPES[name] }], ui: { visibility } },
+    _meta: { securitySchemes: [{ type: "oauth2", scopes }], ui: { visibility } },
   };
 }
 
@@ -1077,6 +1093,9 @@ function registerPluginUi(
 
 function serverFor(request: Request, env: Env, context: BackgroundContext, access: McpAccess) {
   const canRead = access.scopes.has("pages:read");
+  const writeScope = pageWriteScope(access.scopes);
+  const sidebarOnly = writeScope === "pages:write:sidebar";
+  const sidebarVisibility = sidebarOnly ? ["app"] : undefined;
   const server = new McpServer(
     { name: "noteflare", version: "1.2.0" },
     canRead ? { capabilities: { extensions: { "openai/mentions": { searchTool: MENTION_SEARCH_TOOL } } } } : undefined,
@@ -1223,7 +1242,7 @@ function serverFor(request: Request, env: Env, context: BackgroundContext, acces
       },
       (input) => wrap(() => listPagesTool(request, env, input)),
     );
-    const metadata = toolMetadata("open_noteflare", true);
+    const metadata = toolMetadata("open_noteflare", true, false, sidebarVisibility);
     server.registerTool(
       "open_noteflare",
       {
@@ -1232,8 +1251,8 @@ function serverFor(request: Request, env: Env, context: BackgroundContext, acces
         ...metadata,
         _meta: {
           ...metadata["_meta"],
-          ui: { resourceUri: PLUGIN_UI_URI, visibility: ["model", "app"] },
-          "openai/ui": { entrypoints: [{ type: "global" }, { type: "thread" }] },
+          ui: { ...metadata._meta.ui, resourceUri: PLUGIN_UI_URI },
+          "openai/ui": { entrypoints: sidebarOnly ? [{ type: "global" }] : [{ type: "global" }, { type: "thread" }] },
         },
       },
       ({ page_id }) =>
@@ -1328,24 +1347,24 @@ function serverFor(request: Request, env: Env, context: BackgroundContext, acces
       },
       (input) => wrap(() => updateNotificationsTool(request, env, context, input)),
     );
-  if (access.scopes.has("pages:write")) {
+  if (writeScope) {
     server.registerTool(
       "create_page",
       {
         title: "Create document",
         ...pluginToolContracts.create_page,
-        ...toolMetadata("create_page", false),
+        ...toolMetadata("create_page", false, false, sidebarVisibility, [writeScope]),
       },
-      (input) => wrap(() => createPageTool(request, env, context, input)),
+      (input) => wrap(() => createPageTool(request, env, context, writeScope, input)),
     );
     server.registerTool(
       "update_page",
       {
         title: "Update document",
         ...pluginToolContracts.update_page,
-        ...toolMetadata("update_page", false, true),
+        ...toolMetadata("update_page", false, true, sidebarVisibility, [writeScope]),
       },
-      (input) => wrap(() => updatePageTool(request, env, input)),
+      (input) => wrap(() => updatePageTool(request, env, writeScope, input)),
     );
   }
   return server;
@@ -1404,8 +1423,14 @@ export async function mcpRequest(request: Request, env: Env, context: Background
     message?.method === "tools/call" && params && typeof params === "object" && !Array.isArray(params)
       ? (params as { name?: unknown }).name
       : null;
-  const required = typeof name === "string" && Object.hasOwn(TOOL_SCOPES, name) ? TOOL_SCOPES[name]! : [];
   const access = await mcpAccess(request, env);
+  const writeScope =
+    access && (name === "create_page" || name === "update_page") ? pageWriteScope(access.scopes) : undefined;
+  const required = writeScope
+    ? [writeScope]
+    : typeof name === "string" && Object.hasOwn(TOOL_SCOPES, name)
+      ? TOOL_SCOPES[name]!
+      : [];
   if (!access) {
     return new Response("Unauthorized", {
       status: 401,

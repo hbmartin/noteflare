@@ -10,6 +10,7 @@ import { sourceRateLimitKey } from "./source-rate-limit";
 const MCP_SCOPES = [
   "pages:read",
   "pages:write",
+  "pages:write:sidebar",
   "comments:write",
   "notifications:read",
   "notifications:write",
