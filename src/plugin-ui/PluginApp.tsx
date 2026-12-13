@@ -90,10 +90,11 @@ type PendingMutation = {
   acknowledgement?: MutationReceipt;
   approval?: SidebarApproval;
 } & ({ kind: "create"; input: CreateInput } | { kind: "update"; input: SaveInput });
-type DiscardedApproval = { checking?: boolean; recoveryTimer?: ReturnType<typeof setTimeout> } & (
-  | { kind: "create"; input: CreateInput }
-  | { kind: "update"; input: SaveInput }
-);
+type DiscardedApproval = {
+  checking?: boolean;
+  recoveryExpired?: boolean;
+  recoveryTimer?: ReturnType<typeof setTimeout>;
+} & ({ kind: "create"; input: CreateInput } | { kind: "update"; input: SaveInput });
 const APPROVAL_POLL_MS = 30_000;
 const APPROVAL_RECOVERY_MS = 120_000;
 const UNVERIFIABLE_APPROVAL = { state: "failed", errorCode: "operation_receipt_unverifiable" } as const;
@@ -1690,34 +1691,40 @@ export function PluginApp({
 
   function startApprovalRecovery(approvalId: string, entry: DiscardedApproval) {
     entry.recoveryTimer ??= setTimeout(() => {
-      if (discardedApprovals.current.get(approvalId) === entry) {
-        finishDiscardedApproval(approvalId, entry, UNVERIFIABLE_APPROVAL);
-      }
+      if (discardedApprovals.current.get(approvalId) !== entry) return;
+      // A check that started inside the window settles the outcome when it returns.
+      if (entry.checking) entry.recoveryExpired = true;
+      else finishDiscardedApproval(approvalId, entry, UNVERIFIABLE_APPROVAL);
     }, APPROVAL_RECOVERY_MS);
   }
 
   async function settleDiscardedApproval(approvalId: string, entry: DiscardedApproval) {
     const checkedOn = connection.current;
     entry.checking = true;
-    let status: SidebarSaveStatus;
+    // Retryable and transport errors leave the status open.
+    let status: SidebarSaveStatus | undefined;
     let recoverable = true;
     try {
       status = await readApprovalStatus(approvalId);
     } catch (cause) {
-      if (!(cause instanceof PluginToolError) || cause.retryable) return;
-      recoverable = isUnverifiableApproval(cause.code);
-      status = UNVERIFIABLE_APPROVAL;
+      if (cause instanceof PluginToolError && !cause.retryable) {
+        recoverable = isUnverifiableApproval(cause.code);
+        status = UNVERIFIABLE_APPROVAL;
+      }
     } finally {
       entry.checking = false;
     }
     const tracked = discardedApprovals.current;
     if (connection.current !== checkedOn || tracked.get(approvalId) !== entry) return;
-    if (status.state === "pending" || status.state === "approved") return;
-    if (recoverable && status.state === "failed" && isUnverifiableApproval(status.errorCode)) {
+    const unverifiable = recoverable && status?.state === "failed" && isUnverifiableApproval(status.errorCode);
+    if (status && status.state !== "pending" && status.state !== "approved" && !unverifiable) {
+      finishDiscardedApproval(approvalId, entry, status);
+    } else if (entry.recoveryExpired) {
+      // The window ended during this check, and its result is still inconclusive.
+      finishDiscardedApproval(approvalId, entry, UNVERIFIABLE_APPROVAL);
+    } else if (unverifiable) {
       startApprovalRecovery(approvalId, entry);
-      return;
     }
-    finishDiscardedApproval(approvalId, entry, status);
   }
 
   function finishDiscardedApproval(approvalId: string, entry: DiscardedApproval, status: SidebarSaveStatus) {
