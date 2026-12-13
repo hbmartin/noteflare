@@ -93,6 +93,8 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
+type StatusCheck = ReturnType<typeof deferred<Awaited<ReturnType<PluginApi["sidebarSaveStatus"]>>>>;
+
 async function sidebarFixture() {
   const { api, page } = fixture();
   api.spaces.mockResolvedValue({ ...(await api.spaces()), scopes: ["pages:read", "pages:write:sidebar"] });
@@ -360,6 +362,45 @@ describe("NoteFlare embedded editor", () => {
     }
   });
 
+  it("applies a receipt from a background check that outlives the recovery window", async () => {
+    const { api, page, approval } = await sidebarFixture();
+    const unverifiable = { state: "failed", errorCode: "operation_receipt_unverifiable" };
+    await edit(api);
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await screen.findByRole("button", { name: "Review in NoteFlare" });
+    const operation = api.prepareSidebarSave.mock.calls[0]![0].input.operation_id;
+    api.sidebarSaveStatus.mockResolvedValue(unverifiable);
+    fireEvent.click(screen.getByRole("button", { name: "Check save status" }));
+    await screen.findByText(/NoteFlare could not confirm the prior save/);
+    fireEvent.click(screen.getByRole("button", { name: "Review current version" }));
+    const reconcile = await screen.findByRole("button", { name: "I’ve reconciled my draft" });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const late = deferred<Awaited<ReturnType<PluginApi["sidebarSaveStatus"]>>>();
+      fireEvent.click(reconcile);
+      fireEvent.change(screen.getByLabelText("Markdown draft"), { target: { value: "A newer draft" } });
+      const save = screen.getByRole("button", { name: "Save" });
+      await act(async () => vi.advanceTimersByTimeAsync(60_000));
+      api.sidebarSaveStatus.mockReturnValueOnce(late.promise);
+      // The check at 90 seconds is still running when the window ends at 120 seconds.
+      await act(async () => vi.advanceTimersByTimeAsync(60_000));
+      expect(api.sidebarSaveStatus.mock.calls).toEqual(Array.from({ length: 4 }, () => [approval.approvalId]));
+      expect(save).toBeEnabled();
+      await act(async () =>
+        late.resolve({
+          state: "saved",
+          receipt: { id: page.id, title: page.title, url: page.url, revision: 5, operationId: operation },
+        }),
+      );
+      expect(save).toBeDisabled();
+      expect(screen.getByLabelText("Markdown draft")).toHaveValue("A newer draft");
+      await act(async () => vi.advanceTimersByTimeAsync(90_000));
+      expect(api.sidebarSaveStatus).toHaveBeenCalledTimes(4);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps following an approval through reconciliation while its outcome is still open", async () => {
     const { api, page } = await sidebarFixture();
     await edit(api);
@@ -538,14 +579,12 @@ describe("NoteFlare embedded editor", () => {
         if (retrying) {
           await act(async () => vi.advanceTimersByTimeAsync(60_000));
           api.sidebarSaveStatus.mockReturnValueOnce(late.promise);
-          await act(async () => vi.advanceTimersByTimeAsync(30_000));
+          // The recovery window ends at 150 seconds, while the check that started at 120 seconds is still running.
+          await act(async () => vi.advanceTimersByTimeAsync(60_000));
         }
         expect(api.sidebarSaveStatus).toHaveBeenCalledTimes(retrying ? 4 : 1);
         expect(screen.queryByText(warning) !== null).toBe(retrying);
-        if (retrying) {
-          await act(async () => vi.advanceTimersByTimeAsync(30_000));
-          await act(async () => late.resolve({ state: "saved", errorCode: "page_unavailable" }));
-        }
+        if (retrying) await act(async () => late.resolve({ state: "failed", errorCode: "save_expired" }));
         expect(screen.queryByText(warning)).not.toBeInTheDocument();
         const message =
           outcome === "unavailable saved page"
@@ -555,6 +594,55 @@ describe("NoteFlare embedded editor", () => {
         expect(screen.queryByRole("button", { name: "Open document Discarded draft" })).not.toBeInTheDocument();
         await act(async () => vi.advanceTimersByTimeAsync(60_000));
         expect(api.sidebarSaveStatus).toHaveBeenCalledTimes(retrying ? 4 : 1);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it.each([
+    {
+      result: "a saved page",
+      settle: (late: StatusCheck) => late.resolve({ state: "saved", errorCode: "page_unavailable" }),
+      message: /^Created “Discarded draft”/,
+    },
+    {
+      result: "a retryable error",
+      settle: (late: StatusCheck) => late.reject(new PluginToolError("Try again", "tool_failed", true)),
+      message: /^Couldn’t confirm whether “Discarded draft”/,
+    },
+    {
+      result: "a request timeout",
+      settle: (late: StatusCheck) => late.reject(new Error("Request timed out")),
+      message: /^Couldn’t confirm whether “Discarded draft”/,
+    },
+  ])(
+    "settles a discarded creation with $result from a check that outlives the recovery window",
+    async ({ settle, message }) => {
+      const { api } = await sidebarFixture();
+      render(<PluginApp api={api} initialPageId="doc" />);
+      await screen.findByRole("button", { name: "Edit Markdown" });
+      await createDraft("Discarded draft");
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await screen.findByRole("button", { name: "Review in NoteFlare" });
+      api.sidebarSaveStatus.mockResolvedValue({ state: "failed", errorCode: "save_expired" });
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        const late = deferred<Awaited<ReturnType<PluginApi["sidebarSaveStatus"]>>>();
+        const warning = /The submitted creation may still complete/;
+        fireEvent.click(screen.getByRole("button", { name: "Discard and continue" }));
+        // The first background check, at 30 seconds, opens a window that ends at 150 seconds.
+        await act(async () => vi.advanceTimersByTimeAsync(90_000));
+        api.sidebarSaveStatus.mockReturnValueOnce(late.promise);
+        await act(async () => vi.advanceTimersByTimeAsync(60_000));
+        expect(api.sidebarSaveStatus).toHaveBeenCalledTimes(4);
+        expect(screen.getByText(warning)).toBeVisible();
+        await act(async () => settle(late));
+        expect(screen.queryByText(warning)).not.toBeInTheDocument();
+        expect(screen.getByRole("group", { name: message })).toBeVisible();
+        await act(async () => vi.advanceTimersByTimeAsync(60_000));
+        expect(api.sidebarSaveStatus).toHaveBeenCalledTimes(4);
       } finally {
         vi.useRealTimers();
       }
