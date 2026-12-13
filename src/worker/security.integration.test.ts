@@ -155,6 +155,51 @@ describe("mandatory account protection", () => {
     );
   });
 
+  it("allows an existing authenticator to end recovery from another session", async () => {
+    const initial = responseCookies(await bootstrap());
+    const setup = await request(initial, "/api/security/setup-totp", { password: "password123" });
+    const { totpURI } = await setup.json<{ totpURI: string }>();
+    const enrolled = responseCookies(
+      await request(initial, "/api/security/confirm-totp", { code: await otpFromUri(totpURI) }),
+      initial,
+    );
+    const { codes, receipt } = await (
+      await request(enrolled, "/api/security/recovery-codes", {})
+    ).json<{ codes: string[]; receipt: string }>();
+    expect((await request(enrolled, "/api/security/acknowledge-codes", { receipt })).status).toBe(200);
+
+    const recovery = await rawRequest(enrolled, "/api/security/recover", { password: "password123", code: codes[0] });
+    expect(recovery.status).toBe(200);
+    const recovering = responseCookies(recovery, enrolled);
+    const pending = responseCookies(
+      await request("", "/api/auth/sign-in/email", { email: "owner@example.test", password: "password123" }),
+    );
+    expect(await (await request(pending, "/api/security/status")).json()).toMatchObject({
+      state: "recovery_required",
+      recoveryKeyPendingElsewhere: true,
+      totp: true,
+    });
+    const code = await otpFromUri(totpURI, 1);
+    const blocked = await request(recovering, "/api/auth/two-factor/verify-totp", { code });
+    expect(blocked.status).toBe(403);
+    expect(await blocked.json()).toMatchObject({ code: "SECURITY_REQUIRED" });
+    const verified = await request(pending, "/api/auth/two-factor/verify-totp", { code });
+    expect(verified.status).toBe(200);
+    const verifiedCookie = responseCookies(verified, pending);
+    expect(await (await request(verifiedCookie, "/api/security/status")).json()).toMatchObject({
+      state: "enrollment_required",
+      fresh: true,
+      codesSaved: false,
+    });
+    const replacement = await request(verifiedCookie, "/api/security/recovery-codes", {});
+    expect(replacement.status).toBe(200);
+    const batch = await replacement.json<{ receipt: string }>();
+    expect((await request(verifiedCookie, "/api/security/acknowledge-codes", { receipt: batch.receipt })).status).toBe(
+      200,
+    );
+    expect((await request(verifiedCookie, "/api/me")).status).toBe(200);
+  });
+
   it("does not claim or count a saved key while another session has a pending replacement", async () => {
     const cookie = await enrollAccount(await bootstrap());
     const { codes, receipt } = await (
@@ -1510,7 +1555,7 @@ describe("security lifecycle regressions", () => {
     ).toEqual({ hash: null, claim: null });
   });
 
-  it("revokes an unused recovery resume key on operator reset", async () => {
+  it("revokes an unused recovery resume key and accepts the new operator reset after sign-in", async () => {
     const cookie = await enrollAccount(await bootstrap());
     const { codes, receipt } = await (
       await request(cookie, "/api/security/recovery-codes", {})
@@ -1522,9 +1567,9 @@ describe("security lifecycle regressions", () => {
     expect(await env.DB.prepare(`SELECT recovery_resume_key_hash hash FROM account_security`).first()).toEqual({
       hash: await sha256(resumeKey),
     });
-    await env.DB.prepare(`INSERT INTO security_resets(token_hash,user_id,expires_at)
-      VALUES ('unused-key-reset',?,?)`)
-      .bind(user!.id, Date.now() + 60_000)
+    const resetToken = "unused-key-reset";
+    await env.DB.prepare(`INSERT INTO security_resets(token_hash,user_id,expires_at) VALUES (?,?,?)`)
+      .bind(await sha256(resetToken), user!.id, Date.now() + 60_000)
       .run();
     expect(
       await env.DB.prepare(`SELECT recovery_resume_key_hash hash,recovery_resume_claim_session_id claim
@@ -1544,6 +1589,17 @@ describe("security lifecycle regressions", () => {
         })
       ).status,
     ).toBe(403);
+    expect(await (await request(replacement, "/api/security/status")).json()).toMatchObject({
+      state: "recovery_required",
+      recoveryCanResume: false,
+      recoveryKeyPendingElsewhere: false,
+    });
+    const recovered = await request(replacement, "/api/security/recover", {
+      password: "password123",
+      code: resetToken,
+      reset: true,
+    });
+    expect(recovered.status).toBe(200);
   });
 
   it("does not burn recovery credentials when a challenge expires between authorization and consumption", async () => {

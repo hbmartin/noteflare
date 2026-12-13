@@ -5595,6 +5595,29 @@ describe("per-table authority", () => {
       kind: "timeline",
     });
   });
+  it("rejects invalid view kinds before changing the saved view or its projection", async () => {
+    const { pageId, member } = await fixture();
+    await enableTableAuthority(env, member, pageId);
+    const viewId = "kind-validation";
+    await write(pageId, member, "save_view", { id: viewId, name: "Original view" });
+    const read = () => queryTable(env, member, pageId, `viewId=${viewId}`);
+    const projectedView = () =>
+      env.DB.prepare("SELECT value_json FROM table_views WHERE page_id=? AND id=?").bind(pageId, viewId).first();
+    const before = await read();
+    const projection = await projectedView();
+    expect(before.view).toMatchObject({ name: "Original view", kind: "grid" });
+    expect(projection).toBeTruthy();
+
+    for (const kind of [null, 1, ["grid"], "unknown"]) {
+      await expect(
+        write(pageId, member, "save_view", { id: viewId, revision: before.view!.revision, name: "Invalid view", kind }),
+      ).rejects.toMatchObject({ status: 422, code: "table_validation", message: "Unknown view kind." });
+    }
+    const after = await read();
+    expect(after.view).toEqual(before.view);
+    expect(after.revision).toBe(before.revision);
+    expect(await projectedView()).toEqual(projection);
+  });
   it("projects a bounded 2,000-cell bulk atomically and rejects cross-table identity claims", async () => {
     const { pageId, member } = await fixture();
     await enableTableAuthority(env, member, pageId);
