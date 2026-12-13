@@ -2913,6 +2913,7 @@ describe("ChatGPT plugin contracts", () => {
     });
     const update = result.tools!.find((tool) => tool.name === "update_page")!;
     expect(update.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true });
+    expect(update["_meta"].ui).toEqual({ visibility: ["model", "app"] });
     for (const type of ["replace_content", "insert_content", "update_content", "replace_content_range"])
       expect(JSON.stringify(update.inputSchema)).toContain(type);
     const spaces = await toolCall(connection.token, "list_spaces", {});
@@ -2921,6 +2922,67 @@ describe("ChatGPT plugin contracts", () => {
       workspace: { id: connection.workspace.id },
       spaces: [{ id: connection.page.spaceId, canEdit: true }],
     });
+  });
+
+  it("grants sidebar writes through OAuth and keeps their tools out of the model", async () => {
+    const scopes = "pages:read pages:write:sidebar";
+    const issued = await issueCode(await bootstrap(), scopes);
+    const response = await exchangeTokens(issued.tokenRequest);
+    expect(response.status).toBe(200);
+    const { access_token: token, scope } = await response.json<{ access_token: string; scope: string }>();
+    expect(scope).toBe(scopes);
+
+    const { result } = await discoveryCall(token, "tools/list");
+    const tools = Object.fromEntries(result.tools!.map((tool) => [tool.name, tool]));
+    expect(tools.open_noteflare).toMatchObject({
+      _meta: {
+        ui: { resourceUri: PLUGIN_UI_URI, visibility: ["app"] },
+        "openai/ui": { entrypoints: [{ type: "global" }] },
+      },
+    });
+    expect(tools.search_pages).toMatchObject({ _meta: { ui: { visibility: ["model", "app"] } } });
+    for (const name of ["create_page", "update_page"]) {
+      expect(tools[name]).toMatchObject({
+        _meta: {
+          securitySchemes: [{ type: "oauth2", scopes: ["pages:write:sidebar"] }],
+          ui: { visibility: ["app"] },
+        },
+      });
+    }
+    expect(tools.create_comment).toBeUndefined();
+    expect(tools.update_notifications).toBeUndefined();
+
+    const spaces = spacesResultSchema.parse((await toolCall(token, "list_spaces", {})).result.structuredContent);
+    const destination = spaces.spaces.find((space) => space.canEdit)!;
+    const create = {
+      space_id: destination.id,
+      title: "Sidebar pilot page",
+      markdown: "Initial sidebar draft",
+      operation_id: "sidebar-create",
+    };
+    const created = await toolCall(token, "create_page", create);
+    const page = pluginToolContracts.create_page.outputSchema.parse(created.result.structuredContent);
+    expect(await toolCall(token, "create_page", create)).toEqual(created);
+
+    const read = async () =>
+      documentResultSchema.parse((await toolCall(token, "fetch_page", { page_id: page.id })).result.structuredContent);
+    const before = await read();
+    expect(before).toMatchObject({ canEdit: true, markdown: expect.stringContaining("Initial sidebar draft") });
+    const update = {
+      page_id: page.id,
+      command: { type: "insert_content", insert_content: { content: "Sidebar update" } },
+      operation_id: "sidebar-update",
+      expected_revision: before.revision,
+      expected_content_epoch: before.contentEpoch,
+    };
+    const updated = await toolCall(token, "update_page", update);
+    expect(updated.result.isError).not.toBe(true);
+    expect(await toolCall(token, "update_page", update)).toEqual(updated);
+    expect((await toolCall(token, "update_page", { ...update, operation_id: "sidebar-stale" })).result).toMatchObject({
+      isError: true,
+      structuredContent: { error: { code: "page_changed" } },
+    });
+    expect((await read()).markdown.match(/Sidebar update/g)).toHaveLength(1);
   });
 
   it("discovers composer mentions and resolves page references with current authorization", async () => {
