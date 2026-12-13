@@ -3161,7 +3161,7 @@ describe("ChatGPT plugin contracts", () => {
     expect(await env.DB.prepare("SELECT id FROM pages WHERE title='Revoked'").first()).toBeNull();
   });
 
-  it("keeps a sidebar creation recoverable when another approval expires before publication", async () => {
+  it("finishes sidebar saves approved in time when the window closes during the write", async () => {
     const cookie = await bootstrap();
     const connection = await connect(cookie, "pages:read pages:write:sidebar");
     const call = (name: string, args: Record<string, unknown>) =>
@@ -3249,12 +3249,11 @@ describe("ChatGPT plugin contracts", () => {
         2,
       );
       const second = await approve(afterDecision);
-      expect(second.status).toBe(409);
-      expect(await second.text()).toContain("could not confirm the save");
-      expect(await status()).toEqual({ state: "failed", errorCode: "operation_receipt_unverifiable" });
-      expect(
-        await env.DB.prepare("SELECT state,error_code FROM mcp_sidebar_saves WHERE id=?").bind(approvalId).first(),
-      ).toEqual({ state: "approved", error_code: null });
+      expect(second.status).toBe(200);
+      expect(await second.text()).toContain("Document saved");
+      const row = (id: string) =>
+        env.DB.prepare("SELECT state,error_code FROM mcp_sidebar_saves WHERE id=?").bind(id).first();
+      expect(await row(approvalId)).toEqual({ state: "saved", error_code: null });
       release();
       expect((await first).status).toBe(200);
       const saved = pluginToolContracts[SIDEBAR_SAVE_STATUS].outputSchema.parse(await status());
@@ -3262,6 +3261,54 @@ describe("ChatGPT plugin contracts", () => {
       expect(await env.DB.prepare("SELECT COUNT(*) count FROM pages WHERE title=?").bind(title).first()).toEqual({
         count: 1,
       });
+
+      const before = documentResultSchema.parse(
+        (await call("fetch_page", { page_id: saved.receipt!.id })).result.structuredContent,
+      );
+      const replacement = pluginToolContracts[PREPARE_SIDEBAR_SAVE].outputSchema.parse(
+        (
+          await call(PREPARE_SIDEBAR_SAVE, {
+            change: {
+              kind: "update",
+              input: {
+                page_id: before.id,
+                command: { type: "replace_content", replace_content: { new_str: "Approved in time" } },
+                operation_id: "expiring-update",
+                expected_revision: before.revision,
+                expected_content_epoch: before.contentEpoch,
+              },
+            },
+          })
+        ).result.structuredContent,
+      );
+      const deadline = Date.now() + 10_000;
+      await env.DB.prepare("UPDATE mcp_sidebar_saves SET expires_at=? WHERE id=?")
+        .bind(deadline, replacement.approvalId)
+        .run();
+      const replaced = await sidebarSaveReview(
+        new Request(`${replacement.reviewUrl}?decision=approve`, {
+          method: "POST",
+          headers: { cookie, origin: ORIGIN },
+        }),
+        afterDatabaseRead(
+          "SELECT * FROM mcp_sidebar_saves WHERE id=?",
+          async () => {
+            clock.mockReturnValue(deadline + 1);
+          },
+          2,
+        ),
+        context,
+        replacement.approvalId,
+      );
+      expect(replaced.status).toBe(200);
+      expect(await row(replacement.approvalId)).toEqual({ state: "saved", error_code: null });
+      expect(
+        (await call(SIDEBAR_SAVE_STATUS, { approval_id: replacement.approvalId })).result.structuredContent,
+      ).toMatchObject({ state: "saved", receipt: { id: before.id, operationId: "expiring-update" } });
+      expect(
+        documentResultSchema.parse((await call("fetch_page", { page_id: before.id })).result.structuredContent)
+          .markdown,
+      ).toContain("Approved in time");
       await env.DB.prepare("UPDATE pages SET archived_at=? WHERE id=?").bind(Date.now(), saved.receipt!.id).run();
       expect(await status()).toEqual({ state: "saved", errorCode: "page_unavailable" });
     } finally {
@@ -3378,6 +3425,10 @@ describe("ChatGPT plugin contracts", () => {
         })
       ).status,
     ).toBe(410);
+    expect(
+      (await toolCall(connection.token, SIDEBAR_SAVE_STATUS, { approval_id: approvalId }, env, APPS_UI_CAPABILITIES))
+        .result.structuredContent,
+    ).toEqual({ state: "expired" });
     expect(await env.DB.prepare("SELECT id FROM pages WHERE title='Approval guard'").first()).toBeNull();
   });
 

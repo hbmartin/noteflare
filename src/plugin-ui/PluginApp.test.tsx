@@ -290,6 +290,81 @@ describe("NoteFlare embedded editor", () => {
     expect(api.create).not.toHaveBeenCalled();
   });
 
+  it("lets a reconciled draft be saved again once its approval can no longer be confirmed", async () => {
+    const { api, page, approval } = await sidebarFixture();
+    await edit(api);
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await screen.findByRole("button", { name: "Review in NoteFlare" });
+    const first = api.prepareSidebarSave.mock.calls[0]![0].input;
+    api.sidebarSaveStatus.mockResolvedValue({ state: "failed", errorCode: "operation_receipt_unverifiable" });
+    fireEvent.click(screen.getByRole("button", { name: "Check save status" }));
+    expect(await screen.findByText(/NoteFlare could not confirm the prior save/)).toBeVisible();
+    api.document.mockResolvedValue({ ...page, revision: 5, markdown: "Changed elsewhere" });
+    fireEvent.click(screen.getByRole("button", { name: "Review current version" }));
+    expect(await screen.findByText("Changed elsewhere")).toBeVisible();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      fireEvent.click(screen.getByRole("button", { name: "I’ve reconciled my draft" }));
+      expect(screen.queryByRole("button", { name: "Check save status" })).not.toBeInTheDocument();
+      const checks = api.sidebarSaveStatus.mock.calls.length;
+      await act(async () => vi.advanceTimersByTimeAsync(30_000));
+      expect(api.sidebarSaveStatus).toHaveBeenCalledTimes(checks + 1);
+      expect(api.sidebarSaveStatus).toHaveBeenLastCalledWith(approval.approvalId);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(screen.getByLabelText("Markdown draft")).toHaveValue("My unsaved draft");
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(api.prepareSidebarSave).toHaveBeenCalledTimes(2));
+    const second = api.prepareSidebarSave.mock.calls[1]![0];
+    expect(second).toMatchObject({
+      kind: "update",
+      input: { expected_revision: 5, command: { replace_content: { new_str: "My unsaved draft" } } },
+    });
+    expect(second.input.operation_id).not.toBe(first.operation_id);
+  });
+
+  it("keeps following an approval through reconciliation while its outcome is still open", async () => {
+    const { api, page } = await sidebarFixture();
+    await edit(api);
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await screen.findByRole("button", { name: "Review in NoteFlare" });
+    api.sidebarSaveStatus.mockRejectedValueOnce(new PluginToolError("Operation reused", "operation_id_reused", false));
+    fireEvent.click(screen.getByRole("button", { name: "Check save status" }));
+    expect(await screen.findByText("Operation reused")).toBeVisible();
+    api.document.mockResolvedValue({ ...page, revision: 5, markdown: "Changed elsewhere" });
+    fireEvent.click(screen.getByRole("button", { name: "Review current version" }));
+    expect(await screen.findByText("Changed elsewhere")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "I’ve reconciled my draft" }));
+    fireEvent.click(screen.getByRole("button", { name: "Check save status" }));
+    expect(await screen.findByText("Waiting for your approval in NoteFlare.")).toBeVisible();
+    expect(api.prepareSidebarSave).toHaveBeenCalledTimes(1);
+  });
+
+  it("requires a refresh after discarding a replacement that was saved without a receipt", async () => {
+    const { api, page } = await sidebarFixture();
+    await edit(api);
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await screen.findByRole("button", { name: "Review in NoteFlare" });
+    api.sidebarSaveStatus.mockResolvedValue({ state: "saved", errorCode: "page_unavailable" });
+    fireEvent.click(screen.getByRole("button", { name: "Check save status" }));
+    const saved = "Saved in NoteFlare. This connection can no longer open the saved document.";
+    expect(await screen.findByText(saved)).toBeVisible();
+    api.document.mockRejectedValueOnce(new PluginToolError("This document is unavailable.", "page_not_found", false));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(screen.getByRole("button", { name: "Discard and continue" }));
+    expect(await screen.findByText("This document is unavailable.")).toBeVisible();
+    expect(screen.getByText(saved)).toBeVisible();
+    expect(screen.getByText(/Refresh the document before editing/)).toBeVisible();
+    expect(screen.queryByText(/The submitted save may still complete/)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Edit Markdown" })).toBeDisabled();
+    api.document.mockResolvedValue({ ...page, revision: 5, markdown: "My unsaved draft" });
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Edit Markdown" })).toBeEnabled());
+    expect(screen.queryByText(/Refresh the document before editing/)).not.toBeInTheDocument();
+    expect(api.prepareSidebarSave).toHaveBeenCalledTimes(1);
+  });
+
   it("retries the same prepare input after a host loses the approval response", async () => {
     const { api } = await sidebarFixture();
     api.prepareSidebarSave.mockRejectedValueOnce(
