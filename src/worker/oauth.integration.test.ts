@@ -18,7 +18,7 @@ import {
   pruneOAuthSecurityRecords,
   registerOAuthClient,
 } from "./oauth";
-import { mcpRequest, pruneStagedMcpPages } from "./mcp";
+import { mcpRequest, pruneStagedMcpPages, sidebarSaveReview } from "./mcp";
 import { sha256 } from "./http";
 import { seal, unseal } from "./ai-auth";
 import { sourceRateLimitKey } from "./source-rate-limit";
@@ -279,8 +279,8 @@ function failingMutations(status: number, error = "test_rejection"): Env {
   };
 }
 
-function afterDatabaseRead(match: string, action: () => Promise<void>): Env {
-  let intercepted = false;
+function afterDatabaseRead(match: string, action: () => Promise<void>, occurrence = 1): Env {
+  let reads = 0;
   return {
     ...env,
     DB: new Proxy(env.DB, {
@@ -294,10 +294,7 @@ function afterDatabaseRead(match: string, action: () => Promise<void>): Env {
                   if (method === "first")
                     return async (...args: []) => {
                       const result = await stmt.first(...args);
-                      if (!intercepted && sql.includes(match)) {
-                        intercepted = true;
-                        await action();
-                      }
+                      if (sql.includes(match) && ++reads === occurrence) await action();
                       return result;
                     };
                   const value = Reflect.get(stmt, method);
@@ -3164,6 +3161,120 @@ describe("ChatGPT plugin contracts", () => {
     expect(await env.DB.prepare("SELECT id FROM pages WHERE title='Revoked'").first()).toBeNull();
   });
 
+  it("keeps a sidebar creation recoverable when another approval expires before publication", async () => {
+    const cookie = await bootstrap();
+    const connection = await connect(cookie, "pages:read pages:write:sidebar");
+    const call = (name: string, args: Record<string, unknown>) =>
+      toolCall(connection.token, name, args, env, APPS_UI_CAPABILITIES);
+    const title = "Creation across approval expiry";
+    const prepared = await call(PREPARE_SIDEBAR_SAVE, {
+      change: {
+        kind: "create",
+        input: { space_id: connection.page.spaceId, operation_id: "expiring-create", title, markdown: "Draft" },
+      },
+    });
+    const { approvalId, reviewUrl } = pluginToolContracts[PREPARE_SIDEBAR_SAVE].outputSchema.parse(
+      prepared.result.structuredContent,
+    );
+    const status = async () => (await call(SIDEBAR_SAVE_STATUS, { approval_id: approvalId })).result.structuredContent;
+    const now = Date.now();
+    const expiry = now + 10_000;
+    await env.DB.prepare("UPDATE mcp_sidebar_saves SET expires_at=? WHERE id=?").bind(expiry, approvalId).run();
+
+    let arrive!: () => void;
+    let release!: () => void;
+    const atPublication = new Promise<void>((resolve) => {
+      arrive = resolve;
+    });
+    const publish = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const publicationStatements = new WeakSet<D1PreparedStatement>();
+    const beforePublish = {
+      ...env,
+      DB: new Proxy(env.DB, {
+        get(target, method) {
+          if (method === "prepare")
+            return (sql: string) => {
+              const statement = target.prepare(sql);
+              if (!sql.includes("UPDATE oauth_operation_receipts SET result_json=?")) return statement;
+              return new Proxy(statement, {
+                get(targetStatement, key) {
+                  if (key === "bind")
+                    return (...values: unknown[]) => {
+                      const bound = targetStatement.bind(...values);
+                      publicationStatements.add(bound);
+                      return bound;
+                    };
+                  const value = Reflect.get(targetStatement, key, targetStatement);
+                  return typeof value === "function" ? value.bind(targetStatement) : value;
+                },
+              });
+            };
+          if (method === "batch")
+            return async (statements: D1PreparedStatement[]) => {
+              if (statements.some((statement) => publicationStatements.has(statement))) {
+                arrive();
+                await publish;
+              }
+              return target.batch(statements);
+            };
+          const value = Reflect.get(target, method, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      }),
+    };
+    const context = createExecutionContext();
+    const approve = (bindings: Env) =>
+      sidebarSaveReview(
+        new Request(`${reviewUrl}?decision=approve`, { method: "POST", headers: { cookie, origin: ORIGIN } }),
+        bindings,
+        context,
+        approvalId,
+      );
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    const first = approve(beforePublish);
+    try {
+      await Promise.race([
+        atPublication,
+        first.then((result) => {
+          throw new Error(`First approval ended before publication with HTTP ${result.status}`);
+        }),
+      ]);
+      const afterDecision = afterDatabaseRead(
+        "SELECT * FROM mcp_sidebar_saves WHERE id=?",
+        async () => {
+          clock.mockReturnValue(expiry + 1);
+        },
+        2,
+      );
+      const second = await approve(afterDecision);
+      expect(second.status).toBe(409);
+      expect(await second.text()).toContain("could not confirm the save");
+      expect(await status()).toEqual({ state: "failed", errorCode: "operation_receipt_unverifiable" });
+      expect(
+        await env.DB.prepare("SELECT state,error_code FROM mcp_sidebar_saves WHERE id=?").bind(approvalId).first(),
+      ).toEqual({ state: "approved", error_code: null });
+      release();
+      expect((await first).status).toBe(200);
+      const saved = pluginToolContracts[SIDEBAR_SAVE_STATUS].outputSchema.parse(await status());
+      expect(saved).toMatchObject({ state: "saved", receipt: { title, operationId: "expiring-create" } });
+      expect(await env.DB.prepare("SELECT COUNT(*) count FROM pages WHERE title=?").bind(title).first()).toEqual({
+        count: 1,
+      });
+      await env.DB.prepare("UPDATE pages SET archived_at=? WHERE id=?").bind(Date.now(), saved.receipt!.id).run();
+      expect(await status()).toEqual({ state: "saved", errorCode: "page_unavailable" });
+    } finally {
+      release();
+      try {
+        await first;
+        await waitOnExecutionContext(context);
+      } finally {
+        clock.mockRestore();
+      }
+    }
+  });
+
   it("withholds sidebar writes from clients without MCP Apps support", async () => {
     const issued = await issueCode(await bootstrap(), "pages:read pages:write:sidebar");
     const { access_token: token } = await (await exchangeTokens(issued.tokenRequest)).json<{ access_token: string }>();
@@ -3312,6 +3423,10 @@ describe("ChatGPT plugin contracts", () => {
     const first = await approval(update("first"));
     const overtaken = await approval(update("overtaken"));
     expect((await approve(first.reviewUrl)).status).toBe(200);
+    expect(await prepare(update("first"))).toEqual(first);
+    expect(await prepare(update("first", { expected_revision: before.revision + 1 }))).toMatchObject({
+      error: { code: "operation_id_reused" },
+    });
     const preview = await SELF.fetch(overtaken.reviewUrl, { headers: { cookie } });
     expect(preview.status).toBe(409);
     const previewText = await preview.text();
@@ -3320,10 +3435,21 @@ describe("ChatGPT plugin contracts", () => {
     expect(await status(overtaken.approvalId)).toEqual({ state: "failed", errorCode: "page_changed" });
 
     expect(await status(first.approvalId)).toMatchObject({ state: "saved" });
+    const current = documentResultSchema.parse(
+      (await call("fetch_page", { page_id: connection.page.id })).result.structuredContent,
+    );
+    const waiting = await approval(update("waiting", { expected_revision: current.revision }));
     await env.DB.prepare("UPDATE pages SET archived_at=? WHERE id=?").bind(Date.now(), connection.page.id).run();
-    expect(await status(first.approvalId)).toEqual({ state: "failed", errorCode: "page_unavailable" });
+    expect(await status(waiting.approvalId)).toEqual({ state: "pending", errorCode: "page_unavailable" });
+    const tracked = () =>
+      env.DB.prepare("SELECT state,draft_sealed FROM mcp_sidebar_saves WHERE id=?").bind(waiting.approvalId).first();
+    expect(await tracked()).toMatchObject({ state: "pending", draft_sealed: expect.any(String) });
+    expect((await SELF.fetch(waiting.reviewUrl, { headers: { cookie } })).status).toBe(404);
+    expect(await status(waiting.approvalId)).toEqual({ state: "failed", errorCode: "page_unavailable" });
+    expect(await tracked()).toEqual({ state: "failed", draft_sealed: null });
+    expect(await status(first.approvalId)).toEqual({ state: "saved", errorCode: "page_unavailable" });
     expect(await status(overtaken.approvalId)).toEqual({ state: "failed", errorCode: "page_changed" });
-    expect((await SELF.fetch(first.reviewUrl, { headers: { cookie } })).status).toBe(409);
+    expect((await SELF.fetch(first.reviewUrl, { headers: { cookie } })).status).toBe(200);
   });
 
   it("discovers composer mentions and resolves page references with current authorization", async () => {

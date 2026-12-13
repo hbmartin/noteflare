@@ -31,14 +31,47 @@ export async function readSidebarSave(env: Env, id: string) {
   return row;
 }
 
-export async function storeSidebarSave(env: Env, grantId: string, change: SidebarSaveInput) {
+export async function storeSidebarSave(
+  env: Env,
+  grantId: string,
+  change: SidebarSaveInput,
+  validateNew: () => Promise<void>,
+) {
   const operation = change.input.operation_id;
   const tool = change.kind === "create" ? "create_page" : "update_page";
   // Match the write pipeline's receipt identity, including omitted create parent IDs.
   const input =
     change.kind === "create" ? { ...change.input, parent_id: change.input.parent_id ?? null } : change.input;
-  const id = crypto.randomUUID();
   const hash = await sha256(JSON.stringify(input));
+  type ApprovalRow = Pick<SidebarSave, "id" | "tool_name" | "input_hash" | "expires_at">;
+  const existing = () =>
+    env.DB.prepare(
+      "SELECT id,tool_name,input_hash,expires_at FROM mcp_sidebar_saves WHERE grant_id=? AND operation_id=?",
+    )
+      .bind(grantId, operation)
+      .first<ApprovalRow>();
+  const result = (approval: ApprovalRow) => {
+    if (approval.tool_name !== tool || approval.input_hash !== hash)
+      throw new HttpError(409, "operation_id_reused", "This operation ID was used with different input.");
+    return {
+      approvalId: approval.id,
+      reviewUrl: new URL(SIDEBAR_REVIEW_PATH + approval.id, env.BETTER_AUTH_URL).href,
+      expiresAt: approval.expires_at,
+    };
+  };
+  const replay = await existing();
+  if (replay) return result(replay);
+  try {
+    await validateNew();
+  } catch (error) {
+    if (error instanceof HttpError && error.code === "page_changed") {
+      // A concurrent request can store and apply this operation while the snapshot is being checked.
+      const concurrent = await existing();
+      if (concurrent) return result(concurrent);
+    }
+    throw error;
+  }
+  const id = crypto.randomUUID();
   const now = Date.now();
   const encrypted = await seal(
     env.BETTER_AUTH_SECRET,
@@ -65,22 +98,10 @@ export async function storeSidebarSave(env: Env, grantId: string, change: Sideba
       now,
       MAX_OUTSTANDING_SAVES,
     )
-    .first<Pick<SidebarSave, "id" | "tool_name" | "input_hash" | "expires_at">>();
-  const approval =
-    inserted ??
-    (await env.DB.prepare(
-      "SELECT id,tool_name,input_hash,expires_at FROM mcp_sidebar_saves WHERE grant_id=? AND operation_id=?",
-    )
-      .bind(grantId, operation)
-      .first<Pick<SidebarSave, "id" | "tool_name" | "input_hash" | "expires_at">>());
+    .first<ApprovalRow>();
+  const approval = inserted ?? (await existing());
   if (!approval) throw new HttpError(429, "too_many_pending_saves", "Review or decline a pending sidebar save first.");
-  if (approval.tool_name !== tool || approval.input_hash !== hash)
-    throw new HttpError(409, "operation_id_reused", "This operation ID was used with different input.");
-  return {
-    approvalId: approval.id,
-    reviewUrl: new URL(SIDEBAR_REVIEW_PATH + approval.id, env.BETTER_AUTH_URL).href,
-    expiresAt: approval.expires_at,
-  };
+  return result(approval);
 }
 
 export function openSidebarDraft(env: Env, save: SidebarSave) {
@@ -99,12 +120,16 @@ export async function decideSidebarSave(env: Env, id: string, approve: boolean) 
   return readSidebarSave(env, id);
 }
 
-/** Settle an approved save. A failure can also settle a save that is still pending review. */
-export async function finishSidebarSave(env: Env, id: string, errorCode: string | null, includePending = false) {
+export async function finishSidebarSave(
+  env: Env,
+  id: string,
+  errorCode: string | null,
+  state: "approved" | "pending" = "approved",
+) {
   await env.DB.prepare(
     `UPDATE mcp_sidebar_saves SET state=?,error_code=?,draft_sealed=NULL
-      WHERE id=? AND (state='approved' OR (? AND state='pending'))`,
+      WHERE id=? AND state=? AND (state='approved' OR expires_at>?)`,
   )
-    .bind(errorCode ? "failed" : "saved", errorCode, id, errorCode && includePending ? 1 : 0)
+    .bind(errorCode ? "failed" : "saved", errorCode, id, state, Date.now())
     .run();
 }

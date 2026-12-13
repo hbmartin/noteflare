@@ -677,8 +677,15 @@ async function sidebarUpdateTarget(
   requirePageEditor(page);
   requirePageUnlocked(page);
   if (page.kind !== "document") throw new HttpError(422, "document_required", "This page is not a document.");
-  const envelope = await roomContent(env, access, page);
-  if (envelope.sequence !== input.expected_revision || envelope.contentEpoch !== input.expected_content_epoch)
+  const envelope = await roomContent(env, access, page).catch((error: unknown) => {
+    if (error instanceof HttpError && error.code === "source_changed") return null;
+    throw error;
+  });
+  if (
+    !envelope ||
+    envelope.sequence !== input.expected_revision ||
+    envelope.contentEpoch !== input.expected_content_epoch
+  )
     throw new HttpError(
       409,
       "page_changed",
@@ -689,23 +696,22 @@ async function sidebarUpdateTarget(
 
 async function prepareSidebarSave(request: Request, env: Env, change: SidebarSaveInput) {
   const access = await sidebarSaveAccess(request, env);
-  requireMarkdownWrites(env);
-  if (change.kind === "create") {
-    await writableDestination(env, access, change.input.space_id, change.input.parent_id ?? null);
-  } else {
-    // A draft against a stale revision or epoch can never be approved, so it is refused before it is stored.
-    await sidebarUpdateTarget(env, access, change.input);
-  }
-  await sidebarSaveAccess(request, env);
-  return storeSidebarSave(env, access.grantId, change);
+  return storeSidebarSave(env, access.grantId, change, async () => {
+    requireMarkdownWrites(env);
+    if (change.kind === "create") {
+      await writableDestination(env, access, change.input.space_id, change.input.parent_id ?? null);
+    } else {
+      await sidebarUpdateTarget(env, access, change.input);
+    }
+    await sidebarSaveAccess(request, env);
+  });
 }
 
-async function sidebarSaveStatus(env: Env, access: McpAccess, save: SidebarSave) {
+type SidebarSaveStatus = z.infer<(typeof pluginToolContracts)[typeof SIDEBAR_SAVE_STATUS]["outputSchema"]>;
+
+async function sidebarSaveStatus(env: Env, access: McpAccess, save: SidebarSave): Promise<SidebarSaveStatus> {
   if (save.grant_id !== access.grantId)
     throw new HttpError(404, "save_unavailable", "This save request is unavailable.");
-  if (save.state === "pending") return { state: save.expires_at <= Date.now() ? "expired" : "pending" };
-  if (save.state === "declined") return { state: "declined" };
-  // A status check must end in a state the sidebar can act on, even when the page can no longer be read.
   const readable = async (pageId: string) => {
     try {
       return await pageForMember(env, access.member, pageId);
@@ -714,7 +720,12 @@ async function sidebarSaveStatus(env: Env, access: McpAccess, save: SidebarSave)
       throw error;
     }
   };
-  const unavailable = { state: "failed", errorCode: save.error_code ?? "page_unavailable" };
+  if (save.state === "pending") {
+    if (save.expires_at <= Date.now()) return { state: "expired" };
+    if (save.page_id && !(await readable(save.page_id))) return { state: "pending", errorCode: "page_unavailable" };
+    return { state: "pending" };
+  }
+  if (save.state === "declined") return { state: "declined" };
   let receipt: unknown;
   try {
     receipt = await receiptFor(env, access.grantId, save.operation_id, save.tool_name, save.input_hash);
@@ -725,29 +736,35 @@ async function sidebarSaveStatus(env: Env, access: McpAccess, save: SidebarSave)
   }
   const savedReceipt = pageMutationResultSchema.safeParse(receipt);
   if (savedReceipt.success)
-    return (await readable(savedReceipt.data.id)) ? { state: "saved", receipt: savedReceipt.data } : unavailable;
+    return (await readable(savedReceipt.data.id))
+      ? { state: "saved", receipt: savedReceipt.data }
+      : { state: "saved", errorCode: "page_unavailable" };
   if (save.page_id && save.content_epoch !== null) {
     const page = await readable(save.page_id);
-    if (!page) return unavailable;
     // Only the current epoch has a live room. A retired or invented epoch is never addressed.
-    const prior =
-      page.content_epoch === save.content_epoch
-        ? await roomMutationReceipt(env, page, `mcp:v2:${access.grantId}:${save.operation_id}`, save.input_hash)
-        : null;
-    if (prior)
-      return {
-        state: "saved",
-        receipt: {
-          id: page.id,
-          title: page.title,
-          url: new URL(`/?page=${page.id}`, env.BETTER_AUTH_URL).href,
-          revision: prior.sequence,
-          operationId: save.operation_id,
-        },
-      };
+    if (page?.content_epoch === save.content_epoch) {
+      const prior = await roomMutationReceipt(
+        env,
+        page,
+        `mcp:v2:${access.grantId}:${save.operation_id}`,
+        save.input_hash,
+      );
+      if (prior)
+        return {
+          state: "saved",
+          receipt: {
+            id: page.id,
+            title: page.title,
+            url: new URL(`/?page=${page.id}`, env.BETTER_AUTH_URL).href,
+            revision: prior.sequence,
+            operationId: save.operation_id,
+          },
+        };
+    }
   }
-  if (save.state === "failed") return { state: "failed", errorCode: save.error_code ?? "save_rejected" };
-  if (save.state === "saved" || save.expires_at <= Date.now())
+  if (save.state === "failed" && save.error_code !== "save_expired")
+    return { state: "failed", errorCode: save.error_code ?? "save_rejected" };
+  if (save.state === "saved" || save.error_code === "save_expired" || save.expires_at <= Date.now())
     return { state: "failed", errorCode: "operation_receipt_unverifiable" };
   return { state: "approved" };
 }
@@ -773,16 +790,18 @@ function approvalPage(content: string, status = 200) {
   );
 }
 
-function approvalStatusPage(status: Awaited<ReturnType<typeof sidebarSaveStatus>>) {
+function approvalStatusPage(status: SidebarSaveStatus) {
   if (status.state === "saved") return approvalPage("<p>Document saved. Return to ChatGPT and check save status.</p>");
   if (status.state === "declined") return approvalPage("<p>Save declined. Your document was not changed.</p>");
   if (status.state === "expired")
     return approvalPage("<p>This save request expired. Return to ChatGPT to review your draft.</p>", 410);
-  if (status.state === "failed" && "errorCode" in status && status.errorCode === "page_changed")
+  if (status.state === "failed" && status.errorCode === "page_changed")
     return approvalPage(
       "<p>The document changed, so this save was not applied. Return to ChatGPT to review your draft.</p>",
       409,
     );
+  if (status.state === "failed" && status.errorCode === "page_unavailable")
+    return approvalPage("<p>This document is unavailable. Return to ChatGPT to review your draft.</p>", 404);
   return approvalPage("<p>NoteFlare could not confirm the save. Return to ChatGPT and check save status.</p>", 409);
 }
 
@@ -797,6 +816,11 @@ export async function sidebarSaveReview(request: Request, env: Env, context: Bac
     const member = await requireMember(request, env);
     let save = await readSidebarSave(env, id);
     const access = await sidebarGrantForMember(env, save.grant_id, member);
+    const currentStatus = async () => sidebarSaveStatus(env, access, await readSidebarSave(env, id));
+    const failPending = async (errorCode: string) => {
+      await finishSidebarSave(env, id, errorCode, "pending");
+      return approvalStatusPage(await currentStatus());
+    };
     const status = await sidebarSaveStatus(env, access, save);
     if (status.state !== "pending" && status.state !== "approved") {
       if (submitting && status.state === "saved") await finishSidebarSave(env, id, null);
@@ -811,7 +835,14 @@ export async function sidebarSaveReview(request: Request, env: Env, context: Bac
       save = await decideSidebarSave(env, id, false);
       return approvalStatusPage(await sidebarSaveStatus(env, access, save));
     }
-    const change = await openSidebarDraft(env, save);
+    if (status.state === "pending" && status.errorCode === "page_unavailable") return failPending(status.errorCode);
+    let change: SidebarSaveInput;
+    try {
+      change = await openSidebarDraft(env, save);
+    } catch (error) {
+      if (error instanceof HttpError && error.code === "save_expired") return approvalStatusPage(await currentStatus());
+      throw error;
+    }
     if (decision === "approve") {
       save = await decideSidebarSave(env, id, true);
       if (save.state !== "approved") return approvalStatusPage(await sidebarSaveStatus(env, access, save));
@@ -823,11 +854,13 @@ export async function sidebarSaveReview(request: Request, env: Env, context: Bac
         if (change.kind === "create") await createPageTool(authorized, env, context, change.input);
         else await updatePageTool(authorized, env, change.input);
       } catch (error) {
+        // Another approval can already be applying this write. Expiry alone cannot settle it.
+        if (error instanceof HttpError && error.code === "save_expired")
+          return approvalStatusPage(await currentStatus());
         if (
           error instanceof MarkdownWriteError ||
           (error instanceof HttpError &&
-            // 410 is the approval window closing before the write starts.
-            [400, 403, 404, 409, 410, 413, 422].includes(error.status) &&
+            [400, 403, 404, 409, 413, 422].includes(error.status) &&
             error.code !== "page_create_unknown" &&
             error.code !== "save_unavailable")
         )
@@ -852,10 +885,11 @@ export async function sidebarSaveReview(request: Request, env: Env, context: Bac
       try {
         target = await sidebarUpdateTarget(env, access, change.input);
       } catch (error) {
-        if (!(error instanceof HttpError && error.code === "page_changed" && status.state === "pending")) throw error;
-        // The draft can no longer apply. Fail it now so the sidebar stops waiting for a decision.
-        await finishSidebarSave(env, id, error.code, true);
-        return approvalStatusPage(await sidebarSaveStatus(env, access, await readSidebarSave(env, id)));
+        if (status.state === "pending" && error instanceof HttpError) {
+          if (error.code === "page_changed") return failPending(error.code);
+          if (error.code === "page_not_found") return failPending("page_unavailable");
+        }
+        throw error;
       }
       const { page, envelope } = target;
       const space = await spaceForMember(env, access.member, page.space_id ?? `${access.member.workspace.id}-general`);
