@@ -152,6 +152,16 @@ export function SecurityScreen({
     return () => window.clearTimeout(timer);
   }, [status?.accessPrimary?.expiresAt, status?.slackPrimary?.expiresAt, status?.serverNow, reload]);
 
+  async function refreshAfterVerificationRequired() {
+    const next = await reload().catch(() => undefined);
+    if (!next || next.fresh) return;
+    if (codes.length > 0) setCodesNeedVerification(true);
+    if (settings && setupAuthenticator && status?.state === "ready") {
+      setSetupAuthenticator(false);
+      setUri("");
+    }
+  }
+
   async function run(action: () => Promise<void>) {
     setBusy(true);
     setError("");
@@ -159,16 +169,8 @@ export function SecurityScreen({
     try {
       await action();
     } catch (cause) {
-      if (cause instanceof ApiClientError && cause.code === "SECURITY_REQUIRED") {
-        const next = await reload().catch(() => undefined);
-        if (next && !next.fresh) {
-          if (codes.length > 0) setCodesNeedVerification(true);
-          if (settings && setupAuthenticator && status?.state === "ready") {
-            setSetupAuthenticator(false);
-            setUri("");
-          }
-        }
-      }
+      if (cause instanceof ApiClientError && cause.code === "SECURITY_REQUIRED")
+        await refreshAfterVerificationRequired();
       setError(cause instanceof Error ? cause.message : "Security request failed.");
     } finally {
       setBusy(false);
@@ -287,7 +289,9 @@ export function SecurityScreen({
     recoveryEnrollment &&
     hasVerificationFactor &&
     (step === "resume-recovery" || step === "wait-for-recovery" || step === "use-recovery-code");
-  const verificationContext = managementVerification ? "management" : recoveryVerification ? "recovery" : null;
+  let verificationContext: "management" | "recovery" | null = null;
+  if (managementVerification) verificationContext = "management";
+  else if (recoveryVerification) verificationContext = "recovery";
   const verificationExpanded = verificationContext !== null && verificationPanel === verificationContext;
   const showVerificationToggle = recoveryVerification || (managementVerification && status?.fresh);
   const showVerification =
