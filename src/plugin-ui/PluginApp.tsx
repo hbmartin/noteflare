@@ -73,7 +73,10 @@ type SidebarPointer = {
 const penTravelSlop = 2;
 export type PluginTarget = { id: string; kind: "document" | "resolve" } | PluginSource;
 type MutationReceipt = Awaited<ReturnType<PluginApi["save"]>>;
-type SidebarApproval = Awaited<ReturnType<PluginApi["prepareSidebarSave"]>> & { committed?: true };
+type SidebarApproval = Awaited<ReturnType<PluginApi["prepareSidebarSave"]>> & {
+  committed?: true;
+  unconfirmed?: true;
+};
 type SidebarSaveStatus = Awaited<ReturnType<PluginApi["sidebarSaveStatus"]>>;
 type DocumentVersion = Pick<PluginDocument, "revision" | "contentEpoch">;
 type UpdateRecovery = DocumentVersion & { acknowledged: boolean };
@@ -92,6 +95,7 @@ type DiscardedApproval = { checking?: boolean } & (
   | { kind: "update"; input: SaveInput }
 );
 const APPROVAL_POLL_MS = 30_000;
+const SAVED_UNAVAILABLE = "Saved in NoteFlare. This connection can no longer open the saved document.";
 
 function discardBlocked(mode: SaveMode | null | undefined, staysOnPage: boolean) {
   return mode === "navigation" || (mode === "standalone" && staysOnPage);
@@ -486,6 +490,17 @@ export function PluginApp({
     }
   }
 
+  function followApproval(mutation: PendingMutation) {
+    if (!mutation.approval || mutation.approval.committed || mutation.acknowledgement) return;
+    discardedApprovals.current.set(
+      mutation.approval.approvalId,
+      mutation.kind === "create"
+        ? { kind: "create", input: mutation.input }
+        : { kind: "update", input: mutation.input },
+    );
+    scheduleApprovalPoll();
+  }
+
   function navigate(
     load?: "new-document" | ((token: number) => Promise<void>),
     targetPageId?: string,
@@ -496,15 +511,22 @@ export function PluginApp({
     const token = nextToken();
     const leave = async (view: SavedView, discardSelection = false) => {
       const creatingNew = load === "new-document";
-      const discardedCreate = pending.current?.kind === "create" ? pending.current : null;
+      const discarded = pending.current;
+      const discardedCreate = discarded?.kind === "create" ? discarded : null;
+      // A replacement confirmed without a receipt has changed the document this connection last read.
+      const committedUpdate =
+        discarded?.kind === "update" && discarded.approval?.committed && !discarded.acknowledgement
+          ? discarded.input
+          : null;
       const saveNotice =
         view.saveNotice ??
         (discardedCreate?.approval?.committed
           ? { text: "Document created. This connection can no longer open it." }
           : discardedCreate?.acknowledgement
             ? { text: "Document created.", clearOnPaging: true }
-            : null);
-      const discarded = pending.current;
+            : committedUpdate
+              ? { text: SAVED_UNAVAILABLE }
+              : null);
       // A create whose approval request never reached NoteFlare cannot complete, so it needs no warning.
       if (
         discardedCreate &&
@@ -516,15 +538,8 @@ export function PluginApp({
         discardedCreates.current.add(operation);
         setCreationWarnings((previous) => new Set(previous).add(operation));
       }
-      if (discarded?.approval && !discarded.approval.committed && !discarded.acknowledgement) {
-        discardedApprovals.current.set(
-          discarded.approval.approvalId,
-          discarded.kind === "create"
-            ? { kind: "create", input: discarded.input }
-            : { kind: "update", input: discarded.input },
-        );
-        scheduleApprovalPoll();
-      }
+      if (discarded) followApproval(discarded);
+      if (committedUpdate) recordUpdate(committedUpdate);
       abandonDraft();
       changeDraft(creatingNew ? "" : (view.page?.markdown ?? ""));
       setCreating(creatingNew);
@@ -543,7 +558,11 @@ export function PluginApp({
       const requireRefresh = () => {
         if (needsRefresh && current(token)) {
           const operations = unconfirmedUpdates.current.get(retainedId);
-          const uncertain = operations ? [...operations.values()].some((update) => !update.acknowledged) : false;
+          const uncertain = operations
+            ? [...operations].some(
+                ([operation, update]) => !update.acknowledged && operation !== committedUpdate?.operation_id,
+              )
+            : false;
           setReadStatus({ refreshRequired: true, uncertain });
         }
       };
@@ -1583,6 +1602,17 @@ export function PluginApp({
     }, APPROVAL_POLL_MS);
   }
 
+  function recordUpdate(input: SaveInput, receipt?: MutationReceipt) {
+    const baseline = { revision: input.expected_revision, contentEpoch: input.expected_content_epoch };
+    const update = receipt
+      ? { ...baseline, revision: receipt.revision, acknowledged: true }
+      : { ...baseline, acknowledged: false };
+    const operations = unconfirmedUpdates.current.get(input.page_id) ?? new Map<string, UpdateRecovery>();
+    operations.set(input.operation_id, update);
+    unconfirmedUpdates.current.set(input.page_id, operations);
+    return { baseline, update };
+  }
+
   function settleDiscardedApprovals() {
     for (const [id, entry] of discardedApprovals.current) {
       if (!entry.checking) void settleDiscardedApproval(id, entry);
@@ -1618,14 +1648,8 @@ export function PluginApp({
       return;
     }
     if (!receipt && !unconfirmed && status.state !== "saved") return;
-    const { page_id: id, operation_id: operation } = entry.input;
-    const baseline = { revision: entry.input.expected_revision, contentEpoch: entry.input.expected_content_epoch };
-    const update = receipt
-      ? { ...baseline, revision: receipt.revision, acknowledged: true }
-      : { ...baseline, acknowledged: false };
-    const operations = unconfirmedUpdates.current.get(id) ?? new Map<string, UpdateRecovery>();
-    operations.set(operation, update);
-    unconfirmedUpdates.current.set(id, operations);
+    const id = entry.input.page_id;
+    const { baseline, update } = recordUpdate(entry.input, receipt);
     const displayed = shownPage.current;
     if (displayed?.id !== id) return;
     const savedWithoutReceipt = status.state === "saved" && !receipt;
@@ -1701,7 +1725,7 @@ export function PluginApp({
     if (status.state === "saved" || mutation.approval.committed) {
       mutation.approval = { ...mutation.approval, committed: true };
       setRecovery(mutation.approval);
-      setNotice({ text: "Saved in NoteFlare. This connection can no longer open the saved document." });
+      setNotice({ text: SAVED_UNAVAILABLE });
       return null;
     }
     if (status.state === "pending" || status.state === "approved") {
@@ -1717,7 +1741,10 @@ export function PluginApp({
     }
     const code =
       status.errorCode === "save_expired" ? "operation_receipt_unverifiable" : (status.errorCode ?? status.state);
-    if (code !== "operation_receipt_unverifiable") {
+    if (code === "operation_receipt_unverifiable") {
+      mutation.approval = { ...mutation.approval, unconfirmed: true };
+      setRecovery(mutation.approval);
+    } else {
       pending.current = null;
       setRecovery(null);
     }
@@ -2269,7 +2296,10 @@ export function PluginApp({
                               setLatest(null);
                               setConflict(false);
                               setError(null);
-                              if (!pending.current?.approval) {
+                              const waiting = pending.current;
+                              // An approval that can no longer be confirmed is followed apart from this draft.
+                              if (!waiting?.approval || waiting.approval.unconfirmed) {
+                                if (waiting) followApproval(waiting);
                                 pending.current = null;
                                 setRecovery(null);
                               }

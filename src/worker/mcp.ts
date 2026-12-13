@@ -846,17 +846,12 @@ export async function sidebarSaveReview(request: Request, env: Env, context: Bac
     if (decision === "approve") {
       save = await decideSidebarSave(env, id, true);
       if (save.state !== "approved") return approvalStatusPage(await sidebarSaveStatus(env, access, save));
-      const authorized = async () => {
-        if (save.expires_at <= Date.now()) throw new HttpError(410, "save_expired", "This save request expired.");
-        return sidebarGrantForMember(env, save.grant_id, await requireMember(request, env));
-      };
+      // The window closes on the approval decision above. A write that began in time runs to completion.
+      const authorized = async () => sidebarGrantForMember(env, save.grant_id, await requireMember(request, env));
       try {
         if (change.kind === "create") await createPageTool(authorized, env, context, change.input);
         else await updatePageTool(authorized, env, change.input);
       } catch (error) {
-        // Another approval can already be applying this write. Expiry alone cannot settle it.
-        if (error instanceof HttpError && error.code === "save_expired")
-          return approvalStatusPage(await currentStatus());
         if (
           error instanceof MarkdownWriteError ||
           (error instanceof HttpError &&
