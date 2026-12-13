@@ -1,5 +1,12 @@
 import { backgroundUsage } from "./usage";
-import { createMcpHandler, McpServer, ResourceNotFoundError, ResourceTemplate } from "@modelcontextprotocol/server";
+import {
+  createMcpHandler,
+  McpServer,
+  ResourceNotFoundError,
+  ResourceTemplate,
+  type ClientCapabilities,
+} from "@modelcontextprotocol/server";
+import { getUiCapability, RESOURCE_MIME_TYPE } from "@modelcontextprotocol/ext-apps/server";
 import { generateJitteredKeyBetween } from "fractional-indexing-jittered";
 import { z } from "zod";
 import { commentBlockInternalId, createCommentThread, protectedCommentBlockIds, type CommentPage } from "./comments";
@@ -12,7 +19,7 @@ import { parseMarkdownCommand } from "../shared/notion-markdown-commands";
 import type { DocumentContentEnvelope } from "../shared/types";
 import type { Env } from "./env";
 import { HttpError, sha256 } from "./http";
-import { mcpAccess, mcpBearerChallenge, type McpAccess, type McpScope } from "./oauth";
+import { mcpAccess, mcpBearerChallenge, mcpTokenGrantScopes, type McpAccess, type McpScope } from "./oauth";
 import { correlationHeaders, logger } from "./observability";
 import {
   editableSpaceForMember,
@@ -79,6 +86,29 @@ function pageWriteScope(scopes: ReadonlySet<McpScope>): PageWriteScope | undefin
   if (scopes.has("pages:write")) return "pages:write";
   if (scopes.has("pages:write:sidebar")) return "pages:write:sidebar";
   return undefined;
+}
+
+/**
+ * The write scope this request may use. A sidebar grant writes only through
+ * the NoteFlare app, so its write tools exist only for clients that declare
+ * MCP Apps support; app-only visibility alone is advisory.
+ */
+function availablePageWriteScope(scopes: ReadonlySet<McpScope>, appsUi: boolean) {
+  const scope = pageWriteScope(scopes);
+  return scope === "pages:write:sidebar" && !appsUi ? undefined : scope;
+}
+
+function jsonObject(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function supportsAppsUi(capabilities: unknown) {
+  const declared = jsonObject(capabilities);
+  if (!declared) return false;
+  const mimeTypes = getUiCapability(declared as ClientCapabilities)?.mimeTypes;
+  return Array.isArray(mimeTypes) && mimeTypes.includes(RESOURCE_MIME_TYPE);
 }
 
 const NOTIFICATION_EXCERPT_LENGTH = 280;
@@ -849,7 +879,7 @@ type FetchDocumentInput = {
 };
 type DocumentCursor = { offset: number; revision: number; epoch: number; sequence: number; expiresAt: number };
 
-async function fetchPageTool(request: Request, env: Env, input: FetchDocumentInput) {
+async function fetchPageTool(request: Request, env: Env, appsUi: boolean, input: FetchDocumentInput) {
   const access = await currentAccess(request, env, ["pages:read"]);
   const page = await pageForMember(env, access.member, input.page_id);
   if (page.kind !== "document") throw new HttpError(422, "document_required", "This page is not a document.");
@@ -917,7 +947,7 @@ async function fetchPageTool(request: Request, env: Env, input: FetchDocumentInp
     spaceId: page.space_id ?? `${access.member.workspace.id}-general`,
     parentId: page.parent_id,
     canEdit:
-      pageWriteScope(access.scopes) !== undefined &&
+      availablePageWriteScope(access.scopes, appsUi) !== undefined &&
       page.effective_role !== "viewer" &&
       env.NOTION_MARKDOWN_WRITES_ENABLED === "true",
     unknownBlockIds: projected.unknownBlockIds,
@@ -952,7 +982,7 @@ async function fetchPageTool(request: Request, env: Env, input: FetchDocumentInp
       const authorized = {
         ...value,
         canEdit:
-          pageWriteScope(current.scopes) !== undefined &&
+          availablePageWriteScope(current.scopes, appsUi) !== undefined &&
           latest.effective_role !== "viewer" &&
           env.NOTION_MARKDOWN_WRITES_ENABLED === "true",
       };
@@ -965,7 +995,7 @@ async function fetchPageTool(request: Request, env: Env, input: FetchDocumentInp
   }
 }
 
-async function listSpacesTool(request: Request, env: Env) {
+async function listSpacesTool(request: Request, env: Env, appsUi: boolean) {
   const access = await currentAccess(request, env, ["pages:read"]);
   const spaces = await spacesForMember(env, access.member);
   return {
@@ -975,7 +1005,7 @@ async function listSpacesTool(request: Request, env: Env) {
       id: space.id,
       name: space.name,
       canEdit:
-        pageWriteScope(access.scopes) !== undefined &&
+        availablePageWriteScope(access.scopes, appsUi) !== undefined &&
         env.NOTION_MARKDOWN_WRITES_ENABLED === "true" &&
         effectiveSpaceRole(access.member.role, space.visibility, space.space_role) !== "viewer",
     })),
@@ -985,6 +1015,7 @@ async function listSpacesTool(request: Request, env: Env) {
 async function listPagesTool(
   request: Request,
   env: Env,
+  appsUi: boolean,
   input: { space_id: string; parent_id?: string | undefined; cursor?: string | undefined },
 ) {
   const access = await currentAccess(request, env, ["pages:read"]);
@@ -1025,7 +1056,7 @@ async function listPagesTool(
   const visible = rows.results.slice(0, 50);
   const last = visible.at(-1);
   const canEdit =
-    pageWriteScope(access.scopes) !== undefined &&
+    availablePageWriteScope(access.scopes, appsUi) !== undefined &&
     env.NOTION_MARKDOWN_WRITES_ENABLED === "true" &&
     effectiveSpaceRole(access.member.role, space.visibility, space.space_role) !== "viewer";
   return {
@@ -1064,7 +1095,7 @@ function registerPluginUi(
   env: Env,
   resource: { name: string; uri: string; filename: string; description: string; displayModes: string[] },
 ) {
-  const mimeType = "text/html;profile=mcp-app";
+  const mimeType = RESOURCE_MIME_TYPE;
   server.registerResource(resource.name, resource.uri, { mimeType }, async () => {
     await currentAccess(request, env, ["pages:read"]);
     const url = new URL(`/plugin-ui/${resource.filename}`, env.BETTER_AUTH_URL);
@@ -1091,10 +1122,10 @@ function registerPluginUi(
   });
 }
 
-function serverFor(request: Request, env: Env, context: BackgroundContext, access: McpAccess) {
+function serverFor(request: Request, env: Env, context: BackgroundContext, access: McpAccess, appsUi: boolean) {
   const canRead = access.scopes.has("pages:read");
-  const writeScope = pageWriteScope(access.scopes);
-  const sidebarOnly = writeScope === "pages:write:sidebar";
+  const sidebarOnly = pageWriteScope(access.scopes) === "pages:write:sidebar";
+  const writeScope = availablePageWriteScope(access.scopes, appsUi);
   const sidebarVisibility = sidebarOnly ? ["app"] : undefined;
   const server = new McpServer(
     { name: "noteflare", version: "1.2.0" },
@@ -1222,7 +1253,7 @@ function serverFor(request: Request, env: Env, context: BackgroundContext, acces
         ...pluginToolContracts.fetch_page,
         ...toolMetadata("fetch_page", true),
       },
-      (input) => wrap(() => fetchPageTool(request, env, input)),
+      (input) => wrap(() => fetchPageTool(request, env, appsUi, input)),
     );
     server.registerTool(
       "list_spaces",
@@ -1231,7 +1262,7 @@ function serverFor(request: Request, env: Env, context: BackgroundContext, acces
         ...pluginToolContracts.list_spaces,
         ...toolMetadata("list_spaces", true),
       },
-      () => wrap(() => listSpacesTool(request, env)),
+      () => wrap(() => listSpacesTool(request, env, appsUi)),
     );
     server.registerTool(
       "list_pages",
@@ -1240,7 +1271,7 @@ function serverFor(request: Request, env: Env, context: BackgroundContext, acces
         ...pluginToolContracts.list_pages,
         ...toolMetadata("list_pages", true),
       },
-      (input) => wrap(() => listPagesTool(request, env, input)),
+      (input) => wrap(() => listPagesTool(request, env, appsUi, input)),
     );
     const metadata = toolMetadata("open_noteflare", true, false, sidebarVisibility);
     server.registerTool(
@@ -1417,29 +1448,35 @@ export async function mcpRequest(request: Request, env: Env, context: Background
   } catch {
     body = null;
   }
-  const message = body && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>) : null;
-  const params = message?.params;
-  const name =
-    message?.method === "tools/call" && params && typeof params === "object" && !Array.isArray(params)
-      ? (params as { name?: unknown }).name
-      : null;
+  const message = jsonObject(body);
+  const params = jsonObject(message?.params);
+  const name = message?.method === "tools/call" ? params?.name : null;
+  const appsUi = supportsAppsUi(jsonObject(params?.["_meta"])?.["io.modelcontextprotocol/clientCapabilities"]);
+  const writeTool = name === "create_page" || name === "update_page";
+  const requiredFor = (scopes: ReadonlySet<McpScope>): readonly McpScope[] => {
+    const writeScope = writeTool ? pageWriteScope(scopes) : undefined;
+    if (writeScope) return [writeScope];
+    return typeof name === "string" && Object.hasOwn(TOOL_SCOPES, name) ? TOOL_SCOPES[name]! : [];
+  };
   const access = await mcpAccess(request, env);
-  const writeScope =
-    access && (name === "create_page" || name === "update_page") ? pageWriteScope(access.scopes) : undefined;
-  const required = writeScope
-    ? [writeScope]
-    : typeof name === "string" && Object.hasOwn(TOOL_SCOPES, name)
-      ? TOOL_SCOPES[name]!
-      : [];
   if (!access) {
+    const bearer = /^Bearer(?:\s|$)/i.test(request.headers.get("authorization") ?? "");
+    // Re-authorization should restore the rejected grant's access, not narrow it to one tool's scope.
+    const granted = bearer ? await mcpTokenGrantScopes(request, env) : null;
+    const scope = granted
+      ? [...new Set([...granted, ...requiredFor(new Set(granted))])]
+      : writeTool
+        ? []
+        : requiredFor(new Set());
     return new Response("Unauthorized", {
       status: 401,
       headers: {
-        "www-authenticate": `${mcpBearerChallenge(env, required.join(" "))}${/^Bearer(?:\s|$)/i.test(request.headers.get("authorization") ?? "") ? ', error="invalid_token"' : ""}`,
+        "www-authenticate": `${mcpBearerChallenge(env, scope.join(" "))}${bearer ? ', error="invalid_token"' : ""}`,
         "cache-control": "no-store",
       },
     });
   }
+  const required = requiredFor(access.scopes);
   const rate = await consumeFixedWindow(env, `mcp-grant:${access.grantId}`, { window: 60, max: 120 });
   if (!rate.allowed)
     return new Response("Too many MCP requests.", {
@@ -1454,7 +1491,7 @@ export async function mcpRequest(request: Request, env: Env, context: Background
         "cache-control": "no-store",
       },
     });
-  const handler = createMcpHandler(() => serverFor(request, env, context, access), {
+  const handler = createMcpHandler(() => serverFor(request, env, context, access, appsUi), {
     legacy: "reject",
     responseMode: "json",
     maxRequestBodySize: MAX_MCP_BODY,
