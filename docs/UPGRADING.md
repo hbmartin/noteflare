@@ -319,6 +319,13 @@ Scheduled pruning clears the sealed copy once the window has passed. Earlier Wor
 code rollback keeps today's revoke-on-reuse behavior. Rotating `BETTER_AUTH_SECRET` only disables replay for tokens
 rotated before the change.
 
+## Migration 0125: sidebar approvals and OAuth reconnect hints
+
+Apply the additive migration before deploying the matching Worker and plugin bundle. It adds
+the sidebar approval and OAuth reconnect hint tables. Existing OAuth grants still work within
+their scopes. Sidebar-only grants use NoteFlare approval after deployment. Before rolling back
+to a Worker that allowed direct sidebar mutations, disable workspace MCP.
+
 ## Workspace event stream positions
 
 Workspace event sockets open with separate positions for workspace-visible

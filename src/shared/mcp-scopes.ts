@@ -9,12 +9,12 @@ export const MCP_SCOPES = [
 
 export type McpScope = (typeof MCP_SCOPES)[number];
 
-export const MCP_SCOPE_DESCRIPTIONS: Record<McpScope, string> = {
-  "pages:read": "Search and read documents you can access",
+const MCP_SCOPE_DESCRIPTIONS: Record<McpScope, string> = {
+  "pages:read": "Search and read documents, tables, and diagrams you can access",
   "pages:write": "Create and edit documents, including replacing their content, from conversations and apps",
   "pages:write:sidebar":
-    "Create and edit documents, including replacing their content, from the NoteFlare app in clients that support MCP Apps",
-  "comments:write": "Add comments to documents",
+    "Request document creates and edits from the sidebar. You approve each change in a signed-in NoteFlare tab",
+  "comments:write": "Add comments to pages you can access, including diagrams",
   "notifications:read": "Read your notification inbox",
   "notifications:write": "Mark notifications read or archived",
 };

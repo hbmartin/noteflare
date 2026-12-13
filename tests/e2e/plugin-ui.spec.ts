@@ -13,6 +13,117 @@ import {
   type PlaywrightWorkerOptions,
 } from "@playwright/test";
 
+test("the sidebar resumes Save and continue after a NoteFlare approval", async ({ page, request }) => {
+  const resource = await request.get("/plugin-ui/noteflare.html");
+  expect(resource.ok()).toBe(true);
+  await page.goto("/api/health");
+  await page.setContent(
+    '<iframe title="NoteFlare" style="width:100%;height:800px"></iframe><output id="review"></output>',
+  );
+  const expectedApproval = "5c654a17-8513-4aa9-bdd9-665b2662ca47";
+  const expectedReviewUrl = `https://notes.example/oauth/sidebar-saves/${expectedApproval}`;
+  await page.evaluate(
+    ({ html, approvalId, reviewUrl }) => {
+      const frame = document.querySelector("iframe")!;
+      const review = document.querySelector<HTMLOutputElement>("#review")!;
+      const doc = {
+        id: "doc",
+        title: "Approval example",
+        url: "https://notes.example/?page=doc",
+        spaceId: "space",
+        parentId: null,
+        markdown: "Original version",
+        revision: 1,
+        contentEpoch: 1,
+        canEdit: true,
+        truncated: false,
+        unknownBlockIds: [],
+      };
+      const other = { ...doc, id: "other", title: "Next document" };
+      let proposal: { operation_id: string; command: { replace_content: { new_str: string } } } | undefined;
+      window.addEventListener("message", (event) => {
+        if (event.source !== frame.contentWindow) return;
+        const message = event.data;
+        if (message.id === undefined) return;
+        let result: unknown = {};
+        if (message.method === "ui/initialize") {
+          result = {
+            protocolVersion: message.params.protocolVersion,
+            hostInfo: { name: "Approval test host", version: "1" },
+            hostCapabilities: { serverTools: {}, openLinks: {} },
+            hostContext: { "openai/deepLink": { url: "/pages/doc" } },
+          };
+        } else if (message.method === "ui/open-link") {
+          review.textContent = message.params.url;
+        } else if (message.method === "tools/call") {
+          const { name, arguments: args } = message.params;
+          let content: unknown;
+          if (name === "list_spaces")
+            content = {
+              workspace: { id: "wiki", name: "Wiki" },
+              scopes: ["pages:read", "pages:write:sidebar"],
+              spaces: [{ id: "space", name: "Space", canEdit: true }],
+            };
+          if (name === "list_pages")
+            content = {
+              pages: [
+                { ...doc, kind: "document" },
+                { ...other, kind: "document" },
+              ],
+              nextCursor: null,
+            };
+          if (name === "open_noteflare")
+            content = { workspace: { id: "wiki", name: "Wiki" }, initialPageId: args.page_id, linkedPage: null };
+          if (name === "fetch_page") content = args.page_id === "other" ? other : doc;
+          if (name === "prepare_noteflare_save") {
+            proposal = args.change.input;
+            content = { approvalId, reviewUrl, expiresAt: Date.now() + 600_000 };
+          }
+          if (name === "get_noteflare_save_status" && args.approval_id === approvalId) {
+            content = { state: "pending" };
+            if (proposal && review.dataset.approved) {
+              doc.markdown = proposal.command.replace_content.new_str;
+              doc.revision = 2;
+              content = {
+                state: "saved",
+                receipt: {
+                  id: doc.id,
+                  url: doc.url,
+                  title: doc.title,
+                  revision: 2,
+                  operationId: proposal.operation_id,
+                },
+              };
+            }
+          }
+          if (content !== undefined) result = { content: [], structuredContent: content };
+        }
+        frame.contentWindow!.postMessage({ jsonrpc: "2.0", id: message.id, result }, "*");
+      });
+      frame.srcdoc = html;
+    },
+    { html: await resource.text(), approvalId: expectedApproval, reviewUrl: expectedReviewUrl },
+  );
+  const ui = page.frameLocator('iframe[title="NoteFlare"]');
+  await ui.getByRole("button", { name: "Edit Markdown" }).click();
+  await ui.getByLabel("Markdown draft").fill("Sent for approval");
+  await ui.getByRole("button", { name: "Next document", exact: true }).click();
+  const dialog = ui.getByRole("dialog");
+  await dialog.getByRole("button", { name: "Save and continue" }).click();
+  await dialog.getByRole("button", { name: "Review in NoteFlare" }).click();
+  await expect(page.locator("#review")).toHaveText(expectedReviewUrl);
+  const check = dialog.getByRole("button", { name: "Check save status" });
+  await check.click();
+  await expect(dialog).toBeVisible();
+  await expect(check).toBeEnabled();
+  await page.locator("#review").evaluate((output) => {
+    output.dataset.approved = "true";
+  });
+  await check.click();
+  await expect(ui.getByRole("heading", { name: "Next document" })).toBeVisible();
+  await expect(dialog).not.toBeVisible();
+});
+
 test("bundled MCP App connects through the host bridge and preserves a conflicted draft", async ({ page, request }) => {
   const resource = await request.get("/plugin-ui/noteflare.html");
   expect(resource.ok()).toBe(true);

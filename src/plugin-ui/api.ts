@@ -9,6 +9,8 @@ import {
 } from "./model-context";
 import {
   MCP_MAX_REQUEST_BYTES,
+  PREPARE_SIDEBAR_SAVE,
+  SIDEBAR_SAVE_STATUS,
   TABLE_COLUMNS_TOOL,
   documentResultSchema,
   openResultSchema,
@@ -23,6 +25,7 @@ import {
   type PluginPages,
   type PluginSearch,
   type PluginSpaces,
+  type SidebarSaveInput,
 } from "../shared/plugin-contracts";
 
 export type CreateInput = {
@@ -53,6 +56,12 @@ export interface PluginApi {
   diagram(id: string, cursor?: string): Promise<PluginDiagram>;
   create(input: CreateInput): Promise<z.infer<typeof pageMutationResultSchema>>;
   save(input: SaveInput): Promise<z.infer<typeof pageMutationResultSchema>>;
+  prepareSidebarSave(
+    change: SidebarSaveInput,
+  ): Promise<z.infer<(typeof pluginToolContracts)[typeof PREPARE_SIDEBAR_SAVE]["outputSchema"]>>;
+  sidebarSaveStatus(
+    approvalId: string,
+  ): Promise<z.infer<(typeof pluginToolContracts)[typeof SIDEBAR_SAVE_STATUS]["outputSchema"]>>;
   context(page: ContextPage | null, selectedText?: string, onStatus?: ContextStatusListener): Promise<void>;
   canAttach(): boolean;
   attach(items: SourceAttachment[]): Promise<AttachmentResult>;
@@ -163,6 +172,10 @@ export function pluginApi(app: App): PluginApi {
       call("fetch_diagram", { page_id, ...(cursor ? { cursor } : {}) }, pluginToolContracts.fetch_diagram.outputSchema),
     create: (input) => call("create_page", input, pageMutationResultSchema),
     save: (input) => call("update_page", input, pageMutationResultSchema),
+    prepareSidebarSave: (change) =>
+      call(PREPARE_SIDEBAR_SAVE, { change }, pluginToolContracts[PREPARE_SIDEBAR_SAVE].outputSchema),
+    sidebarSaveStatus: (approval_id) =>
+      call(SIDEBAR_SAVE_STATUS, { approval_id }, pluginToolContracts[SIDEBAR_SAVE_STATUS].outputSchema),
     context: modelContext.update,
     canAttach: () => {
       const capabilities = app.getHostCapabilities();

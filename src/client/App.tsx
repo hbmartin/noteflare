@@ -1099,13 +1099,19 @@ export function App() {
 
   useEffect(() => {
     if (state.screen !== "workspace") return;
-    const authorize = new URLSearchParams(window.location.search).get("oauthAuthorize");
-    if (authorize?.startsWith("/oauth/authorize?")) {
-      const current = new URL(window.location.href);
-      current.searchParams.delete("oauthAuthorize");
-      window.history.replaceState(window.history.state, "", current);
-      window.location.assign(authorize);
-    }
+    const current = new URL(window.location.href);
+    const authorize = current.searchParams.get("oauthAuthorize");
+    const approval = current.searchParams.get("mcpSave");
+    const destination = authorize?.startsWith("/oauth/authorize?")
+      ? authorize
+      : approval && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(approval)
+        ? `/oauth/sidebar-saves/${approval}`
+        : null;
+    if (!destination) return;
+    current.searchParams.delete("oauthAuthorize");
+    current.searchParams.delete("mcpSave");
+    window.history.replaceState(window.history.state, "", current);
+    window.location.assign(destination);
   }, [state.screen]);
 
   useEffect(() => {

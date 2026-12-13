@@ -8,6 +8,7 @@ const workerRoutes = [
   "/api/tables/test-room/socket",
   "/mcp",
   "/oauth/authorize",
+  "/oauth/sidebar-saves/test-id",
   "/oauth/token",
   "/.well-known/oauth-protected-resource/mcp",
   "/.well-known/oauth-authorization-server",

@@ -9,10 +9,12 @@ export const MCP_MAX_REQUEST_BYTES = 64 * 1024;
 export const PLUGIN_CONTEXT_MAX_CHARS = 8_000;
 export const MENTION_SEARCH_TOOL = "search_noteflare_mentions";
 export const TABLE_COLUMNS_TOOL = "list_noteflare_table_columns";
+export const PREPARE_SIDEBAR_SAVE = "prepare_noteflare_save";
+export const SIDEBAR_SAVE_STATUS = "get_noteflare_save_status";
 export const PLUGIN_TABLE_MAX_COLUMN_SELECTION = 200;
 
 export function isModelTool(name: string) {
-  return name !== MENTION_SEARCH_TOOL && name !== TABLE_COLUMNS_TOOL;
+  return ![MENTION_SEARCH_TOOL, TABLE_COLUMNS_TOOL, PREPARE_SIDEBAR_SAVE, SIDEBAR_SAVE_STATUS].includes(name);
 }
 
 const chatgptLinks = z.object({ web: z.url(), desktop: z.url(), ios: z.url() });
@@ -133,6 +135,30 @@ const markdownCommandSchema = z.discriminatedUnion("type", [
 ]);
 
 const OPERATION_ID = /^[A-Za-z0-9:_-]{1,128}$/;
+const createPageInput = z.object({
+  space_id: z.string().regex(ID_PATTERN),
+  parent_id: z.string().regex(ID_PATTERN).nullable().optional(),
+  title: z.string().trim().min(1).max(PAGE_TITLE_MAX),
+  markdown: z.string().max(64_000),
+  operation_id: z.string().regex(OPERATION_ID),
+});
+const sidebarSaveInput = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("create"), input: createPageInput }),
+  z.object({
+    kind: z.literal("update"),
+    input: z.object({
+      page_id: z.string().regex(ID_PATTERN),
+      operation_id: z.string().regex(OPERATION_ID),
+      expected_revision: z.number().int().nonnegative(),
+      expected_content_epoch: z.number().int().nonnegative(),
+      command: z.object({
+        type: z.literal("replace_content"),
+        replace_content: z.object({ new_str: z.string().max(64_000) }),
+      }),
+    }),
+  }),
+]);
+export type SidebarSaveInput = z.infer<typeof sidebarSaveInput>;
 const typedCells = z.record(
   z.string(),
   z.union([
@@ -316,14 +342,26 @@ export const pluginToolContracts = {
   create_page: {
     description:
       "Create a Markdown document in a writable space discovered with list_spaces. Reuse operation_id and identical arguments when retrying.",
-    inputSchema: z.object({
-      space_id: z.string().regex(ID_PATTERN),
-      parent_id: z.string().regex(ID_PATTERN).nullable().optional(),
-      title: z.string().trim().min(1).max(PAGE_TITLE_MAX),
-      markdown: z.string().max(64_000),
-      operation_id: z.string().regex(OPERATION_ID),
-    }),
+    inputSchema: createPageInput,
     outputSchema: pageMutationResultSchema,
+  },
+  [PREPARE_SIDEBAR_SAVE]: {
+    description: "Prepare a sidebar save for the member to review and approve in NoteFlare.",
+    inputSchema: z.object({ change: sidebarSaveInput }),
+    outputSchema: z.object({
+      approvalId: z.uuid(),
+      reviewUrl: z.url(),
+      expiresAt: z.number().int(),
+    }),
+  },
+  [SIDEBAR_SAVE_STATUS]: {
+    description: "Check the outcome of a sidebar save after the member reviews it in NoteFlare.",
+    inputSchema: z.object({ approval_id: z.uuid() }),
+    outputSchema: z.object({
+      state: z.enum(["pending", "approved", "declined", "expired", "failed", "saved"]),
+      receipt: pageMutationResultSchema.optional(),
+      errorCode: z.string().optional(),
+    }),
   },
   list_notifications: {
     description:

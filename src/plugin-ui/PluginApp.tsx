@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState } from "react";
+import { PREPARE_SIDEBAR_SAVE } from "../shared/plugin-contracts";
 import type { PluginDocument, PluginSearch, PluginSource, PluginSpaces } from "../shared/plugin-contracts";
 import { PAGE_TITLE_MAX } from "../shared/validation";
 import { PluginToolError, requestFits, type CreateInput, type PluginApi, type SaveInput } from "./api";
@@ -72,6 +73,7 @@ type SidebarPointer = {
 const penTravelSlop = 2;
 export type PluginTarget = { id: string; kind: "document" | "resolve" } | PluginSource;
 type MutationReceipt = Awaited<ReturnType<PluginApi["save"]>>;
+type SidebarApproval = Awaited<ReturnType<PluginApi["prepareSidebarSave"]>>;
 type DocumentVersion = Pick<PluginDocument, "revision" | "contentEpoch">;
 type UpdateRecovery = DocumentVersion & { acknowledged: boolean };
 type DiscardedSaveResult = { kind: "rejected" } | { kind: "unconfirmed"; baseline: DocumentVersion };
@@ -80,7 +82,9 @@ type PendingMutation = {
   session: number;
   markdown: string;
   expectedEpoch: number;
+  approvalRequired: boolean;
   acknowledgement?: MutationReceipt;
+  approval?: SidebarApproval;
 } & ({ kind: "create"; input: CreateInput } | { kind: "update"; input: SaveInput });
 
 function discardBlocked(mode: SaveMode | null | undefined, staysOnPage: boolean) {
@@ -273,7 +277,7 @@ export function PluginApp({
   const [editing, setEditing] = useState(false);
   const [busy, setBusy] = useState(true);
   const [saveMode, setSaveMode] = useState<SaveMode | null>(null);
-  const [recovery, setRecovery] = useState<"uncertain" | "acknowledged" | null>(null);
+  const [recovery, setRecovery] = useState<"uncertain" | "acknowledged" | SidebarApproval | null>(null);
   const [error, setError] = useState<Message | null>(null);
   const [notice, setNotice] = useState<Message | null>(null);
   const [readStatus, setReadStatus] = useState<ReadStatus>(null);
@@ -317,6 +321,8 @@ export function PluginApp({
 
   const listing = listingSnapshot?.listing ?? null;
   const writable = spaces?.spaces.find((space) => space.id === spaceId)?.canEdit === true;
+  const sidebarWrites = spaces?.scopes.includes("pages:write:sidebar") && !spaces.scopes.includes("pages:write");
+  const waitingForApproval = typeof recovery === "object" ? recovery : null;
   const parentId = parents.at(-1)?.id;
   const recentInFolder = recent.filter((item) => item.spaceId === spaceId && item.parentId === (parentId ?? null));
   const refreshingListing = refreshStatus === "rebuild" || (loadingMore && refreshStatus === "tail");
@@ -1412,9 +1418,13 @@ export function PluginApp({
         operation_id: "00000000-0000-0000-0000-000000000000",
       }
     : saveInput("00000000-0000-0000-0000-000000000000");
-  const fits = !previewInput || requestFits(creating ? "create_page" : "update_page", previewInput);
+  const fits =
+    !previewInput ||
+    (sidebarWrites
+      ? requestFits(PREPARE_SIDEBAR_SAVE, { change: { kind: creating ? "create" : "update", input: previewInput } })
+      : requestFits(creating ? "create_page" : "update_page", previewInput));
 
-  function submitUpdate(input: SaveInput, session: number) {
+  function submitUpdate(input: SaveInput, session: number, approvedReceipt?: MutationReceipt) {
     // A standalone write can outlive its draft. Reopening its page must wait for the write before reading.
     const activeWrites = updateWrites.current;
     const unresolved = unconfirmedUpdates.current;
@@ -1428,8 +1438,7 @@ export function PluginApp({
       operations.set(operation, update);
       unresolved.set(id, operations);
     }
-    const write = api
-      .save(input)
+    const write = (approvedReceipt ? Promise.resolve(approvedReceipt) : api.save(input))
       .then(
         (receipt) => {
           record({ ...baseline, acknowledged: true, revision: receipt.revision });
@@ -1500,7 +1509,7 @@ export function PluginApp({
     else setCreationOutcomes((previous) => [...previous, creation]);
   }
 
-  async function submitCreate(input: CreateInput) {
+  async function submitCreate(input: CreateInput, approvedReceipt?: MutationReceipt) {
     const submittedOn = connection.current;
     function settleWarning() {
       if (!discardedCreates.current.delete(input.operation_id)) return false;
@@ -1514,7 +1523,7 @@ export function PluginApp({
       return true;
     }
     try {
-      const receipt = await api.create(input);
+      const receipt = approvedReceipt ?? (await api.create(input));
       if (connection.current === submittedOn) {
         if (settleWarning()) {
           announceCreation({
@@ -1541,6 +1550,46 @@ export function PluginApp({
     }
   }
 
+  async function checkSidebarSave(mutation: PendingMutation) {
+    if (!mutation.approval) {
+      const approval = await (mutation.kind === "create"
+        ? api.prepareSidebarSave({ kind: "create", input: mutation.input })
+        : api.prepareSidebarSave({ kind: "update", input: mutation.input }));
+      if (!currentSession(mutation.session)) return null;
+      mutation.approval = approval;
+      setRecovery(approval);
+      setNotice({ text: "Open NoteFlare to review and approve this save." });
+      return null;
+    }
+    const status = await api.sidebarSaveStatus(mutation.approval.approvalId);
+    if (!currentSession(mutation.session)) return null;
+    if (status.state === "saved" && status.receipt) return status.receipt;
+    if (status.state === "pending" || status.state === "approved") {
+      setNotice({
+        text:
+          status.state === "pending" ? "Waiting for your approval in NoteFlare." : "NoteFlare is confirming the save.",
+      });
+      return null;
+    }
+    const code = status.errorCode ?? status.state;
+    if (code !== "operation_receipt_unverifiable" && status.state !== "saved") {
+      pending.current = null;
+      setRecovery(null);
+    }
+    const messages: Record<string, string> = {
+      declined: "Save declined. Your draft is still here.",
+      expired: "The approval expired. Save again to request a new approval.",
+      page_changed: "The document changed before approval. Review the current document and reconcile your draft.",
+      operation_receipt_unverifiable:
+        "The prior save could not be confirmed. Check the document before submitting another save.",
+    };
+    throw new PluginToolError(
+      messages[code] ?? "NoteFlare could not save this draft. Review the draft and try again.",
+      code,
+      false,
+    );
+  }
+
   async function save(token = navigationToken.current, mode: SaveMode = "standalone"): Promise<SaveResult | null> {
     if (!current(token) || inFlight.current || conflict || readStatus?.refreshRequired || (!pending.current && !fits))
       return null;
@@ -1549,7 +1598,7 @@ export function PluginApp({
     let mutation = pending.current;
     if (!mutation) {
       const operationId = crypto.randomUUID();
-      const draftState = { session, markdown: draftValue.current };
+      const draftState = { session, markdown: draftValue.current, approvalRequired: sidebarWrites === true };
       if (creating) {
         if (!title.trim() || !writable) return null;
         mutation = {
@@ -1581,9 +1630,15 @@ export function PluginApp({
     setDiscardedSaveNotice(null);
     try {
       if (!mutation.acknowledgement) {
+        const approvedReceipt = mutation.approvalRequired
+          ? ((await checkSidebarSave(mutation)) ?? undefined)
+          : undefined;
+        if (mutation.approvalRequired && !approvedReceipt) return null;
         // oxlint-disable-next-line react/immutability -- This pending mutation belongs to a ref; store its receipt to prevent repeating the write on refresh retries.
         mutation.acknowledgement =
-          mutation.kind === "create" ? await submitCreate(mutation.input) : await submitUpdate(mutation.input, session);
+          mutation.kind === "create"
+            ? await submitCreate(mutation.input, approvedReceipt)
+            : await submitUpdate(mutation.input, session, approvedReceipt);
         if (!currentSession(session)) return null;
         setRecovery("acknowledged");
       }
@@ -1986,6 +2041,11 @@ export function PluginApp({
                     }
                   />
                   <div className="actions">
+                    {waitingForApproval ? (
+                      <button type="button" disabled={saving} onClick={() => openLink(waitingForApproval.reviewUrl)}>
+                        Review in NoteFlare
+                      </button>
+                    ) : null}
                     <button
                       type="button"
                       className="primary"
@@ -2001,9 +2061,11 @@ export function PluginApp({
                     >
                       {recovery === "acknowledged"
                         ? "Refresh saved document"
-                        : recovery === "uncertain"
-                          ? "Retry previous save"
-                          : "Save"}
+                        : waitingForApproval
+                          ? "Check save status"
+                          : recovery === "uncertain"
+                            ? "Retry previous save"
+                            : "Save"}
                     </button>
                     <button
                       type="button"
@@ -2114,14 +2176,26 @@ export function PluginApp({
           <dialog ref={dialog} aria-labelledby="draft-dialog-title" className="dialog" onCancel={keepEditing}>
             <h2 id="draft-dialog-title">Keep your draft?</h2>
             <p>You have unsaved changes.</p>
-            {recovery ? <p>Discarding this draft cannot undo a save that has already been submitted.</p> : null}
+            {waitingForApproval ? (
+              <>
+                <p>Decline the request in NoteFlare to cancel the approval link.</p>
+                {error || notice ? <output>{error?.text ?? notice?.text}</output> : null}
+              </>
+            ) : recovery ? (
+              <p>Discarding this draft cannot undo a save that has already been submitted.</p>
+            ) : null}
             <div className="actions">
+              {waitingForApproval ? (
+                <button type="button" disabled={saving} onClick={() => openLink(waitingForApproval.reviewUrl)}>
+                  Review in NoteFlare
+                </button>
+              ) : null}
               <button
                 type="button"
                 disabled={busy || saving || conflict || (!recovery && (!fits || (creating && !title.trim())))}
                 onClick={() => void runNavigation(false)}
               >
-                Save and continue
+                {waitingForApproval ? "Check save status" : "Save and continue"}
               </button>
               <button
                 type="button"

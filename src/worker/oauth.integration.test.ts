@@ -33,6 +33,8 @@ import {
   MENTION_SEARCH_TOOL,
   PLUGIN_DIAGRAM_UI_URI,
   PLUGIN_UI_URI,
+  PREPARE_SIDEBAR_SAVE,
+  SIDEBAR_SAVE_STATUS,
   TABLE_COLUMNS_TOOL,
   pluginToolContracts,
 } from "../shared/plugin-contracts";
@@ -197,7 +199,7 @@ const APPS_UI_CAPABILITIES = {
   extensions: { "io.modelcontextprotocol/ui": { mimeTypes: ["text/html;profile=mcp-app"] } },
 };
 
-async function toolCall(
+async function rawToolCall(
   token: string,
   name: string,
   args: Record<string, unknown>,
@@ -234,6 +236,17 @@ async function toolCall(
     context,
   );
   await waitOnExecutionContext(context);
+  return response;
+}
+
+async function toolCall(
+  token: string,
+  name: string,
+  args: Record<string, unknown>,
+  bindings: Env = env,
+  clientCapabilities: object = {},
+) {
+  const response = await rawToolCall(token, name, args, bindings, clientCapabilities);
   expect(response.status).toBe(200);
   return response.json<{
     result: {
@@ -1379,13 +1392,37 @@ describe("OAuth MCP foundation", () => {
     expect(await rejection("update_page", `Bearer ${general.token}`)).toContain(
       'scope="pages:read pages:write comments:write"',
     );
-    expect(await rejection("list_notifications", `Bearer ${sidebar}`)).toContain(
-      'scope="pages:read pages:write:sidebar notifications:read"',
-    );
+    expect(await rejection("list_notifications", `Bearer ${sidebar}`)).toContain(`scope="${sidebarScopes}"`);
+    await env.DB.prepare("UPDATE oauth_access_tokens SET expires_at=? WHERE token_hash=?")
+      .bind(Date.now() - 1_000, await sha256(sidebar))
+      .run();
+    await pruneOAuthSecurityRecords(env);
+    expect(
+      await env.DB.prepare("SELECT token_hash FROM oauth_access_tokens WHERE token_hash=?")
+        .bind(await sha256(sidebar))
+        .first(),
+    ).toBeNull();
+    expect(
+      (
+        await SELF.fetch(RESOURCE, {
+          method: "POST",
+          headers: { authorization: `Bearer ${sidebar}`, "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+        })
+      ).status,
+    ).toBe(401);
+    const reconnectScope = (await rejection(PREPARE_SIDEBAR_SAVE, `Bearer ${sidebar}`)).match(/scope="([^"]+)"/)?.[1];
+    expect(reconnectScope).toBe(sidebarScopes);
+    const reissued = await issueCode(cookie, reconnectScope!);
+    expect(await (await exchangeTokens(reissued.tokenRequest)).json()).toMatchObject({ scope: sidebarScopes });
+    expect(await rejection(PREPARE_SIDEBAR_SAVE)).toContain(`scope="${sidebarScopes}"`);
     for (const authorization of ["Bearer malformed", `Bearer ${"x".repeat(40)}`, undefined]) {
-      expect(await rejection("create_page", authorization)).not.toContain("scope=");
-      expect(await rejection("update_page", authorization)).not.toContain("scope=");
+      expect(await rejection("create_page", authorization)).toContain('scope="pages:read"');
+      expect(await rejection("update_page", authorization)).toContain('scope="pages:read"');
     }
+    await env.DB.prepare("UPDATE oauth_reconnect_hints SET expires_at=0").run();
+    await pruneOAuthSecurityRecords(env);
+    expect(await rejection("update_page", `Bearer ${sidebar}`)).toContain('scope="pages:read"');
     expect(await rejection("search_pages")).toContain('scope="pages:read"');
   });
 
@@ -1624,12 +1661,24 @@ describe("OAuth MCP foundation", () => {
     const resource = await SELF.fetch(`${ORIGIN}/.well-known/oauth-protected-resource/mcp`);
     const authorization = await SELF.fetch(`${ORIGIN}/.well-known/oauth-authorization-server`);
     expect(resource.status).toBe(200);
-    expect(await resource.json()).toMatchObject({ resource: RESOURCE, authorization_servers: [ORIGIN] });
+    expect(await resource.json()).toMatchObject({
+      resource: RESOURCE,
+      authorization_servers: [ORIGIN],
+      scopes_supported: ["pages:read"],
+    });
     expect(await authorization.json()).toMatchObject({
       issuer: ORIGIN,
       code_challenge_methods_supported: ["S256"],
       token_endpoint_auth_methods_supported: ["none"],
       client_id_metadata_document_supported: true,
+      scopes_supported: [
+        "pages:read",
+        "pages:write",
+        "pages:write:sidebar",
+        "comments:write",
+        "notifications:read",
+        "notifications:write",
+      ],
     });
   });
 
@@ -2842,7 +2891,7 @@ describe("ChatGPT plugin contracts", () => {
       structuredContent: { error: { code: "mcp_access_denied" } },
     });
     expect(response.result["_meta"]?.["mcp/www_authenticate"]).toEqual([
-      expect.stringContaining('error="invalid_token"'),
+      expect.stringContaining('scope="pages:read pages:write comments:write", error="invalid_token"'),
     ]);
   });
 
@@ -2982,9 +3031,10 @@ describe("ChatGPT plugin contracts", () => {
     });
   });
 
-  it("grants sidebar writes through OAuth and keeps their tools out of the model", async () => {
+  it("creates and replaces documents only after the member approves a sidebar save in NoteFlare", async () => {
     const scopes = "pages:read pages:write:sidebar";
-    const issued = await issueCode(await bootstrap(), scopes);
+    const cookie = await bootstrap();
+    const issued = await issueCode(cookie, scopes);
     const response = await exchangeTokens(issued.tokenRequest);
     expect(response.status).toBe(200);
     const { access_token: token, scope } = await response.json<{ access_token: string; scope: string }>();
@@ -3001,14 +3051,16 @@ describe("ChatGPT plugin contracts", () => {
       },
     });
     expect(tools.search_pages).toMatchObject({ _meta: { ui: { visibility: ["model", "app"] } } });
-    for (const name of ["create_page", "update_page"]) {
+    for (const name of [PREPARE_SIDEBAR_SAVE, SIDEBAR_SAVE_STATUS]) {
       expect(tools[name]).toMatchObject({
         _meta: {
-          securitySchemes: [{ type: "oauth2", scopes: ["pages:write:sidebar"] }],
+          securitySchemes: [{ type: "oauth2", scopes: ["pages:read", "pages:write:sidebar"] }],
           ui: { visibility: ["app"] },
         },
       });
     }
+    expect(tools.create_page).toBeUndefined();
+    expect(tools.update_page).toBeUndefined();
     expect(tools.create_comment).toBeUndefined();
     expect(tools.update_notifications).toBeUndefined();
 
@@ -3020,9 +3072,47 @@ describe("ChatGPT plugin contracts", () => {
       markdown: "Initial sidebar draft",
       operation_id: "sidebar-create",
     };
-    const created = await call("create_page", create);
-    const page = pluginToolContracts.create_page.outputSchema.parse(created.result.structuredContent);
-    expect(await call("create_page", create)).toEqual(created);
+    const rawCreate = await rawToolCall(token, "create_page", create, env, APPS_UI_CAPABILITIES);
+    expect(rawCreate.status).toBe(403);
+    expect(rawCreate.headers.has("www-authenticate")).toBe(false);
+    const prepare = async (change: Record<string, unknown>) =>
+      pluginToolContracts[PREPARE_SIDEBAR_SAVE].outputSchema.parse(
+        (await call(PREPARE_SIDEBAR_SAVE, { change })).result.structuredContent,
+      );
+    const status = async (approvalId: string) =>
+      pluginToolContracts[SIDEBAR_SAVE_STATUS].outputSchema.parse(
+        (await call(SIDEBAR_SAVE_STATUS, { approval_id: approvalId })).result.structuredContent,
+      );
+    const decision = (url: string, value = "approve", origin = ORIGIN) =>
+      SELF.fetch(`${url}?decision=${value}`, { method: "POST", headers: { cookie, origin } });
+    const pending = await prepare({ kind: "create", input: create });
+    expect(await prepare({ kind: "create", input: create })).toEqual(pending);
+    expect(
+      (await call(PREPARE_SIDEBAR_SAVE, { change: { kind: "create", input: { ...create, markdown: "changed" } } }))
+        .result.structuredContent,
+    ).toMatchObject({ error: { code: "operation_id_reused" } });
+    expect(await status(pending.approvalId)).toEqual({ state: "pending" });
+    expect(await env.DB.prepare("SELECT id FROM pages WHERE title=?").bind(create.title).first()).toBeNull();
+    const anonymous = await SELF.fetch(pending.reviewUrl, { redirect: "manual" });
+    expect(anonymous.status).toBe(302);
+    expect(new URL(anonymous.headers.get("location")!).searchParams.get("mcpSave")).toBe(pending.approvalId);
+    expect((await decision(pending.reviewUrl, "approve", "https://unrelated.example")).status).toBe(403);
+    const review = await SELF.fetch(pending.reviewUrl, { headers: { cookie } });
+    expect(review.status).toBe(200);
+    expect(review.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
+    expect(await review.text()).toContain("Initial sidebar draft");
+    expect(await env.DB.prepare("SELECT id FROM pages WHERE title=?").bind(create.title).first()).toBeNull();
+    const approvals = await Promise.all([decision(pending.reviewUrl), decision(pending.reviewUrl)]);
+    expect(approvals.map((approvalResponse) => approvalResponse.status)).toEqual([200, 200]);
+    const saved = await status(pending.approvalId);
+    expect(saved.state).toBe("saved");
+    const page = saved.receipt!;
+    expect(await env.DB.prepare("SELECT COUNT(*) count FROM pages WHERE title=?").bind(create.title).first()).toEqual({
+      count: 1,
+    });
+    expect(
+      await env.DB.prepare("SELECT draft_sealed FROM mcp_sidebar_saves WHERE id=?").bind(pending.approvalId).first(),
+    ).toEqual({ draft_sealed: null });
 
     const read = async () =>
       documentResultSchema.parse((await call("fetch_page", { page_id: page.id })).result.structuredContent);
@@ -3030,19 +3120,45 @@ describe("ChatGPT plugin contracts", () => {
     expect(before).toMatchObject({ canEdit: true, markdown: expect.stringContaining("Initial sidebar draft") });
     const update = {
       page_id: page.id,
-      command: { type: "insert_content", insert_content: { content: "Sidebar update" } },
+      command: { type: "replace_content", replace_content: { new_str: "Sidebar update" } },
       operation_id: "sidebar-update",
       expected_revision: before.revision,
       expected_content_epoch: before.contentEpoch,
     };
-    const updated = await call("update_page", update);
-    expect(updated.result.isError).not.toBe(true);
-    expect(await call("update_page", update)).toEqual(updated);
-    expect((await call("update_page", { ...update, operation_id: "sidebar-stale" })).result).toMatchObject({
-      isError: true,
-      structuredContent: { error: { code: "page_changed" } },
-    });
+    const rawUpdate = await rawToolCall(token, "update_page", update, env, APPS_UI_CAPABILITIES);
+    expect(rawUpdate.status).toBe(403);
+    const declined = await prepare({ kind: "update", input: { ...update, operation_id: "sidebar-decline" } });
+    expect((await decision(declined.reviewUrl, "decline")).status).toBe(200);
+    expect(await status(declined.approvalId)).toEqual({ state: "declined" });
+    const stale = await prepare({ kind: "update", input: { ...update, operation_id: "sidebar-stale" } });
+    const replacement = await prepare({ kind: "update", input: update });
+    expect((await read()).markdown).toBe(before.markdown);
+    expect(await (await SELF.fetch(replacement.reviewUrl, { headers: { cookie } })).text()).toContain(
+      "Current Markdown",
+    );
+    expect((await decision(replacement.reviewUrl)).status).toBe(200);
+    const replaced = await status(replacement.approvalId);
+    expect(replaced).toMatchObject({ state: "saved" });
+    await env.DB.batch([
+      env.DB.prepare("DELETE FROM oauth_operation_receipts WHERE operation_id=?").bind(update.operation_id),
+      env.DB.prepare("UPDATE mcp_sidebar_saves SET expires_at=? WHERE id=?").bind(
+        Date.now() - 1_000,
+        replacement.approvalId,
+      ),
+    ]);
+    expect(await status(replacement.approvalId)).toEqual(replaced);
+    expect((await decision(stale.reviewUrl)).status).toBe(409);
+    expect(await status(stale.approvalId)).toEqual({ state: "failed", errorCode: "page_changed" });
     expect((await read()).markdown.match(/Sidebar update/g)).toHaveLength(1);
+    const revoked = await prepare({
+      kind: "create",
+      input: { ...create, title: "Revoked", operation_id: "sidebar-revoked" },
+    });
+    expect((await toggleMcp(cookie, false)).status).toBe(200);
+    expect((await decision(revoked.reviewUrl)).status).toBe(404);
+    expect((await toggleMcp(cookie, true)).status).toBe(200);
+    expect((await decision(revoked.reviewUrl)).status).toBe(404);
+    expect(await env.DB.prepare("SELECT id FROM pages WHERE title='Revoked'").first()).toBeNull();
   });
 
   it("withholds sidebar writes from clients without MCP Apps support", async () => {
@@ -3054,6 +3170,8 @@ describe("ChatGPT plugin contracts", () => {
     expect(names).toEqual(expect.arrayContaining(["search_pages", "fetch_page", "list_spaces", "open_noteflare"]));
     expect(names).not.toContain("create_page");
     expect(names).not.toContain("update_page");
+    expect(names).not.toContain(PREPARE_SIDEBAR_SAVE);
+    expect(names).not.toContain(SIDEBAR_SAVE_STATUS);
 
     const spaces = spacesResultSchema.parse((await toolCall(token, "list_spaces", {})).result.structuredContent);
     expect(spaces.spaces.length).toBeGreaterThan(0);
@@ -3071,46 +3189,82 @@ describe("ChatGPT plugin contracts", () => {
 
     const pages = () => env.DB.prepare("SELECT COUNT(*) count FROM pages").first<{ count: number }>();
     const before = await pages();
-    const context = createExecutionContext();
-    const create = await mcpRequest(
-      new Request(RESOURCE, {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${token}`,
-          "content-type": "application/json",
-          accept: "application/json",
-          "mcp-protocol-version": "2026-07-28",
-          "mcp-method": "tools/call",
-          "mcp-name": "create_page",
-        },
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          id: 1,
-          method: "tools/call",
-          params: {
-            name: "create_page",
-            arguments: {
-              space_id: spaces.spaces[0]!.id,
-              title: "Model-initiated page",
-              markdown: "Written without the sidebar",
-              operation_id: "model-create",
-            },
-            _meta: {
-              "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-              "io.modelcontextprotocol/clientCapabilities": {},
-            },
-          },
-        }),
-      }),
-      env,
-      context,
-    );
-    await waitOnExecutionContext(context);
-    expect(create.status).not.toBe(401);
-    expect(create.status).not.toBe(403);
-    const body = await create.json<{ error?: unknown; result?: { isError?: boolean } }>();
-    expect(body.error ?? body.result?.isError).toBeTruthy();
+    const input = {
+      space_id: spaces.spaces[0]!.id,
+      title: "Unavailable sidebar draft",
+      markdown: "Draft content",
+      operation_id: "sidebar-without-apps",
+    };
+    const create = await rawToolCall(token, PREPARE_SIDEBAR_SAVE, { change: { kind: "create", input } });
+    expect(create.status).toBe(400);
+    expect(await create.json()).toMatchObject({
+      id: 1,
+      error: { code: -32021, data: { requiredCapabilities: APPS_UI_CAPABILITIES } },
+    });
     expect(await pages()).toEqual(before);
+  });
+
+  it("keeps expired approvals and approvals from a different member from writing", async () => {
+    const owner = await bootstrap();
+    const connection = await connect(owner, "pages:read pages:write:sidebar");
+    const invited = await SELF.fetch(`${ORIGIN}/api/invites`, {
+      method: "POST",
+      headers: { cookie: owner, origin: ORIGIN, "content-type": "application/json" },
+      body: JSON.stringify({ role: "editor" }),
+    });
+    expect(invited.status).toBe(201);
+    const { invite } = await invited.json<{ invite: { token: string } }>();
+    const accepted = await SELF.fetch(`${ORIGIN}/api/invites/accept`, {
+      method: "POST",
+      headers: { origin: ORIGIN, "content-type": "application/json" },
+      body: JSON.stringify({
+        token: invite.token,
+        name: "Another editor",
+        email: "another@example.test",
+        password: "password123",
+      }),
+    });
+    const other = await enrollAccount(accepted, invite.token);
+    const draft = {
+      kind: "create",
+      input: {
+        space_id: connection.page.spaceId,
+        title: "Approval guard",
+        markdown: "Private draft",
+        operation_id: "approval-guard",
+      },
+    };
+    const prepared = await toolCall(
+      connection.token,
+      PREPARE_SIDEBAR_SAVE,
+      { change: draft },
+      env,
+      APPS_UI_CAPABILITIES,
+    );
+    const { approvalId, reviewUrl } = pluginToolContracts[PREPARE_SIDEBAR_SAVE].outputSchema.parse(
+      prepared.result.structuredContent,
+    );
+    const response = await SELF.fetch(reviewUrl, { headers: { cookie: other } });
+    expect(response.status).toBe(404);
+    expect(await response.text()).not.toContain("Private draft");
+    expect(
+      (
+        await SELF.fetch(`${reviewUrl}?decision=approve`, {
+          method: "POST",
+          headers: { cookie: other, origin: ORIGIN },
+        })
+      ).status,
+    ).toBe(404);
+    await env.DB.prepare("UPDATE mcp_sidebar_saves SET expires_at=0 WHERE id=?").bind(approvalId).run();
+    expect(
+      (
+        await SELF.fetch(`${reviewUrl}?decision=approve`, {
+          method: "POST",
+          headers: { cookie: owner, origin: ORIGIN },
+        })
+      ).status,
+    ).toBe(410);
+    expect(await env.DB.prepare("SELECT id FROM pages WHERE title='Approval guard'").first()).toBeNull();
   });
 
   it("discovers composer mentions and resolves page references with current authorization", async () => {
