@@ -2913,7 +2913,7 @@ describe("ChatGPT plugin contracts", () => {
     });
     const update = result.tools!.find((tool) => tool.name === "update_page")!;
     expect(update.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true });
-    expect(update._meta.ui).toEqual({ visibility: ["model", "app"] });
+    expect(update["_meta"].ui).toEqual({ visibility: ["model", "app"] });
     for (const type of ["replace_content", "insert_content", "update_content", "replace_content_range"])
       expect(JSON.stringify(update.inputSchema)).toContain(type);
     const spaces = await toolCall(connection.token, "list_spaces", {});

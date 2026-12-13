@@ -1251,7 +1251,7 @@ function serverFor(request: Request, env: Env, context: BackgroundContext, acces
         ...metadata,
         _meta: {
           ...metadata["_meta"],
-          ui: { ...metadata._meta.ui, resourceUri: PLUGIN_UI_URI },
+          ui: { ...metadata["_meta"].ui, resourceUri: PLUGIN_UI_URI },
           "openai/ui": { entrypoints: sidebarOnly ? [{ type: "global" }] : [{ type: "global" }, { type: "thread" }] },
         },
       },
