@@ -693,10 +693,8 @@ async function prepareSidebarSave(request: Request, env: Env, change: SidebarSav
   if (change.kind === "create") {
     await writableDestination(env, access, change.input.space_id, change.input.parent_id ?? null);
   } else {
-    const page = await pageForMember(env, access.member, change.input.page_id);
-    requirePageEditor(page);
-    requirePageUnlocked(page);
-    if (page.kind !== "document") throw new HttpError(422, "document_required", "This page is not a document.");
+    // A draft against a stale revision or epoch can never be approved, so it is refused before it is stored.
+    await sidebarUpdateTarget(env, access, change.input);
   }
   await sidebarSaveAccess(request, env);
   return storeSidebarSave(env, access.grantId, change);
@@ -707,20 +705,35 @@ async function sidebarSaveStatus(env: Env, access: McpAccess, save: SidebarSave)
     throw new HttpError(404, "save_unavailable", "This save request is unavailable.");
   if (save.state === "pending") return { state: save.expires_at <= Date.now() ? "expired" : "pending" };
   if (save.state === "declined") return { state: "declined" };
-  const receipt = await receiptFor(env, access.grantId, save.operation_id, save.tool_name, save.input_hash);
-  const savedReceipt = pageMutationResultSchema.safeParse(receipt);
-  if (savedReceipt.success) {
-    await pageForMember(env, access.member, savedReceipt.data.id);
-    return { state: "saved", receipt: savedReceipt.data };
+  // A status check must end in a state the sidebar can act on, even when the page can no longer be read.
+  const readable = async (pageId: string) => {
+    try {
+      return await pageForMember(env, access.member, pageId);
+    } catch (error) {
+      if (error instanceof HttpError && (error.status === 403 || error.status === 404)) return null;
+      throw error;
+    }
+  };
+  const unavailable = { state: "failed", errorCode: save.error_code ?? "page_unavailable" };
+  let receipt: unknown;
+  try {
+    receipt = await receiptFor(env, access.grantId, save.operation_id, save.tool_name, save.input_hash);
+  } catch (error) {
+    if (error instanceof HttpError && error.code === "operation_id_reused")
+      return { state: "failed", errorCode: error.code };
+    throw error;
   }
+  const savedReceipt = pageMutationResultSchema.safeParse(receipt);
+  if (savedReceipt.success)
+    return (await readable(savedReceipt.data.id)) ? { state: "saved", receipt: savedReceipt.data } : unavailable;
   if (save.page_id && save.content_epoch !== null) {
-    const page = await pageForMember(env, access.member, save.page_id);
-    const prior = await roomMutationReceipt(
-      env,
-      { ...page, content_epoch: save.content_epoch },
-      `mcp:v2:${access.grantId}:${save.operation_id}`,
-      save.input_hash,
-    );
+    const page = await readable(save.page_id);
+    if (!page) return unavailable;
+    // Only the current epoch has a live room. A retired or invented epoch is never addressed.
+    const prior =
+      page.content_epoch === save.content_epoch
+        ? await roomMutationReceipt(env, page, `mcp:v2:${access.grantId}:${save.operation_id}`, save.input_hash)
+        : null;
     if (prior)
       return {
         state: "saved",
@@ -751,7 +764,8 @@ function approvalPage(content: string, status = 200) {
         "cache-control": "no-store",
         "content-security-policy":
           "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
-        "referrer-policy": "no-referrer",
+        // Browsers send "Origin: null" on a form POST under no-referrer, which the approval POST rejects.
+        "referrer-policy": "same-origin",
         "x-content-type-options": "nosniff",
         "x-frame-options": "DENY",
       },
@@ -764,6 +778,11 @@ function approvalStatusPage(status: Awaited<ReturnType<typeof sidebarSaveStatus>
   if (status.state === "declined") return approvalPage("<p>Save declined. Your document was not changed.</p>");
   if (status.state === "expired")
     return approvalPage("<p>This save request expired. Return to ChatGPT to review your draft.</p>", 410);
+  if (status.state === "failed" && "errorCode" in status && status.errorCode === "page_changed")
+    return approvalPage(
+      "<p>The document changed, so this save was not applied. Return to ChatGPT to review your draft.</p>",
+      409,
+    );
   return approvalPage("<p>NoteFlare could not confirm the save. Return to ChatGPT and check save status.</p>", 409);
 }
 
@@ -807,7 +826,8 @@ export async function sidebarSaveReview(request: Request, env: Env, context: Bac
         if (
           error instanceof MarkdownWriteError ||
           (error instanceof HttpError &&
-            [400, 403, 404, 409, 413, 422].includes(error.status) &&
+            // 410 is the approval window closing before the write starts.
+            [400, 403, 404, 409, 410, 413, 422].includes(error.status) &&
             error.code !== "page_create_unknown" &&
             error.code !== "save_unavailable")
         )
@@ -828,7 +848,16 @@ export async function sidebarSaveReview(request: Request, env: Env, context: Bac
       destination = `Create “${change.input.title}” in ${space.name}${parent ? ` under “${parent.title}”` : ""}`;
       proposed = change.input.markdown;
     } else {
-      const { page, envelope } = await sidebarUpdateTarget(env, access, change.input);
+      let target: Awaited<ReturnType<typeof sidebarUpdateTarget>>;
+      try {
+        target = await sidebarUpdateTarget(env, access, change.input);
+      } catch (error) {
+        if (!(error instanceof HttpError && error.code === "page_changed" && status.state === "pending")) throw error;
+        // The draft can no longer apply. Fail it now so the sidebar stops waiting for a decision.
+        await finishSidebarSave(env, id, error.code, true);
+        return approvalStatusPage(await sidebarSaveStatus(env, access, await readSidebarSave(env, id)));
+      }
+      const { page, envelope } = target;
       const space = await spaceForMember(env, access.member, page.space_id ?? `${access.member.workspace.id}-general`);
       destination = `Edit “${page.title}” in ${space.name}`;
       const markdown = projectNotionMarkdown(envelope.document, new Map(), {}, [], { complete: true }).markdown;

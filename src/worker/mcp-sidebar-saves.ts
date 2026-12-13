@@ -99,10 +99,12 @@ export async function decideSidebarSave(env: Env, id: string, approve: boolean) 
   return readSidebarSave(env, id);
 }
 
-export async function finishSidebarSave(env: Env, id: string, errorCode: string | null) {
+/** Settle an approved save. A failure can also settle a save that is still pending review. */
+export async function finishSidebarSave(env: Env, id: string, errorCode: string | null, includePending = false) {
   await env.DB.prepare(
-    "UPDATE mcp_sidebar_saves SET state=?,error_code=?,draft_sealed=NULL WHERE id=? AND state='approved'",
+    `UPDATE mcp_sidebar_saves SET state=?,error_code=?,draft_sealed=NULL
+      WHERE id=? AND (state='approved' OR (? AND state='pending'))`,
   )
-    .bind(errorCode ? "failed" : "saved", errorCode, id)
+    .bind(errorCode ? "failed" : "saved", errorCode, id, errorCode && includePending ? 1 : 0)
     .run();
 }
