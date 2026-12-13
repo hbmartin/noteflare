@@ -23,6 +23,8 @@ In NoteFlare, export a diagram using **ChatGPT Desktop preview**. Open the resul
 
 The embedded editor reads all document chunks from one consistent snapshot before allowing edits. Incomplete reads remain read-only. It has a Markdown draft and preview. Edit the draft, review it, then choose Save. Saves are explicit; navigation and Cancel guard unsaved changes. Stale revisions require reading the current document and reconciling your draft before retrying.
 
+For a sidebar-only connection, choose **Review in NoteFlare** after Save. Sign in with the NoteFlare account that connected ChatGPT and approve or decline the change within ten minutes. Return to ChatGPT and choose **Check save status**. A declined or expired request leaves the draft available in the sidebar.
+
 After an uncertain save, preserve the editor's recovery state and retry the same operation. Do not create a second operation merely because the response was lost. A confirmed expired staged creation can start a new create while retaining its draft and destination. Oversized or protected rich documents open in NoteFlare for editing.
 
 Copying text does not grant access to another page. Markdown HTML is displayed as escaped source, image previews are placeholders, and external links open after a click. Only page identity and explicitly selected text enter model context; the remaining editor draft stays in the active UI and can be lost when the host closes it.

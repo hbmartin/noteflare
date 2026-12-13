@@ -2,6 +2,7 @@ import { backgroundUsage } from "./usage";
 import {
   createMcpHandler,
   McpServer,
+  MissingRequiredClientCapabilityError,
   ResourceNotFoundError,
   ResourceTemplate,
   type ClientCapabilities,
@@ -19,7 +20,27 @@ import { parseMarkdownCommand } from "../shared/notion-markdown-commands";
 import type { DocumentContentEnvelope } from "../shared/types";
 import type { Env } from "./env";
 import { HttpError, sha256 } from "./http";
-import { mcpAccess, mcpBearerChallenge, mcpTokenGrantScopes, type McpAccess, type McpScope } from "./oauth";
+import {
+  MCP_DISCOVERY_SCOPES,
+  MCP_SIDEBAR_SCOPES,
+  mcpAccess,
+  mcpBearerChallenge,
+  mcpTokenGrantScopes,
+  sidebarGrantForMember,
+  type McpAccess,
+  type McpScope,
+} from "./oauth";
+import { requireMember } from "./auth";
+import { escapeHtml } from "./html";
+import {
+  decideSidebarSave,
+  finishSidebarSave,
+  openSidebarDraft,
+  readSidebarSave,
+  SIDEBAR_REVIEW_PATH,
+  storeSidebarSave,
+  type SidebarSave,
+} from "./mcp-sidebar-saves";
 import { correlationHeaders, logger } from "./observability";
 import {
   editableSpaceForMember,
@@ -47,11 +68,15 @@ import {
   MENTION_SEARCH_TOOL,
   PLUGIN_DIAGRAM_UI_URI,
   PLUGIN_UI_URI,
+  PREPARE_SIDEBAR_SAVE,
+  SIDEBAR_SAVE_STATUS,
   TABLE_COLUMNS_TOOL,
   isModelTool,
   notificationsResultSchema,
+  pageMutationResultSchema,
   pluginFileInputSchema,
   pluginToolContracts,
+  type SidebarSaveInput,
 } from "../shared/plugin-contracts";
 import { listNotifications, markNotifications } from "./notifications";
 import { DIAGRAM_PREVIEW_EXTENSION } from "../shared/export-format";
@@ -72,6 +97,8 @@ const TOOL_SCOPES: Record<string, readonly McpScope[]> = {
   fetch_diagram: ["pages:read"],
   create_page: ["pages:write"],
   update_page: ["pages:write"],
+  [PREPARE_SIDEBAR_SAVE]: MCP_SIDEBAR_SCOPES,
+  [SIDEBAR_SAVE_STATUS]: MCP_SIDEBAR_SCOPES,
   create_comment: ["pages:read", "comments:write"],
   list_spaces: ["pages:read"],
   list_pages: ["pages:read"],
@@ -80,22 +107,12 @@ const TOOL_SCOPES: Record<string, readonly McpScope[]> = {
   list_notifications: ["notifications:read"],
   update_notifications: ["notifications:write"],
 };
-type PageWriteScope = "pages:write" | "pages:write:sidebar";
-
-function pageWriteScope(scopes: ReadonlySet<McpScope>): PageWriteScope | undefined {
-  if (scopes.has("pages:write")) return "pages:write";
-  if (scopes.has("pages:write:sidebar")) return "pages:write:sidebar";
-  return undefined;
+function canPrepareSidebarSave(scopes: ReadonlySet<McpScope>) {
+  return !scopes.has("pages:write") && MCP_SIDEBAR_SCOPES.every((scope) => scopes.has(scope));
 }
 
-/**
- * The write scope this request may use. A sidebar grant writes only through
- * the NoteFlare app, so its write tools exist only for clients that declare
- * MCP Apps support; app-only visibility alone is advisory.
- */
-function availablePageWriteScope(scopes: ReadonlySet<McpScope>, appsUi: boolean) {
-  const scope = pageWriteScope(scopes);
-  return scope === "pages:write:sidebar" && !appsUi ? undefined : scope;
+function canEditDocuments(scopes: ReadonlySet<McpScope>, appsUi: boolean) {
+  return scopes.has("pages:write") || (appsUi && canPrepareSidebarSave(scopes));
 }
 
 function jsonObject(value: unknown): Record<string, unknown> | null {
@@ -110,6 +127,8 @@ function supportsAppsUi(capabilities: unknown) {
   const mimeTypes = getUiCapability(declared as ClientCapabilities)?.mimeTypes;
   return Array.isArray(mimeTypes) && mimeTypes.includes(RESOURCE_MIME_TYPE);
 }
+
+const APPS_UI_REQUIRED = { extensions: { "io.modelcontextprotocol/ui": { mimeTypes: [RESOURCE_MIME_TYPE] } } };
 
 const NOTIFICATION_EXCERPT_LENGTH = 280;
 
@@ -223,7 +242,7 @@ export async function pruneStagedMcpPages(env: Env) {
   }
 }
 
-function toolError(error: unknown, bindings?: Env) {
+function toolError(error: unknown, bindings?: Env, scopes?: ReadonlySet<McpScope>) {
   const message =
     error instanceof HttpError || error instanceof MarkdownWriteError
       ? error.message
@@ -234,7 +253,7 @@ function toolError(error: unknown, bindings?: Env) {
       ? {
           _meta: {
             "mcp/www_authenticate": [
-              `${mcpBearerChallenge(bindings)}, error="invalid_token", error_description="Reconnect NoteFlare to continue."`,
+              `${mcpBearerChallenge(bindings, scopes && [...scopes].join(" "))}, error="invalid_token", error_description="Reconnect NoteFlare to continue."`,
             ],
           },
         }
@@ -324,13 +343,12 @@ type CreatePageInput = {
 };
 
 async function createPageTool(
-  request: Request,
+  authorized: () => Promise<McpAccess>,
   env: Env,
   context: BackgroundContext,
-  writeScope: PageWriteScope,
   input: CreatePageInput,
 ) {
-  let access = await currentAccess(request, env, [writeScope]);
+  let access = await authorized();
   const parentId = input.parent_id ?? null;
   await writableDestination(env, access, input.space_id, parentId);
   const inputHash = await sha256(JSON.stringify({ ...input, parent_id: parentId }));
@@ -353,7 +371,7 @@ async function createPageTool(
     const position = generateJitteredKeyBetween(previous?.position ?? null, null);
     const staged: Staged = { status: "staged", pageId, children };
     const timestamp = Date.now();
-    access = await currentAccess(request, env, [writeScope]);
+    access = await authorized();
     await writableDestination(env, access, input.space_id, parentId);
     try {
       await env.DB.batch([
@@ -398,7 +416,7 @@ async function createPageTool(
     .all<{ id: string }>();
   if (reserved.results.length !== 1)
     throw new HttpError(409, "page_create_unknown", "The staged page was changed before content could be saved.");
-  access = await currentAccess(request, env, [writeScope]);
+  access = await authorized();
   await writableDestination(env, access, input.space_id, parentId);
   let sequence = 0;
   if (staged.children.length) {
@@ -441,7 +459,7 @@ async function createPageTool(
     }
     sequence = (await response.json<{ sequence: number }>()).sequence;
   }
-  access = await currentAccess(request, env, [writeScope]);
+  access = await authorized();
   await writableDestination(env, access, input.space_id, parentId);
   const value = {
     id: staged.pageId,
@@ -533,9 +551,8 @@ async function roomMutationReceipt(env: Env, page: PageRow, operationId: string,
 }
 
 async function updatePageTool(
-  request: Request,
+  authorized: () => Promise<McpAccess>,
   env: Env,
-  writeScope: PageWriteScope,
   input: {
     page_id: string;
     command: Record<string, unknown>;
@@ -544,7 +561,7 @@ async function updatePageTool(
     expected_content_epoch?: number | undefined;
   },
 ) {
-  let access = await currentAccess(request, env, [writeScope]);
+  let access = await authorized();
   let page = await pageForMember(env, access.member, input.page_id);
   requirePageEditor(page);
   requirePageUnlocked(page);
@@ -554,7 +571,7 @@ async function updatePageTool(
   if (cached) return cached;
   const operationId = `mcp:v2:${access.grantId}:${input.operation_id}`;
   const complete = async (sequence: number) => {
-    access = await currentAccess(request, env, [writeScope]);
+    access = await authorized();
     page = await pageForMember(env, access.member, input.page_id);
     requirePageEditor(page);
     const value = {
@@ -607,7 +624,7 @@ async function updatePageTool(
     protectedIds,
   );
   if (!operations.length) return complete(envelope.sequence);
-  access = await currentAccess(request, env, [writeScope]);
+  access = await authorized();
   page = await pageForMember(env, access.member, input.page_id);
   requirePageEditor(page);
   requirePageUnlocked(page);
@@ -642,6 +659,202 @@ async function currentAccess(request: Request, env: Env, scopes: readonly McpSco
   const access = await mcpAccess(request, env, scopes);
   if (!access) throw new HttpError(403, "mcp_access_denied", "This connection no longer has access.");
   return access;
+}
+
+async function sidebarSaveAccess(request: Request, env: Env) {
+  const access = await currentAccess(request, env, MCP_SIDEBAR_SCOPES);
+  if (!canPrepareSidebarSave(access.scopes))
+    throw new HttpError(403, "mcp_access_denied", "This connection cannot request sidebar saves.");
+  return access;
+}
+
+async function sidebarUpdateTarget(
+  env: Env,
+  access: McpAccess,
+  input: Extract<SidebarSaveInput, { kind: "update" }>["input"],
+) {
+  const page = await pageForMember(env, access.member, input.page_id);
+  requirePageEditor(page);
+  requirePageUnlocked(page);
+  if (page.kind !== "document") throw new HttpError(422, "document_required", "This page is not a document.");
+  const envelope = await roomContent(env, access, page);
+  if (envelope.sequence !== input.expected_revision || envelope.contentEpoch !== input.expected_content_epoch)
+    throw new HttpError(
+      409,
+      "page_changed",
+      "The document changed. Read the current document and reconcile your edits.",
+    );
+  return { page, envelope };
+}
+
+async function prepareSidebarSave(request: Request, env: Env, change: SidebarSaveInput) {
+  const access = await sidebarSaveAccess(request, env);
+  requireMarkdownWrites(env);
+  if (change.kind === "create") {
+    await writableDestination(env, access, change.input.space_id, change.input.parent_id ?? null);
+  } else {
+    const page = await pageForMember(env, access.member, change.input.page_id);
+    requirePageEditor(page);
+    requirePageUnlocked(page);
+    if (page.kind !== "document") throw new HttpError(422, "document_required", "This page is not a document.");
+  }
+  await sidebarSaveAccess(request, env);
+  return storeSidebarSave(env, access.grantId, change);
+}
+
+async function sidebarSaveStatus(env: Env, access: McpAccess, save: SidebarSave) {
+  if (save.grant_id !== access.grantId)
+    throw new HttpError(404, "save_unavailable", "This save request is unavailable.");
+  if (save.state === "pending") return { state: save.expires_at <= Date.now() ? "expired" : "pending" };
+  if (save.state === "declined") return { state: "declined" };
+  const receipt = await receiptFor(env, access.grantId, save.operation_id, save.tool_name, save.input_hash);
+  const savedReceipt = pageMutationResultSchema.safeParse(receipt);
+  if (savedReceipt.success) {
+    await pageForMember(env, access.member, savedReceipt.data.id);
+    return { state: "saved", receipt: savedReceipt.data };
+  }
+  if (save.page_id && save.content_epoch !== null) {
+    const page = await pageForMember(env, access.member, save.page_id);
+    const prior = await roomMutationReceipt(
+      env,
+      { ...page, content_epoch: save.content_epoch },
+      `mcp:v2:${access.grantId}:${save.operation_id}`,
+      save.input_hash,
+    );
+    if (prior)
+      return {
+        state: "saved",
+        receipt: {
+          id: page.id,
+          title: page.title,
+          url: new URL(`/?page=${page.id}`, env.BETTER_AUTH_URL).href,
+          revision: prior.sequence,
+          operationId: save.operation_id,
+        },
+      };
+  }
+  if (save.state === "failed") return { state: "failed", errorCode: save.error_code ?? "save_rejected" };
+  if (save.state === "saved" || save.expires_at <= Date.now())
+    return { state: "failed", errorCode: "operation_receipt_unverifiable" };
+  return { state: "approved" };
+}
+
+function approvalPage(content: string, status = 200) {
+  return new Response(
+    `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Review a NoteFlare save</title>
+<style>body{font:1rem system-ui;max-width:70rem;margin:2rem auto;padding:0 1rem}pre{white-space:pre-wrap;overflow-wrap:anywhere;padding:1rem;border:1px solid currentColor;border-radius:.5rem}section{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,24rem),1fr));gap:1rem}button{font:inherit;margin-right:.5rem}</style>
+<main><h1>Review a NoteFlare save</h1>${content}</main></html>`,
+    {
+      status,
+      headers: {
+        "content-type": "text/html; charset=utf-8",
+        "cache-control": "no-store",
+        "content-security-policy":
+          "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+        "referrer-policy": "no-referrer",
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "DENY",
+      },
+    },
+  );
+}
+
+function approvalStatusPage(status: Awaited<ReturnType<typeof sidebarSaveStatus>>) {
+  if (status.state === "saved") return approvalPage("<p>Document saved. Return to ChatGPT and check save status.</p>");
+  if (status.state === "declined") return approvalPage("<p>Save declined. Your document was not changed.</p>");
+  if (status.state === "expired")
+    return approvalPage("<p>This save request expired. Return to ChatGPT to review your draft.</p>", 410);
+  return approvalPage("<p>NoteFlare could not confirm the save. Return to ChatGPT and check save status.</p>", 409);
+}
+
+export async function sidebarSaveReview(request: Request, env: Env, context: BackgroundContext, id: string) {
+  const url = new URL(request.url);
+  const site = new URL(env.BETTER_AUTH_URL).origin;
+  const submitting = request.method === "POST";
+  if (url.origin !== site || (submitting && request.headers.get("origin") !== site))
+    return approvalPage("<p>Open this request from the NoteFlare site.</p>", 403);
+  if (!z.uuid().safeParse(id).success) return approvalPage("<p>This save request is unavailable.</p>", 404);
+  try {
+    const member = await requireMember(request, env);
+    let save = await readSidebarSave(env, id);
+    const access = await sidebarGrantForMember(env, save.grant_id, member);
+    const status = await sidebarSaveStatus(env, access, save);
+    if (status.state !== "pending" && status.state !== "approved") {
+      if (submitting && status.state === "saved") await finishSidebarSave(env, id, null);
+      return approvalStatusPage(status);
+    }
+    if (submitting && url.searchParams.getAll("decision").length !== 1)
+      throw new HttpError(400, "invalid_request", "Choose whether to approve or decline this save.");
+    const decision = submitting ? url.searchParams.get("decision") : null;
+    if (submitting && decision !== "approve" && decision !== "decline")
+      throw new HttpError(400, "invalid_request", "Choose whether to approve or decline this save.");
+    if (decision === "decline") {
+      save = await decideSidebarSave(env, id, false);
+      return approvalStatusPage(await sidebarSaveStatus(env, access, save));
+    }
+    const change = await openSidebarDraft(env, save);
+    if (decision === "approve") {
+      save = await decideSidebarSave(env, id, true);
+      if (save.state !== "approved") return approvalStatusPage(await sidebarSaveStatus(env, access, save));
+      const authorized = async () => {
+        if (save.expires_at <= Date.now()) throw new HttpError(410, "save_expired", "This save request expired.");
+        return sidebarGrantForMember(env, save.grant_id, await requireMember(request, env));
+      };
+      try {
+        if (change.kind === "create") await createPageTool(authorized, env, context, change.input);
+        else await updatePageTool(authorized, env, change.input);
+      } catch (error) {
+        if (
+          error instanceof MarkdownWriteError ||
+          (error instanceof HttpError &&
+            [400, 403, 404, 409, 413, 422].includes(error.status) &&
+            error.code !== "page_create_unknown" &&
+            error.code !== "save_unavailable")
+        )
+          await finishSidebarSave(env, id, error.code);
+        throw error;
+      }
+      await finishSidebarSave(env, id, null);
+      return approvalStatusPage({ state: "saved" });
+    }
+    requireMarkdownWrites(env);
+    let destination: string;
+    let proposed: string;
+    let original = "";
+    if (change.kind === "create") {
+      await writableDestination(env, access, change.input.space_id, change.input.parent_id ?? null);
+      const space = await spaceForMember(env, access.member, change.input.space_id);
+      const parent = change.input.parent_id ? await pageForMember(env, access.member, change.input.parent_id) : null;
+      destination = `Create “${change.input.title}” in ${space.name}${parent ? ` under “${parent.title}”` : ""}`;
+      proposed = change.input.markdown;
+    } else {
+      const { page, envelope } = await sidebarUpdateTarget(env, access, change.input);
+      const space = await spaceForMember(env, access.member, page.space_id ?? `${access.member.workspace.id}-general`);
+      destination = `Edit “${page.title}” in ${space.name}`;
+      const markdown = projectNotionMarkdown(envelope.document, new Map(), {}, [], { complete: true }).markdown;
+      original = `<div><h2>Current Markdown</h2><pre>${escapeHtml(markdown)}</pre></div>`;
+      proposed = change.input.command.replace_content.new_str;
+    }
+    await sidebarGrantForMember(env, save.grant_id, await requireMember(request, env));
+    const action = SIDEBAR_REVIEW_PATH + id;
+    return approvalPage(`<p>${escapeHtml(access.clientName)} requested this change in <strong>${escapeHtml(member.workspace.name)}</strong>.</p>
+<p>${escapeHtml(destination)}</p><section>${original}<div><h2>Proposed Markdown</h2><pre>${escapeHtml(proposed)}</pre></div></section>
+<form method="post" action="${action}?decision=approve"><button type="submit">Approve and save</button>${status.state === "pending" ? `<button type="submit" formaction="${action}?decision=decline">Decline</button>` : ""}</form>`);
+  } catch (error) {
+    if (error instanceof HttpError && error.status === 401 && !submitting) {
+      const signIn = new URL("/", env.BETTER_AUTH_URL);
+      signIn.searchParams.set("mcpSave", id);
+      return new Response(null, { status: 302, headers: { location: signIn.href, "cache-control": "no-store" } });
+    }
+    if (error instanceof HttpError || error instanceof MarkdownWriteError) {
+      const retry = submitting ? ` <a href="${SIDEBAR_REVIEW_PATH + id}">Review save status</a>` : "";
+      return approvalPage(
+        `<p>${escapeHtml(error.message)}${retry}</p>`,
+        error instanceof HttpError ? error.status : 422,
+      );
+    }
+    throw error;
+  }
 }
 
 async function receiptFor(env: Env, grantId: string, operationId: string, toolName: string, inputHash: string) {
@@ -947,7 +1160,7 @@ async function fetchPageTool(request: Request, env: Env, appsUi: boolean, input:
     spaceId: page.space_id ?? `${access.member.workspace.id}-general`,
     parentId: page.parent_id,
     canEdit:
-      availablePageWriteScope(access.scopes, appsUi) !== undefined &&
+      canEditDocuments(access.scopes, appsUi) &&
       page.effective_role !== "viewer" &&
       env.NOTION_MARKDOWN_WRITES_ENABLED === "true",
     unknownBlockIds: projected.unknownBlockIds,
@@ -982,7 +1195,7 @@ async function fetchPageTool(request: Request, env: Env, appsUi: boolean, input:
       const authorized = {
         ...value,
         canEdit:
-          availablePageWriteScope(current.scopes, appsUi) !== undefined &&
+          canEditDocuments(current.scopes, appsUi) &&
           latest.effective_role !== "viewer" &&
           env.NOTION_MARKDOWN_WRITES_ENABLED === "true",
       };
@@ -1005,7 +1218,7 @@ async function listSpacesTool(request: Request, env: Env, appsUi: boolean) {
       id: space.id,
       name: space.name,
       canEdit:
-        availablePageWriteScope(access.scopes, appsUi) !== undefined &&
+        canEditDocuments(access.scopes, appsUi) &&
         env.NOTION_MARKDOWN_WRITES_ENABLED === "true" &&
         effectiveSpaceRole(access.member.role, space.visibility, space.space_role) !== "viewer",
     })),
@@ -1056,7 +1269,7 @@ async function listPagesTool(
   const visible = rows.results.slice(0, 50);
   const last = visible.at(-1);
   const canEdit =
-    availablePageWriteScope(access.scopes, appsUi) !== undefined &&
+    canEditDocuments(access.scopes, appsUi) &&
     env.NOTION_MARKDOWN_WRITES_ENABLED === "true" &&
     effectiveSpaceRole(access.member.role, space.visibility, space.space_role) !== "viewer";
   return {
@@ -1124,8 +1337,8 @@ function registerPluginUi(
 
 function serverFor(request: Request, env: Env, context: BackgroundContext, access: McpAccess, appsUi: boolean) {
   const canRead = access.scopes.has("pages:read");
-  const sidebarOnly = pageWriteScope(access.scopes) === "pages:write:sidebar";
-  const writeScope = availablePageWriteScope(access.scopes, appsUi);
+  const sidebarOnly = canPrepareSidebarSave(access.scopes);
+  const writeAccess = () => currentAccess(request, env, ["pages:write"]);
   const sidebarVisibility = sidebarOnly ? ["app"] : undefined;
   const server = new McpServer(
     { name: "noteflare", version: "1.2.0" },
@@ -1135,7 +1348,7 @@ function serverFor(request: Request, env: Env, context: BackgroundContext, acces
     try {
       return result(await action());
     } catch (error) {
-      return toolError(error, env);
+      return toolError(error, env, access.scopes);
     }
   };
   if (canRead) {
@@ -1150,7 +1363,7 @@ function serverFor(request: Request, env: Env, context: BackgroundContext, acces
         try {
           return { content: [], structuredContent: await searchMentions(request, env, query) };
         } catch (error) {
-          return toolError(error, env);
+          return toolError(error, env, access.scopes);
         }
       },
     );
@@ -1205,7 +1418,7 @@ function serverFor(request: Request, env: Env, context: BackgroundContext, acces
             throw new HttpError(409, "source_changed", "The table changed. Reload its columns.");
           return { content: [], structuredContent: columns };
         } catch (error) {
-          return toolError(error, env);
+          return toolError(error, env, access.scopes);
         }
       },
     );
@@ -1329,7 +1542,7 @@ function serverFor(request: Request, env: Env, context: BackgroundContext, acces
             throw new HttpError(422, "unsupported_file", "Choose a NoteFlare diagram export.");
           return { content: [], structuredContent: {} };
         } catch (error) {
-          return toolError(error, env);
+          return toolError(error, env, access.scopes);
         }
       },
     );
@@ -1378,24 +1591,50 @@ function serverFor(request: Request, env: Env, context: BackgroundContext, acces
       },
       (input) => wrap(() => updateNotificationsTool(request, env, context, input)),
     );
-  if (writeScope) {
+  if (sidebarOnly && appsUi) {
+    server.registerTool(
+      PREPARE_SIDEBAR_SAVE,
+      {
+        title: "Prepare sidebar save",
+        ...pluginToolContracts[PREPARE_SIDEBAR_SAVE],
+        ...toolMetadata(PREPARE_SIDEBAR_SAVE, false),
+      },
+      ({ change }) => wrap(() => prepareSidebarSave(request, env, change)),
+    );
+    server.registerTool(
+      SIDEBAR_SAVE_STATUS,
+      {
+        title: "Check sidebar save status",
+        ...pluginToolContracts[SIDEBAR_SAVE_STATUS],
+        ...toolMetadata(SIDEBAR_SAVE_STATUS, true),
+      },
+      ({ approval_id }) =>
+        wrap(async () => {
+          const current = await sidebarSaveAccess(request, env);
+          const status = await sidebarSaveStatus(env, current, await readSidebarSave(env, approval_id));
+          await sidebarSaveAccess(request, env);
+          return status;
+        }),
+    );
+  }
+  if (access.scopes.has("pages:write")) {
     server.registerTool(
       "create_page",
       {
         title: "Create document",
         ...pluginToolContracts.create_page,
-        ...toolMetadata("create_page", false, false, sidebarVisibility, [writeScope]),
+        ...toolMetadata("create_page", false),
       },
-      (input) => wrap(() => createPageTool(request, env, context, writeScope, input)),
+      (input) => wrap(() => createPageTool(writeAccess, env, context, input)),
     );
     server.registerTool(
       "update_page",
       {
         title: "Update document",
         ...pluginToolContracts.update_page,
-        ...toolMetadata("update_page", false, true, sidebarVisibility, [writeScope]),
+        ...toolMetadata("update_page", false, true),
       },
-      (input) => wrap(() => updatePageTool(request, env, writeScope, input)),
+      (input) => wrap(() => updatePageTool(writeAccess, env, input)),
     );
   }
   return server;
@@ -1453,21 +1692,14 @@ export async function mcpRequest(request: Request, env: Env, context: Background
   const name = message?.method === "tools/call" ? params?.name : null;
   const appsUi = supportsAppsUi(jsonObject(params?.["_meta"])?.["io.modelcontextprotocol/clientCapabilities"]);
   const writeTool = name === "create_page" || name === "update_page";
-  const requiredFor = (scopes: ReadonlySet<McpScope>): readonly McpScope[] => {
-    const writeScope = writeTool ? pageWriteScope(scopes) : undefined;
-    if (writeScope) return [writeScope];
-    return typeof name === "string" && Object.hasOwn(TOOL_SCOPES, name) ? TOOL_SCOPES[name]! : [];
-  };
+  const sidebarTool = name === PREPARE_SIDEBAR_SAVE || name === SIDEBAR_SAVE_STATUS;
+  const required = typeof name === "string" && Object.hasOwn(TOOL_SCOPES, name) ? TOOL_SCOPES[name]! : [];
   const access = await mcpAccess(request, env);
   if (!access) {
     const bearer = /^Bearer(?:\s|$)/i.test(request.headers.get("authorization") ?? "");
-    // Re-authorization should restore the rejected grant's access, not narrow it to one tool's scope.
     const granted = bearer ? await mcpTokenGrantScopes(request, env) : null;
-    const scope = granted
-      ? [...new Set([...granted, ...requiredFor(new Set(granted))])]
-      : writeTool
-        ? []
-        : requiredFor(new Set());
+    // Known rejected credentials reconnect at the original scope. Additional permissions require a live credential.
+    const scope = granted?.length ? granted : writeTool || !required.length ? MCP_DISCOVERY_SCOPES : required;
     return new Response("Unauthorized", {
       status: 401,
       headers: {
@@ -1476,12 +1708,16 @@ export async function mcpRequest(request: Request, env: Env, context: Background
       },
     });
   }
-  const required = requiredFor(access.scopes);
   const rate = await consumeFixedWindow(env, `mcp-grant:${access.grantId}`, { window: 60, max: 120 });
   if (!rate.allowed)
     return new Response("Too many MCP requests.", {
       status: 429,
       headers: { "retry-after": String(rate.retryAfter ?? 60) },
+    });
+  if (writeTool && access.scopes.has("pages:write:sidebar") && !access.scopes.has("pages:write"))
+    return new Response("This connection saves through NoteFlare approval.", {
+      status: 403,
+      headers: { "cache-control": "no-store" },
     });
   if (required.some((scope) => !access.scopes.has(scope)))
     return new Response("Insufficient scope", {
@@ -1491,11 +1727,22 @@ export async function mcpRequest(request: Request, env: Env, context: Background
         "cache-control": "no-store",
       },
     });
-  const handler = createMcpHandler(() => serverFor(request, env, context, access, appsUi), {
-    legacy: "reject",
-    responseMode: "json",
-    maxRequestBodySize: MAX_MCP_BODY,
-  });
+  const handler = createMcpHandler(
+    () => {
+      if (!(sidebarTool && canPrepareSidebarSave(access.scopes) && !appsUi))
+        return serverFor(request, env, context, access, appsUi);
+      const server = new McpServer({ name: "noteflare", version: "1.2.0" }, { capabilities: { tools: {} } });
+      server.server.setRequestHandler("tools/call", () => {
+        throw new MissingRequiredClientCapabilityError({ requiredCapabilities: APPS_UI_REQUIRED });
+      });
+      return server;
+    },
+    {
+      legacy: "reject",
+      responseMode: "json",
+      maxRequestBodySize: MAX_MCP_BODY,
+    },
+  );
   try {
     return await handler.fetch(request);
   } finally {

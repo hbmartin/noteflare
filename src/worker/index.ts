@@ -279,7 +279,7 @@ import {
   setWorkspaceMcpEnabled,
   workspaceMcpSettings,
 } from "./oauth";
-import { mcpRequest, pruneStagedMcpPages } from "./mcp";
+import { mcpRequest, pruneStagedMcpPages, sidebarSaveReview } from "./mcp";
 import { normalizeQueuedTitles, parseSearchRequest, searchWithMode, searchTitles, relatedPages } from "./search";
 import { beginReadSession } from "./read-session";
 import { platformApi } from "./platform-api";
@@ -1188,6 +1188,8 @@ async function oauthProtocolResponse(action: () => Promise<Response>) {
 }
 app.get("/oauth/authorize", (c) => oauthProtocolResponse(() => authorizeOAuthGet(c.req.raw, c.env)));
 app.post("/oauth/authorize", (c) => oauthProtocolResponse(() => authorizeOAuthPost(c.req.raw, c.env)));
+app.get("/oauth/sidebar-saves/:id", (c) => sidebarSaveReview(c.req.raw, c.env, c.executionCtx, c.req.param("id")));
+app.post("/oauth/sidebar-saves/:id", (c) => sidebarSaveReview(c.req.raw, c.env, c.executionCtx, c.req.param("id")));
 app.post("/oauth/token", (c) => oauthProtocolResponse(() => oauthToken(c.req.raw, c.env)));
 app.post("/oauth/revoke", (c) => oauthProtocolResponse(() => oauthRevoke(c.req.raw, c.env)));
 app.post("/oauth/register", (c) => oauthProtocolResponse(() => registerOAuthClient(c.req.raw, c.env)));

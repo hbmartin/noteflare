@@ -1,0 +1,108 @@
+import type { SidebarSaveInput } from "../shared/plugin-contracts";
+import { seal, unseal } from "./ai-auth";
+import type { Env } from "./env";
+import { HttpError, sha256 } from "./http";
+
+const APPROVAL_TTL = 10 * 60_000;
+const MAX_OUTSTANDING_SAVES = 10;
+export const SIDEBAR_REVIEW_PATH = "/oauth/sidebar-saves/";
+
+export type SidebarSave = {
+  id: string;
+  grant_id: string;
+  operation_id: string;
+  tool_name: "create_page" | "update_page";
+  input_hash: string;
+  page_id: string | null;
+  content_epoch: number | null;
+  draft_sealed: string | null;
+  state: "pending" | "approved" | "declined" | "failed" | "saved";
+  error_code: string | null;
+  expires_at: number;
+};
+
+function draftContext(row: Pick<SidebarSave, "id" | "grant_id" | "input_hash">) {
+  return `mcp-sidebar-save:${row.id}:${row.grant_id}:${row.input_hash}`;
+}
+
+export async function readSidebarSave(env: Env, id: string) {
+  const row = await env.DB.prepare("SELECT * FROM mcp_sidebar_saves WHERE id=?").bind(id).first<SidebarSave>();
+  if (!row) throw new HttpError(404, "save_unavailable", "This save request is unavailable.");
+  return row;
+}
+
+export async function storeSidebarSave(env: Env, grantId: string, change: SidebarSaveInput) {
+  const operation = change.input.operation_id;
+  const tool = change.kind === "create" ? "create_page" : "update_page";
+  // Match the write pipeline's receipt identity, including omitted create parent IDs.
+  const input =
+    change.kind === "create" ? { ...change.input, parent_id: change.input.parent_id ?? null } : change.input;
+  const id = crypto.randomUUID();
+  const hash = await sha256(JSON.stringify(input));
+  const now = Date.now();
+  const encrypted = await seal(
+    env.BETTER_AUTH_SECRET,
+    draftContext({ id, grant_id: grantId, input_hash: hash }),
+    change,
+  );
+  const inserted = await env.DB.prepare(
+    `INSERT INTO mcp_sidebar_saves (id,grant_id,operation_id,tool_name,input_hash,page_id,content_epoch,draft_sealed,expires_at)
+     SELECT ?,?,?,?,?,?,?,?,? WHERE
+       (SELECT COUNT(*) FROM mcp_sidebar_saves WHERE grant_id=? AND expires_at>? AND state IN ('pending','approved')) < ?
+     ON CONFLICT(grant_id,operation_id) DO NOTHING RETURNING id,tool_name,input_hash,expires_at`,
+  )
+    .bind(
+      id,
+      grantId,
+      operation,
+      tool,
+      hash,
+      change.kind === "update" ? change.input.page_id : null,
+      change.kind === "update" ? change.input.expected_content_epoch : null,
+      encrypted,
+      now + APPROVAL_TTL,
+      grantId,
+      now,
+      MAX_OUTSTANDING_SAVES,
+    )
+    .first<Pick<SidebarSave, "id" | "tool_name" | "input_hash" | "expires_at">>();
+  const approval =
+    inserted ??
+    (await env.DB.prepare(
+      "SELECT id,tool_name,input_hash,expires_at FROM mcp_sidebar_saves WHERE grant_id=? AND operation_id=?",
+    )
+      .bind(grantId, operation)
+      .first<Pick<SidebarSave, "id" | "tool_name" | "input_hash" | "expires_at">>());
+  if (!approval) throw new HttpError(429, "too_many_pending_saves", "Review or decline a pending sidebar save first.");
+  if (approval.tool_name !== tool || approval.input_hash !== hash)
+    throw new HttpError(409, "operation_id_reused", "This operation ID was used with different input.");
+  return {
+    approvalId: approval.id,
+    reviewUrl: new URL(SIDEBAR_REVIEW_PATH + approval.id, env.BETTER_AUTH_URL).href,
+    expiresAt: approval.expires_at,
+  };
+}
+
+export function openSidebarDraft(env: Env, save: SidebarSave) {
+  if (!save.draft_sealed || save.expires_at <= Date.now())
+    throw new HttpError(410, "save_expired", "This save request expired.");
+  return unseal<SidebarSaveInput>(env.BETTER_AUTH_SECRET, draftContext(save), save.draft_sealed);
+}
+
+export async function decideSidebarSave(env: Env, id: string, approve: boolean) {
+  await env.DB.prepare(
+    `UPDATE mcp_sidebar_saves SET state=?,draft_sealed=CASE WHEN ? THEN draft_sealed ELSE NULL END
+       WHERE id=? AND state='pending' AND expires_at>? AND draft_sealed IS NOT NULL`,
+  )
+    .bind(approve ? "approved" : "declined", approve ? 1 : 0, id, Date.now())
+    .run();
+  return readSidebarSave(env, id);
+}
+
+export async function finishSidebarSave(env: Env, id: string, errorCode: string | null) {
+  await env.DB.prepare(
+    "UPDATE mcp_sidebar_saves SET state=?,error_code=?,draft_sealed=NULL WHERE id=? AND state='approved'",
+  )
+    .bind(errorCode ? "failed" : "saved", errorCode, id)
+    .run();
+}

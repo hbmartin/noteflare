@@ -38,9 +38,11 @@ describe("OAuth connection settings", () => {
     );
     render(<OAuthConnectionsSettings owner />);
     const permissions = await screen.findByRole("list", { name: "Recent client permissions" });
-    expect(permissions).toHaveTextContent("Search and read documents you can access (pages:read)");
     expect(permissions).toHaveTextContent(
-      "Create and edit documents, including replacing their content, from the NoteFlare app in clients that support MCP Apps (pages:write:sidebar)",
+      "Search and read documents, tables, and diagrams you can access (pages:read)",
+    );
+    expect(permissions).toHaveTextContent(
+      "Request document creates and edits from the sidebar. You approve each change in a signed-in NoteFlare tab (pages:write:sidebar)",
     );
     expect(permissions).toHaveTextContent("legacy:scope (legacy:scope)");
   });

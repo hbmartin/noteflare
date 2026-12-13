@@ -12,6 +12,7 @@ export type { McpScope };
 const SCOPE_SET = new Set<string>(MCP_SCOPES);
 const CODE_TTL = 5 * 60_000;
 const ACCESS_TTL = 15 * 60_000;
+const RECONNECT_HINT_TTL = 7 * 24 * 60 * 60_000;
 const REFRESH_TTL = 30 * 24 * 60 * 60_000;
 const REFRESH_REUSE_GRACE = 60_000;
 const MAX_CLIENT_DOCUMENT = 32 * 1024;
@@ -78,6 +79,9 @@ function mcpResource(env: Env) {
   return `${origin(env)}/mcp`;
 }
 
+export const MCP_DISCOVERY_SCOPES = ["pages:read"] as const;
+export const MCP_SIDEBAR_SCOPES = ["pages:read", "pages:write:sidebar"] as const;
+
 function json(value: unknown, status = 200) {
   return Response.json(value, { status, headers: { "cache-control": "no-store" } });
 }
@@ -115,7 +119,7 @@ export function oauthProtectedResourceMetadata(env: Env) {
   return json({
     resource: mcpResource(env),
     authorization_servers: [base],
-    scopes_supported: MCP_SCOPES,
+    scopes_supported: MCP_DISCOVERY_SCOPES,
     bearer_methods_supported: ["header"],
   });
 }
@@ -142,15 +146,40 @@ async function bearerTokenHash(request: Request) {
 export async function mcpTokenGrantScopes(request: Request, env: Env) {
   const tokenHash = await bearerTokenHash(request);
   if (!tokenHash) return null;
+  const now = Date.now();
+  const resource = mcpResource(env);
   const row = await env.DB.prepare(
     `SELECT grant.scopes
        FROM oauth_access_tokens access
        JOIN oauth_grants grant ON grant.id=access.grant_id
-      WHERE access.token_hash=? AND access.resource=?`,
+      WHERE access.token_hash=? AND access.resource=? AND access.expires_at>?
+      UNION ALL
+      SELECT scopes FROM oauth_reconnect_hints WHERE token_hash=? AND resource=? AND expires_at>?
+      LIMIT 1`,
   )
-    .bind(tokenHash, mcpResource(env))
+    .bind(tokenHash, resource, now - RECONNECT_HINT_TTL, tokenHash, resource, now)
     .first<{ scopes: string }>();
   return row ? knownScopes(row.scopes) : null;
+}
+
+export async function sidebarGrantForMember(env: Env, grantId: string, member: MemberContext) {
+  const row = await env.DB.prepare(
+    `SELECT grant.client_id, grant.scopes, client.name
+       FROM oauth_grants grant
+       JOIN oauth_clients client ON client.client_id=grant.client_id
+       JOIN workspaces workspace ON workspace.id=grant.workspace_id
+       JOIN workspace_members membership ON membership.workspace_id=grant.workspace_id AND membership.user_id=grant.user_id
+       JOIN account_security security ON security.user_id=grant.user_id
+      WHERE grant.id=? AND grant.user_id=? AND grant.workspace_id=? AND grant.revoked_at IS NULL
+        AND workspace.mcp_enabled=1 AND grant.security_generation=security.generation
+        AND security.recovery_required=0 AND security.codes_saved=1`,
+  )
+    .bind(grantId, member.user.id, member.workspace.id)
+    .first<{ client_id: string; scopes: string; name: string }>();
+  const scopes = new Set(knownScopes(row?.scopes ?? ""));
+  if (!row || !MCP_SIDEBAR_SCOPES.every((scope) => scopes.has(scope)))
+    throw new HttpError(404, "save_unavailable", "This save request is unavailable.");
+  return { grantId, clientId: row.client_id, clientName: row.name, scopes, member };
 }
 
 export async function mcpAccess(request: Request, env: Env, required: readonly McpScope[] = []) {
@@ -957,8 +986,24 @@ export async function pruneOAuthSecurityRecords(env: Env) {
       "DELETE FROM oauth_authorization_codes WHERE code_hash IN (SELECT code_hash FROM oauth_authorization_codes WHERE expires_at<=? ORDER BY expires_at LIMIT 100)",
     ).bind(timestamp),
     env.DB.prepare(
-      "DELETE FROM oauth_access_tokens WHERE token_hash IN (SELECT token_hash FROM oauth_access_tokens WHERE expires_at<=? ORDER BY expires_at LIMIT 100)",
+      `INSERT OR IGNORE INTO oauth_reconnect_hints(token_hash,resource,scopes,expires_at)
+       SELECT access.token_hash,access.resource,grant.scopes,access.expires_at+?
+         FROM (SELECT * FROM oauth_access_tokens WHERE expires_at<=? ORDER BY expires_at,token_hash LIMIT 100) access
+         JOIN oauth_grants grant ON grant.id=access.grant_id WHERE access.expires_at>?`,
+    ).bind(RECONNECT_HINT_TTL, timestamp, timestamp - RECONNECT_HINT_TTL),
+    env.DB.prepare(
+      "DELETE FROM oauth_access_tokens WHERE token_hash IN (SELECT token_hash FROM oauth_access_tokens WHERE expires_at<=? ORDER BY expires_at,token_hash LIMIT 100)",
     ).bind(timestamp),
+    env.DB.prepare(
+      "DELETE FROM oauth_reconnect_hints WHERE token_hash IN (SELECT token_hash FROM oauth_reconnect_hints WHERE expires_at<=? ORDER BY expires_at LIMIT 100)",
+    ).bind(timestamp),
+    env.DB.prepare(
+      `UPDATE mcp_sidebar_saves SET draft_sealed=NULL WHERE id IN
+       (SELECT id FROM mcp_sidebar_saves WHERE expires_at<=? AND draft_sealed IS NOT NULL ORDER BY expires_at LIMIT 100)`,
+    ).bind(timestamp),
+    env.DB.prepare(
+      "DELETE FROM mcp_sidebar_saves WHERE id IN (SELECT id FROM mcp_sidebar_saves WHERE expires_at<=? ORDER BY expires_at LIMIT 100)",
+    ).bind(timestamp - RECONNECT_HINT_TTL),
     env.DB.prepare(
       "DELETE FROM oauth_refresh_tokens WHERE token_hash IN (SELECT token_hash FROM oauth_refresh_tokens WHERE expires_at<=? ORDER BY expires_at LIMIT 100)",
     ).bind(timestamp),

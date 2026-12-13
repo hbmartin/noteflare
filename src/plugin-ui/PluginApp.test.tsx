@@ -41,6 +41,8 @@ function fixture(overrides: Partial<PluginDocument> = {}, permissions = true) {
     table: vi.fn(),
     tableColumns: vi.fn(),
     diagram: vi.fn(),
+    prepareSidebarSave: vi.fn(),
+    sidebarSaveStatus: vi.fn(),
     create: vi.fn().mockImplementation(async (input: CreateInput) => {
       stored = { ...page, title: input.title, markdown: input.markdown, revision: 1, contentEpoch: 1 };
       return { id: page.id, title: input.title, url: page.url, revision: 1, operationId: input.operation_id };
@@ -92,6 +94,41 @@ function deferred<T>() {
 }
 
 describe("NoteFlare embedded editor", () => {
+  it("waits for a NoteFlare approval and preserves edits made while the save was pending", async () => {
+    const { api, page } = fixture();
+    const spaces = await api.spaces();
+    api.spaces.mockResolvedValue({ ...spaces, scopes: ["pages:read", "pages:write:sidebar"] });
+    const approval = {
+      approvalId: "5c654a17-8513-4aa9-bdd9-665b2662ca47",
+      reviewUrl: "https://notes.example/oauth/sidebar-saves/5c654a17-8513-4aa9-bdd9-665b2662ca47",
+      expiresAt: Date.now() + 600_000,
+    };
+    api.prepareSidebarSave.mockResolvedValue(approval);
+    api.sidebarSaveStatus.mockResolvedValueOnce({ state: "pending" });
+    await edit(api);
+    fireEvent.click(screen.getByRole("button", { name: /^Save$/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Review in NoteFlare" }));
+    expect(api.link).toHaveBeenCalledWith(approval.reviewUrl);
+    expect(api.save).not.toHaveBeenCalled();
+    const mutation = api.prepareSidebarSave.mock.calls[0]![0];
+    expect(mutation).toMatchObject({
+      kind: "update",
+      input: { command: { replace_content: { new_str: "My unsaved draft" } } },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Check save status" }));
+    expect(await screen.findByText("Waiting for your approval in NoteFlare.")).toBeVisible();
+    fireEvent.change(screen.getByLabelText("Markdown draft"), { target: { value: "Newer text" } });
+    api.document.mockResolvedValue({ ...page, revision: 5, markdown: "My unsaved draft" });
+    api.sidebarSaveStatus.mockResolvedValueOnce({
+      state: "saved",
+      receipt: { id: page.id, url: page.url, title: page.title, revision: 5, operationId: mutation.input.operation_id },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Check save status" }));
+    expect(await screen.findByText("Previous save confirmed. Your newer changes are still unsaved.")).toBeVisible();
+    expect(screen.getByLabelText("Markdown draft")).toHaveValue("Newer text");
+    expect(api.prepareSidebarSave).toHaveBeenCalledTimes(1);
+    expect(api.save).not.toHaveBeenCalled();
+  });
   it("clears a table preview when a continuation changes snapshot", async () => {
     const { api } = fixture();
     const table = {
