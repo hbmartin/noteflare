@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, apiErrorMessage, json } from "./api";
+import { describeMcpScope } from "../shared/mcp-scopes";
 
 type Connection = {
   id: string;
@@ -108,10 +109,10 @@ export function OAuthConnectionsSettings({ owner }: { owner: boolean }) {
       {connections.length === 0 ? (
         <p>No clients connected.</p>
       ) : (
-        <ul>
+        <ul aria-label="Connected clients">
           {connections.map((connection) => (
             <li key={connection.id}>
-              <strong>{connection.name}</strong> · {connection.scopes.join(", ")}
+              <strong>{connection.name}</strong>
               {connection.revokedAt ? (
                 <span> · Disconnected</span>
               ) : (
@@ -119,6 +120,13 @@ export function OAuthConnectionsSettings({ owner }: { owner: boolean }) {
                   Disconnect
                 </button>
               )}
+              <ul aria-label={`${connection.name} permissions`}>
+                {connection.scopes.map((scope) => (
+                  <li key={scope}>
+                    {describeMcpScope(scope)} (<code>{scope}</code>)
+                  </li>
+                ))}
+              </ul>
             </li>
           ))}
         </ul>

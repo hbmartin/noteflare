@@ -6,16 +6,9 @@ import { requireMember, requireOwner } from "./auth";
 import { HttpError, sha256 } from "./http";
 import { consumeFixedWindow } from "./rate-limit";
 import { sourceRateLimitKey } from "./source-rate-limit";
+import { MCP_SCOPES, describeMcpScope, type McpScope } from "../shared/mcp-scopes";
 
-const MCP_SCOPES = [
-  "pages:read",
-  "pages:write",
-  "pages:write:sidebar",
-  "comments:write",
-  "notifications:read",
-  "notifications:write",
-] as const;
-export type McpScope = (typeof MCP_SCOPES)[number];
+export type { McpScope };
 const SCOPE_SET = new Set<string>(MCP_SCOPES);
 const CODE_TTL = 5 * 60_000;
 const ACCESS_TTL = 15 * 60_000;
@@ -132,11 +125,37 @@ export function mcpBearerChallenge(env: Env, scope?: string) {
   return `Bearer resource_metadata="${metadata}"${scope ? `, scope="${scope}"` : ""}`;
 }
 
+function knownScopes(value: string) {
+  return value.split(" ").filter((scope): scope is McpScope => SCOPE_SET.has(scope));
+}
+
+async function bearerTokenHash(request: Request) {
+  const match = /^Bearer ([A-Za-z0-9._~-]{32,256})$/i.exec(request.headers.get("authorization") ?? "");
+  return match ? sha256(match[1]!) : null;
+}
+
+/**
+ * The scopes of the grant behind a rejected bearer token, so a re-authorization
+ * challenge can ask for the same access. Revocation, expiry and protection state
+ * are deliberately ignored: only the token's own grant is consulted.
+ */
+export async function mcpTokenGrantScopes(request: Request, env: Env) {
+  const tokenHash = await bearerTokenHash(request);
+  if (!tokenHash) return null;
+  const row = await env.DB.prepare(
+    `SELECT grant.scopes
+       FROM oauth_access_tokens access
+       JOIN oauth_grants grant ON grant.id=access.grant_id
+      WHERE access.token_hash=? AND access.resource=?`,
+  )
+    .bind(tokenHash, mcpResource(env))
+    .first<{ scopes: string }>();
+  return row ? knownScopes(row.scopes) : null;
+}
+
 export async function mcpAccess(request: Request, env: Env, required: readonly McpScope[] = []) {
-  const authorization = request.headers.get("authorization") ?? "";
-  const match = /^Bearer ([A-Za-z0-9._~-]{32,256})$/i.exec(authorization);
-  if (!match) return null;
-  const tokenHash = await sha256(match[1]!);
+  const tokenHash = await bearerTokenHash(request);
+  if (!tokenHash) return null;
   const row = await env.DB.prepare(
     `SELECT access.grant_id, grant.client_id, grant.user_id, grant.workspace_id,
             grant.scopes, grant.revoked_at, grant.security_generation, access.resource, access.expires_at,
@@ -165,7 +184,7 @@ export async function mcpAccess(request: Request, env: Env, required: readonly M
     !row.role
   )
     return null;
-  const scopes = new Set(row.scopes.split(" ").filter((scope): scope is McpScope => SCOPE_SET.has(scope)));
+  const scopes = new Set(knownScopes(row.scopes));
   if (required.some((scope) => !scopes.has(scope))) return null;
   setAuditActor({ type: "user", id: row.user_id, workspaceId: row.workspace_id });
   return {
@@ -554,7 +573,7 @@ export async function authorizeOAuthGet(request: Request, env: Env) {
 <main style="max-width:34rem;margin:4rem auto;font:1rem system-ui;line-height:1.5;padding:1rem"><h1>Connect ${escapeHtml(input.client.name)}</h1>
 <p>This client will use your access to <strong>${escapeHtml(member.workspace.name)}</strong> as ${escapeHtml(member.user.email)}.</p>
 <p>Client ID: <code>${escapeHtml(input.client.client_id)}</code><br>Return address: <code>${escapeHtml(input.redirectUri)}</code></p>
-<p>Requested permissions: ${input.scopes.map(escapeHtml).join(", ")}</p>
+<p>Requested permissions:</p><ul>${input.scopes.map((scope) => `<li>${escapeHtml(describeMcpScope(scope))} (<code>${escapeHtml(scope)}</code>)</li>`).join("")}</ul>
 <p>You can revoke this connection from workspace settings.</p>
 <form method="post" action="/oauth/authorize">${controls}<button name="decision" value="approve">Allow access</button>
 <button name="decision" value="deny">Deny</button></form></main></html>`;

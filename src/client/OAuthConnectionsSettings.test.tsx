@@ -27,6 +27,24 @@ beforeEach(() => {
 afterEach(() => vi.restoreAllMocks());
 
 describe("OAuth connection settings", () => {
+  it("describes what each granted scope allows", async () => {
+    mocks.api.mockImplementation(async (path: string) =>
+      path === "/api/oauth/workspace"
+        ? { enabled: true }
+        : {
+            connections: [{ ...recent, scopes: ["pages:read", "pages:write:sidebar", "legacy:scope"] }],
+            nextCursor: null,
+          },
+    );
+    render(<OAuthConnectionsSettings owner />);
+    const permissions = await screen.findByRole("list", { name: "Recent client permissions" });
+    expect(permissions).toHaveTextContent("Search and read documents you can access (pages:read)");
+    expect(permissions).toHaveTextContent(
+      "Create and edit documents, including replacing their content, from the NoteFlare app in clients that support MCP Apps (pages:write:sidebar)",
+    );
+    expect(permissions).toHaveTextContent("legacy:scope (legacy:scope)");
+  });
+
   it("loads older connections without duplicating existing entries", async () => {
     mocks.api.mockImplementation(async (path: string) =>
       path === "/api/oauth/workspace"
@@ -88,7 +106,10 @@ describe("OAuth connection settings", () => {
     expect(screen.getByText("Recent client")).toBeInTheDocument();
     const more = screen.getByRole("button", { name: "Load more connections" });
     await waitFor(() => expect(more).toBeEnabled());
-    expect(screen.getByRole("list").compareDocumentPosition(more) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(
+      screen.getByRole("list", { name: "Connected clients" }).compareDocumentPosition(more) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
     expect(mocks.api.mock.calls.filter(([path]) => path === "/api/oauth/connections")).toHaveLength(1);
     expect(mocks.api).toHaveBeenCalledWith("/api/oauth/connections/older", { method: "DELETE" });
   });

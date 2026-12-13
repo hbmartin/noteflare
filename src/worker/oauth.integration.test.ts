@@ -193,7 +193,17 @@ function toggleMcp(cookie: string, enabled: boolean) {
   });
 }
 
-async function toolCall(token: string, name: string, args: Record<string, unknown>, bindings: Env = env) {
+const APPS_UI_CAPABILITIES = {
+  extensions: { "io.modelcontextprotocol/ui": { mimeTypes: ["text/html;profile=mcp-app"] } },
+};
+
+async function toolCall(
+  token: string,
+  name: string,
+  args: Record<string, unknown>,
+  bindings: Env = env,
+  clientCapabilities: object = {},
+) {
   const context = createExecutionContext();
   const response = await mcpRequest(
     new Request(RESOURCE, {
@@ -215,7 +225,7 @@ async function toolCall(token: string, name: string, args: Record<string, unknow
           arguments: args,
           _meta: {
             "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientCapabilities": clientCapabilities,
           },
         },
       }),
@@ -1341,6 +1351,44 @@ describe("OAuth MCP foundation", () => {
     ).toBe(403);
   });
 
+  it("challenges rejected tokens with their grant's scopes so reconnecting keeps sidebar access", async () => {
+    const cookie = await bootstrap();
+    const sidebarScopes = "pages:read pages:write:sidebar";
+    const issued = await issueCode(cookie, sidebarScopes);
+    const { access_token: sidebar } = await (
+      await exchangeTokens(issued.tokenRequest)
+    ).json<{ access_token: string }>();
+    const general = await connect(cookie);
+    expect((await toggleMcp(cookie, false)).status).toBe(200);
+    expect((await toggleMcp(cookie, true)).status).toBe(200);
+    const rejection = async (name: string, authorization?: string) => {
+      const response = await SELF.fetch(RESOURCE, {
+        method: "POST",
+        headers: { "content-type": "application/json", ...(authorization ? { authorization } : {}) },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: {} } }),
+      });
+      expect(response.status).toBe(401);
+      return response.headers.get("www-authenticate")!;
+    };
+
+    for (const name of ["update_page", "create_page", "search_pages"]) {
+      const header = await rejection(name, `Bearer ${sidebar}`);
+      expect(header).toContain(`scope="${sidebarScopes}"`);
+      expect(header).toContain('error="invalid_token"');
+    }
+    expect(await rejection("update_page", `Bearer ${general.token}`)).toContain(
+      'scope="pages:read pages:write comments:write"',
+    );
+    expect(await rejection("list_notifications", `Bearer ${sidebar}`)).toContain(
+      'scope="pages:read pages:write:sidebar notifications:read"',
+    );
+    for (const authorization of ["Bearer malformed", `Bearer ${"x".repeat(40)}`, undefined]) {
+      expect(await rejection("create_page", authorization)).not.toContain("scope=");
+      expect(await rejection("update_page", authorization)).not.toContain("scope=");
+    }
+    expect(await rejection("search_pages")).toContain('scope="pages:read"');
+  });
+
   it("distinguishes rejected bearer tokens from missing credentials", async () => {
     const cookie = await bootstrap();
     const connection = await connect(cookie);
@@ -1602,7 +1650,11 @@ describe("OAuth MCP foundation", () => {
     const consent = await SELF.fetch(`${ORIGIN}/oauth/authorize?${form(params)}`, { headers: { cookie } });
     expect(consent.status).toBe(200);
     expect(consent.headers.get("content-security-policy")).toContain("form-action 'self' http://127.0.0.1:53211");
-    expect(await consent.text()).toContain("Test MCP client");
+    const consentHtml = await consent.text();
+    expect(consentHtml).toContain("Test MCP client");
+    expect(consentHtml).toContain(
+      "<li>Create and edit documents, including replacing their content, from conversations and apps (<code>pages:write</code>)</li>",
+    );
     const injectedDecision = await SELF.fetch(`${ORIGIN}/oauth/authorize?${form({ ...params, decision: "deny" })}`, {
       headers: { cookie },
     });
@@ -1936,7 +1988,13 @@ describe("OAuth MCP foundation", () => {
   });
 });
 
-async function discoveryCall(token: string, method: string, params: Record<string, unknown> = {}, bindings: Env = env) {
+async function discoveryCall(
+  token: string,
+  method: string,
+  params: Record<string, unknown> = {},
+  bindings: Env = env,
+  clientCapabilities: object = {},
+) {
   const context = createExecutionContext();
   const response = await mcpRequest(
     new Request(RESOURCE, {
@@ -1957,7 +2015,7 @@ async function discoveryCall(token: string, method: string, params: Record<strin
           ...params,
           _meta: {
             "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientCapabilities": clientCapabilities,
           },
         },
       }),
@@ -2932,7 +2990,9 @@ describe("ChatGPT plugin contracts", () => {
     const { access_token: token, scope } = await response.json<{ access_token: string; scope: string }>();
     expect(scope).toBe(scopes);
 
-    const { result } = await discoveryCall(token, "tools/list");
+    const call = (name: string, args: Record<string, unknown>) =>
+      toolCall(token, name, args, env, APPS_UI_CAPABILITIES);
+    const { result } = await discoveryCall(token, "tools/list", {}, env, APPS_UI_CAPABILITIES);
     const tools = Object.fromEntries(result.tools!.map((tool) => [tool.name, tool]));
     expect(tools.open_noteflare).toMatchObject({
       _meta: {
@@ -2952,7 +3012,7 @@ describe("ChatGPT plugin contracts", () => {
     expect(tools.create_comment).toBeUndefined();
     expect(tools.update_notifications).toBeUndefined();
 
-    const spaces = spacesResultSchema.parse((await toolCall(token, "list_spaces", {})).result.structuredContent);
+    const spaces = spacesResultSchema.parse((await call("list_spaces", {})).result.structuredContent);
     const destination = spaces.spaces.find((space) => space.canEdit)!;
     const create = {
       space_id: destination.id,
@@ -2960,12 +3020,12 @@ describe("ChatGPT plugin contracts", () => {
       markdown: "Initial sidebar draft",
       operation_id: "sidebar-create",
     };
-    const created = await toolCall(token, "create_page", create);
+    const created = await call("create_page", create);
     const page = pluginToolContracts.create_page.outputSchema.parse(created.result.structuredContent);
-    expect(await toolCall(token, "create_page", create)).toEqual(created);
+    expect(await call("create_page", create)).toEqual(created);
 
     const read = async () =>
-      documentResultSchema.parse((await toolCall(token, "fetch_page", { page_id: page.id })).result.structuredContent);
+      documentResultSchema.parse((await call("fetch_page", { page_id: page.id })).result.structuredContent);
     const before = await read();
     expect(before).toMatchObject({ canEdit: true, markdown: expect.stringContaining("Initial sidebar draft") });
     const update = {
@@ -2975,14 +3035,82 @@ describe("ChatGPT plugin contracts", () => {
       expected_revision: before.revision,
       expected_content_epoch: before.contentEpoch,
     };
-    const updated = await toolCall(token, "update_page", update);
+    const updated = await call("update_page", update);
     expect(updated.result.isError).not.toBe(true);
-    expect(await toolCall(token, "update_page", update)).toEqual(updated);
-    expect((await toolCall(token, "update_page", { ...update, operation_id: "sidebar-stale" })).result).toMatchObject({
+    expect(await call("update_page", update)).toEqual(updated);
+    expect((await call("update_page", { ...update, operation_id: "sidebar-stale" })).result).toMatchObject({
       isError: true,
       structuredContent: { error: { code: "page_changed" } },
     });
     expect((await read()).markdown.match(/Sidebar update/g)).toHaveLength(1);
+  });
+
+  it("withholds sidebar writes from clients without MCP Apps support", async () => {
+    const issued = await issueCode(await bootstrap(), "pages:read pages:write:sidebar");
+    const { access_token: token } = await (await exchangeTokens(issued.tokenRequest)).json<{ access_token: string }>();
+
+    const { result } = await discoveryCall(token, "tools/list");
+    const names = result.tools!.map((tool) => tool.name);
+    expect(names).toEqual(expect.arrayContaining(["search_pages", "fetch_page", "list_spaces", "open_noteflare"]));
+    expect(names).not.toContain("create_page");
+    expect(names).not.toContain("update_page");
+
+    const spaces = spacesResultSchema.parse((await toolCall(token, "list_spaces", {})).result.structuredContent);
+    expect(spaces.spaces.length).toBeGreaterThan(0);
+    expect(spaces.spaces.every((space) => !space.canEdit)).toBe(true);
+    const listed = pagesResultSchema.parse(
+      (await toolCall(token, "list_pages", { space_id: spaces.spaces[0]!.id })).result.structuredContent,
+    );
+    expect(listed.pages.length).toBeGreaterThan(0);
+    expect(listed.pages.every((page) => !page.canEdit)).toBe(true);
+    const document = listed.pages.find((page) => page.kind === "document")!;
+    const fetched = documentResultSchema.parse(
+      (await toolCall(token, "fetch_page", { page_id: document.id })).result.structuredContent,
+    );
+    expect(fetched.canEdit).toBe(false);
+
+    const pages = () => env.DB.prepare("SELECT COUNT(*) count FROM pages").first<{ count: number }>();
+    const before = await pages();
+    const context = createExecutionContext();
+    const create = await mcpRequest(
+      new Request(RESOURCE, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+          accept: "application/json",
+          "mcp-protocol-version": "2026-07-28",
+          "mcp-method": "tools/call",
+          "mcp-name": "create_page",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: {
+            name: "create_page",
+            arguments: {
+              space_id: spaces.spaces[0]!.id,
+              title: "Model-initiated page",
+              markdown: "Written without the sidebar",
+              operation_id: "model-create",
+            },
+            _meta: {
+              "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+              "io.modelcontextprotocol/clientCapabilities": {},
+            },
+          },
+        }),
+      }),
+      env,
+      context,
+    );
+    await waitOnExecutionContext(context);
+    expect(create.status).not.toBe(401);
+    expect(create.status).not.toBe(403);
+    const body = await create.json<{ error?: unknown; result?: { isError?: boolean } }>();
+    expect(body.error ?? body.result?.isError).toBeTruthy();
+    expect(await pages()).toEqual(before);
   });
 
   it("discovers composer mentions and resolves page references with current authorization", async () => {
