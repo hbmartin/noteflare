@@ -82,7 +82,8 @@ retain local Yjs state in IndexedDB and resynchronize it; diagrams intentionally
    when switching a Queue-enabled installation to the restored database. Point
    bindings at the restored resources during the pause. Keep the Worker revision
    that supports the Queue recovery reset deployed through release acknowledgement.
-4. Before enabling edits, verify full-text search and fuzzy title search for an
+4. [Advance live access](#advance-live-access-after-a-d1-restore) before reopening traffic.
+5. Before enabling edits, verify full-text search and fuzzy title search for an
    existing page and after creating or renaming a page. Check attachment
    authorization and current and historical snapshot reads. If you need Worker
    rollback, verify the restored `page_search` compatibility view accepts the
@@ -192,6 +193,22 @@ After restoration, retain the normal expiry checks and verify scheduled cleanup.
 
 Back up platform intents, chunk manifests, publication generations, audit archive manifests and key-rotation progress with D1. Preserve private R2 publications and audit archives. Retain every historical encryption key needed by a recoverable backup. Queue replay alone is insufficient: resume from durable intents. Verify archive bytes and a historical ciphertext restore before retiring a key. See [platform recovery and rollback](implementation/cloudflare-platform-release.md#acceptance-and-rollback).
 
+### Advance live access after a D1 restore
+
+Run this once after D1 is restored with Time Travel or switched to a restored copy: after migrations, before
+application traffic resumes.
+
+```sh
+pnpm wrangler d1 execute DB --env production --remote --file scripts/realtime-after-d1-restore.sql
+```
+
+Document rooms and workspace coordinators keep their own storage. They remember live-access revisions, and the
+page lock revision each room last read, from history the restored D1 no longer has. Without this step, rooms can
+refuse connections that D1 authorizes until D1 records as many new access changes, and keep announcing page
+revisions that D1 will not reach. The statement lifts every workspace's live-access revision above anything a room
+can hold. When traffic resumes, the next maintenance run or connection delivers it: every open live connection
+reconnects once, and rooms take their page locks from the restored D1. It is safe to run again.
+
 ### Pause and reset platform Queue recovery
 
 Use this procedure for D1 Time Travel and for a cutover to a restored backup. D1
@@ -232,8 +249,10 @@ history.
    any binding deployment until step 5.
 
 4. Restore D1 or switch to the restored database. Verify its migration history and
-   apply pending migrations using the normal upgrade procedure. In the same
-   Durable Object, request the cooldown reset with this separate statement.
+   apply pending migrations using the normal upgrade procedure, then
+   [advance live access](#advance-live-access-after-a-d1-restore). In the
+   `maintenance` coordinator from step 2, request the cooldown reset with this
+   separate statement.
    The coordinator owns `pause_ack` during an active pause. A combined update
    that clears `pause_ack` while the pause remains active is ignored in full.
 
