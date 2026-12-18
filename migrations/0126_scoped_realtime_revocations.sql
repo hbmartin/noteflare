@@ -5,7 +5,7 @@
 -- workspace_revision is the latest revision that applies to everyone. Every
 -- earlier revision was workspace-wide, so existing rows start there.
 ALTER TABLE realtime_revocations ADD COLUMN workspace_revision INTEGER NOT NULL DEFAULT 0;
-UPDATE realtime_revocations SET workspace_revision=revision;
+UPDATE realtime_revocations SET workspace_revision=revision WHERE workspace_revision<>revision;
 
 -- One row per subject, holding the latest revision that named it. No foreign
 -- key: workspace deletion cascades in an unspecified order, and maintenance
