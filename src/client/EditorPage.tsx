@@ -2,6 +2,7 @@ import { observeUntilAborted } from "./retry";
 import { registerAuthorizationPreservation } from "./authorization-lifecycle";
 import { useOnlineStatus } from "./online-status";
 import { CommentDraftContext, DraftCommentsControllers, DraftThreadsSidebar } from "./CommentDrafts";
+import { QuickReactions } from "./comment-quick-reactions";
 import { createPortal } from "react-dom";
 import type { ReactNode } from "react";
 
@@ -1396,6 +1397,7 @@ export function EditorPage({
                 member={member}
                 editable={editable}
                 offline={status === "offline"}
+                connected={online && status === "connected" && connectionSynced}
                 panelTarget={panelTarget}
                 commentsOpen={commentsVisible}
                 pageId={page.id}
@@ -1641,6 +1643,7 @@ function MountedCollaborativeEditor({
   member,
   editable,
   offline,
+  connected,
   commentsOpen,
   panelTarget,
   pageId,
@@ -1661,6 +1664,8 @@ function MountedCollaborativeEditor({
   editable: boolean;
   commentsOpen: boolean;
   offline: boolean;
+  /** Whether the room is online, connected and synchronized, which comment actions require. */
+  connected: boolean;
   panelTarget: HTMLDivElement | null;
   pageId: string;
   isTemplate: boolean;
@@ -1713,6 +1718,9 @@ function MountedCollaborativeEditor({
     void threadStore.refresh(commentsRevision);
   }, [commentsRevision, threadStore]);
   useEffect(() => threadStore.initialize(), [threadStore]);
+  useEffect(() => {
+    threadStore.connectionChanged(connected);
+  }, [connected, threadStore]);
   useEffect(() => {
     const panel = commentsPanel.current;
     if (!commentsOpen || !panelTarget || !panel) return undefined;
@@ -2239,7 +2247,9 @@ function MountedCollaborativeEditor({
                     ready: online && bundle.provider.wsconnected && bundle.provider.synced,
                   }}
                 >
-                  <DraftCommentsControllers />
+                  <QuickReactions>
+                    <DraftCommentsControllers />
+                  </QuickReactions>
                   {member.features?.blockLinks && <SideMenuController sideMenu={BlockLinkSideMenu} />}
                   <WritingLaunchContext.Provider value={launchWriting}>
                     <FormattingToolbarController formattingToolbar={WritingFormattingToolbar} />
@@ -2271,7 +2281,9 @@ function MountedCollaborativeEditor({
                               : "Connect to compose comments and reactions. Existing discussion remains readable."}
                         </p>
                         {commentError && <p className="form-error">{commentError}</p>}
-                        <DraftThreadsSidebar />
+                        <QuickReactions>
+                          <DraftThreadsSidebar />
+                        </QuickReactions>
                       </div>,
                       panelTarget,
                     )}

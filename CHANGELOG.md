@@ -4,6 +4,8 @@ User-visible and operator-relevant changes. The dated summaries below are retros
 
 ## Unreleased
 
+- Comments have quick reactions. Hovering a comment shows 👍 ❤️ 😄 🎉 👀 ✅ next to the full emoji picker, and one click adds or removes your reaction. Clicking an emoji you already reacted with now removes it; before, the click did nothing. The first click on a comment action in the sidebar is no longer lost when the thread wasn't selected, and comment actions that loaded before the editor connected appear without hovering again. No migration is required.
+
 - Text and highlight colors are readable in dark mode. BlockNote applied its light palette in both themes, so highlighted text in dark mode was light text on a pastel background. NoteFlare now supplies a palette for each theme in which every text color, highlight and combination of the two meets WCAG AA contrast. In light mode, gray, red, orange, yellow and blue text are slightly darker. Stored documents are unchanged and keep the same color names. No migration is required.
 
 - Paged lists keep a stable order when rows share a timestamp. Webhook subscriptions, webhook delivery history, and audit archives now break ties by id, and the new `pnpm check:pagination` (part of `pnpm check`) rejects `OFFSET` pages and row-value cursors that do not end with a unique key. No migration is required.

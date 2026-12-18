@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { useMemo } from "react";
+import { useMemo, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Page } from "../shared/types";
 import type { ClientMemberContext } from "../shared/types";
@@ -128,6 +128,9 @@ vi.mock("./CommentDrafts", async () => {
     DraftThreadsSidebar: () => <div data-testid="thread-sidebar" />,
   };
 });
+vi.mock("./comment-quick-reactions", () => ({
+  QuickReactions: ({ children }: { children: ReactNode }) => children,
+}));
 vi.mock("@blocknote/react", () => ({
   getDefaultReactSlashMenuItems: () => [],
   getDefaultReactEmojiPickerItems: async () =>

@@ -14,6 +14,7 @@ import {
   useRef,
   useLayoutEffect,
   type ComponentProps,
+  type FocusEvent,
 } from "react";
 import { CommentsExtension, CommentEditorSubmitExtension } from "@blocknote/core/comments";
 import type { BlockNoteEditor, ExtensionFactoryInstance } from "@blocknote/core";
@@ -138,7 +139,15 @@ function DraftThread(props: ComponentProps<typeof Thread>) {
 }
 const DraftThreadItem = memo((props: Omit<ComponentProps<typeof Thread>, "onFocus">) => {
   const comments = useExtension(CommentsExtension);
-  const focus = useCallback(() => comments.selectThread(props.thread.id), [comments, props.thread.id]);
+  const focus = useCallback(
+    (event: FocusEvent) => {
+      // Selecting swaps in the draft-aware thread and remounts the card, which would swallow a click on a
+      // comment action. BlockNote's own sidebar leaves the selection alone here for the same reason.
+      if (event.target instanceof Element && event.target.closest(".bn-action-toolbar")) return;
+      comments.selectThread(props.thread.id);
+    },
+    [comments, props.thread.id],
+  );
   return props.selected ? <DraftThread {...props} onFocus={focus} /> : <Thread {...props} onFocus={focus} />;
 });
 export function DraftThreadsSidebar() {
