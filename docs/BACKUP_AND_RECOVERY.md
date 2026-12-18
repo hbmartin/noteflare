@@ -73,8 +73,16 @@ retain local Yjs state in IndexedDB and resynchronize it; diagrams intentionally
    matches the backup's migration history for schema preparation. Applying migrations
    before importing would collide with the schema included in the backup.
 
+   The checked-in `wrangler.jsonc` binds `DB` to the original database. Save a copy
+   beside it as `wrangler.cutover.jsonc`, with the replacement's `database_name` and
+   `database_id` in the production `DB` binding, and keep it out of version control.
+   Pass it to every D1 command for the replacement, and use it to point bindings at
+   the replacement in step 3. Before importing, confirm that its `database_id`
+   matches the ID that `d1 info` reports for the replacement.
+
    ```sh
-   pnpm wrangler d1 execute DB --env production --remote --file backup.sql
+   pnpm wrangler d1 info <replacement database name>
+   pnpm wrangler d1 execute DB --config wrangler.cutover.jsonc --env production --remote --file backup.sql
    ```
 
 2. Restore R2 keys without changing them.
@@ -82,7 +90,9 @@ retain local Yjs state in IndexedDB and resynchronize it; diagrams intentionally
    when switching a Queue-enabled installation to the restored database. Point
    bindings at the restored resources during the pause. Keep the Worker revision
    that supports the Queue recovery reset deployed through release acknowledgement.
-4. [Advance live access](#advance-live-access-after-a-d1-restore) before reopening traffic.
+4. If step 3 did not apply, [advance revisions](#advance-revisions-after-a-d1-restore)
+   before reopening traffic. The Queue procedure in step 3 already does this in its
+   own step 4, and a second run reconnects every live connection again.
 5. Before enabling edits, verify full-text search and fuzzy title search for an
    existing page and after creating or renaming a page. Check attachment
    authorization and current and historical snapshot reads. If you need Worker
@@ -193,21 +203,49 @@ After restoration, retain the normal expiry checks and verify scheduled cleanup.
 
 Back up platform intents, chunk manifests, publication generations, audit archive manifests and key-rotation progress with D1. Preserve private R2 publications and audit archives. Retain every historical encryption key needed by a recoverable backup. Queue replay alone is insufficient: resume from durable intents. Verify archive bytes and a historical ciphertext restore before retiring a key. See [platform recovery and rollback](implementation/cloudflare-platform-release.md#acceptance-and-rollback).
 
-### Advance live access after a D1 restore
+### Advance revisions after a D1 restore
 
-Run this once after D1 is restored with Time Travel or switched to a restored copy: after migrations, before
-application traffic resumes.
+Run `scripts/realtime-after-d1-restore.sql` once for each restore, after migrations and before application
+traffic resumes. [Pause and reset platform Queue recovery](#pause-and-reset-platform-queue-recovery) runs it in
+its step 4. Other restores run it before reopening traffic. Each run reconnects every live connection, so don't
+repeat it for the same restore.
+
+Run it against the database the Worker will serve:
+
+- **Time Travel:** this restores the database in place, so the checked-in configuration names it. Leave out
+  `--config`.
+- **Cutover to a replacement database:** pass the cutover configuration from
+  [Restore metadata and objects](#restore-metadata-and-objects).
+
+Before running it, confirm that the `database_id` of the production `DB` binding, in the configuration the command
+reads, matches the ID that `pnpm wrangler d1 info <database name>` reports for the restored database.
 
 ```sh
-pnpm wrangler d1 execute DB --env production --remote --file scripts/realtime-after-d1-restore.sql
+pnpm wrangler d1 execute DB --config wrangler.cutover.jsonc --env production --remote --file scripts/realtime-after-d1-restore.sql
 ```
 
-Document rooms and workspace coordinators keep their own storage. They remember live-access revisions, and the
-page lock revision each room last read, from history the restored D1 no longer has. Without this step, rooms can
-refuse connections that D1 authorizes until D1 records as many new access changes, and keep announcing page
-revisions that D1 will not reach. The statement lifts every workspace's live-access revision above anything a room
-can hold. When traffic resumes, the next maintenance run or connection delivers it: every open live connection
-reconnects once, and rooms take their page locks from the restored D1. It is safe to run again.
+Why it's needed: open tabs, document rooms and workspace coordinators keep their own page and live-access
+revisions, which a D1 restore doesn't change. Each trusts the highest revision it has seen. Without this step they
+keep state from history the restored D1 no longer has:
+
+- Rooms refuse connections that D1 authorizes, until D1 records as many new access changes.
+- Open tabs keep locks and titles that D1 no longer has.
+
+What it does: the file moves every workspace's live-access revision, and every page's revision, past anything that
+history reached. Delivering the live-access change reconnects each open live connection once. Rooms and tabs then
+take the restored metadata. Other effects:
+
+- A title save that started from discarded metadata reports a conflict.
+- Semantic search rechecks each page. Pages whose content is unchanged keep their vectors.
+
+How delivery happens: the first new connection to a workspace delivers its change at once. Otherwise maintenance
+delivers it, at most ten workspaces per cron run (every 15 minutes in the default configuration), once cron is
+enabled again. A large installation therefore takes a while to finish. Delivery is complete when this returns 0:
+
+```sh
+pnpm wrangler d1 execute DB --config wrangler.cutover.jsonc --env production --remote --command \
+  "SELECT count(*) pending FROM realtime_revocations WHERE revision>completed_revision"
+```
 
 ### Pause and reset platform Queue recovery
 
@@ -250,7 +288,7 @@ history.
 
 4. Restore D1 or switch to the restored database. Verify its migration history and
    apply pending migrations using the normal upgrade procedure, then
-   [advance live access](#advance-live-access-after-a-d1-restore). In the
+   [advance revisions](#advance-revisions-after-a-d1-restore). In the
    `maintenance` coordinator from step 2, request the cooldown reset with this
    separate statement.
    The coordinator owns `pause_ack` during an active pause. A combined update

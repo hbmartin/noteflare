@@ -59,6 +59,8 @@ import { projectDocument, type ProseMirrorJson } from "../shared/document-projec
 import { diffDocuments } from "../shared/block-diff";
 import { ApiClientError, api, apiErrorMessage, json } from "./api";
 import { useContentMember, useRoomPageLock } from "./page-lock-state";
+import { usePageTitleDraft } from "./page-title-draft";
+import { UnsavedTitleNotice } from "./UnsavedTitleNotice";
 import { BacklinksPanel } from "./BacklinksPanel";
 import { ReadingInsights } from "./ReadingInsights";
 import {
@@ -223,6 +225,7 @@ export function EditorPage({
   onWritingLaunchConsumed,
 }: EditorPageProps) {
   const { locked, followRoomLock } = useRoomPageLock(page, onPageChanged);
+  const title = usePageTitleDraft(page, onPageChanged);
   const member = useContentMember(accessMember, locked);
   const [bundle, setBundle] = useState<CollaborationBundle | null>(null);
   const [status, setStatus] = useState<"offline" | "connecting" | "connected">("connecting");
@@ -415,15 +418,9 @@ export function EditorPage({
     window.addEventListener("storage", changed);
     return () => window.removeEventListener("storage", changed);
   }, [recoveryKey, page.contentEpoch]);
-  const [title, setTitle] = useState(page.title);
-  const [titleError, setTitleError] = useState("");
   const [editorError, setEditorError] = useState("");
   const [iconError, setIconError] = useState("");
-  const titleRef = useRef<HTMLInputElement>(null);
   const titlePageIdRef = useRef(page.id);
-  const titleRevisionRef = useRef(page.revision);
-  const titleDirtyRef = useRef(false);
-  const titleSavingRef = useRef(0);
   const writeRecovery = recovery.some(
     (entry) => entry.key === currentStorageKey && (entry.storageFailed || entry.reason === "storage"),
   );
@@ -485,19 +482,10 @@ export function EditorPage({
   useEffect(() => {
     if (titlePageIdRef.current !== page.id) {
       titlePageIdRef.current = page.id;
-      titleDirtyRef.current = false;
-      titleRevisionRef.current = page.revision;
-      setTitle(page.title);
-      setTitleError("");
       setEditorError("");
       setIconError("");
-      return;
     }
-    if (!titleDirtyRef.current && document.activeElement !== titleRef.current) {
-      titleRevisionRef.current = page.revision;
-      setTitle(page.title);
-    }
-  }, [page.id, page.revision, page.title]);
+  }, [page.id]);
 
   useEffect(() => {
     let active = true;
@@ -964,47 +952,6 @@ export function EditorPage({
     storageRetry,
   ]);
 
-  async function saveTitle() {
-    if (!titleDirtyRef.current) {
-      titleRevisionRef.current = page.revision;
-      setTitle(page.title);
-      return;
-    }
-    const normalized = title.trim() || "Untitled";
-    if (normalized === page.title) {
-      titleDirtyRef.current = false;
-      titleRevisionRef.current = page.revision;
-      setTitle(page.title);
-      return;
-    }
-    titleSavingRef.current += 1;
-    try {
-      const result = await api<{ page: Page }>(`/api/pages/${page.id}`, {
-        method: "PATCH",
-        body: json({ title: normalized, revision: titleRevisionRef.current }),
-      });
-      titleDirtyRef.current = false;
-      titleRevisionRef.current = result.page.revision;
-      setTitleError("");
-      onPageChanged(result.page);
-    } catch (error) {
-      if (error instanceof ApiClientError && error.status === 409) {
-        try {
-          const latest = await api<{ page: Page }>(`/api/pages/${page.id}`);
-          titleRevisionRef.current = latest.page.revision;
-          onPageChanged(latest.page);
-        } catch {
-          // Keep the draft even when refreshing the conflicting metadata fails.
-        }
-        setTitleError("Page metadata changed. Your title was kept; review it and try again.");
-        return;
-      }
-      setTitleError(apiErrorMessage(error, "The title could not be saved."));
-    } finally {
-      titleSavingRef.current -= 1;
-    }
-  }
-
   async function recoveryMarkdown(entry: RecoveryEntry) {
     const memoryCopy = liveRecoveryCopies.get(entry.key);
     if (memoryCopy !== undefined) return memoryCopy;
@@ -1146,11 +1093,11 @@ export function EditorPage({
           <button
             type="button"
             onClick={() => {
-              if (titleSavingRef.current > 0) {
-                setTitleError("Wait for the page title to save before reloading.");
+              if (title.saving()) {
+                title.showError("Wait for the page title to save before reloading.");
                 return;
               }
-              if (titleDirtyRef.current && !window.confirm("Reload and discard the unsaved page title?")) return;
+              if (title.dirty && !window.confirm("Reload and discard the unsaved page title?")) return;
               window.location.reload();
             }}
           >
@@ -1369,16 +1316,10 @@ export function EditorPage({
         <article className="document-paper">
           {page.icon && <div className="page-heading-icon">{page.icon}</div>}
           <input
-            ref={titleRef}
             className="page-title"
-            value={title}
-            onChange={(event) => {
-              if (!titleDirtyRef.current && title === page.title) titleRevisionRef.current = page.revision;
-              titleDirtyRef.current = true;
-              setTitleError("");
-              setTitle(event.target.value);
-            }}
-            onBlur={() => void saveTitle()}
+            value={title.value}
+            onChange={(event) => title.change(event.target.value)}
+            onBlur={() => title.save()}
             onKeyDown={(event) => {
               if (event.key === "Enter") event.currentTarget.blur();
             }}
@@ -1386,7 +1327,15 @@ export function EditorPage({
             aria-label="Page title"
           />
           {metadata}
-          {titleError && <p className="form-error">{titleError}</p>}
+          {title.unsaved && (
+            <UnsavedTitleNotice
+              unsaved={title.unsaved}
+              canSave={editable && !taskList}
+              onSave={() => title.retry()}
+              onDiscard={() => title.discard()}
+            />
+          )}
+          {title.error && <p className="form-error">{title.error}</p>}
           {editorError && (
             <p className="form-error" role="alert">
               {editorError}

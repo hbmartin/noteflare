@@ -3972,10 +3972,12 @@ function Workspace({
   }
   const updatePage = useCallback(
     (page: Page) => {
+      // An open page can report metadata it loaded before the page was archived; the archive stands.
+      if (archiveRemovalTombstones.has(page.id)) return;
       recordPageUpserts([page]);
       dispatchPageAction({ type: "merge", pages: [page] });
     },
-    [recordPageUpserts, dispatchPageAction],
+    [archiveRemovalTombstones, recordPageUpserts, dispatchPageAction],
   );
   const pageUnavailable = useCallback(
     (pageId: string) => {

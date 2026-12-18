@@ -377,6 +377,50 @@ describe("EditorPage close reconciliation", () => {
     await vi.waitFor(() => expect(onPageChanged).toHaveBeenCalledWith(unlocked), { timeout: 3_000 });
   });
 
+  it("shows the saved title after a conflicting change and saves the refused title only when asked", async () => {
+    const latest = { ...page, revision: page.revision + 3, title: "Renamed elsewhere" };
+    const saves: Array<{ title: string; revision: number }> = [];
+    mocks.api.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (init?.method === "PATCH") {
+        const body = JSON.parse(String(init.body)) as { title: string; revision: number };
+        saves.push(body);
+        if (body.revision !== latest.revision)
+          throw new ApiClientError(409, "stale_revision", "The page metadata changed. Reload and try again.");
+        return { page: { ...latest, revision: latest.revision + 1, title: body.title } };
+      }
+      return path === `/api/pages/${page.id}` ? { page: latest } : { page };
+    });
+    const props = {
+      member,
+      onPageChanged: vi.fn(),
+      onPageUnavailable: vi.fn(),
+      onAccessDenied: vi.fn(),
+      onSelectPage: vi.fn(),
+      backlinksRevision: 0,
+    };
+    const view = render(<EditorPage {...props} page={page} />);
+    await act(async () => Promise.resolve());
+    const title = screen.getByRole("textbox", { name: "Page title" });
+    fireEvent.change(title, { target: { value: "Mine" } });
+    await act(async () => fireEvent.blur(title));
+    expect(props.onPageChanged).toHaveBeenLastCalledWith(latest);
+    view.rerender(<EditorPage {...props} page={latest} />);
+    expect(title).toHaveValue("Renamed elsewhere");
+    expect(screen.getByText(/The page changed before your title “Mine” was saved/)).toBeVisible();
+
+    await act(async () => {
+      fireEvent.focus(title);
+      fireEvent.blur(title);
+    });
+    expect(saves).toEqual([{ title: "Mine", revision: page.revision }]);
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Save my title" })));
+    expect(saves).toEqual([
+      { title: "Mine", revision: page.revision },
+      { title: "Mine", revision: latest.revision },
+    ]);
+    expect(screen.queryByText(/The page changed before/)).not.toBeInTheDocument();
+  });
+
   it("offers a personal reading mode only while the page is writable", async () => {
     mocks.api.mockResolvedValue({ page });
     const props = {

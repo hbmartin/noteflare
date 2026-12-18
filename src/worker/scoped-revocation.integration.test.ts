@@ -291,7 +291,7 @@ describe("scoped realtime revocation", () => {
     expect(positions).toEqual([{ user_id: member.userId, seq: 1 }]);
   });
 
-  it("the post-restore step moves live access past what rooms remember from discarded history", async () => {
+  it("the post-restore step moves open tabs and rooms past what they kept from discarded history", async () => {
     const owner = await bootstrap();
     const room = `${owner.pageId}~1`;
     const read = async () =>
@@ -301,42 +301,76 @@ describe("scoped realtime revocation", () => {
         .filter((message) => message.type === "page-lock")
         .map((message) => ({ locked: message.locked, revision: message.revision }));
     const restorePoint = await read();
-    const renamed = await SELF.fetch(
-      request(owner.cookie, `/api/pages/${owner.pageId}`, {
-        method: "PATCH",
+    const accessAtRestorePoint = await env.DB.prepare(
+      "SELECT revision,completed_revision,workspace_revision FROM realtime_revocations WHERE workspace_id=?",
+    )
+      .bind(owner.workspaceId)
+      .first<{ revision: number; completed_revision: number; workspace_revision: number }>();
+    const locking = await SELF.fetch(
+      request(owner.cookie, `/api/pages/${owner.pageId}/lock`, {
+        method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ title: "Renamed after the restore point", revision: restorePoint.revision }),
+        body: JSON.stringify({ locked: true, revision: restorePoint.revision }),
       }),
     );
-    expect(renamed.status).toBe(200);
-    const discarded = (await renamed.json<{ page: Page }>()).page;
+    expect(locking.status).toBe(200);
+    expect(await flushRealtimeRevocations(env, owner.workspaceId)).toBe(true);
+    // An open tab holds the lock, at a revision from history the restore will discard.
+    const discarded = (await locking.json<{ page: Page }>()).page;
     const before = await open(owner, `/parties/document/${room}`);
     await outcome(before);
-    expect(notices(before)).toEqual([{ locked: false, revision: discarded.revision }]);
+    expect(notices(before)).toEqual([{ locked: true, revision: discarded.revision }]);
 
-    // D1 is restored to before the rename. The room keeps the lock revision it read, and a fence from an access
-    // change the restore also discarded.
-    await env.DB.prepare("UPDATE pages SET title=?,revision=? WHERE id=?")
-      .bind(restorePoint.title, restorePoint.revision, owner.pageId)
-      .run();
-    const status = await realtimeAccessStatus(env, owner.workspaceId);
-    await runInDurableObject(env.DOCUMENT.getByName(room), (_room, state) => {
-      state.storage.sql.exec("UPDATE realtime_access_fence SET generation=? WHERE id=1", status.revision + 5);
-    });
-    expect(await outcome(await open(owner, `/parties/document/${room}`))).toBe(4403);
+    // D1 is restored to before the lock, live-access revisions included. The room keeps the lock and revision it
+    // read, and the workspace coordinator the live-access revision the lock reached.
+    await env.DB.batch([
+      env.DB.prepare("UPDATE pages SET locked_at=NULL,locked_by=NULL,revision=? WHERE id=?").bind(
+        restorePoint.revision,
+        owner.pageId,
+      ),
+      accessAtRestorePoint
+        ? env.DB.prepare(
+            "UPDATE realtime_revocations SET revision=?,completed_revision=?,workspace_revision=? WHERE workspace_id=?",
+          ).bind(
+            accessAtRestorePoint.revision,
+            accessAtRestorePoint.completed_revision,
+            accessAtRestorePoint.workspace_revision,
+            owner.workspaceId,
+          )
+        : env.DB.prepare("DELETE FROM realtime_revocations WHERE workspace_id=?").bind(owner.workspaceId),
+      env.DB.prepare("DELETE FROM realtime_revocation_scopes WHERE workspace_id=? AND revision>?").bind(
+        owner.workspaceId,
+        accessAtRestorePoint?.revision ?? 0,
+      ),
+    ]);
+    // Until D1 passes what the coordinator remembers, every new connection is refused.
+    const refused = await SELF.fetch(
+      request(owner.cookie, `/parties/document/${room}`, { headers: { Upgrade: "websocket" } }),
+    );
+    expect(refused.status).toBe(503);
+    expect((await refused.json<{ error: { code: string } }>()).error.code).toBe("realtime_revocation_pending");
 
-    // The runbook's statement, run as written, then delivered by maintenance.
-    const statement = restoreSql
+    // The runbook's file, run as written, then delivered by maintenance.
+    const statements = restoreSql
       .split("\n")
       .filter((line) => !line.startsWith("--"))
-      .join("\n");
-    await env.DB.prepare(statement).run();
+      .join("\n")
+      .split(/;[ \t]*$/m)
+      .map((statement) => statement.trim())
+      .filter(Boolean);
+    expect(statements).toHaveLength(2);
+    for (const statement of statements) await env.DB.prepare(statement).run();
     expect(await flushRealtimeRevocations(env, owner.workspaceId)).toBe(true);
     expect(await before.closed).toBe(4403);
 
+    // The tab reconnects. The room and page metadata both report the restored unlock at a revision above the one
+    // the tab kept, so the tab takes it.
+    const restored = await read();
+    expect(restored.lock ?? null).toBeNull();
+    expect(restored.revision).toBeGreaterThan(discarded.revision);
     const after = await open(owner, `/parties/document/${room}`);
     expect(await outcome(after)).toBeNull();
-    expect(notices(after)).toEqual([{ locked: false, revision: restorePoint.revision }]);
+    expect(notices(after)).toEqual([{ locked: false, revision: restored.revision }]);
     after.socket.close();
   });
 
