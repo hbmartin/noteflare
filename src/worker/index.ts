@@ -221,7 +221,7 @@ import { pageJson, type PageJsonRow } from "./page-row";
 import { readPageInfo, versionContributors } from "./page-info";
 import { readRoomContent, readTableChunk } from "./ai-sources";
 import { checkWorkspaceIntegrity } from "./integrity";
-import { broadcastWorkspaceEvent, WorkspaceEvents } from "./workspace-events";
+import { broadcastWorkspaceEvent, invalidateWorkspaceUsers, WorkspaceEvents } from "./workspace-events";
 import {
   createWebhookSubscription,
   deleteWebhookSubscription,
@@ -815,6 +815,25 @@ function sweepMutationOutbox(c: Parameters<typeof sendWorkspaceEvent>[0]) {
 function sendMutationEvent(c: Parameters<typeof sendWorkspaceEvent>[0], workspaceId: string, event: WorkspaceEvent) {
   sweepMutationOutbox(c);
   sendWorkspaceEvent(c, workspaceId, event);
+}
+
+/**
+ * Refreshes only the given members' browsers, for a change such as a space grant that alters no one else's view.
+ * A workspace-wide refresh would also close every other member's event socket.
+ */
+function sendUserInvalidation(c: Parameters<typeof sendWorkspaceEvent>[0], workspaceId: string, userIds: string[]) {
+  sweepMutationOutbox(c);
+  backgroundUsage(c.executionCtx, c.env, "workspace.broadcast", { workspaceId }, (env) =>
+    invalidateWorkspaceUsers(env, workspaceId, userIds).catch((error) => {
+      logger.error(
+        "workspace_event.user_refresh.failed",
+        "workspace-events",
+        "Workspace refresh for members failed.",
+        {},
+        error,
+      );
+    }),
+  );
 }
 
 function sendCommentMutationEvents(
@@ -1921,7 +1940,7 @@ app.put("/api/spaces/:id/members/:userId", async (c) => {
   )
     .bind(space.id, userId, grant, member.user.id, now())
     .run();
-  sendMutationEvent(c, member.workspace.id, { type: "workspace-invalidated" });
+  sendUserInvalidation(c, member.workspace.id, [userId]);
   return c.json({ ok: true });
 });
 
@@ -1930,10 +1949,9 @@ app.delete("/api/spaces/:id/members/:userId", async (c) => {
   await trackRealtimeWorkspace(c.env, member.workspace.id);
   requireOwner(member);
   const space = await spaceForMember(c.env, member, c.req.param("id"));
-  await c.env.DB.prepare(`DELETE FROM space_members WHERE space_id = ? AND user_id = ?`)
-    .bind(space.id, c.req.param("userId"))
-    .run();
-  sendMutationEvent(c, member.workspace.id, { type: "workspace-invalidated" });
+  const userId = text(c.req.param("userId"), "userId", 100);
+  await c.env.DB.prepare(`DELETE FROM space_members WHERE space_id = ? AND user_id = ?`).bind(space.id, userId).run();
+  sendUserInvalidation(c, member.workspace.id, [userId]);
   return c.json({ ok: true });
 });
 

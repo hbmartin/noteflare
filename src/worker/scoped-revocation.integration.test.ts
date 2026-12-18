@@ -197,6 +197,47 @@ describe("scoped realtime revocation", () => {
     expect(sockets.slice(2).map((live) => live.code())).toEqual([null, null]);
   });
 
+  it("a space grant refreshes only that member's event socket", async () => {
+    const owner = await bootstrap();
+    const granted = await invite(owner, "granted");
+    const bystander = await invite(owner, "bystander");
+    const created = await SELF.fetch(
+      request(owner.cookie, "/api/spaces", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: "Private plans", visibility: "private" }),
+      }),
+    );
+    expect(created.status).toBe(201);
+    const space = (await created.json<{ space: { id: string } }>()).space;
+    const events = `/parties/workspace-events/${owner.workspaceId}`;
+    const refreshed = (live: Live) => live.messages.some((message) => message.type === "workspace-invalidated");
+
+    for (const change of [
+      { method: "PUT", body: JSON.stringify({ role: "editor" }) },
+      { method: "DELETE", body: undefined },
+    ]) {
+      const grantedSocket = await open(granted, events);
+      const bystanderSocket = await open(bystander, events);
+      const ownerSocket = await open(owner, events);
+      await Promise.all([grantedSocket, bystanderSocket, ownerSocket].map(outcome));
+      const response = await SELF.fetch(
+        request(owner.cookie, `/api/spaces/${space.id}/members/${granted.userId}`, {
+          method: change.method,
+          ...(change.body ? { headers: { "content-type": "application/json" }, body: change.body } : {}),
+        }),
+      );
+      expect(response.status).toBe(200);
+      await until(() => refreshed(grantedSocket) && grantedSocket.code() !== null);
+      // The workspace-wide refresh used to close every event socket with 1012.
+      for (const live of [bystanderSocket, ownerSocket]) {
+        expect(live.code()).toBeNull();
+        expect(refreshed(live)).toBe(false);
+        live.socket.close();
+      }
+    }
+  });
+
   it("a role change closes only that member's document, event, and table sockets", async () => {
     const owner = await bootstrap();
     const demoted = await invite(owner, "demoted");
