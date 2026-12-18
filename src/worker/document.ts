@@ -68,6 +68,37 @@ const VERSION_RETENTION_MS = 30 * 24 * 60 * 60_000;
 const WARN_BYTES = 16 * 1024 * 1024;
 const READ_ONLY_BYTES = 24 * 1024 * 1024;
 
+// y-protocols sync framing. The message and sync type numbers are below 128, so each takes one byte.
+const SYNC_MESSAGE = 0;
+const SYNC_STEP1 = 0;
+const SYNC_STEP2 = 1;
+const SYNC_UPDATE = 2;
+
+function syncType(message: WSMessage) {
+  if (typeof message === "string") return null;
+  const bytes =
+    message instanceof ArrayBuffer
+      ? new Uint8Array(message)
+      : new Uint8Array(message.buffer, message.byteOffset, message.byteLength);
+  return bytes.length > 1 && bytes[0] === SYNC_MESSAGE ? bytes[1]! : null;
+}
+
+/** Asks a browser for every update the room is missing; it answers with a sync step 2. */
+function syncStep1Message(doc: Y.Doc) {
+  const vector = Y.encodeStateVector(doc);
+  const length: number[] = [];
+  let size = vector.length;
+  while (size > 127) {
+    length.push((size & 127) | 128);
+    size >>>= 7;
+  }
+  length.push(size);
+  const message = new Uint8Array(2 + length.length + vector.length);
+  message.set([SYNC_MESSAGE, SYNC_STEP1, ...length]);
+  message.set(vector, 2 + length.length);
+  return message;
+}
+
 function uuidFromHash(hash: string) {
   const value = `${hash.slice(0, 12)}5${hash.slice(13, 16)}a${hash.slice(17, 32)}`;
   return `${value.slice(0, 8)}-${value.slice(8, 12)}-${value.slice(12, 16)}-${value.slice(16, 20)}-${value.slice(20, 32)}`;
@@ -82,6 +113,13 @@ export interface ConnectionAuth {
   authGeneration?: number;
   editorCapabilities?: string[];
   schemaWarning?: string;
+  /**
+   * Set when a page lock may have cost this connection edits: the room dropped its updates, or it asked for a
+   * durability acknowledgment, while the page was locked. Holds the newest barrier generation waiting for an
+   * acknowledgment, or 0. After an unlock the room asks the browser for what it is missing and acknowledges only
+   * once that arrives, so an acknowledgment never covers an edit the room discarded.
+   */
+  lockResync?: number;
   __ypsAwarenessIds?: number[];
 }
 
@@ -1020,6 +1058,42 @@ export class Document extends YServer {
     else this.broadcastCustomMessage(message);
   }
 
+  /** Tells every connection about a lock change and, on unlock, asks each one the lock interrupted to resync. */
+  private pageLockChanged() {
+    this.announcePageLock();
+    if (this.pageLocked()) return;
+    const request = syncStep1Message(this.document);
+    for (const connection of this.getConnections<ConnectionAuth>()) {
+      if (connection.state?.lockResync === undefined || this.isReadOnly(connection)) continue;
+      try {
+        connection.send(request);
+      } catch {
+        // A closed socket resyncs in full when the browser reconnects.
+      }
+    }
+  }
+
+  private setLockResync(connection: Connection<ConnectionAuth>, lockResync: number | undefined) {
+    const previous = connection.state;
+    if (!previous) return;
+    const { lockResync: _, ...state } = previous;
+    connection.setState({
+      ...state,
+      editorCapabilities: [...(state.editorCapabilities ?? [])],
+      __ypsAwarenessIds: [...(state["__ypsAwarenessIds"] ?? [])],
+      ...(lockResync === undefined ? {} : { lockResync }),
+    });
+  }
+
+  /** The browser's resync reply has been applied: acknowledge the barrier the lock held back. */
+  private finishLockResync(connection: Connection<ConnectionAuth>) {
+    const barrier = connection.state?.lockResync ?? 0;
+    this.setLockResync(connection, undefined);
+    if (!barrier) return;
+    this.flushPendingUpdates();
+    this.sendCustomMessage(connection, JSON.stringify({ type: "document-update-ack", generation: barrier }));
+  }
+
   override async onConnect(connection: Connection<ConnectionAuth>, context: ConnectionContext) {
     const connections = Array.from(this.getConnections());
     if (connections.length > 30) {
@@ -1047,7 +1121,7 @@ export class Document extends YServer {
     // at least as new as any lock change the room learned about before it.
     const lockHeader = context.request.headers.get("x-notes-page-locked");
     if (lockHeader === "1" || lockHeader === "0") {
-      if (this.recordPageLock(lockHeader === "1", authGeneration)) this.announcePageLock();
+      if (this.recordPageLock(lockHeader === "1", authGeneration)) this.pageLockChanged();
     }
     const editorCapabilities = (new URL(context.request.url).searchParams.get("editorCapabilities") ?? "")
       .slice(0, 2000)
@@ -1131,7 +1205,7 @@ export class Document extends YServer {
     );
   }
 
-  override onMessage(connection: Connection<ConnectionAuth>, message: WSMessage) {
+  override async onMessage(connection: Connection<ConnectionAuth>, message: WSMessage) {
     const state = connection.state;
     if (!state || state.expiresAt <= Date.now()) {
       connection.close(4401, "Authorization expired. Reconnect to continue.");
@@ -1150,7 +1224,13 @@ export class Document extends YServer {
       return;
     }
     this.warnMissingCapabilities(connection);
-    return super.onMessage(connection, message);
+    const type = syncType(message);
+    // The room drops edits while the page is locked, and the browser learns of the lock only later.
+    if ((type === SYNC_STEP2 || type === SYNC_UPDATE) && this.pageLocked() && state.lockResync === undefined)
+      this.setLockResync(connection, 0);
+    const resyncReply = type === SYNC_STEP2 && state.lockResync !== undefined && !this.isReadOnly(connection);
+    await super.onMessage(connection, message);
+    if (resyncReply) this.finishLockResync(connection);
   }
 
   override onCustomMessage(connection: Connection<ConnectionAuth>, message: string) {
@@ -1160,13 +1240,15 @@ export class Document extends YServer {
     } catch {
       return;
     }
-    if (
-      value.type !== "document-update-barrier" ||
-      !Number.isInteger(value.generation) ||
-      Number(value.generation) < 1 ||
-      this.isReadOnly(connection)
-    )
+    if (value.type !== "document-update-barrier" || !Number.isInteger(value.generation) || Number(value.generation) < 1)
       return;
+    const pending = connection.state?.lockResync;
+    if (pending !== undefined || this.pageLocked()) {
+      // Updates before this barrier may have been dropped by a lock: the resync after the unlock acknowledges it.
+      this.setLockResync(connection, Math.max(pending ?? 0, Number(value.generation)));
+      return;
+    }
+    if (this.isReadOnly(connection)) return;
     // Client custom messages share the WebSocket's ordering with Yjs updates.
     // Reaching this barrier means every preceding update from that client has
     // been applied; flushing before the reply turns the reply into a durable ack.
@@ -1302,7 +1384,7 @@ export class Document extends YServer {
         const page = await this.bindings.DB.prepare("SELECT locked_at FROM pages WHERE id=?")
           .bind(this.ids.pageId)
           .first<{ locked_at: number | null }>();
-        if (page && this.recordPageLock(page.locked_at !== null, lock.generation)) this.announcePageLock();
+        if (page && this.recordPageLock(page.locked_at !== null, lock.generation)) this.pageLockChanged();
       }
       pruneSubjectFences(
         this.state.storage.sql,
