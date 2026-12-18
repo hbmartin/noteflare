@@ -9,6 +9,7 @@ import { api, json, apiErrorMessage, ApiClientError } from "./api";
 import { ThemeControl } from "./ThemeControl";
 import { CellDraftRecovery } from "./CellDraftRecovery";
 import { SecurityScreen } from "./SecurityScreen";
+import { SessionsSettings } from "./SessionsSettings";
 import { SlackSettings } from "./SlackSettings";
 import { OAuthConnectionsSettings } from "./OAuthConnectionsSettings";
 import { WritingSettings } from "./WritingSettings";
@@ -16,6 +17,7 @@ import { IntegrationsSettings } from "./IntegrationsSettings";
 import { PlatformSettings } from "./PlatformSettings";
 import { EncryptionKeysSettings } from "./EncryptionKeysSettings";
 import { PublicationSettings } from "./PublicationSettings";
+const sessionsLabel = (count: number) => `${count} ${count === 1 ? "session" : "sessions"}`;
 type MemberRow = { id: string; name: string; email: string; role: Role; createdAt: number };
 export function WorkspaceSettings({
   member,
@@ -30,6 +32,8 @@ export function WorkspaceSettings({
   const [inviteUrl, setInviteUrl] = useState("");
   const [busy, setBusy] = useState(false),
     [error, setError] = useState(""),
+    [verificationNeeded, setVerificationNeeded] = useState(false),
+    [notice, setNotice] = useState(""),
     [membersStale, setMembersStale] = useState(false);
   const access = useRealtimeAccessStatus();
   const pendingAccess = member.role === "owner" && access.pending;
@@ -45,10 +49,13 @@ export function WorkspaceSettings({
   async function change(action: () => Promise<unknown>) {
     setBusy(true);
     setError("");
+    setNotice("");
+    setVerificationNeeded(false);
     try {
       await action();
     } catch (cause) {
       setError(apiErrorMessage(cause, "The access change could not be completed."));
+      setVerificationNeeded(cause instanceof ApiClientError && cause.code === "verification_required");
       if (cause instanceof ApiClientError && cause.code === "realtime_revocation_pending") requestRealtimeAccessCheck();
     } finally {
       try {
@@ -68,6 +75,11 @@ export function WorkspaceSettings({
       setError("The member list could not be loaded.");
     });
   }, [load, member.role]);
+  // Owner sign-outs need a factor verified in the last five minutes; the server says so when one is missing.
+  async function signOut(path: string, describe: (count: number) => string) {
+    const { count } = await api<{ count: number }>(path, { method: "POST" });
+    setNotice(describe(count));
+  }
   async function invite(role: "editor" | "viewer") {
     const result = await api<{ invite: { token: string } }>("/api/invites", { method: "POST", body: json({ role }) });
     setInviteUrl(`${location.origin}/?invite=${result.invite.token}`);
@@ -94,9 +106,10 @@ export function WorkspaceSettings({
       <h2 id="settings-workspace">Workspace members</h2>
       {error && (
         <p role="alert" className="form-error">
-          {error}
+          {error} {verificationNeeded && <a href="#settings-security">Verify in Security</a>}
         </p>
       )}
+      <p aria-live="polite">{notice}</p>
       {pendingAccess && (
         <p aria-live="polite">Saved; live access refresh pending. Existing connections are still being refreshed.</p>
       )}
@@ -122,6 +135,29 @@ export function WorkspaceSettings({
           </button>
           <button disabled={busy} onClick={() => void change(() => invite("viewer"))}>
             Invite viewer
+          </button>
+        </div>
+      )}
+      {member.role === "owner" && (
+        <div className="invite-card">
+          <div>
+            <strong>Sign people out</strong>
+            <p>
+              Ends sessions on every device at once. Owners verify an authenticator code or passkey within the last five
+              minutes first.
+            </p>
+          </div>
+          <button
+            className="text-danger"
+            disabled={busy}
+            onClick={() => {
+              if (confirm("Sign out everyone, including your other devices? This browser stays signed in."))
+                void change(() =>
+                  signOut("/api/members/sign-out-everyone", (count) => `Signed out ${sessionsLabel(count)}.`),
+                );
+            }}
+          >
+            Sign out everyone else
           </button>
         </div>
       )}
@@ -162,6 +198,23 @@ export function WorkspaceSettings({
             )}
             {member.role === "owner" && row.id !== member.user.id && (
               <button
+                disabled={busy || membersStale}
+                aria-label={`Sign out ${row.name} everywhere`}
+                onClick={() => {
+                  if (confirm(`Sign ${row.name} out of every device?`))
+                    void change(() =>
+                      signOut(
+                        `/api/members/${encodeURIComponent(row.id)}/sign-out`,
+                        (count) => `Signed ${row.name} out of ${sessionsLabel(count)}.`,
+                      ),
+                    );
+                }}
+              >
+                Sign out
+              </button>
+            )}
+            {member.role === "owner" && row.id !== member.user.id && (
+              <button
                 className="text-danger"
                 disabled={
                   busy ||
@@ -182,6 +235,7 @@ export function WorkspaceSettings({
       <section id="settings-security">
         <h2>Security</h2>
         <SecurityScreen settings />
+        <SessionsSettings />
       </section>
       <section id="settings-slack">
         <SlackSettings owner={member.role === "owner"} spaces={spaces} pages={pages} />

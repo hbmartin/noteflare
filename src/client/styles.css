@@ -1922,6 +1922,33 @@ span.date-mention-chip {
   color: #5b5bd6;
   cursor: pointer;
 }
+.session-list {
+  display: grid;
+  gap: 4px;
+  margin: 12px 0;
+  padding: 0;
+  list-style: none;
+}
+.session-list li {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 10px;
+  border-bottom: 1px solid var(--line);
+}
+.session-list li > div {
+  display: grid;
+  gap: 2px;
+  margin-right: auto;
+}
+.session-current {
+  margin-left: 8px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--surface-hover);
+  font-size: 12px;
+  font-weight: 500;
+}
 .text-danger {
   color: var(--danger) !important;
 }

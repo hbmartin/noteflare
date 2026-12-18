@@ -135,6 +135,7 @@ import {
   realtimeAccessStatus,
   drainRealtimeRevocationsBatch,
 } from "./realtime-access";
+import { listSessions, revokeOtherSessions, revokeSession, signOutEveryoneElse, signOutMember } from "./sessions";
 import { backfillSearchHeadings } from "./search-heading-backfill";
 import type { Env, MemberContext } from "./env";
 import {
@@ -1781,6 +1782,37 @@ app.delete("/api/members/:id", async (c) => {
   invalidateRealtimeUserMembership(targetId);
   sweepMutationOutbox(c);
   return c.json({ ok: true });
+});
+
+app.get("/api/sessions", async (c) => {
+  const member = await requireMember(c.req.raw, c.env);
+  return c.json({ sessions: await listSessions(c.env, member) });
+});
+
+app.delete("/api/sessions/:id", async (c) => {
+  const member = await requireMember(c.req.raw, c.env);
+  assertSameOrigin(c.req.raw, c.env.BETTER_AUTH_URL);
+  return c.json(await revokeSession(c.env, member, c.req.param("id")));
+});
+
+app.post("/api/sessions/sign-out-others", async (c) => {
+  const member = await requireMember(c.req.raw, c.env);
+  assertSameOrigin(c.req.raw, c.env.BETTER_AUTH_URL);
+  return c.json(await revokeOtherSessions(c.env, member));
+});
+
+app.post("/api/members/sign-out-everyone", async (c) => {
+  const member = await requireMember(c.req.raw, c.env);
+  requireOwner(member);
+  assertSameOrigin(c.req.raw, c.env.BETTER_AUTH_URL);
+  return c.json(await signOutEveryoneElse(c.env, member));
+});
+
+app.post("/api/members/:id/sign-out", async (c) => {
+  const member = await requireMember(c.req.raw, c.env);
+  requireOwner(member);
+  assertSameOrigin(c.req.raw, c.env.BETTER_AUTH_URL);
+  return c.json(await signOutMember(c.env, member, c.req.param("id")));
 });
 
 app.get("/api/spaces", async (c) => {

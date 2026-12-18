@@ -93,6 +93,8 @@ export type SecurityAuditInput = {
   outcome: "success" | "failure";
   /** The server acted on its own, such as revoking a reused credential. */
   actor?: "system";
+  /** The member who acted on another account, such as an owner signing a teammate out. */
+  actorId?: string;
   metadata?: Record<string, unknown>;
 };
 
@@ -127,8 +129,8 @@ export async function recordSecurityAudit(env: Env, input: SecurityAuditInput) {
         auditStatement(env.DB, {
           id: crypto.randomUUID(),
           workspaceId,
-          actorType: input.actor ?? (authenticated ? "user" : "anonymous"),
-          actorId: !input.actor && authenticated ? input.userId : null,
+          actorType: input.actor ?? (authenticated || input.actorId ? "user" : "anonymous"),
+          actorId: input.actor ? null : (input.actorId ?? (authenticated ? input.userId : null)),
           action: input.action,
           targetType: "user",
           targetId: input.userId,

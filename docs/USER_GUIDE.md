@@ -46,4 +46,6 @@ Import Markdown, sanitized HTML, Word, or a Notion ZIP. Export documents as Mark
 
 Configured Slack offers Save to Notes and New page from thread with a verified linked identity. Rich channel digests, share refresh, and document comparison summaries require additional controls. Diff digests show comparison unavailable when there is no valid historical baseline.
 
+**Signed-in devices** under Settings → Security lists each browser signed in to your account, with an approximate network and when it was last active, and marks the one you are using. Sign out a single browser, or every browser except this one; they lose access immediately, including pages already open. Owners can also sign a member out of every device, or sign out everyone except their current browser, from Workspace members after verifying an authenticator code or passkey within the last five minutes.
+
 Use [AI writing](AI_WRITING.md) for drafts with explicit sources and [the ChatGPT plugin](CHATGPT_PLUGIN.md) for an authorized wiki connector. Use [account security](ACCOUNT_SECURITY.md) for recovery and [Troubleshooting](TROUBLESHOOTING.md) for errors.

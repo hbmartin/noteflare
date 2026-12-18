@@ -312,6 +312,20 @@ test("renders server comments, watch state, notifications, and Slack configurati
   ).toEqual([]);
 });
 
+test("lists signed-in devices and owner sign-out controls accessibly", async ({ page }) => {
+  await signIn(page);
+  await openSidebar(page);
+  await page.getByRole("button", { name: /Members/ }).click();
+  const devices = page.locator(".sessions-settings");
+  await expect(devices.getByRole("heading", { name: "Signed-in devices" })).toBeVisible();
+  await expect(devices.getByRole("listitem").filter({ hasText: "This device" })).toHaveCount(1);
+  await expect(page.getByRole("button", { name: "Sign out everyone else" })).toBeVisible();
+  const accessibility = await new AxeBuilder({ page }).include(".sessions-settings").analyze();
+  expect(
+    accessibility.violations.filter((violation) => violation.impact === "critical" || violation.impact === "serious"),
+  ).toEqual([]);
+});
+
 test("searches with URL-persisted scope filters", async ({ page }) => {
   await signIn(page);
   await openSidebar(page);
