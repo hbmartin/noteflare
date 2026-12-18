@@ -8,8 +8,10 @@ import {
   waitOnExecutionContext,
 } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
+import * as Y from "yjs";
 import { enrollAccount } from "../../tests/helpers/security";
 import type { Page } from "../shared/types";
+import type { ConnectionAuth } from "./document";
 import type { Env } from "./env";
 import worker from "./index";
 
@@ -69,6 +71,41 @@ async function lockedPage(cookie: string, kind: Page["kind"] = "document") {
   const response = await lock(cookie, page, true);
   expect(response.status).toBe(200);
   return (await response.json<{ page: Page }>()).page;
+}
+
+// y-protocols sync framing: message type 0, then the sync type (1 step 2, 2 update), then a length-prefixed payload.
+function syncMessage(type: 1 | 2, payload: Uint8Array) {
+  const length: number[] = [];
+  let size = payload.length;
+  while (size > 127) {
+    length.push((size & 127) | 128);
+    size >>>= 7;
+  }
+  length.push(size);
+  return new Uint8Array([0, type, ...length, ...payload]).buffer;
+}
+
+function stateVectorOfStep1(message: Uint8Array) {
+  let offset = 2,
+    size = 0,
+    shift = 0;
+  for (;;) {
+    const byte = message[offset++]!;
+    size |= (byte & 127) << shift;
+    shift += 7;
+    if (byte < 128) break;
+  }
+  return message.slice(offset, offset + size);
+}
+
+async function eventually<T>(read: () => T | undefined, timeout = 5_000) {
+  const deadline = Date.now() + timeout;
+  for (;;) {
+    const value = read();
+    if (value !== undefined) return value;
+    if (Date.now() > deadline) throw new Error("Timed out waiting for the room.");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
 }
 
 const errorCode = async (response: Response) => (await response.json<{ error: { code: string } }>()).error.code;
@@ -177,6 +214,102 @@ describe("page lock", () => {
       expect(room.isReadOnly(connection)).toBe(true);
     });
     response.webSocket!.close();
+  });
+
+  it("resyncs an editor whose edits a lock dropped before acknowledging them", async () => {
+    const { cookie } = await bootstrap();
+    const page = await createPage(cookie, "diagram");
+    const name = `${page.id}~${page.contentEpoch}`;
+    const response = await SELF.fetch(
+      request(cookie, `/parties/document/${name}`, "GET", undefined, { Upgrade: "websocket" }),
+    );
+    expect(response.status).toBe(101);
+    const socket = response.webSocket!;
+    const received: Array<string | Uint8Array> = [];
+    socket.addEventListener("message", (event) => {
+      if (typeof event.data === "string") {
+        received.push(event.data);
+        return;
+      }
+      // Binary frames arrive as Blobs here; keep their place in the order while they are read.
+      const index = received.push(new Uint8Array()) - 1;
+      void (event.data as Blob).arrayBuffer().then((bytes) => {
+        received[index] = new Uint8Array(bytes);
+      });
+    });
+    socket.accept();
+    type Room = {
+      document: Y.Doc;
+      getConnections(): Iterable<{ state: ConnectionAuth | null }>;
+      isReadOnly(connection: unknown): boolean;
+      onMessage(connection: unknown, message: ArrayBuffer): Promise<void>;
+      onCustomMessage(connection: unknown, message: string): void;
+    };
+    const stub = env.DOCUMENT.getByName(name);
+    const inRoom = <T>(run: (room: Room, connection: { state: ConnectionAuth | null }, storage: SqlStorage) => T) =>
+      runInDurableObject(stub, (instance, state) => {
+        const room = instance as unknown as Room;
+        return run(room, Array.from(room.getConnections())[0]!, state.storage.sql);
+      });
+    const acks = () =>
+      received.filter(
+        (message) => typeof message === "string" && message.includes('"type":"document-update-ack"'),
+      ) as string[];
+    const updateEvents = (storage: SqlStorage) =>
+      storage.exec<{ count: number }>("SELECT count(*) AS count FROM update_events").one().count;
+
+    // The browser starts from the room's state.
+    const browser = new Y.Doc();
+    Y.applyUpdate(browser, await inRoom((room) => Y.encodeStateAsUpdate(room.document)));
+    const updates: Uint8Array[] = [];
+    browser.on("update", (update: Uint8Array) => updates.push(update));
+
+    const lockResponse = await lock(cookie, page, true);
+    expect(lockResponse.status).toBe(200);
+    const locked = (await lockResponse.json<{ page: Page }>()).page;
+
+    // Before the browser hears about the lock it sends two edits, the second inside the first, then asks for an
+    // acknowledgment. The locked room drops both edits and holds the barrier back.
+    const node = new Y.Map<string>();
+    browser.getMap("diagram:nodes").set("first", node);
+    node.set("label", "Typed in the race");
+    const before = await inRoom(async (room, connection, storage) => {
+      expect(room.isReadOnly(connection)).toBe(true);
+      for (const update of updates) await room.onMessage(connection, syncMessage(2, update));
+      room.onCustomMessage(connection, JSON.stringify({ type: "document-update-barrier", generation: 1 }));
+      expect(room.document.getMap("diagram:nodes").has("first")).toBe(false);
+      expect(connection.state?.lockResync).toBe(1);
+      return updateEvents(storage);
+    });
+    expect(acks()).toEqual([]);
+
+    const seen = received.length;
+    const unlocking = await lock(cookie, locked, false);
+    expect(unlocking.status).toBe(200);
+    // On unlock the room asks this browser for what it is missing, and still has not acknowledged anything.
+    const resyncRequest = await eventually(() =>
+      received
+        .slice(seen)
+        .find((message): message is Uint8Array => typeof message !== "string" && message[0] === 0 && message[1] === 0),
+    );
+    expect(acks()).toEqual([]);
+
+    // The browser answers the request as y-protocols does, with a sync step 2 holding the missing edits.
+    const reply = Y.encodeStateAsUpdate(browser, stateVectorOfStep1(resyncRequest));
+    await inRoom(async (room, connection, storage) => {
+      await room.onMessage(connection, syncMessage(1, reply));
+      expect((room.document.getMap("diagram:nodes").get("first") as Y.Map<string>).get("label")).toBe(
+        "Typed in the race",
+      );
+      expect(connection.state?.lockResync).toBeUndefined();
+      expect(updateEvents(storage)).toBeGreaterThan(before);
+    });
+    await eventually(() => (acks().length ? true : undefined));
+    expect(acks().map((message) => JSON.parse(message.replace(/^__YPS:/, "")))).toEqual([
+      { type: "document-update-ack", generation: 1 },
+    ]);
+    socket.close();
+    browser.destroy();
   });
 
   it("rejects table writes while the table page is locked", async () => {

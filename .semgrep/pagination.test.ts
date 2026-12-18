@@ -20,8 +20,29 @@ export async function examples() {
   // ok: offset-page-without-unique-order
   const qualified = `SELECT r.id FROM table_rows r ORDER BY r.position, r.id LIMIT ? OFFSET ?`;
 
-  // ok: offset-page-without-unique-order
+  // A unique key under another name needs an explained opt-out, since the rule cannot know it is unique.
+  // ruleid: offset-page-without-unique-order
   const pair = "SELECT c.user_id FROM contributors c ORDER BY c.last_edit_at DESC, c.user_id LIMIT ? OFFSET ?";
+
+  // ruleid: offset-page-without-unique-order
+  const literal = "SELECT id FROM pages ORDER BY title LIMIT 50 OFFSET 100";
+
+  // ruleid: offset-page-without-unique-order
+  const numberedOffset = "SELECT id FROM pages ORDER BY title LIMIT ?2 OFFSET ?3";
+
+  // ok: offset-page-without-unique-order
+  const literalWithId = "SELECT id FROM pages ORDER BY title, id LIMIT 50 OFFSET 100";
+
+  // ruleid: offset-page-without-order
+  const unordered = "SELECT id FROM pages WHERE workspace_id = ? LIMIT ? OFFSET ?";
+
+  // ruleid: offset-page-without-order
+  const unorderedLiteral = `SELECT id FROM pages
+    WHERE workspace_id = ? LIMIT 20 OFFSET 40`;
+
+  // ok: offset-page-without-order
+  const orderedAfterSubquery =
+    "SELECT id FROM pages WHERE id IN (SELECT page_id FROM tags) ORDER BY updated_at, id LIMIT ? OFFSET ?";
 
   // ok: offset-page-without-unique-order
   const dynamic = `SELECT r.* FROM rows r ORDER BY ${order.join(",")} LIMIT ? OFFSET ?`;
@@ -44,5 +65,23 @@ export async function examples() {
   // ok: cursor-page-without-unique-key
   const descending = "SELECT id FROM tasks WHERE (bucket,due,-r.updated_at,r.id)>(?,?,?,?) LIMIT 51";
 
-  return [titleOnly, lowercase, qualified, pair, dynamic, firstOnly, timeOnly, spaced, withId, numbered, descending];
+  return [
+    titleOnly,
+    lowercase,
+    qualified,
+    pair,
+    literal,
+    numberedOffset,
+    literalWithId,
+    unordered,
+    unorderedLiteral,
+    orderedAfterSubquery,
+    dynamic,
+    firstOnly,
+    timeOnly,
+    spaced,
+    withId,
+    numbered,
+    descending,
+  ];
 }

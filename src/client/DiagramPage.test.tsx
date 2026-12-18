@@ -208,3 +208,36 @@ it("shows the restore notice when a workspace event remounts before the close re
   expect(screen.getByText(/local edits were not merged/)).toBeVisible();
   expect(screen.queryByText(/Reload to edit linked page cards/)).toBeNull();
 });
+
+it("reloads the page when its room reports an unlock the page tree has not caught up with", async () => {
+  const unlocked = { ...page, revision: 2, lock: null };
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input) =>
+      String(input).endsWith(`/api/pages/${page.id}`)
+        ? Response.json({ page: unlocked })
+        : Response.json({ threads: [] }),
+    ),
+  );
+  const next = bundle(() => {});
+  vi.mocked(createNetworkCollaboration).mockReturnValue(
+    next as unknown as ReturnType<typeof createNetworkCollaboration>,
+  );
+  const onPageChanged = vi.fn();
+  render(
+    <DiagramPage
+      restoreOwner={new DiagramRestoreOwner()}
+      page={{ ...page, lock: { at: 1, by: "owner" } }}
+      member={member}
+      backlinksRevision={0}
+      onPageChanged={onPageChanged}
+      onPageUnavailable={vi.fn()}
+      onAccessDenied={vi.fn()}
+      onSelectPage={vi.fn()}
+    />,
+  );
+  await act(async () => next.emit("custom-message", JSON.stringify({ type: "page-lock", locked: false })));
+  expect(onPageChanged).not.toHaveBeenCalled();
+  await act(async () => vi.advanceTimersByTimeAsync(1_000));
+  expect(onPageChanged).toHaveBeenCalledWith(unlocked);
+});

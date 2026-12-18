@@ -284,9 +284,13 @@ export function notifyApiUnauthorized(failure: ApiClientError, requestEpoch: num
     );
 }
 
-export type ApiInit = RequestInit & { readOnly?: boolean };
+export type ApiInit = RequestInit & {
+  readOnly?: boolean;
+  /** Sees the response headers of an answered request, successful or not. */
+  onResponseHeaders?: (headers: Headers) => void;
+};
 export async function api<T>(path: string, init?: ApiInit): Promise<T> {
-  const { readOnly, ...requestInit } = init ?? {};
+  const { readOnly, onResponseHeaders, ...requestInit } = init ?? {};
   const method = (requestInit.method ?? "GET").toUpperCase();
   const mutation = !readOnly && !["GET", "HEAD", "OPTIONS"].includes(method);
   if (mutation && !navigator.onLine) {
@@ -300,13 +304,17 @@ export async function api<T>(path: string, init?: ApiInit): Promise<T> {
   }
   const release = mutation ? retainPendingWork() : () => undefined;
   try {
-    return await apiRequest<T>(path, requestInit);
+    return await apiRequest<T>(path, requestInit, onResponseHeaders);
   } finally {
     release();
   }
 }
 
-async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
+async function apiRequest<T>(
+  path: string,
+  init?: RequestInit,
+  onResponseHeaders?: (headers: Headers) => void,
+): Promise<T> {
   const requestEpoch = unauthorizedRequestEpoch;
   const requestAccount = realtimeAccessAccount();
   const headers = new Headers(init?.headers);
@@ -314,6 +322,7 @@ async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, { ...init, headers });
   observeWorkerResponse(response.headers);
   observeRealtimeAccessResponse(response.headers, requestAccount);
+  onResponseHeaders?.(response.headers);
   const responseUrl = response.url || null;
   const contentType = response.headers.get("content-type");
   const requestId = response.headers.get("x-request-id");

@@ -2,7 +2,7 @@ import { recordSecurityAudit } from "./audit";
 import type { Env } from "./env";
 import { HttpError } from "./http";
 import { trackRealtimeUser, trackRealtimeWorkspace } from "./realtime-access";
-import { freshSecurityAuthorization, freshSecurityGuard } from "./security";
+import { freshSecurityAuthorization, freshSecurityGuard, type FreshSecurityAuthorization } from "./security";
 import { SQL_NOW_ISO } from "./sql-clock";
 
 /** A signed-in session as its owner sees it. Session tokens never leave the server. */
@@ -24,6 +24,10 @@ type SessionRow = {
   userAgent: string | null;
 };
 export type SessionActor = { user: { id: string }; session: { id: string }; workspace: { id: string } };
+/** The signed-in devices page: at most SESSION_LIST_LIMIT sessions, the current one first, and how many are live. */
+export type SessionList = { sessions: SessionSummary[]; total: number };
+
+const SESSION_LIST_LIMIT = 100;
 
 const timestamp = (value: string | number) => new Date(value).getTime();
 
@@ -78,34 +82,46 @@ export function approximateNetwork(address: string | null) {
     .join(":")}::/48`;
 }
 
-export async function listSessions(env: Env, member: SessionActor): Promise<SessionSummary[]> {
-  const rows = await env.DB.prepare(
-    `SELECT id, createdAt, updatedAt, ipAddress, userAgent FROM session
-      WHERE userId=? AND expiresAt>${SQL_NOW_ISO} ORDER BY updatedAt DESC, id DESC LIMIT 100`,
-  )
-    .bind(member.user.id)
-    .all<SessionRow>();
-  return rows.results
-    .map((row) => ({
+const LIVE_SESSIONS = `userId=? AND expiresAt>${SQL_NOW_ISO}`;
+
+/** The member's live sessions. The current one always comes first, however many others are more recently active. */
+export async function listSessions(env: Env, member: SessionActor): Promise<SessionList> {
+  const [rows, live] = await env.DB.batch<unknown>([
+    env.DB.prepare(
+      `SELECT id, createdAt, updatedAt, ipAddress, userAgent FROM session WHERE ${LIVE_SESSIONS}
+        ORDER BY id=? DESC, updatedAt DESC, id DESC LIMIT ${SESSION_LIST_LIMIT}`,
+    ).bind(member.user.id, member.session.id),
+    env.DB.prepare(`SELECT COUNT(*) AS total FROM session WHERE ${LIVE_SESSIONS}`).bind(member.user.id),
+  ]);
+  return {
+    sessions: (rows!.results as SessionRow[]).map((row) => ({
       id: row.id,
       current: row.id === member.session.id,
       device: describeDevice(row.userAgent),
       network: approximateNetwork(row.ipAddress),
       signedInAt: timestamp(row.createdAt),
       lastActiveAt: timestamp(row.updatedAt),
-    }))
-    .sort((a, b) => Number(b.current) - Number(a.current));
+    })),
+    total: (live!.results[0] as { total: number } | undefined)?.total ?? 0,
+  };
 }
 
 // D1's change count includes rows the cascade and the revocation trigger touch, so deletes return the rows they
-// removed instead.
-async function deleteSessions(env: Env, where: string, binds: unknown[]) {
-  const removed = await env.DB.prepare(`DELETE FROM session WHERE ${where} RETURNING userId`)
-    .bind(...binds)
-    .all<{ userId: string }>();
+// removed instead. Expired rows are removed too but not counted: they were no longer signed in.
+const DELETED_SESSIONS = `RETURNING userId, expiresAt>${SQL_NOW_ISO} AS live`;
+type DeletedSession = { userId: string; live: number };
+
+function signedOut(rows: DeletedSession[]) {
   const users = new Map<string, number>();
-  for (const row of removed.results) users.set(row.userId, (users.get(row.userId) ?? 0) + 1);
-  return { count: removed.results.length, users };
+  for (const row of rows) if (row.live) users.set(row.userId, (users.get(row.userId) ?? 0) + 1);
+  return { count: [...users.values()].reduce((total, count) => total + count, 0), users };
+}
+
+async function deleteSessions(env: Env, where: string, binds: unknown[]) {
+  const removed = await env.DB.prepare(`DELETE FROM session WHERE ${where} ${DELETED_SESSIONS}`)
+    .bind(...binds)
+    .all<DeletedSession>();
+  return signedOut(removed.results);
 }
 
 /**
@@ -142,22 +158,58 @@ export async function revokeOtherSessions(env: Env, member: SessionActor) {
   return { count };
 }
 
+const verificationRequired = () =>
+  new HttpError(
+    403,
+    "verification_required",
+    "Verify an authenticator code or passkey again in Security, then sign people out within five minutes.",
+  );
+
 async function ownerAuthorization(env: Env, member: SessionActor) {
   try {
     return await freshSecurityAuthorization(env, member.user.id, member.session.id);
   } catch (error) {
     // The shared check reports an uppercase code that Hono routes cannot return.
-    if (error instanceof HttpError && error.code === "SECURITY_REQUIRED")
-      throw new HttpError(
-        403,
-        "verification_required",
-        "Verify an authenticator code or passkey again in Security, then sign people out within five minutes.",
-      );
+    if (error instanceof HttpError && error.code === "SECURITY_REQUIRED") throw verificationRequired();
     throw error;
   }
 }
 
-// Each signed-out account gets its own event, attributed to the owner who acted.
+/**
+ * Deletes sessions for an owner. The request's member snapshot and factor check can be stale by the time of the
+ * write, so one transaction first rechecks that the actor is still an owner with fresh proof, then deletes under
+ * the same conditions. The check tells a refused request apart from an authorized one with nothing to delete.
+ */
+async function ownerDeleteSessions(
+  env: Env,
+  member: SessionActor,
+  authorization: FreshSecurityAuthorization,
+  where: string,
+  binds: unknown[],
+) {
+  const guard = freshSecurityGuard(authorization);
+  const owner = "EXISTS(SELECT 1 FROM workspace_members WHERE workspace_id=? AND user_id=? AND role='owner')";
+  const [check, removed] = await env.DB.batch<unknown>([
+    env.DB.prepare(`SELECT ${owner} AS owner, (${guard.sql}) AS fresh`).bind(
+      member.workspace.id,
+      member.user.id,
+      ...guard.binds,
+    ),
+    env.DB.prepare(`DELETE FROM session WHERE ${where} AND ${owner} AND ${guard.sql} ${DELETED_SESSIONS}`).bind(
+      ...binds,
+      member.workspace.id,
+      member.user.id,
+      ...guard.binds,
+    ),
+  ]);
+  const state = check!.results[0] as { owner: number; fresh: number } | undefined;
+  if (!state?.owner) throw new HttpError(403, "owner_required", "Only a workspace owner can do that.");
+  if (!state.fresh) throw verificationRequired();
+  return signedOut(removed!.results as DeletedSession[]);
+}
+
+// Each signed-out account gets its own event, attributed to the owner who acted. Accounts whose only removed
+// sessions had already expired get none.
 async function auditOwnerSignOut(env: Env, member: SessionActor, users: Map<string, number>, reason: string) {
   await Promise.all(
     [...users].map(([userId, count]) =>
@@ -186,12 +238,12 @@ export async function signOutMember(env: Env, member: SessionActor, userId: stri
     .first();
   if (!target) throw new HttpError(404, "member_not_found", "Member not found.");
   await trackRealtimeUser(env, userId);
-  const guard = freshSecurityGuard(authorization);
-  const { count, users } = await deleteSessions(
+  const { count, users } = await ownerDeleteSessions(
     env,
-    `userId=? AND EXISTS(SELECT 1 FROM workspace_members WHERE workspace_id=? AND user_id=session.userId)
-       AND ${guard.sql}`,
-    [userId, member.workspace.id, ...guard.binds],
+    member,
+    authorization,
+    "userId=? AND EXISTS(SELECT 1 FROM workspace_members WHERE workspace_id=? AND user_id=session.userId)",
+    [userId, member.workspace.id],
   );
   await auditOwnerSignOut(env, member, users, "owner_member");
   return { count };
@@ -201,11 +253,12 @@ export async function signOutMember(env: Env, member: SessionActor, userId: stri
 export async function signOutEveryoneElse(env: Env, member: SessionActor) {
   const authorization = await ownerAuthorization(env, member);
   await trackRealtimeWorkspace(env, member.workspace.id);
-  const guard = freshSecurityGuard(authorization);
-  const { count, users } = await deleteSessions(
+  const { count, users } = await ownerDeleteSessions(
     env,
-    `id<>? AND userId IN (SELECT user_id FROM workspace_members WHERE workspace_id=?) AND ${guard.sql}`,
-    [member.session.id, member.workspace.id, ...guard.binds],
+    member,
+    authorization,
+    "id<>? AND userId IN (SELECT user_id FROM workspace_members WHERE workspace_id=?)",
+    [member.session.id, member.workspace.id],
   );
   await auditOwnerSignOut(env, member, users, "owner_everyone");
   return { count };

@@ -128,6 +128,77 @@ test("a linked block stays in view while content above it finishes loading", asy
   await expect(target).toBeInViewport();
 });
 
+test("a linked block in a column stays in view while its column grows beside a taller one", async ({ page }) => {
+  await signInOwner(page);
+  const tree = await (await page.request.get("/api/pages/tree")).json();
+  const created = await (
+    await page.request.post("/api/pages", {
+      data: { kind: "document", title: `Settling column link ${Date.now()}`, spaceId: tree.pages[0].spaceId },
+    })
+  ).json();
+  await page.goto(`/?page=${created.page.id}`);
+  const editor = await editableDocument(page, created.page.id);
+  await editor.click();
+  for (let line = 1; line <= 30; line += 1) {
+    await page.keyboard.insertText(`Intro ${line}`);
+    await page.keyboard.press("Enter");
+  }
+  await page.keyboard.type("/columns", { delay: 80 });
+  await page.getByText("Columns", { exact: true }).last().click();
+  const columns = editor.locator(
+    '.bn-block-outer:has(> .bn-block > .react-renderer > .bn-block-content[data-content-type="column"])',
+  );
+  await expect(columns).toHaveCount(2);
+  // Lay the columns side by side as a grid row, as the stylesheet's column rule intends. The editor's React
+  // wrapper keeps that rule from matching today, which stacks the columns.
+  await page.addStyleTag({
+    content: `.react-renderer.node-columnList + .bn-block-group {
+      display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 16px;
+    }`,
+  });
+  const [left, right] = await Promise.all([0, 1].map((index) => columns.nth(index).boundingBox()));
+  expect(right!.x).toBeGreaterThan(left!.x);
+  // The right column is much taller, so the grid row's height, and the editor's, do not change while the left one grows.
+  await columns.nth(1).locator(".bn-inline-content").first().click();
+  for (let line = 1; line <= 90; line += 1) {
+    await page.keyboard.insertText(`Tall ${line}`);
+    await page.keyboard.press("Enter");
+  }
+  await columns.nth(0).locator(".bn-inline-content").first().click();
+  for (let line = 1; line <= 8; line += 1) {
+    await page.keyboard.insertText(`Short ${line}`);
+    await page.keyboard.press("Enter");
+  }
+  await page.keyboard.insertText("Column target");
+  const target = columns.nth(0).locator(".bn-block-outer[data-id]").filter({ hasText: "Column target" }).last();
+  const id = await target.getAttribute("data-id");
+  const above = await columns
+    .nth(0)
+    .locator(".bn-block-outer[data-id]")
+    .evaluateAll((blocks) => blocks.slice(0, 8).map((block) => block.getAttribute("data-id")!));
+  const editorHeight = () => editor.evaluate((element) => element.getBoundingClientRect().height);
+  const before = await editorHeight();
+  await page.locator(".workspace-content").evaluate((content) => {
+    content.scrollTop = 0;
+  });
+  await expect(target).not.toBeInViewport();
+  await page.evaluate(
+    ({ linked, growing }) => {
+      location.hash = `block=${linked}`;
+      window.setTimeout(() => {
+        const style = document.createElement("style");
+        style.dataset.testid = "late-column-images";
+        style.textContent = `${growing.map((block) => `.bn-block-outer[data-id="${block}"]`).join(",")} { padding-top: 120px; }`;
+        document.head.append(style);
+      }, 150);
+    },
+    { linked: id!, growing: above },
+  );
+  await expect(page.getByTestId("late-column-images")).toBeAttached();
+  expect(await editorHeight()).toBe(before);
+  await expect(target).toBeInViewport();
+});
+
 test("live diagram embeds show remote edits with local zoom", async ({ page, context }) => {
   await signInOwner(page);
   const tree = await (await page.request.get("/api/pages/tree")).json();

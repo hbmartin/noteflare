@@ -58,6 +58,7 @@ import type { MentionSuggestion, Page } from "../shared/types";
 import { projectDocument, type ProseMirrorJson } from "../shared/document-projection";
 import { diffDocuments } from "../shared/block-diff";
 import { ApiClientError, api, apiErrorMessage, json } from "./api";
+import { useContentMember, useRoomPageLock } from "./page-lock-state";
 import { BacklinksPanel } from "./BacklinksPanel";
 import { ReadingInsights } from "./ReadingInsights";
 import {
@@ -210,7 +211,7 @@ export function EditorPage({
   page,
   metadata,
   taskList,
-  member,
+  member: accessMember,
   spaceName = "Space",
   onPageChanged,
   onPageUnavailable,
@@ -221,6 +222,8 @@ export function EditorPage({
   writingLaunchRequest,
   onWritingLaunchConsumed,
 }: EditorPageProps) {
+  const { locked, setRoomLocked } = useRoomPageLock(page, onPageChanged);
+  const member = useContentMember(accessMember, locked);
   const [bundle, setBundle] = useState<CollaborationBundle | null>(null);
   const [status, setStatus] = useState<"offline" | "connecting" | "connected">("connecting");
   const online = useOnlineStatus();
@@ -290,7 +293,6 @@ export function EditorPage({
   const [schemaUpgrade, setSchemaUpgrade] = useState(false);
   const [sizeWarning, setSizeWarning] = useState<{ bytes: number; readOnly: boolean } | null>(null);
   // The room reports a page lock as soon as it applies it, ahead of the page list.
-  const [roomLocked, setRoomLocked] = useState(false);
   const recoveryKey = `notes:recovery:${member.user.id}:${member.workspace.id}:${page.id}`;
   const [recovery, setRecovery] = useState<RecoveryEntry[]>(() => {
     const entries = new Map(recoveryEntries(recoveryKey).map((entry) => [entry.key, entry]));
@@ -432,7 +434,6 @@ export function EditorPage({
     status === "connected" &&
     connectionSynced &&
     member.role !== "viewer" &&
-    !roomLocked &&
     !sizeWarning?.readOnly &&
     !schemaUpgrade &&
     !storageError &&
@@ -953,6 +954,7 @@ export function EditorPage({
     page.contentEpoch,
     recoveryKey,
     replaceRecovery,
+    setRoomLocked,
     storageRetry,
   ]);
 

@@ -308,6 +308,34 @@ describe("EditorPage close reconciliation", () => {
     expect(mocks.provider.connect).not.toHaveBeenCalled();
   });
 
+  it("follows the room's unlock when page metadata still says locked, then reloads the page", async () => {
+    const lockedPage = { ...page, lock: { at: 1, by: "user" } };
+    const unlocked = { ...page, lock: null, revision: page.revision + 1 };
+    mocks.api.mockImplementation(async (path: string) =>
+      path === `/api/pages/${page.id}` ? { page: unlocked } : { page: lockedPage },
+    );
+    const onPageChanged = vi.fn();
+    render(
+      <EditorPage
+        page={lockedPage}
+        member={member}
+        onPageChanged={onPageChanged}
+        onPageUnavailable={vi.fn()}
+        onAccessDenied={vi.fn()}
+        onSelectPage={vi.fn()}
+        backlinksRevision={0}
+      />,
+    );
+    await act(async () => Promise.resolve());
+    const title = screen.getByRole("textbox", { name: "Page title" });
+    expect(title).toHaveAttribute("readonly");
+    const customMessage = mocks.handlers.get("custom-message")!;
+    await act(async () => customMessage(JSON.stringify({ type: "page-lock", locked: false })));
+    // The member's own role comes back without waiting for the page tree.
+    expect(title).not.toHaveAttribute("readonly");
+    await vi.waitFor(() => expect(onPageChanged).toHaveBeenCalledWith(unlocked), { timeout: 3_000 });
+  });
+
   it("offers a personal reading mode only while the page is writable", async () => {
     mocks.api.mockResolvedValue({ page });
     const props = {

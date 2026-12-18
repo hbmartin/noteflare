@@ -58,21 +58,25 @@ const KEEP_IN_VIEW_MS = 10_000;
 const USER_SCROLL_EVENTS = ["wheel", "touchstart", "keydown", "pointerdown"] as const;
 
 /**
- * Keeps a revealed block centered while the editor's height changes, for example as images above it load
- * during or after the jump. It stops when the user scrolls or interacts, after KEEP_IN_VIEW_MS, or when the
- * returned function is called.
+ * Keeps a revealed block centered while content above it settles, for example as images load during or after the
+ * jump. It watches the block's distance from the top of the editor rather than the editor's height: in a column
+ * layout a taller neighbouring column keeps the editor's height fixed while the block's own column grows. It stops
+ * when the user scrolls or interacts, after KEEP_IN_VIEW_MS, or when the returned function is called.
  */
 export function keepBlockInView(root: HTMLElement, id: string, duration = KEEP_IN_VIEW_MS) {
-  if (typeof ResizeObserver === "undefined") return () => undefined;
+  const target = findBlock(root, id);
+  if (typeof ResizeObserver === "undefined" || !target) return () => undefined;
   const content = root.querySelector<HTMLElement>(".bn-editor") ?? root;
-  let height = content.getBoundingClientRect().height;
+  // Scrolling moves the block and the editor together, so only content above the block changes this.
+  const offset = (block: HTMLElement) => block.getBoundingClientRect().top - content.getBoundingClientRect().top;
+  let settled = offset(target);
   const observer = new ResizeObserver(() => {
-    const next = content.getBoundingClientRect().height;
-    if (next === height) return;
-    height = next;
     const block = findBlock(root, id);
-    if (block) block.scrollIntoView?.({ block: "center", behavior: scrollBehavior() });
-    else stop();
+    if (!block) return stop();
+    const next = offset(block);
+    if (Math.abs(next - settled) < 1) return;
+    settled = next;
+    block.scrollIntoView?.({ block: "center", behavior: scrollBehavior() });
   });
   const timer = window.setTimeout(() => stop(), duration);
   function stop() {
@@ -81,7 +85,14 @@ export function keepBlockInView(root: HTMLElement, id: string, duration = KEEP_I
     for (const type of USER_SCROLL_EVENTS) window.removeEventListener(type, stop, true);
   }
   for (const type of USER_SCROLL_EVENTS) window.addEventListener(type, stop, { capture: true, passive: true });
-  observer.observe(content);
+  // Border boxes, so padding and borders that settle count as well as content.
+  observer.observe(content, { box: "border-box" });
+  // Blocks are listed in document order, so these are the block's ancestors and every block before it, including
+  // those above it in its own column.
+  for (const block of root.querySelectorAll<HTMLElement>(BLOCK_SELECTOR)) {
+    if (block === target) break;
+    observer.observe(block, { box: "border-box" });
+  }
   return stop;
 }
 

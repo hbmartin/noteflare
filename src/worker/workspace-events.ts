@@ -479,6 +479,19 @@ export class WorkspaceEvents extends YServer {
       const complete = discoveryComplete && drained;
       return Response.json({ complete }, { status: complete ? 200 : 503 });
     }
+    if (path === "/invalidate-users") {
+      const body = await request.json<{ userIds?: unknown }>().catch(() => null);
+      const userIds = body?.userIds;
+      if (
+        !Array.isArray(userIds) ||
+        !userIds.length ||
+        userIds.length > 100 ||
+        !userIds.every((userId) => typeof userId === "string" && ID_PATTERN.test(userId))
+      )
+        return Response.json({ error: "Invalid users." }, { status: 400 });
+      this.invalidateUsers([...new Set(userIds as string[])]);
+      return Response.json({ delivered: true });
+    }
     const workspaceId = this.state.id.name;
     if (!workspaceId || !ID_PATTERN.test(workspaceId)) {
       return Response.json({ error: "Invalid workspace object identity." }, { status: 500 });
@@ -692,10 +705,52 @@ export class WorkspaceEvents extends YServer {
     }
   }
 
+  /**
+   * Refreshes only these users' browsers, for a change such as a space grant that alters no one else's view. Each
+   * user's private position advances whether or not they are connected, so a browser that misses the event sees
+   * the gap when it reconnects. Their sockets then close, as for a workspace-wide refresh, so an older bundle that
+   * does not know the event reloads too.
+   */
+  private invalidateUsers(userIds: string[]) {
+    const positions = this.state.storage.transactionSync(() =>
+      this.state.storage.sql
+        .exec<{ user_id: string; seq: number }>(
+          `INSERT INTO workspace_private_event_positions
+             SELECT value,1 FROM json_each(?) WHERE true
+             ON CONFLICT(user_id) DO UPDATE SET seq=seq+1 RETURNING user_id,seq`,
+          JSON.stringify(userIds),
+        )
+        .toArray(),
+    );
+    const seqs = new Map(positions.map(({ user_id, seq }) => [user_id, seq]));
+    for (const connection of this.getConnections<EventConnectionAuth>()) {
+      const seq = connection.state ? seqs.get(connection.state.userId) : undefined;
+      if (seq === undefined) continue;
+      this.sendCustomMessage(connection, this.stamped({ type: "workspace-invalidated" }, "privateSeq", seq));
+      connection.close(1012, "Workspace refresh required.");
+    }
+  }
+
   private async scheduleAlarm(when: number) {
     const existing = await this.state.storage.getAlarm();
     if (existing === null || when < existing) await this.state.storage.setAlarm(when);
   }
+}
+
+/** Refreshes the workspace for these users only. See WorkspaceEvents.invalidateUsers. */
+export async function invalidateWorkspaceUsers(env: Env, workspaceId: string, userIds: string[]) {
+  const stub = env.WORKSPACE_EVENTS.getByName(workspaceId);
+  const response = await stub.fetch(
+    new Request("https://workspace-events.internal/invalidate-users", {
+      method: "POST",
+      headers: {
+        "x-notes-internal": env.BETTER_AUTH_SECRET,
+        ...correlationHeaders(),
+      },
+      body: JSON.stringify({ userIds }),
+    }),
+  );
+  if (!response.ok) throw new Error(`Workspace user refresh failed with ${response.status}`);
 }
 
 export async function broadcastWorkspaceEvent(env: Env, workspaceId: string, event: WorkspaceEvent) {

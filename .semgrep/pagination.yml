@@ -1,22 +1,36 @@
+# These rules read SQL text with regular expressions, so they are heuristics rather than a SQL parser. They do not
+# know which columns are unique: only a final key named id (or alias.id) passes on its own, and any other unique
+# order needs a nosemgrep comment that says why. They do not follow ORDER BY clauses built at runtime, and they do
+# not check that a cursor's ORDER BY uses the same columns as its row-value comparison.
 rules:
   - id: offset-page-without-unique-order
     languages: [typescript]
     message: >-
       An OFFSET page must end its ORDER BY with a unique column such as the row id. Rows that tie on the earlier
-      sort keys can otherwise appear on two pages or on none. A query whose order is already unique keeps its SQL
-      with "// nosemgrep: offset-page-without-unique-order -- <reason>" on the same line.
+      sort keys can otherwise appear on two pages or on none. The rule accepts only a final key named id; a query
+      whose order is unique by other columns keeps its SQL with
+      "// nosemgrep: offset-page-without-unique-order -- <reason>" on the same line.
     severity: ERROR
     patterns:
-      - pattern-regex: (?i)ORDER\s+BY\s[^;`"]*?\sLIMIT\s+\?\s+OFFSET\b
-      - pattern-not-regex: (?i)ORDER\s+BY\s[^;`"]*?\b[\w.]*id(?:\s+(?:ASC|DESC))?\s+LIMIT\s+\?\s+OFFSET\b
+      - pattern-regex: (?i)ORDER\s+BY\s[^;`"]*?\sLIMIT\s+(?:\?\d*|\d+)\s+OFFSET\b
+      - pattern-not-regex: (?i)ORDER\s+BY\s[^;`"]*?[\s,](?:\w+\.)?id(?:\s+(?:ASC|DESC))?\s+LIMIT\s+(?:\?\d*|\d+)\s+OFFSET\b
+  - id: offset-page-without-order
+    languages: [typescript]
+    message: >-
+      An OFFSET page needs an ORDER BY that ends with a unique column such as the row id. Without one, SQLite may
+      return rows in a different order for each page. A query that is ordered another way keeps its SQL with
+      "// nosemgrep: offset-page-without-order -- <reason>" on the same line.
+    severity: ERROR
+    pattern-regex: (?is)\bSELECT\b(?:(?!\bORDER\s+BY\b)[^;`"])*?\bLIMIT\s+(?:\?\d*|\d+)\s+OFFSET\b
   - id: cursor-page-without-unique-key
     languages: [typescript]
     message: >-
       A row-value cursor comparison must end with a unique column such as the row id, and the query's ORDER BY
       must use the same columns. Rows that tie on the earlier keys are otherwise skipped or repeated between pages.
-      A cursor whose leading columns are already unique keeps its SQL with
+      The rule checks only the comparison's final key; keep the ORDER BY in step by hand. A cursor whose leading
+      columns are already unique keeps its SQL with
       "// nosemgrep: cursor-page-without-unique-key -- <reason>" on the same line.
     severity: ERROR
     patterns:
       - pattern-regex: \([^()`"]*,[^()`"]*\)\s*[<>]=?\s*\(\s*\?
-      - pattern-not-regex: (?i)\([^()`"]*,\s*-?[\w.]*id\s*\)\s*[<>]=?\s*\(\s*\?
+      - pattern-not-regex: (?i)\([^()`"]*,\s*-?(?:\w+\.)?id\s*\)\s*[<>]=?\s*\(\s*\?

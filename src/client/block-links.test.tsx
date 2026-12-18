@@ -39,20 +39,25 @@ describe("private block links", () => {
 describe("keeping a linked block in view", () => {
   let resize: ResizeObserverCallback | undefined;
   const disconnect = vi.fn();
-  let height = 400;
+  const observed: Element[] = [];
+  // The target's distance below the top of the editor. The editor's own height never changes here, as in a column
+  // layout whose neighbouring column is taller.
+  let top = 400;
   function setup() {
     const root = document.createElement("div");
-    root.innerHTML = `<div class="bn-editor"><div class="bn-block-outer" data-id="image"></div><div class="bn-block-outer" data-id="target"></div></div>`;
+    root.innerHTML = `<div class="bn-editor"><div class="bn-block-outer" data-id="columns"><div class="bn-block-group"><div class="bn-block-outer" data-id="image"></div><div class="bn-block-outer" data-id="target"></div></div><div class="bn-block-outer" data-id="tall-column"></div></div><div class="bn-block-outer" data-id="after"></div></div>`;
     document.body.appendChild(root);
     const editor = root.querySelector<HTMLElement>(".bn-editor")!;
-    vi.spyOn(editor, "getBoundingClientRect").mockImplementation(() => ({ height }) as DOMRect);
+    vi.spyOn(editor, "getBoundingClientRect").mockImplementation(() => ({ top: -250, height: 2_000 }) as DOMRect);
     const target = root.querySelector<HTMLElement>('[data-id="target"]')!;
+    vi.spyOn(target, "getBoundingClientRect").mockImplementation(() => ({ top: top - 250 }) as DOMRect);
     target.scrollIntoView = vi.fn();
     return { root, target };
   }
   beforeEach(() => {
     vi.useFakeTimers();
-    height = 400;
+    top = 400;
+    observed.length = 0;
     disconnect.mockClear();
     vi.stubGlobal("matchMedia", () => ({ matches: false }));
     vi.stubGlobal(
@@ -61,7 +66,9 @@ describe("keeping a linked block in view", () => {
         constructor(callback: ResizeObserverCallback) {
           resize = callback;
         }
-        observe() {}
+        observe(element: Element) {
+          observed.push(element);
+        }
         disconnect() {
           disconnect();
           resize = undefined;
@@ -77,13 +84,19 @@ describe("keeping a linked block in view", () => {
     resize = undefined;
   });
   const grow = (next: number) => {
-    height = next;
+    top = next;
     resize?.([], {} as ResizeObserver);
   };
 
-  it("re-centers the block when content above it changes height", () => {
+  it("re-centers the block when content above it grows, even if the editor's height does not change", () => {
     const { root, target } = setup();
     keepBlockInView(root, "target");
+    // The editor, the block's ancestors and the blocks before it, but nothing after it.
+    expect(observed.map((element) => (element as HTMLElement).dataset.id ?? element.className)).toEqual([
+      "bn-editor",
+      "columns",
+      "image",
+    ]);
     grow(400);
     expect(target.scrollIntoView).not.toHaveBeenCalled();
     grow(900);
@@ -101,7 +114,7 @@ describe("keeping a linked block in view", () => {
       finish();
       expect(disconnect).toHaveBeenCalled();
       disconnect.mockClear();
-      grow(height + 500);
+      grow(top + 500);
       expect(target.scrollIntoView).not.toHaveBeenCalled();
       document.body.replaceChildren();
     }

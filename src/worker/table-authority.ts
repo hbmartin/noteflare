@@ -3930,12 +3930,14 @@ export class TableAuthority extends DurableObject<Env> {
         projected,
       );
       this.ctx.storage.sql.exec(
+        // nosemgrep: offset-page-without-unique-order -- revision is the events table's integer primary key
         "DELETE FROM events WHERE revision IN (SELECT revision FROM events WHERE revision<=? ORDER BY revision DESC LIMIT 500 OFFSET 100)",
         projected,
       );
     });
     return (
       this.rows("SELECT 1 FROM projection_steps WHERE revision<=? LIMIT 1", projected).length > 0 ||
+      // nosemgrep: offset-page-without-unique-order -- revision is the events table's integer primary key
       this.rows("SELECT 1 FROM events WHERE revision<=? ORDER BY revision DESC LIMIT 1 OFFSET 100", projected).length >
         0
     );

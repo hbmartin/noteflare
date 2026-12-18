@@ -137,6 +137,8 @@ it("lets an owner sign a teammate out after verifying a factor", async () => {
       if (!verified)
         throw new ApiClientError(403, "verification_required", "Verify an authenticator code or passkey again.");
       signOuts.push(path);
+      // Rooms were not all told yet when everyone is signed out.
+      if (path.endsWith("everyone")) init.onResponseHeaders?.(new Headers({ "X-Notes-Realtime-Status": "pending" }));
       return { count: path.endsWith("everyone") ? 3 : 2 };
     }
     throw new Error(path);
@@ -167,7 +169,7 @@ it("lets an owner sign a teammate out after verifying a factor", async () => {
   await act(async () => {
     fireEvent.click(screen.getByRole("button", { name: "Sign out everyone else" }));
   });
-  expect(screen.getByText("Signed out 3 sessions.")).toBeInTheDocument();
+  expect(screen.getByText(/^Signed out 3 sessions\. Pages already open there stay connected/)).toBeInTheDocument();
   expect(signOuts).toEqual(["/api/members/teammate/sign-out", "/api/members/sign-out-everyone"]);
 });
 

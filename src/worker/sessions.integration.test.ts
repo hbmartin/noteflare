@@ -1,8 +1,15 @@
 import { applyD1Migrations, createExecutionContext, env, reset, SELF, waitOnExecutionContext } from "cloudflare:test";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { enrollAccount } from "../../tests/helpers/security";
 import worker from "./index";
-import { approximateNetwork, describeDevice, type SessionSummary } from "./sessions";
+import {
+  approximateNetwork,
+  describeDevice,
+  signOutEveryoneElse,
+  signOutMember,
+  type SessionActor,
+  type SessionList,
+} from "./sessions";
 
 type Installed = { cookie: string; userId: string; workspaceId: string };
 
@@ -166,7 +173,8 @@ describe("member sessions", () => {
 
     const listed = await call(owner.cookie, "/api/sessions");
     expect(listed.status).toBe(200);
-    const { sessions } = await listed.json<{ sessions: SessionSummary[] }>();
+    const { sessions, total } = await listed.json<SessionList>();
+    expect(total).toBe(3);
     expect(sessions.map((session) => [session.id, session.current])).toEqual([
       [current, true],
       ["laptop", false],
@@ -189,13 +197,43 @@ describe("member sessions", () => {
     expect((await call(owner.cookie, "/api/sessions/laptop", "DELETE")).status).toBe(404);
 
     const others = await call(owner.cookie, "/api/sessions/sign-out-others", "POST");
-    expect(await others.json()).toEqual({ count: 2 });
+    // The expired session is removed too, but it was no longer signed in, so it is not counted.
+    expect(await others.json()).toEqual({ count: 1 });
     expect(await sessionIds(owner.userId)).toEqual([current]);
     expect((await SELF.fetch(request(owner.cookie, "/api/me"))).status).toBe(200);
-    expect(await signOutEvents()).toEqual([
-      expect.objectContaining({ actor_id: owner.userId, metadata: { reason: "session_revoked", count: 1 } }),
-      expect.objectContaining({ actor_id: owner.userId, metadata: { reason: "other_sessions", count: 2 } }),
-    ]);
+    // Both events share a target and the ids are random, so the assertion does not depend on their order.
+    const events = await signOutEvents();
+    expect(events.map((event) => [event.actor_id, event.metadata])).toEqual(
+      expect.arrayContaining([
+        [owner.userId, { reason: "session_revoked", count: 1 }],
+        [owner.userId, { reason: "other_sessions", count: 1 }],
+      ]),
+    );
+    expect(events).toHaveLength(2);
+  });
+
+  it("always lists the current session and counts the live ones it leaves out", async () => {
+    const owner = await bootstrap();
+    const [current] = await sessionIds(owner.userId);
+    // More recently active than the current session, so a plain most-recent-first page would push it out.
+    await env.DB.batch(
+      Array.from({ length: 101 }, (_, index) =>
+        env.DB.prepare(`INSERT INTO session(id,expiresAt,token,createdAt,updatedAt,userId) VALUES(?,?,?,?,?,?)`).bind(
+          `recent-${String(index).padStart(3, "0")}`,
+          new Date(Date.now() + 86_400_000).toISOString(),
+          `token-recent-${index}`,
+          "2026-12-01T10:00:00.000Z",
+          "2999-01-01T00:00:00.000Z",
+          owner.userId,
+        ),
+      ),
+    );
+    await addSession(owner.userId, "expired", { expiresIn: -60_000, updatedAt: "2999-01-02T00:00:00.000Z" });
+    const { sessions, total } = await (await call(owner.cookie, "/api/sessions")).json<SessionList>();
+    expect(sessions).toHaveLength(100);
+    expect(sessions[0]).toMatchObject({ id: current, current: true });
+    expect(sessions.some((session) => session.id === "expired")).toBe(false);
+    expect(total).toBe(102);
   });
 
   it("cannot sign out another account's session", async () => {
@@ -239,6 +277,56 @@ describe("owner sign-outs", () => {
         metadata: { reason: "owner_member", count: 2 },
       }),
     ]);
+  });
+
+  it("rechecks the owner's role and proof when deleting, and reports an authorized request with nothing to delete", async () => {
+    const owner = await bootstrap();
+    const editor = await invite(owner, "editor");
+    const [ownerSession] = await sessionIds(owner.userId);
+    const actor: SessionActor = {
+      user: { id: owner.userId },
+      session: { id: ownerSession! },
+      workspace: { id: owner.workspaceId },
+    };
+
+    // The member's sessions are already gone: an authorized request deletes nothing and says so.
+    await env.DB.prepare("DELETE FROM session WHERE userId=?").bind(editor.userId).run();
+    expect(await signOutMember(env, actor, editor.userId)).toEqual({ count: 0 });
+    await addSession(editor.userId, "editor-laptop");
+
+    // The proof is fresh when the request checks it and has lapsed by the time of the delete.
+    const verifiedAt = Date.now() - 6 * 60_000;
+    await env.DB.prepare("UPDATE session_security SET verified_at=? WHERE user_id=?")
+      .bind(verifiedAt, owner.userId)
+      .run();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(verifiedAt + 4 * 60_000);
+    try {
+      await expect(signOutMember(env, actor, editor.userId)).rejects.toMatchObject({
+        status: 403,
+        code: "verification_required",
+      });
+      await expect(signOutEveryoneElse(env, actor)).rejects.toMatchObject({
+        status: 403,
+        code: "verification_required",
+      });
+    } finally {
+      clock.mockRestore();
+    }
+    expect(await sessionIds(editor.userId)).toEqual(["editor-laptop"]);
+
+    // The owner is demoted after the request read their membership.
+    await env.DB.prepare("UPDATE session_security SET verified_at=? WHERE user_id=?")
+      .bind(Date.now(), owner.userId)
+      .run();
+    await env.DB.prepare("UPDATE workspace_members SET role='owner' WHERE user_id=?").bind(editor.userId).run();
+    await env.DB.prepare("UPDATE workspace_members SET role='editor' WHERE user_id=?").bind(owner.userId).run();
+    await expect(signOutMember(env, actor, editor.userId)).rejects.toMatchObject({
+      status: 403,
+      code: "owner_required",
+    });
+    await expect(signOutEveryoneElse(env, actor)).rejects.toMatchObject({ status: 403, code: "owner_required" });
+    expect(await sessionIds(editor.userId)).toEqual(["editor-laptop"]);
+    expect(await signOutEvents()).toEqual([]);
   });
 
   it("signs out everyone except the owner's current session", async () => {
