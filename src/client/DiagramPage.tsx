@@ -1385,7 +1385,10 @@ export function DiagramPage({
             className="page-title diagram-title"
             aria-label="Page title"
             value={title}
-            readOnly={member.role === "viewer" || !connected}
+            // The title saves against the page revision, so it waits for page metadata to show the unlock. Otherwise
+            // a draft started on the room's notice would be keyed to the locked revision and dropped when the
+            // unlock's revision arrives. The canvas edits through the room and follows its notice at once.
+            readOnly={member.role === "viewer" || Boolean(page.lock) || !connected}
             onChange={(event) => setTitleEdit({ pageId: page.id, revision: page.revision, value: event.target.value })}
             onBlur={() => void saveTitle()}
             onKeyDown={(event) => {
