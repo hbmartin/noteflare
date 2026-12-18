@@ -1,5 +1,6 @@
 import type { Page } from "../shared/types";
 import { PAGE_FIELDS } from "../shared/validation";
+import { pageRequestOrder } from "./page-request-order";
 
 export class PageLoadEventBuffer {
   private recording = false;
@@ -61,10 +62,15 @@ export class PageRemovalTombstones {
     string,
     { pinnedDuringLoad: number; pinGeneration: number; firstFreshPresenceGeneration: number | null }
   >();
+  // When each page was last removed, in the order shared with page metadata requests. Kept after its tombstone is
+  // released, so a response to a request from before the removal can still be recognized.
+  private readonly removedAt = new Map<string, number>();
 
   pin(pageIds: Iterable<string>, currentLoadGeneration: number, operationId?: string) {
     const ids = [...new Set(pageIds)];
     if (!ids.length) return;
+    const removedAt = pageRequestOrder();
+    for (const pageId of ids) this.removedAt.set(pageId, removedAt);
     let operation = operationId ? this.seenOperations.get(operationId) : undefined;
     if (operationId) {
       if (!operation) {
@@ -121,6 +127,11 @@ export class PageRemovalTombstones {
 
   has(pageId: string) {
     return this.entries.has(pageId);
+  }
+
+  /** Whether the page was removed after a request that started at `requestedAt` in {@link pageRequestOrder}. */
+  removedSince(pageId: string, requestedAt: number) {
+    return (this.removedAt.get(pageId) ?? 0) > requestedAt;
   }
 
   hasEntries() {
