@@ -42,6 +42,7 @@ jobs:
         run: python -m pip install --disable-pip-version-check --require-hashes -r requirements-semgrep.txt
       - run: pnpm check:middleware
       - run: pnpm check:access
+      - run: pnpm check:pagination
       - run: pnpm check:deploy
       - run: pnpm typecheck
       - run: pnpm test:quality-tooling

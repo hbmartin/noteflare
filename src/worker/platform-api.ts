@@ -233,7 +233,7 @@ platformApi.get("/audit/archives", async (c) => {
   const member = await requireMember(c.req.raw, c.env);
   requireOwner(member);
   const rows = await c.env.DB.prepare(
-    "SELECT id,digest,event_count AS eventCount,first_at AS firstAt,last_at AS lastAt,expires_at AS expiresAt FROM audit_archives WHERE workspace_id=? AND expires_at>? ORDER BY last_at DESC LIMIT 100",
+    "SELECT id,digest,event_count AS eventCount,first_at AS firstAt,last_at AS lastAt,expires_at AS expiresAt FROM audit_archives WHERE workspace_id=? AND expires_at>? ORDER BY last_at DESC, id DESC LIMIT 100",
   )
     .bind(member.workspace.id, Date.now())
     .all();
