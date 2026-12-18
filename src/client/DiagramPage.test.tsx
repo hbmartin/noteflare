@@ -306,16 +306,46 @@ it("lets the canvas follow the room's unlock at once but keeps the title read-on
   expect(title).toHaveValue("Renamed after the unlock");
 });
 
-it("keeps the title read-only through a lock and unlock that metadata has not seen yet", async () => {
-  const { title, process, notice, metadata } = await showCanvas(page);
-  expect(title).not.toHaveAttribute("readonly");
-  // Metadata still shows the page unlocked at revision 1 when the room announces a lock and an unlock.
+it("keeps a title draft through metadata changes and saves it against the revision it started from", async () => {
+  const { title, notice, metadata } = await showCanvas(page);
+  fireEvent.change(title, { target: { value: "Unsaved title" } });
+  // Someone else changes the icon, and the room announces a lock and an unlock that metadata missed. The reloaded
+  // metadata moves on to revision 3 with the old title.
   await notice(true, 2);
-  expect(process).toBeDisabled();
   await notice(false, 3);
-  expect(process).toBeEnabled();
-  // Both sources say unlocked, but a draft would be keyed to revision 1 and dropped when revision 3 arrives.
-  expect(title).toHaveAttribute("readonly");
-  metadata({ ...page, revision: 3 });
+  metadata({ ...page, revision: 3, icon: "🧭" });
+  expect(title).toHaveValue("Unsaved title");
   expect(title).not.toHaveAttribute("readonly");
+
+  vi.mocked(fetch).mockClear();
+  await act(async () => fireEvent.blur(title));
+  const save = vi.mocked(fetch).mock.calls.find(([, init]) => init?.method === "PATCH");
+  expect(JSON.parse(String(save?.[1]?.body))).toEqual({ title: "Unsaved title", revision: 1 });
+});
+
+it("keeps a conflicting title draft and saves it against the latest revision after review", async () => {
+  const latest = { ...page, revision: 4, title: "Renamed elsewhere" };
+  const { title } = await showCanvas(page);
+  vi.mocked(fetch).mockImplementation(async (input, init) => {
+    if (init?.method === "PATCH") {
+      const body = JSON.parse(String(init.body)) as { revision: number };
+      return body.revision === latest.revision
+        ? Response.json({ page: { ...latest, revision: 5, title: "Mine" } })
+        : Response.json({ error: { code: "revision_conflict", message: "Page changed." } }, { status: 409 });
+    }
+    return String(input).endsWith(`/api/pages/${page.id}`)
+      ? Response.json({ page: latest })
+      : Response.json({ threads: [] });
+  });
+  fireEvent.change(title, { target: { value: "Mine" } });
+  await act(async () => fireEvent.blur(title));
+  expect(title).toHaveValue("Mine");
+  expect(screen.getByText("Page metadata changed. Your title was kept; review it and try again.")).toBeVisible();
+
+  await act(async () => fireEvent.blur(title));
+  const saves = vi
+    .mocked(fetch)
+    .mock.calls.filter(([, init]) => init?.method === "PATCH")
+    .map(([, init]) => JSON.parse(String(init?.body)) as { revision: number });
+  expect(saves.map((save) => save.revision)).toEqual([1, 4]);
 });
