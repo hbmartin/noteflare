@@ -3412,6 +3412,7 @@ function Workspace({
   );
   const activeLocked = Boolean(activeSelected?.lock);
   // A locked page opens read-only for everyone; App keeps the real role for structure and the lock itself.
+  // Documents and diagrams get the real role and follow their room's lock notices, which arrive before the tree.
   const pageMember = useMemo(
     () =>
       activeLocked && activeMember.role !== "viewer" ? { ...activeMember, role: "viewer" as const } : activeMember,
@@ -4932,7 +4933,7 @@ function Workspace({
                     : undefined
                 }
                 metadata={metadata}
-                member={pageMember}
+                member={activeMember}
                 spaceName={activeSpace?.name ?? "Space"}
                 onPageChanged={updatePage}
                 onPageUnavailable={pageUnavailable}
@@ -4961,7 +4962,7 @@ function Workspace({
                   key={`${activeSelected.id}:${activeSelected.contentEpoch}`}
                   page={activeSelected}
                   metadata={metadata}
-                  member={pageMember}
+                  member={activeMember}
                   onPageChanged={updatePage}
                   onPageUnavailable={pageUnavailable}
                   onAccessDenied={documentAccessDenied}

@@ -56,6 +56,7 @@ import type {
   Page,
 } from "../shared/types";
 import { ApiClientError, api, apiErrorMessage, json } from "./api";
+import { useContentMember, useRoomPageLock } from "./page-lock-state";
 import { BacklinksPanel } from "./BacklinksPanel";
 import { createNetworkCollaboration, type NetworkCollaborationBundle, userColor } from "./collaboration";
 import { uploadAttachment } from "./uploads";
@@ -1191,7 +1192,7 @@ export function DiagramPage({
   restoreOwner,
   page,
   metadata,
-  member,
+  member: accessMember,
   onPageChanged,
   onPageUnavailable,
   onAccessDenied,
@@ -1199,6 +1200,8 @@ export function DiagramPage({
   backlinksRevision,
   commentsRevision = 0,
 }: DiagramPageProps) {
+  const { locked, setRoomLocked } = useRoomPageLock(page, onPageChanged);
+  const member = useContentMember(accessMember, locked);
   const [bundle, setBundle] = useState<NetworkCollaborationBundle | null>(null);
   const [ready, setReady] = useState(false);
   const [status, setStatus] = useState<"offline" | "connecting" | "connected">("connecting");
@@ -1219,7 +1222,6 @@ export function DiagramPage({
     () => false,
   );
   const [sizeWarning, setSizeWarning] = useState<{ bytes: number; readOnly: boolean } | null>(null);
-  const [roomLocked, setRoomLocked] = useState(false);
   const title = titleEdit.pageId === page.id && titleEdit.revision === page.revision ? titleEdit.value : page.title;
   useEffect(() => {
     const next = createNetworkCollaboration(page.id, page.contentEpoch, setStatus);
@@ -1281,7 +1283,7 @@ export function DiagramPage({
       reconciler.destroy();
       next.destroy();
     };
-  }, [onAccessDenied, onPageUnavailable, onPageChanged, notices, page.contentEpoch, page.id]);
+  }, [onAccessDenied, onPageUnavailable, onPageChanged, notices, page.contentEpoch, page.id, setRoomLocked]);
   useEffect(() => {
     const path = pagePrefetchPaths(page.id).comments;
     void prefetchedOrFetch<{ threads: CommentThread[] }>(path, `${path}?revision=${commentsRevision}`)
@@ -1292,13 +1294,7 @@ export function DiagramPage({
   const connected = status === "connected" && Boolean(bundle?.synced) && ready;
   const online = useOnlineStatus();
   const editable =
-    online &&
-    member.role !== "viewer" &&
-    !roomLocked &&
-    connected &&
-    !sizeWarning?.readOnly &&
-    !schemaUpgrade &&
-    !restoreQuarantine;
+    online && member.role !== "viewer" && connected && !sizeWarning?.readOnly && !schemaUpgrade && !restoreQuarantine;
 
   async function saveTitle() {
     const normalized = title.trim() || "Untitled";
