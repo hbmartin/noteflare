@@ -11,7 +11,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import * as Y from "yjs";
 import { enrollAccount } from "../../tests/helpers/security";
 import type { Page } from "../shared/types";
-import type { ConnectionAuth } from "./document";
+import { ensurePageLockSchema, type ConnectionAuth } from "./document";
 import type { Env } from "./env";
 import worker from "./index";
 
@@ -225,6 +225,33 @@ describe("page lock", () => {
     flushPendingUpdates(): void;
   };
 
+  /** Opens a live connection to a page's room and records what it receives. */
+  async function openRoom(cookie: string, page: Page) {
+    const name = `${page.id}~${page.contentEpoch}`;
+    const response = await SELF.fetch(
+      request(cookie, `/parties/document/${name}`, "GET", undefined, { Upgrade: "websocket" }),
+    );
+    expect(response.status).toBe(101);
+    const socket = response.webSocket!;
+    const notices: Array<{ locked: boolean; revision: number }> = [];
+    let binaryFrames = 0;
+    socket.addEventListener("message", (event) => {
+      if (typeof event.data !== "string") {
+        binaryFrames += 1;
+        return;
+      }
+      const value = JSON.parse(event.data.replace(/^__YPS:/, "")) as {
+        type?: string;
+        locked: boolean;
+        revision: number;
+      };
+      if (value.type === "page-lock") notices.push({ locked: value.locked, revision: value.revision });
+    });
+    socket.accept();
+    await eventually(() => (notices.length ? true : undefined));
+    return { socket, notices, binaryFrames: () => binaryFrames, room: env.DOCUMENT.getByName(name) };
+  }
+
   /**
    * Opens a diagram, locks it, and sends an edit and a barrier the locked room drops and holds back, as a browser
    * that has not yet heard about the lock would. Then unlocks it and waits for the room's resync request.
@@ -381,6 +408,44 @@ describe("page lock", () => {
     socket.send(`__YPS:${JSON.stringify({ type: "document-update-barrier", generation: 1 })}`);
     expect(await eventually(() => closeCode)).toBe(1011);
     expect(strings.filter((message) => message.includes("document-update-ack"))).toEqual([]);
+  });
+
+  it("keeps the room's lock table writable by the previous release", async () => {
+    const { cookie } = await bootstrap();
+    const live = await openRoom(cookie, await createPage(cookie, "diagram"));
+    // The previous release inserts three positional values. A fourth column, even with a default, rejects them.
+    const previousInsert = (storage: SqlStorage) =>
+      storage.exec(
+        "INSERT INTO realtime_page_lock VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET locked=excluded.locked,generation=excluded.generation",
+        1,
+        99,
+      );
+    await runInDurableObject(live.room, (_room, state) => {
+      previousInsert(state.storage.sql);
+    });
+
+    // A room the release before this one opened has the revision as a fourth column. It moves out on start.
+    await runInDurableObject(live.room, (_room, state) => {
+      const sql = state.storage.sql;
+      sql.exec("DROP TABLE realtime_page_lock");
+      sql.exec("DROP TABLE realtime_page_lock_revision");
+      sql.exec(
+        "CREATE TABLE realtime_page_lock(id INTEGER PRIMARY KEY CHECK(id=1),locked INTEGER NOT NULL,generation INTEGER NOT NULL,revision INTEGER NOT NULL DEFAULT 0)",
+      );
+      sql.exec("INSERT INTO realtime_page_lock VALUES(1,1,5,7)");
+      ensurePageLockSchema(sql);
+      expect(
+        sql
+          .exec<{ name: string }>("PRAGMA table_info(realtime_page_lock)")
+          .toArray()
+          .map((column) => column.name),
+      ).toEqual(["id", "locked", "generation"]);
+      expect(sql.exec("SELECT locked,generation,revision FROM realtime_page_lock_revision").toArray()).toEqual([
+        { locked: 1, generation: 5, revision: 7 },
+      ]);
+      previousInsert(sql);
+    });
+    live.socket.close();
   });
 
   it("rejects table writes while the table page is locked", async () => {

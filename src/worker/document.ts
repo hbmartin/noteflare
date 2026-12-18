@@ -117,6 +117,34 @@ function syncStep1Message(doc: Y.Doc) {
   return message;
 }
 
+/**
+ * The page lock as of a live-access generation. A newer grant or a reread after a page-scoped revocation replaces
+ * it; an older one never does. realtime_page_lock keeps the three columns earlier releases insert positionally, so a
+ * rollback can still write it. The page revision the lock was read at, which browsers compare with page metadata,
+ * lives in realtime_page_lock_revision with the lock it describes. A lock written by a release that doesn't know
+ * about revisions no longer matches that row, and its revision reads as 0.
+ */
+export function ensurePageLockSchema(sql: SqlStorage) {
+  sql.exec(
+    "CREATE TABLE IF NOT EXISTS realtime_page_lock(id INTEGER PRIMARY KEY CHECK(id=1),locked INTEGER NOT NULL,generation INTEGER NOT NULL)",
+  );
+  sql.exec(
+    "CREATE TABLE IF NOT EXISTS realtime_page_lock_revision(id INTEGER PRIMARY KEY CHECK(id=1),locked INTEGER NOT NULL,generation INTEGER NOT NULL,revision INTEGER NOT NULL)",
+  );
+  // One release kept the revision as a fourth column, which the positional inserts of earlier releases reject.
+  if (
+    sql
+      .exec<{ name: string }>("PRAGMA table_info(realtime_page_lock)")
+      .toArray()
+      .some((column) => column.name === "revision")
+  ) {
+    sql.exec(
+      "INSERT OR REPLACE INTO realtime_page_lock_revision(id,locked,generation,revision) SELECT 1,locked,generation,revision FROM realtime_page_lock WHERE id=1",
+    );
+    sql.exec("ALTER TABLE realtime_page_lock DROP COLUMN revision");
+  }
+}
+
 function uuidFromHash(hash: string) {
   const value = `${hash.slice(0, 12)}5${hash.slice(13, 16)}a${hash.slice(17, 32)}`;
   return `${value.slice(0, 8)}-${value.slice(8, 12)}-${value.slice(12, 16)}-${value.slice(16, 20)}-${value.slice(20, 32)}`;
@@ -806,20 +834,7 @@ export class Document extends YServer {
       "CREATE TABLE IF NOT EXISTS realtime_access_fence(id INTEGER PRIMARY KEY,generation INTEGER NOT NULL); INSERT OR IGNORE INTO realtime_access_fence VALUES(1,0)",
     );
     this.state.storage.sql.exec(SUBJECT_FENCES_DDL);
-    // The page lock as of a live-access generation. A newer grant or a reread
-    // after a page-scoped revocation replaces it; an older one never does.
-    // revision is the page revision the lock was read at, which browsers use
-    // to tell this room's notice apart from newer page metadata.
-    this.state.storage.sql.exec(
-      "CREATE TABLE IF NOT EXISTS realtime_page_lock(id INTEGER PRIMARY KEY CHECK(id=1),locked INTEGER NOT NULL,generation INTEGER NOT NULL,revision INTEGER NOT NULL DEFAULT 0)",
-    );
-    if (
-      !this.state.storage.sql
-        .exec<{ name: string }>("PRAGMA table_info(realtime_page_lock)")
-        .toArray()
-        .some((column) => column.name === "revision")
-    )
-      this.state.storage.sql.exec("ALTER TABLE realtime_page_lock ADD COLUMN revision INTEGER NOT NULL DEFAULT 0");
+    ensurePageLockSchema(this.state.storage.sql);
     this.pageLock = undefined;
     this.observedMentionRoot?.unobserveDeep(this.mentionObserver);
     this.observedMentionDocument?.off("update", this.updateObserver);
@@ -1057,17 +1072,26 @@ export class Document extends YServer {
   }
 
   private pageLocked() {
-    if (this.pageLock === undefined)
-      this.pageLock =
-        this.state.storage.sql
-          .exec<{
-            locked: number;
-            generation: number;
-            revision: number;
-          }>("SELECT locked,generation,revision FROM realtime_page_lock WHERE id=1")
-          .toArray()
-          .map((row) => ({ locked: Boolean(row.locked), generation: row.generation, revision: row.revision }))[0] ??
-        null;
+    if (this.pageLock === undefined) {
+      const sql = this.state.storage.sql;
+      const lock = sql
+        .exec<{ locked: number; generation: number }>("SELECT locked,generation FROM realtime_page_lock WHERE id=1")
+        .toArray()[0];
+      const read = sql
+        .exec<{
+          locked: number;
+          generation: number;
+          revision: number;
+        }>("SELECT locked,generation,revision FROM realtime_page_lock_revision WHERE id=1")
+        .toArray()[0];
+      this.pageLock = lock
+        ? {
+            locked: Boolean(lock.locked),
+            generation: lock.generation,
+            revision: read && read.locked === lock.locked && read.generation === lock.generation ? read.revision : 0,
+          }
+        : null;
+    }
     return Boolean(this.pageLock?.locked);
   }
 
@@ -1083,12 +1107,19 @@ export class Document extends YServer {
       (generation < current.generation || (generation === current.generation && revision < current.revision))
     )
       return false;
-    this.state.storage.sql.exec(
-      "INSERT INTO realtime_page_lock(id,locked,generation,revision) VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET locked=excluded.locked,generation=excluded.generation,revision=excluded.revision",
-      locked ? 1 : 0,
-      generation,
-      revision,
-    );
+    this.state.storage.transactionSync(() => {
+      this.state.storage.sql.exec(
+        "INSERT INTO realtime_page_lock(id,locked,generation) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET locked=excluded.locked,generation=excluded.generation",
+        locked ? 1 : 0,
+        generation,
+      );
+      this.state.storage.sql.exec(
+        "INSERT OR REPLACE INTO realtime_page_lock_revision(id,locked,generation,revision) VALUES(1,?,?,?)",
+        locked ? 1 : 0,
+        generation,
+        revision,
+      );
+    });
     this.pageLock = { locked, generation, revision };
     return before !== locked;
   }
