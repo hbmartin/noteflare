@@ -117,6 +117,34 @@ function syncStep1Message(doc: Y.Doc) {
   return message;
 }
 
+/**
+ * The page lock as of a live-access generation. A newer grant or a reread after a page-scoped revocation replaces
+ * it; an older one never does. realtime_page_lock keeps the three columns earlier releases insert positionally, so a
+ * rollback can still write it. The page revision the lock was read at, which browsers compare with page metadata,
+ * lives in realtime_page_lock_revision with the lock it describes. A lock written by a release that doesn't know
+ * about revisions no longer matches that row, and its revision reads as 0.
+ */
+export function ensurePageLockSchema(sql: SqlStorage) {
+  sql.exec(
+    "CREATE TABLE IF NOT EXISTS realtime_page_lock(id INTEGER PRIMARY KEY CHECK(id=1),locked INTEGER NOT NULL,generation INTEGER NOT NULL)",
+  );
+  sql.exec(
+    "CREATE TABLE IF NOT EXISTS realtime_page_lock_revision(id INTEGER PRIMARY KEY CHECK(id=1),locked INTEGER NOT NULL,generation INTEGER NOT NULL,revision INTEGER NOT NULL)",
+  );
+  // One release kept the revision as a fourth column, which the positional inserts of earlier releases reject.
+  if (
+    sql
+      .exec<{ name: string }>("PRAGMA table_info(realtime_page_lock)")
+      .toArray()
+      .some((column) => column.name === "revision")
+  ) {
+    sql.exec(
+      "INSERT OR REPLACE INTO realtime_page_lock_revision(id,locked,generation,revision) SELECT 1,locked,generation,revision FROM realtime_page_lock WHERE id=1",
+    );
+    sql.exec("ALTER TABLE realtime_page_lock DROP COLUMN revision");
+  }
+}
+
 function uuidFromHash(hash: string) {
   const value = `${hash.slice(0, 12)}5${hash.slice(13, 16)}a${hash.slice(17, 32)}`;
   return `${value.slice(0, 8)}-${value.slice(8, 12)}-${value.slice(12, 16)}-${value.slice(16, 20)}-${value.slice(20, 32)}`;
@@ -806,20 +834,7 @@ export class Document extends YServer {
       "CREATE TABLE IF NOT EXISTS realtime_access_fence(id INTEGER PRIMARY KEY,generation INTEGER NOT NULL); INSERT OR IGNORE INTO realtime_access_fence VALUES(1,0)",
     );
     this.state.storage.sql.exec(SUBJECT_FENCES_DDL);
-    // The page lock as of a live-access generation. A newer grant or a reread
-    // after a page-scoped revocation replaces it; an older one never does.
-    // revision is the page revision the lock was read at, which browsers use
-    // to tell this room's notice apart from newer page metadata.
-    this.state.storage.sql.exec(
-      "CREATE TABLE IF NOT EXISTS realtime_page_lock(id INTEGER PRIMARY KEY CHECK(id=1),locked INTEGER NOT NULL,generation INTEGER NOT NULL,revision INTEGER NOT NULL DEFAULT 0)",
-    );
-    if (
-      !this.state.storage.sql
-        .exec<{ name: string }>("PRAGMA table_info(realtime_page_lock)")
-        .toArray()
-        .some((column) => column.name === "revision")
-    )
-      this.state.storage.sql.exec("ALTER TABLE realtime_page_lock ADD COLUMN revision INTEGER NOT NULL DEFAULT 0");
+    ensurePageLockSchema(this.state.storage.sql);
     this.pageLock = undefined;
     this.observedMentionRoot?.unobserveDeep(this.mentionObserver);
     this.observedMentionDocument?.off("update", this.updateObserver);
@@ -1057,60 +1072,78 @@ export class Document extends YServer {
   }
 
   private pageLocked() {
-    if (this.pageLock === undefined)
-      this.pageLock =
-        this.state.storage.sql
-          .exec<{
-            locked: number;
-            generation: number;
-            revision: number;
-          }>("SELECT locked,generation,revision FROM realtime_page_lock WHERE id=1")
-          .toArray()
-          .map((row) => ({ locked: Boolean(row.locked), generation: row.generation, revision: row.revision }))[0] ??
-        null;
+    if (this.pageLock === undefined) {
+      const sql = this.state.storage.sql;
+      const lock = sql
+        .exec<{ locked: number; generation: number }>("SELECT locked,generation FROM realtime_page_lock WHERE id=1")
+        .toArray()[0];
+      const read = sql
+        .exec<{
+          locked: number;
+          generation: number;
+          revision: number;
+        }>("SELECT locked,generation,revision FROM realtime_page_lock_revision WHERE id=1")
+        .toArray()[0];
+      this.pageLock = lock
+        ? {
+            locked: Boolean(lock.locked),
+            generation: lock.generation,
+            revision: read && read.locked === lock.locked && read.generation === lock.generation ? read.revision : 0,
+          }
+        : null;
+    }
     return Boolean(this.pageLock?.locked);
   }
 
   /**
-   * Records a lock state no older than the current one and reports whether the lock changed. Within one
-   * generation, a read at a lower page revision is older.
+   * Records a lock state no older than the current one; within one generation, a read at a lower page revision is
+   * older. Open editors hear about a lock change, and also about a newer revision with the same lock: a browser may
+   * hold metadata newer than the room's last notice, and would otherwise ignore that notice until its metadata
+   * caught up. Only an unlock asks the connections the lock interrupted to resync. A joining connection is told
+   * separately, so it is left out of the broadcast.
    */
-  private recordPageLock(locked: boolean, generation: number, revision: number) {
+  private recordPageLock(locked: boolean, generation: number, revision: number, joining?: Connection) {
     const before = this.pageLocked();
     const current = this.pageLock;
     if (
       current &&
       (generation < current.generation || (generation === current.generation && revision < current.revision))
     )
-      return false;
-    this.state.storage.sql.exec(
-      "INSERT INTO realtime_page_lock(id,locked,generation,revision) VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET locked=excluded.locked,generation=excluded.generation,revision=excluded.revision",
-      locked ? 1 : 0,
-      generation,
-      revision,
-    );
+      return;
+    this.state.storage.transactionSync(() => {
+      this.state.storage.sql.exec(
+        "INSERT INTO realtime_page_lock(id,locked,generation) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET locked=excluded.locked,generation=excluded.generation",
+        locked ? 1 : 0,
+        generation,
+      );
+      this.state.storage.sql.exec(
+        "INSERT OR REPLACE INTO realtime_page_lock_revision(id,locked,generation,revision) VALUES(1,?,?,?)",
+        locked ? 1 : 0,
+        generation,
+        revision,
+      );
+    });
     this.pageLock = { locked, generation, revision };
-    return before !== locked;
+    if (before !== locked || revision > (current?.revision ?? -1)) this.announcePageLock(undefined, joining);
+    if (before && !locked) this.requestLockResyncs();
   }
 
   /**
    * The notice carries the page revision the lock was read at, so a browser can tell which of it and page metadata
    * is newer.
    */
-  private announcePageLock(connection?: Connection<ConnectionAuth>) {
+  private announcePageLock(connection?: Connection<ConnectionAuth>, exclude?: Connection) {
     const message = JSON.stringify({
       type: "page-lock",
       locked: this.pageLocked(),
       revision: this.pageLock?.revision ?? 0,
     });
     if (connection) this.sendCustomMessage(connection, message);
-    else this.broadcastCustomMessage(message);
+    else this.broadcastCustomMessage(message, exclude);
   }
 
-  /** Tells every connection about a lock change and, on unlock, asks each one the lock interrupted to resync. */
-  private pageLockChanged() {
-    this.announcePageLock();
-    if (this.pageLocked()) return;
+  /** After an unlock, asks each connection the lock interrupted for the edits it dropped. */
+  private requestLockResyncs() {
     const request = syncStep1Message(this.document);
     for (const connection of this.getConnections<ConnectionAuth>()) {
       if (connection.state?.lockResync === undefined || this.isReadOnly(connection)) continue;
@@ -1194,7 +1227,7 @@ export class Document extends YServer {
     const lockHeader = context.request.headers.get("x-notes-page-locked");
     if (lockHeader === "1" || lockHeader === "0") {
       const revision = Number(context.request.headers.get("x-notes-page-revision") ?? 0) || 0;
-      if (this.recordPageLock(lockHeader === "1", authGeneration, revision)) this.pageLockChanged();
+      this.recordPageLock(lockHeader === "1", authGeneration, revision, connection);
     }
     const editorCapabilities = (new URL(context.request.url).searchParams.get("editorCapabilities") ?? "")
       .slice(0, 2000)
@@ -1475,8 +1508,7 @@ export class Document extends YServer {
         const page = await this.bindings.DB.prepare("SELECT locked_at,revision FROM pages WHERE id=?")
           .bind(this.ids.pageId)
           .first<{ locked_at: number | null; revision: number }>();
-        if (page && this.recordPageLock(page.locked_at !== null, lock.generation, page.revision))
-          this.pageLockChanged();
+        if (page) this.recordPageLock(page.locked_at !== null, lock.generation, page.revision);
       }
       pruneSubjectFences(
         this.state.storage.sql,

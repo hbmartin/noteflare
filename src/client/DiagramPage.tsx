@@ -1200,7 +1200,7 @@ export function DiagramPage({
   backlinksRevision,
   commentsRevision = 0,
 }: DiagramPageProps) {
-  const { locked, followRoomLock } = useRoomPageLock(page, onPageChanged);
+  const { locked, metadataCurrent, followRoomLock } = useRoomPageLock(page, onPageChanged);
   const member = useContentMember(accessMember, locked);
   const [bundle, setBundle] = useState<NetworkCollaborationBundle | null>(null);
   const [ready, setReady] = useState(false);
@@ -1385,10 +1385,11 @@ export function DiagramPage({
             className="page-title diagram-title"
             aria-label="Page title"
             value={title}
-            // The title saves against the page revision, so it waits for page metadata to show the unlock. Otherwise
-            // a draft started on the room's notice would be keyed to the locked revision and dropped when the
-            // unlock's revision arrives. The canvas edits through the room and follows its notice at once.
-            readOnly={member.role === "viewer" || Boolean(page.lock) || !connected}
+            // The title draft is keyed to the page revision and saved against it, so the title waits until page
+            // metadata is unlocked and has caught up with every lock change the room has announced. Otherwise a
+            // draft started under an older revision would be dropped when the newer one arrives. The canvas edits
+            // through the room and follows its notice at once.
+            readOnly={member.role === "viewer" || Boolean(page.lock) || !metadataCurrent || !connected}
             onChange={(event) => setTitleEdit({ pageId: page.id, revision: page.revision, value: event.target.value })}
             onBlur={() => void saveTitle()}
             onKeyDown={(event) => {

@@ -244,9 +244,8 @@ it("reloads the page when its room reports an unlock the page tree has not caugh
   expect(onPageChanged).toHaveBeenCalledWith(unlocked);
 });
 
-it("lets the canvas follow the room's unlock at once but keeps the title read-only until page metadata does", async () => {
-  const lockedPage = { ...page, lock: { at: 1, by: "owner" } } as Page;
-  const unlocked = { ...page, revision: 2, lock: null };
+/** Shows a diagram whose canvas renders and connects, and returns a way to send room messages and new metadata. */
+async function showCanvas(initial: Page) {
   // The canvas renders once the bundle is ready, so it needs a layout observer and presence.
   vi.stubGlobal(
     "ResizeObserver",
@@ -279,22 +278,44 @@ it("lets the canvas follow the room's unlock at once but keeps the title read-on
     onAccessDenied: vi.fn(),
     onSelectPage: vi.fn(),
   };
-  const view = render(<DiagramPage {...props} page={lockedPage} />);
+  const view = render(<DiagramPage {...props} page={initial} />);
   await act(async () => reportStatus("connected"));
-  const title = screen.getByRole("textbox", { name: "Page title" });
-  const process = screen.getByRole("button", { name: /Process/ });
+  return {
+    title: screen.getByRole("textbox", { name: "Page title" }),
+    process: screen.getByRole("button", { name: /Process/ }),
+    notice: (locked: boolean, revision: number) =>
+      act(async () => next.emit("custom-message", JSON.stringify({ type: "page-lock", locked, revision }))),
+    metadata: (current: Page) => view.rerender(<DiagramPage {...props} page={current} />),
+  };
+}
+
+it("lets the canvas follow the room's unlock at once but keeps the title read-only until page metadata does", async () => {
+  const unlocked = { ...page, revision: 2, lock: null };
+  const { title, process, notice, metadata } = await showCanvas({ ...page, lock: { at: 1, by: "owner" } } as Page);
   expect(title).toHaveAttribute("readonly");
   expect(process).toBeDisabled();
 
-  await act(async () =>
-    next.emit("custom-message", JSON.stringify({ type: "page-lock", locked: false, revision: unlocked.revision })),
-  );
+  await notice(false, unlocked.revision);
   expect(process).toBeEnabled();
   // A draft typed now would be keyed to the locked revision and lost when the unlock's revision arrives.
   expect(title).toHaveAttribute("readonly");
 
-  view.rerender(<DiagramPage {...props} page={unlocked} />);
+  metadata(unlocked);
   expect(title).not.toHaveAttribute("readonly");
   fireEvent.change(title, { target: { value: "Renamed after the unlock" } });
   expect(title).toHaveValue("Renamed after the unlock");
+});
+
+it("keeps the title read-only through a lock and unlock that metadata has not seen yet", async () => {
+  const { title, process, notice, metadata } = await showCanvas(page);
+  expect(title).not.toHaveAttribute("readonly");
+  // Metadata still shows the page unlocked at revision 1 when the room announces a lock and an unlock.
+  await notice(true, 2);
+  expect(process).toBeDisabled();
+  await notice(false, 3);
+  expect(process).toBeEnabled();
+  // Both sources say unlocked, but a draft would be keyed to revision 1 and dropped when revision 3 arrives.
+  expect(title).toHaveAttribute("readonly");
+  metadata({ ...page, revision: 3 });
+  expect(title).not.toHaveAttribute("readonly");
 });
