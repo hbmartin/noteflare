@@ -294,7 +294,9 @@ describe("owner sign-outs", () => {
     expect(await signOutMember(env, actor, editor.userId)).toEqual({ count: 0 });
     await addSession(editor.userId, "editor-laptop");
 
-    // The proof is fresh when the request checks it and has lapsed by the time of the delete.
+    // The proof is fresh by the Worker's clock and has lapsed by SQLite's, as when it expires between the request's
+    // check and the batch. It cannot expire between the batch's two statements and still pass: the check runs
+    // after the delete, so a proof the delete refused is refused by the check too.
     const verifiedAt = Date.now() - 6 * 60_000;
     await env.DB.prepare("UPDATE session_security SET verified_at=? WHERE user_id=?")
       .bind(verifiedAt, owner.userId)

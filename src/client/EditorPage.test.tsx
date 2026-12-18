@@ -299,13 +299,52 @@ describe("EditorPage close reconciliation", () => {
     const title = screen.getByRole("textbox", { name: "Page title" });
     expect(title).not.toHaveAttribute("readonly");
     const customMessage = mocks.handlers.get("custom-message")!;
-    await act(async () => customMessage(JSON.stringify({ type: "page-lock", locked: true })));
+    await act(async () => customMessage(JSON.stringify({ type: "page-lock", locked: true, revision: 2 })));
     expect(title).toHaveAttribute("readonly");
-    await act(async () => customMessage(JSON.stringify({ type: "page-lock", locked: "yes" })));
+    await act(async () => customMessage(JSON.stringify({ type: "page-lock", locked: "yes", revision: 3 })));
     expect(title).toHaveAttribute("readonly");
-    await act(async () => customMessage(JSON.stringify({ type: "page-lock", locked: false })));
+    await act(async () => customMessage(JSON.stringify({ type: "page-lock", locked: false, revision: 3 })));
     expect(title).not.toHaveAttribute("readonly");
     expect(mocks.provider.connect).not.toHaveBeenCalled();
+  });
+
+  it("follows whichever of the room's lock notice and page metadata is newer, in either order", async () => {
+    mocks.api.mockResolvedValue({ page });
+    const props = {
+      member,
+      onPageChanged: vi.fn(),
+      onPageUnavailable: vi.fn(),
+      onAccessDenied: vi.fn(),
+      onSelectPage: vi.fn(),
+      backlinksRevision: 0,
+    };
+    const lockedPage = { ...page, lock: { at: 1, by: "user" }, revision: page.revision + 1 };
+    const unlockedPage = { ...page, revision: page.revision + 2 };
+    const view = render(<EditorPage {...props} page={page} />);
+    await act(async () => Promise.resolve());
+    const title = screen.getByRole("textbox", { name: "Page title" });
+    const customMessage = mocks.handlers.get("custom-message")!;
+    const notice = (locked: boolean, revision?: number) =>
+      act(async () => customMessage(JSON.stringify({ type: "page-lock", locked, revision })));
+
+    // The room's notice on connecting arrives, then metadata for a lock the room has not heard about yet.
+    await notice(false, page.revision);
+    expect(title).not.toHaveAttribute("readonly");
+    view.rerender(<EditorPage {...props} page={lockedPage} />);
+    expect(title).toHaveAttribute("readonly");
+    // A notice that predates the lock, or comes from a room too old to say, arrives after the metadata.
+    await notice(false, page.revision);
+    expect(title).toHaveAttribute("readonly");
+    await notice(false);
+    expect(title).toHaveAttribute("readonly");
+    await notice(true, lockedPage.revision);
+    expect(title).toHaveAttribute("readonly");
+
+    // The room's unlock arrives first and wins, then metadata catches up.
+    await notice(false, unlockedPage.revision);
+    expect(title).not.toHaveAttribute("readonly");
+    view.rerender(<EditorPage {...props} page={unlockedPage} />);
+    expect(title).not.toHaveAttribute("readonly");
   });
 
   it("follows the room's unlock when page metadata still says locked, then reloads the page", async () => {
@@ -330,7 +369,9 @@ describe("EditorPage close reconciliation", () => {
     const title = screen.getByRole("textbox", { name: "Page title" });
     expect(title).toHaveAttribute("readonly");
     const customMessage = mocks.handlers.get("custom-message")!;
-    await act(async () => customMessage(JSON.stringify({ type: "page-lock", locked: false })));
+    await act(async () =>
+      customMessage(JSON.stringify({ type: "page-lock", locked: false, revision: unlocked.revision })),
+    );
     // The member's own role comes back without waiting for the page tree.
     expect(title).not.toHaveAttribute("readonly");
     await vi.waitFor(() => expect(onPageChanged).toHaveBeenCalledWith(unlocked), { timeout: 3_000 });

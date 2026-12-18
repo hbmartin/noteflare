@@ -236,8 +236,65 @@ it("reloads the page when its room reports an unlock the page tree has not caugh
       onSelectPage={vi.fn()}
     />,
   );
-  await act(async () => next.emit("custom-message", JSON.stringify({ type: "page-lock", locked: false })));
+  await act(async () =>
+    next.emit("custom-message", JSON.stringify({ type: "page-lock", locked: false, revision: unlocked.revision })),
+  );
   expect(onPageChanged).not.toHaveBeenCalled();
   await act(async () => vi.advanceTimersByTimeAsync(1_000));
   expect(onPageChanged).toHaveBeenCalledWith(unlocked);
+});
+
+it("lets the canvas follow the room's unlock at once but keeps the title read-only until page metadata does", async () => {
+  const lockedPage = { ...page, lock: { at: 1, by: "owner" } } as Page;
+  const unlocked = { ...page, revision: 2, lock: null };
+  // The canvas renders once the bundle is ready, so it needs a layout observer and presence.
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    },
+  );
+  const base = bundle(() => {});
+  const next = {
+    ...base,
+    ready: Promise.resolve(),
+    provider: {
+      ...base.provider,
+      awareness: { clientID: 1, getStates: () => new Map(), setLocalStateField: vi.fn(), on: vi.fn(), off: vi.fn() },
+    },
+  };
+  let reportStatus: (state: "offline" | "connecting" | "connected") => void = () => {};
+  vi.mocked(createNetworkCollaboration).mockImplementation((_pageId, _epoch, onStatus) => {
+    reportStatus = onStatus;
+    return next as unknown as ReturnType<typeof createNetworkCollaboration>;
+  });
+  const props = {
+    restoreOwner: new DiagramRestoreOwner(),
+    member,
+    backlinksRevision: 0,
+    onPageChanged: vi.fn(),
+    onPageUnavailable: vi.fn(),
+    onAccessDenied: vi.fn(),
+    onSelectPage: vi.fn(),
+  };
+  const view = render(<DiagramPage {...props} page={lockedPage} />);
+  await act(async () => reportStatus("connected"));
+  const title = screen.getByRole("textbox", { name: "Page title" });
+  const process = screen.getByRole("button", { name: /Process/ });
+  expect(title).toHaveAttribute("readonly");
+  expect(process).toBeDisabled();
+
+  await act(async () =>
+    next.emit("custom-message", JSON.stringify({ type: "page-lock", locked: false, revision: unlocked.revision })),
+  );
+  expect(process).toBeEnabled();
+  // A draft typed now would be keyed to the locked revision and lost when the unlock's revision arrives.
+  expect(title).toHaveAttribute("readonly");
+
+  view.rerender(<DiagramPage {...props} page={unlocked} />);
+  expect(title).not.toHaveAttribute("readonly");
+  fireEvent.change(title, { target: { value: "Renamed after the unlock" } });
+  expect(title).toHaveValue("Renamed after the unlock");
 });

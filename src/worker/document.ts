@@ -74,13 +74,31 @@ const SYNC_STEP1 = 0;
 const SYNC_STEP2 = 1;
 const SYNC_UPDATE = 2;
 
+function messageBytes(message: Exclude<WSMessage, string>) {
+  return message instanceof ArrayBuffer
+    ? new Uint8Array(message)
+    : new Uint8Array(message.buffer, message.byteOffset, message.byteLength);
+}
+
 function syncType(message: WSMessage) {
   if (typeof message === "string") return null;
-  const bytes =
-    message instanceof ArrayBuffer
-      ? new Uint8Array(message)
-      : new Uint8Array(message.buffer, message.byteOffset, message.byteLength);
+  const bytes = messageBytes(message);
   return bytes.length > 1 && bytes[0] === SYNC_MESSAGE ? bytes[1]! : null;
+}
+
+/** The update a sync step 2 or update message carries. Throws when the frame is malformed. */
+function syncPayload(message: Exclude<WSMessage, string>) {
+  const bytes = messageBytes(message);
+  let offset = 2;
+  let length = 0;
+  for (let shift = 0; ; shift += 7) {
+    if (offset >= bytes.length || shift > 28) throw new Error("Malformed sync message.");
+    const byte = bytes[offset++]!;
+    length += (byte & 127) * 2 ** shift;
+    if (byte < 128) break;
+  }
+  if (offset + length > bytes.length) throw new Error("Malformed sync message.");
+  return bytes.subarray(offset, offset + length);
 }
 
 /** Asks a browser for every update the room is missing; it answers with a sync step 2. */
@@ -737,7 +755,7 @@ export class Document extends YServer {
   private pendingAuthors = new Set<string>();
   private requiredCapabilities: string[] | null = null;
   /** Lazily loaded from realtime_page_lock; null when the room has never seen the lock. */
-  private pageLock: { locked: boolean; generation: number } | null | undefined = undefined;
+  private pageLock: { locked: boolean; generation: number; revision: number } | null | undefined = undefined;
   private pendingMentionActors = new Map<string, string | null>();
   private mentionTracker: MentionTargetTracker | null = null;
   private observedMentionRoot: Y.XmlFragment | Y.Map<Y.Map<unknown>> | null = null;
@@ -790,9 +808,18 @@ export class Document extends YServer {
     this.state.storage.sql.exec(SUBJECT_FENCES_DDL);
     // The page lock as of a live-access generation. A newer grant or a reread
     // after a page-scoped revocation replaces it; an older one never does.
+    // revision is the page revision the lock was read at, which browsers use
+    // to tell this room's notice apart from newer page metadata.
     this.state.storage.sql.exec(
-      "CREATE TABLE IF NOT EXISTS realtime_page_lock(id INTEGER PRIMARY KEY CHECK(id=1),locked INTEGER NOT NULL,generation INTEGER NOT NULL)",
+      "CREATE TABLE IF NOT EXISTS realtime_page_lock(id INTEGER PRIMARY KEY CHECK(id=1),locked INTEGER NOT NULL,generation INTEGER NOT NULL,revision INTEGER NOT NULL DEFAULT 0)",
     );
+    if (
+      !this.state.storage.sql
+        .exec<{ name: string }>("PRAGMA table_info(realtime_page_lock)")
+        .toArray()
+        .some((column) => column.name === "revision")
+    )
+      this.state.storage.sql.exec("ALTER TABLE realtime_page_lock ADD COLUMN revision INTEGER NOT NULL DEFAULT 0");
     this.pageLock = undefined;
     this.observedMentionRoot?.unobserveDeep(this.mentionObserver);
     this.observedMentionDocument?.off("update", this.updateObserver);
@@ -1033,27 +1060,49 @@ export class Document extends YServer {
     if (this.pageLock === undefined)
       this.pageLock =
         this.state.storage.sql
-          .exec<{ locked: number; generation: number }>("SELECT locked,generation FROM realtime_page_lock WHERE id=1")
+          .exec<{
+            locked: number;
+            generation: number;
+            revision: number;
+          }>("SELECT locked,generation,revision FROM realtime_page_lock WHERE id=1")
           .toArray()
-          .map((row) => ({ locked: Boolean(row.locked), generation: row.generation }))[0] ?? null;
+          .map((row) => ({ locked: Boolean(row.locked), generation: row.generation, revision: row.revision }))[0] ??
+        null;
     return Boolean(this.pageLock?.locked);
   }
 
-  /** Records a lock state no older than the current one and reports whether it changed. */
-  private recordPageLock(locked: boolean, generation: number) {
+  /**
+   * Records a lock state no older than the current one and reports whether the lock changed. Within one
+   * generation, a read at a lower page revision is older.
+   */
+  private recordPageLock(locked: boolean, generation: number, revision: number) {
     const before = this.pageLocked();
-    if (this.pageLock && generation < this.pageLock.generation) return false;
+    const current = this.pageLock;
+    if (
+      current &&
+      (generation < current.generation || (generation === current.generation && revision < current.revision))
+    )
+      return false;
     this.state.storage.sql.exec(
-      "INSERT INTO realtime_page_lock VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET locked=excluded.locked,generation=excluded.generation",
+      "INSERT INTO realtime_page_lock(id,locked,generation,revision) VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET locked=excluded.locked,generation=excluded.generation,revision=excluded.revision",
       locked ? 1 : 0,
       generation,
+      revision,
     );
-    this.pageLock = { locked, generation };
+    this.pageLock = { locked, generation, revision };
     return before !== locked;
   }
 
+  /**
+   * The notice carries the page revision the lock was read at, so a browser can tell which of it and page metadata
+   * is newer.
+   */
   private announcePageLock(connection?: Connection<ConnectionAuth>) {
-    const message = JSON.stringify({ type: "page-lock", locked: this.pageLocked() });
+    const message = JSON.stringify({
+      type: "page-lock",
+      locked: this.pageLocked(),
+      revision: this.pageLock?.revision ?? 0,
+    });
     if (connection) this.sendCustomMessage(connection, message);
     else this.broadcastCustomMessage(message);
   }
@@ -1085,13 +1134,36 @@ export class Document extends YServer {
     });
   }
 
-  /** The browser's resync reply has been applied: acknowledge the barrier the lock held back. */
+  /**
+   * The browser's resync reply has been applied. Store it, then clear the marker and acknowledge the barrier the
+   * lock held back. If the write fails, the marker stays and nothing is acknowledged.
+   */
   private finishLockResync(connection: Connection<ConnectionAuth>) {
     const barrier = connection.state?.lockResync ?? 0;
+    try {
+      this.flushPendingUpdates();
+    } catch (error) {
+      logger.error(
+        "document.resync.store_failed",
+        "document",
+        "Could not store a resynced update.",
+        { pageId: this.ids.pageId },
+        error,
+      );
+      this.closeUnapplied(connection);
+      return;
+    }
     this.setLockResync(connection, undefined);
-    if (!barrier) return;
-    this.flushPendingUpdates();
-    this.sendCustomMessage(connection, JSON.stringify({ type: "document-update-ack", generation: barrier }));
+    if (barrier)
+      this.sendCustomMessage(connection, JSON.stringify({ type: "document-update-ack", generation: barrier }));
+  }
+
+  /**
+   * Ends a connection whose edits the room could not apply or store. The browser reconnects, resyncs in full and
+   * sends its barrier again, so nothing it had unacknowledged is lost or acknowledged early.
+   */
+  private closeUnapplied(connection: Connection<ConnectionAuth>) {
+    connection.close(1011, "The room could not save these changes. Reconnect to resync.");
   }
 
   override async onConnect(connection: Connection<ConnectionAuth>, context: ConnectionContext) {
@@ -1121,7 +1193,8 @@ export class Document extends YServer {
     // at least as new as any lock change the room learned about before it.
     const lockHeader = context.request.headers.get("x-notes-page-locked");
     if (lockHeader === "1" || lockHeader === "0") {
-      if (this.recordPageLock(lockHeader === "1", authGeneration)) this.pageLockChanged();
+      const revision = Number(context.request.headers.get("x-notes-page-revision") ?? 0) || 0;
+      if (this.recordPageLock(lockHeader === "1", authGeneration, revision)) this.pageLockChanged();
     }
     const editorCapabilities = (new URL(context.request.url).searchParams.get("editorCapabilities") ?? "")
       .slice(0, 2000)
@@ -1225,12 +1298,30 @@ export class Document extends YServer {
     }
     this.warnMissingCapabilities(connection);
     const type = syncType(message);
+    const edit = type === SYNC_STEP2 || type === SYNC_UPDATE;
     // The room drops edits while the page is locked, and the browser learns of the lock only later.
-    if ((type === SYNC_STEP2 || type === SYNC_UPDATE) && this.pageLocked() && state.lockResync === undefined)
-      this.setLockResync(connection, 0);
-    const resyncReply = type === SYNC_STEP2 && state.lockResync !== undefined && !this.isReadOnly(connection);
-    await super.onMessage(connection, message);
-    if (resyncReply) this.finishLockResync(connection);
+    if (edit && this.pageLocked() && state.lockResync === undefined) this.setLockResync(connection, 0);
+    if (!edit || typeof message === "string" || this.isReadOnly(connection)) {
+      await super.onMessage(connection, message);
+      return;
+    }
+    // y-protocols logs and swallows an update it cannot apply, and a later barrier would then acknowledge it. The
+    // room applies edits itself so that a failure ends the connection instead.
+    try {
+      Y.applyUpdate(this.document, syncPayload(message), connection);
+    } catch (error) {
+      logger.error(
+        "document.update.apply_failed",
+        "document",
+        "Could not apply a browser's update.",
+        { pageId: this.ids.pageId },
+        error,
+      );
+      this.closeUnapplied(connection);
+      return;
+    }
+    // A resync reply holds the edits a lock dropped.
+    if (type === SYNC_STEP2 && connection.state?.lockResync !== undefined) this.finishLockResync(connection);
   }
 
   override onCustomMessage(connection: Connection<ConnectionAuth>, message: string) {
@@ -1381,10 +1472,11 @@ export class Document extends YServer {
       if (lock) {
         // A lock switches open editors to read-only in place; nobody reconnects.
         // A failed read is retried by the coordinator before it reports completion.
-        const page = await this.bindings.DB.prepare("SELECT locked_at FROM pages WHERE id=?")
+        const page = await this.bindings.DB.prepare("SELECT locked_at,revision FROM pages WHERE id=?")
           .bind(this.ids.pageId)
-          .first<{ locked_at: number | null }>();
-        if (page && this.recordPageLock(page.locked_at !== null, lock.generation)) this.pageLockChanged();
+          .first<{ locked_at: number | null; revision: number }>();
+        if (page && this.recordPageLock(page.locked_at !== null, lock.generation, page.revision))
+          this.pageLockChanged();
       }
       pruneSubjectFences(
         this.state.storage.sql,

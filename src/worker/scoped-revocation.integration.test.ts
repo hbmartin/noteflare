@@ -1,9 +1,19 @@
-import { abortAllDurableObjects, applyD1Migrations, env, reset, runInDurableObject, SELF } from "cloudflare:test";
+import {
+  abortAllDurableObjects,
+  applyD1Migrations,
+  createExecutionContext,
+  env,
+  reset,
+  runInDurableObject,
+  SELF,
+  waitOnExecutionContext,
+} from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { enrollAccount } from "../../tests/helpers/security";
 import type { Page } from "../shared/types";
 import type { ConnectionAuth } from "./document";
 import { parseRoomRevocation } from "./realtime-fences";
+import worker from "./index";
 import { flushRealtimeRevocations, realtimeAccessStatus } from "./realtime-access";
 
 type Member = { cookie: string; userId: string; workspaceId: string; sessionId: string };
@@ -238,6 +248,48 @@ describe("scoped realtime revocation", () => {
     }
   });
 
+  it("deleting a space grant that does not exist refreshes no one", async () => {
+    const owner = await bootstrap();
+    const member = await invite(owner, "ungranted");
+    const created = await SELF.fetch(
+      request(owner.cookie, "/api/spaces", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: "Unshared plans", visibility: "private" }),
+      }),
+    );
+    const space = (await created.json<{ space: { id: string } }>()).space;
+    const socket = await open(member, `/parties/workspace-events/${owner.workspaceId}`);
+    await outcome(socket);
+    // Waiting on the execution context covers the background refresh each request may send.
+    const change = async (userId: string, init: RequestInit) => {
+      const context = createExecutionContext();
+      const response = await worker.fetch!(
+        request(owner.cookie, `/api/spaces/${space.id}/members/${userId}`, init),
+        env,
+        context,
+      );
+      await waitOnExecutionContext(context);
+      expect(response.status).toBe(200);
+    };
+    await change(member.userId, { method: "DELETE" });
+    await change("no-such-user", { method: "DELETE" });
+    expect(socket.code()).toBeNull();
+    // A real grant still refreshes the member, once.
+    await change(member.userId, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ role: "viewer" }),
+    });
+    await until(() => socket.messages.some((message) => message.type === "workspace-invalidated"));
+    const positions = await runInDurableObject(env.WORKSPACE_EVENTS.getByName(owner.workspaceId), (_room, state) =>
+      state.storage.sql
+        .exec<{ user_id: string; seq: number }>("SELECT user_id, seq FROM workspace_private_event_positions")
+        .toArray(),
+    );
+    expect(positions).toEqual([{ user_id: member.userId, seq: 1 }]);
+  });
+
   it("a role change closes only that member's document, event, and table sockets", async () => {
     const owner = await bootstrap();
     const demoted = await invite(owner, "demoted");
@@ -415,10 +467,24 @@ describe("scoped realtime revocation", () => {
     const joined = await open(editor, `/parties/document/${room}`);
     await outcome(joined);
     expect(lockMessages(joined)).toEqual([true]);
-    await lock(false, locked.revision);
+    const unlocked = await lock(false, locked.revision);
     await until(() => lockMessages(editorSocket).length === 3);
     expect(lockMessages(editorSocket)).toEqual([false, true, false]);
     expect(await readOnly()).toEqual([false, false, false]);
+    // Each notice names the page revision the room read the lock at, so a browser can tell it from newer metadata.
+    const notices = (live: Live) =>
+      live.messages
+        .filter((message) => message.type === "page-lock")
+        .map((message) => ({ locked: message.locked, revision: message.revision }));
+    expect(notices(editorSocket)).toEqual([
+      { locked: false, revision: page.page.revision },
+      { locked: true, revision: locked.revision },
+      { locked: false, revision: unlocked.revision },
+    ]);
+    expect(notices(joined)).toEqual([
+      { locked: true, revision: locked.revision },
+      { locked: false, revision: unlocked.revision },
+    ]);
     expect([editorSocket.code(), ownerSocket.code(), joined.code()]).toEqual([null, null, null]);
   });
 

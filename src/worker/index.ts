@@ -1950,8 +1950,14 @@ app.delete("/api/spaces/:id/members/:userId", async (c) => {
   requireOwner(member);
   const space = await spaceForMember(c.env, member, c.req.param("id"));
   const userId = text(c.req.param("userId"), "userId", 100);
-  await c.env.DB.prepare(`DELETE FROM space_members WHERE space_id = ? AND user_id = ?`).bind(space.id, userId).run();
-  sendUserInvalidation(c, member.workspace.id, [userId]);
+  // D1's change count includes rows triggers touch, so the delete reports the grant it removed instead.
+  const removed = await c.env.DB.prepare(
+    `DELETE FROM space_members WHERE space_id = ? AND user_id = ? RETURNING user_id`,
+  )
+    .bind(space.id, userId)
+    .all<{ user_id: string }>();
+  // Removing a grant that does not exist changes no one's view, so no browser refreshes.
+  if (removed.results.length) sendUserInvalidation(c, member.workspace.id, [userId]);
   return c.json({ ok: true });
 });
 
@@ -7489,6 +7495,7 @@ async function handlePartyRequest(request: Request, env: Env) {
   let connectionRole: Role | null = null;
   // The room applies the page lock itself, so an unlock restores editing in place.
   let pageLocked: boolean | null = null;
+  let pageRevision = 0;
   try {
     assertSameOrigin(request, env.BETTER_AUTH_URL);
     const member = await requireMember(request, env);
@@ -7533,6 +7540,7 @@ async function handlePartyRequest(request: Request, env: Env) {
           ? "viewer"
           : (currentPage.effective_role ?? currentMember.role);
       pageLocked = Boolean(currentPage.locked_at);
+      pageRevision = currentPage.revision;
     } else connectionRole = currentMember.role;
     const placement = locationHint(member.workspace.locationHint ?? undefined);
     // Awaited so a rejection from the room fetch is enveloped and logged
@@ -7550,11 +7558,15 @@ async function handlePartyRequest(request: Request, env: Env) {
           "x-notes-auth-generation",
           "x-notes-session-id",
           "x-notes-page-locked",
+          "x-notes-page-revision",
         ])
           headers.delete(name);
         headers.set("x-notes-user-id", member.user.id);
         headers.set("x-notes-session-id", member.session.id);
-        if (pageLocked !== null) headers.set("x-notes-page-locked", pageLocked ? "1" : "0");
+        if (pageLocked !== null) {
+          headers.set("x-notes-page-locked", pageLocked ? "1" : "0");
+          headers.set("x-notes-page-revision", String(pageRevision));
+        }
         headers.set("x-notes-workspace-id", member.workspace.id);
         headers.set("x-notes-role", connectionRole ?? member.role);
         headers.set("x-notes-expires-at", String(expiresAt));

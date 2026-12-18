@@ -222,7 +222,7 @@ export function EditorPage({
   writingLaunchRequest,
   onWritingLaunchConsumed,
 }: EditorPageProps) {
-  const { locked, setRoomLocked } = useRoomPageLock(page, onPageChanged);
+  const { locked, followRoomLock } = useRoomPageLock(page, onPageChanged);
   const member = useContentMember(accessMember, locked);
   const [bundle, setBundle] = useState<CollaborationBundle | null>(null);
   const [status, setStatus] = useState<"offline" | "connecting" | "connected">("connecting");
@@ -814,8 +814,14 @@ export function EditorPage({
     const customMessage = (message: string) => {
       if (!active || !next) return;
       try {
-        const value = JSON.parse(message) as { type: string; bytes: number; readOnly: boolean; locked?: unknown };
-        if (value.type === "page-lock" && typeof value.locked === "boolean") setRoomLocked(value.locked);
+        const value = JSON.parse(message) as {
+          type: string;
+          bytes: number;
+          readOnly: boolean;
+          locked?: unknown;
+          revision?: unknown;
+        };
+        if (value.type === "page-lock") followRoomLock(value);
         if (value.type === "document-schema-upgrade") setSchemaUpgrade(true);
         if (value.type === "document-size") setSizeWarning(value);
         if (value.type === "document-update-ack" && next && !next.hasUnsyncedChanges) writePending(false);
@@ -954,7 +960,7 @@ export function EditorPage({
     page.contentEpoch,
     recoveryKey,
     replaceRecovery,
-    setRoomLocked,
+    followRoomLock,
     storageRetry,
   ]);
 

@@ -1200,7 +1200,7 @@ export function DiagramPage({
   backlinksRevision,
   commentsRevision = 0,
 }: DiagramPageProps) {
-  const { locked, setRoomLocked } = useRoomPageLock(page, onPageChanged);
+  const { locked, followRoomLock } = useRoomPageLock(page, onPageChanged);
   const member = useContentMember(accessMember, locked);
   const [bundle, setBundle] = useState<NetworkCollaborationBundle | null>(null);
   const [ready, setReady] = useState(false);
@@ -1228,8 +1228,14 @@ export function DiagramPage({
     let active = true;
     const custom = (message: string) => {
       try {
-        const value = JSON.parse(message) as { type?: unknown; bytes?: unknown; readOnly?: unknown; locked?: unknown };
-        if (value.type === "page-lock" && typeof value.locked === "boolean") setRoomLocked(value.locked);
+        const value = JSON.parse(message) as {
+          type?: unknown;
+          bytes?: unknown;
+          readOnly?: unknown;
+          locked?: unknown;
+          revision?: unknown;
+        };
+        if (value.type === "page-lock") followRoomLock(value);
         if (value.type === "document-schema-upgrade") setSchemaUpgrade(true);
         if (value.type === "document-size" && typeof value.bytes === "number")
           setSizeWarning({ bytes: value.bytes, readOnly: value.readOnly === true });
@@ -1283,7 +1289,7 @@ export function DiagramPage({
       reconciler.destroy();
       next.destroy();
     };
-  }, [onAccessDenied, onPageUnavailable, onPageChanged, notices, page.contentEpoch, page.id, setRoomLocked]);
+  }, [onAccessDenied, onPageUnavailable, onPageChanged, notices, page.contentEpoch, page.id, followRoomLock]);
   useEffect(() => {
     const path = pagePrefetchPaths(page.id).comments;
     void prefetchedOrFetch<{ threads: CommentThread[] }>(path, `${path}?revision=${commentsRevision}`)
@@ -1379,7 +1385,10 @@ export function DiagramPage({
             className="page-title diagram-title"
             aria-label="Page title"
             value={title}
-            readOnly={member.role === "viewer" || !connected}
+            // The title saves against the page revision, so it waits for page metadata to show the unlock. Otherwise
+            // a draft started on the room's notice would be keyed to the locked revision and dropped when the
+            // unlock's revision arrives. The canvas edits through the room and follows its notice at once.
+            readOnly={member.role === "viewer" || Boolean(page.lock) || !connected}
             onChange={(event) => setTitleEdit({ pageId: page.id, revision: page.revision, value: event.target.value })}
             onBlur={() => void saveTitle()}
             onKeyDown={(event) => {
