@@ -25,6 +25,7 @@ import {
 import { createContext, useContext, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { DiagramEmbedContext } from "./diagram-embed-context";
 import { BlockLinkControls, BlockLinkSideMenu } from "./block-links";
+import { NotesSideMenu } from "./block-menu";
 import { WritingPanel } from "./WritingPanel";
 import {
   applyWriting,
@@ -2236,7 +2237,7 @@ function MountedCollaborativeEditor({
                 slashMenu={false}
                 emojiPicker={false}
                 formattingToolbar={false}
-                {...(member.features?.blockLinks ? { sideMenu: false } : {})}
+                sideMenu={false}
                 comments={false}
               >
                 <CommentDraftContext.Provider
@@ -2250,7 +2251,7 @@ function MountedCollaborativeEditor({
                   <QuickReactions>
                     <DraftCommentsControllers />
                   </QuickReactions>
-                  {member.features?.blockLinks && <SideMenuController sideMenu={BlockLinkSideMenu} />}
+                  <SideMenuController sideMenu={member.features?.blockLinks ? BlockLinkSideMenu : NotesSideMenu} />
                   <WritingLaunchContext.Provider value={launchWriting}>
                     <FormattingToolbarController formattingToolbar={WritingFormattingToolbar} />
                   </WritingLaunchContext.Provider>

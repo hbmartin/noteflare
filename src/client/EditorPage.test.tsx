@@ -132,6 +132,7 @@ vi.mock("./comment-quick-reactions", () => ({
   QuickReactions: ({ children }: { children: ReactNode }) => children,
 }));
 vi.mock("@blocknote/react", () => ({
+  SideMenuController: () => null,
   getDefaultReactSlashMenuItems: () => [],
   getDefaultReactEmojiPickerItems: async () =>
     ["😀", "😄", "😁"].map((id) => ({ id, onItemClick: () => mocks.emojiPicked(id) })),

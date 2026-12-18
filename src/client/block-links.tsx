@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
 import { SideMenuExtension } from "@blocknote/core/extensions";
-import { AddBlockButton, DragHandleButton, SideMenu, useBlockNoteEditor, useExtensionState } from "@blocknote/react";
+import { useBlockNoteEditor, useComponentsContext, useExtensionState } from "@blocknote/react";
+import { BlockSideMenu } from "./block-menu";
 import type { CollaborationBundle } from "./collaboration";
 
 const COPY_EVENT = "notes:copy-block-link";
@@ -86,22 +87,24 @@ export function keepBlockInView(root: HTMLElement, id: string, duration = KEEP_I
 
 export function BlockLinkSideMenu() {
   const editor = useBlockNoteEditor();
+  const Components = useComponentsContext()!;
   const block = useExtensionState(SideMenuExtension, { editor, selector: (state) => state?.block });
+  const copy = () => {
+    if (block) window.dispatchEvent(new CustomEvent(COPY_EVENT, { detail: block.id }));
+  };
   return (
-    <SideMenu>
-      <AddBlockButton />
-      <DragHandleButton />
-      <button
-        type="button"
-        aria-label="Copy link to block"
-        title="Copy link to block"
-        onClick={() => {
-          if (block) window.dispatchEvent(new CustomEvent(COPY_EVENT, { detail: block.id }));
-        }}
-      >
+    // The menu item keeps the action on touch screens, where only the drag handle shows.
+    <BlockSideMenu
+      menuItems={
+        <Components.Generic.Menu.Item className="bn-menu-item" onClick={copy}>
+          Copy link to block
+        </Components.Generic.Menu.Item>
+      }
+    >
+      <button type="button" aria-label="Copy link to block" title="Copy link to block" onClick={copy}>
         ↗
       </button>
-    </SideMenu>
+    </BlockSideMenu>
   );
 }
 

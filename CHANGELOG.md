@@ -4,6 +4,8 @@ User-visible and operator-relevant changes. The dated summaries below are retros
 
 ## Unreleased
 
+- The block menu behind a block's handle adds **Move up**, **Move down**, **Duplicate** and **Insert below** (after docmost/docmost#2884). Moves swap a block with its neighbour in the same parent, so a block never leaves its list, tab panel or column; duplicates keep nested blocks and get fresh block, table row and footnote ids. Each action is one Undo step. On touch screens the handle now fits the page gutter: before, phones placed it off-screen. Tapping a block shows only the handle, and the menu carries Insert below and, with block links, Copy link to block. Touch dragging is unchanged. No migration is required.
+
 - A block link keeps its target in view while the page settles. Before, images or other content above the block that finished loading during the scroll could push it far off-screen. For up to ten seconds the editor re-centers the block whenever the document's height changes, and it stops as soon as you scroll, click, touch or type. No migration is required.
 
 - Comments have quick reactions. Hovering a comment shows 👍 ❤️ 😄 🎉 👀 ✅ next to the full emoji picker, and one click adds or removes your reaction. Clicking an emoji you already reacted with now removes it; before, the click did nothing. The first click on a comment action in the sidebar is no longer lost when the thread wasn't selected, and comment actions that loaded before the editor connected appear without hovering again. No migration is required.

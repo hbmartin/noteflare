@@ -1057,6 +1057,14 @@ select:focus-visible {
   min-height: 360px;
   font-family: Inter, sans-serif;
 }
+/* Touch screens have no hover to reveal the side menu, and on phones its add and link buttons sit off-screen.
+   Tapping a block shows just the drag handle, which fits the page gutter and opens the block menu, where Insert
+   below and Copy link to block stand in for the hidden buttons. */
+@media (hover: none) {
+  .notes-editor .bn-side-menu > :not([draggable="true"]) {
+    display: none;
+  }
+}
 .editor-callout {
   display: grid;
   grid-template-columns: 34px minmax(0, 1fr) auto;
