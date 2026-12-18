@@ -216,7 +216,20 @@ describe("page lock", () => {
     response.webSocket!.close();
   });
 
-  it("resyncs an editor whose edits a lock dropped before acknowledging them", async () => {
+  type Room = {
+    document: Y.Doc;
+    getConnections(): Iterable<{ state: ConnectionAuth | null }>;
+    isReadOnly(connection: unknown): boolean;
+    onMessage(connection: unknown, message: ArrayBuffer): Promise<void>;
+    onCustomMessage(connection: unknown, message: string): void;
+    flushPendingUpdates(): void;
+  };
+
+  /**
+   * Opens a diagram, locks it, and sends an edit and a barrier the locked room drops and holds back, as a browser
+   * that has not yet heard about the lock would. Then unlocks it and waits for the room's resync request.
+   */
+  async function lockRace() {
     const { cookie } = await bootstrap();
     const page = await createPage(cookie, "diagram");
     const name = `${page.id}~${page.contentEpoch}`;
@@ -226,6 +239,7 @@ describe("page lock", () => {
     expect(response.status).toBe(101);
     const socket = response.webSocket!;
     const received: Array<string | Uint8Array> = [];
+    let closeCode: number | undefined;
     socket.addEventListener("message", (event) => {
       if (typeof event.data === "string") {
         received.push(event.data);
@@ -237,14 +251,10 @@ describe("page lock", () => {
         received[index] = new Uint8Array(bytes);
       });
     });
+    socket.addEventListener("close", (event) => {
+      closeCode = event.code;
+    });
     socket.accept();
-    type Room = {
-      document: Y.Doc;
-      getConnections(): Iterable<{ state: ConnectionAuth | null }>;
-      isReadOnly(connection: unknown): boolean;
-      onMessage(connection: unknown, message: ArrayBuffer): Promise<void>;
-      onCustomMessage(connection: unknown, message: string): void;
-    };
     const stub = env.DOCUMENT.getByName(name);
     const inRoom = <T>(run: (room: Room, connection: { state: ConnectionAuth | null }, storage: SqlStorage) => T) =>
       runInDurableObject(stub, (instance, state) => {
@@ -293,9 +303,13 @@ describe("page lock", () => {
         .find((message): message is Uint8Array => typeof message !== "string" && message[0] === 0 && message[1] === 0),
     );
     expect(acks()).toEqual([]);
-
     // The browser answers the request as y-protocols does, with a sync step 2 holding the missing edits.
     const reply = Y.encodeStateAsUpdate(browser, stateVectorOfStep1(resyncRequest));
+    return { socket, browser, reply, before, inRoom, acks, updateEvents, closed: () => closeCode };
+  }
+
+  it("resyncs an editor whose edits a lock dropped before acknowledging them", async () => {
+    const { socket, browser, reply, before, inRoom, acks, updateEvents } = await lockRace();
     await inRoom(async (room, connection, storage) => {
       await room.onMessage(connection, syncMessage(1, reply));
       expect((room.document.getMap("diagram:nodes").get("first") as Y.Map<string>).get("label")).toBe(
@@ -310,6 +324,63 @@ describe("page lock", () => {
     ]);
     socket.close();
     browser.destroy();
+  });
+
+  it("does not acknowledge a resync reply the room could not apply", async () => {
+    const { browser, inRoom, acks, closed } = await lockRace();
+    // A reply whose update is not valid Yjs. y-protocols would log it and carry on as if it had applied.
+    await inRoom(async (room, connection) => {
+      await room.onMessage(connection, syncMessage(1, new Uint8Array([255, 255, 255])));
+      expect(room.document.getMap("diagram:nodes").has("first")).toBe(false);
+      expect(connection.state?.lockResync).toBe(1);
+    });
+    // The room ends the connection, so the browser reconnects, resyncs in full and sends its barrier again.
+    expect(await eventually(closed)).toBe(1011);
+    expect(acks()).toEqual([]);
+    browser.destroy();
+  });
+
+  it("does not acknowledge a resync reply the room could not store", async () => {
+    const { browser, reply, inRoom, acks, closed } = await lockRace();
+    await inRoom(async (room, connection) => {
+      const flush = room.flushPendingUpdates;
+      room.flushPendingUpdates = () => {
+        throw new Error("Storage is unavailable.");
+      };
+      try {
+        await room.onMessage(connection, syncMessage(1, reply));
+      } finally {
+        room.flushPendingUpdates = flush;
+      }
+      expect(connection.state?.lockResync).toBe(1);
+    });
+    expect(await eventually(closed)).toBe(1011);
+    expect(acks()).toEqual([]);
+    browser.destroy();
+  });
+
+  it("ends a connection whose edit the room could not apply, rather than acknowledging it later", async () => {
+    const { cookie } = await bootstrap();
+    const page = await createPage(cookie, "diagram");
+    const name = `${page.id}~${page.contentEpoch}`;
+    const response = await SELF.fetch(
+      request(cookie, `/parties/document/${name}`, "GET", undefined, { Upgrade: "websocket" }),
+    );
+    const socket = response.webSocket!;
+    const strings: string[] = [];
+    let closeCode: number | undefined;
+    socket.addEventListener("message", (event) => {
+      if (typeof event.data === "string") strings.push(event.data);
+    });
+    socket.addEventListener("close", (event) => {
+      closeCode = event.code;
+    });
+    socket.accept();
+    // A frame whose length runs past its end, then a barrier. Before, the room dropped the frame and acknowledged.
+    socket.send(new Uint8Array([0, 2, 10, 1, 2]));
+    socket.send(`__YPS:${JSON.stringify({ type: "document-update-barrier", generation: 1 })}`);
+    expect(await eventually(() => closeCode)).toBe(1011);
+    expect(strings.filter((message) => message.includes("document-update-ack"))).toEqual([]);
   });
 
   it("rejects table writes while the table page is locked", async () => {

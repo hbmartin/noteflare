@@ -74,13 +74,31 @@ const SYNC_STEP1 = 0;
 const SYNC_STEP2 = 1;
 const SYNC_UPDATE = 2;
 
+function messageBytes(message: Exclude<WSMessage, string>) {
+  return message instanceof ArrayBuffer
+    ? new Uint8Array(message)
+    : new Uint8Array(message.buffer, message.byteOffset, message.byteLength);
+}
+
 function syncType(message: WSMessage) {
   if (typeof message === "string") return null;
-  const bytes =
-    message instanceof ArrayBuffer
-      ? new Uint8Array(message)
-      : new Uint8Array(message.buffer, message.byteOffset, message.byteLength);
+  const bytes = messageBytes(message);
   return bytes.length > 1 && bytes[0] === SYNC_MESSAGE ? bytes[1]! : null;
+}
+
+/** The update a sync step 2 or update message carries. Throws when the frame is malformed. */
+function syncPayload(message: Exclude<WSMessage, string>) {
+  const bytes = messageBytes(message);
+  let offset = 2;
+  let length = 0;
+  for (let shift = 0; ; shift += 7) {
+    if (offset >= bytes.length || shift > 28) throw new Error("Malformed sync message.");
+    const byte = bytes[offset++]!;
+    length += (byte & 127) * 2 ** shift;
+    if (byte < 128) break;
+  }
+  if (offset + length > bytes.length) throw new Error("Malformed sync message.");
+  return bytes.subarray(offset, offset + length);
 }
 
 /** Asks a browser for every update the room is missing; it answers with a sync step 2. */
@@ -1085,13 +1103,36 @@ export class Document extends YServer {
     });
   }
 
-  /** The browser's resync reply has been applied: acknowledge the barrier the lock held back. */
+  /**
+   * The browser's resync reply has been applied. Store it, then clear the marker and acknowledge the barrier the
+   * lock held back. If the write fails, the marker stays and nothing is acknowledged.
+   */
   private finishLockResync(connection: Connection<ConnectionAuth>) {
     const barrier = connection.state?.lockResync ?? 0;
+    try {
+      this.flushPendingUpdates();
+    } catch (error) {
+      logger.error(
+        "document.resync.store_failed",
+        "document",
+        "Could not store a resynced update.",
+        { pageId: this.ids.pageId },
+        error,
+      );
+      this.closeUnapplied(connection);
+      return;
+    }
     this.setLockResync(connection, undefined);
-    if (!barrier) return;
-    this.flushPendingUpdates();
-    this.sendCustomMessage(connection, JSON.stringify({ type: "document-update-ack", generation: barrier }));
+    if (barrier)
+      this.sendCustomMessage(connection, JSON.stringify({ type: "document-update-ack", generation: barrier }));
+  }
+
+  /**
+   * Ends a connection whose edits the room could not apply or store. The browser reconnects, resyncs in full and
+   * sends its barrier again, so nothing it had unacknowledged is lost or acknowledged early.
+   */
+  private closeUnapplied(connection: Connection<ConnectionAuth>) {
+    connection.close(1011, "The room could not save these changes. Reconnect to resync.");
   }
 
   override async onConnect(connection: Connection<ConnectionAuth>, context: ConnectionContext) {
@@ -1225,12 +1266,30 @@ export class Document extends YServer {
     }
     this.warnMissingCapabilities(connection);
     const type = syncType(message);
+    const edit = type === SYNC_STEP2 || type === SYNC_UPDATE;
     // The room drops edits while the page is locked, and the browser learns of the lock only later.
-    if ((type === SYNC_STEP2 || type === SYNC_UPDATE) && this.pageLocked() && state.lockResync === undefined)
-      this.setLockResync(connection, 0);
-    const resyncReply = type === SYNC_STEP2 && state.lockResync !== undefined && !this.isReadOnly(connection);
-    await super.onMessage(connection, message);
-    if (resyncReply) this.finishLockResync(connection);
+    if (edit && this.pageLocked() && state.lockResync === undefined) this.setLockResync(connection, 0);
+    if (!edit || typeof message === "string" || this.isReadOnly(connection)) {
+      await super.onMessage(connection, message);
+      return;
+    }
+    // y-protocols logs and swallows an update it cannot apply, and a later barrier would then acknowledge it. The
+    // room applies edits itself so that a failure ends the connection instead.
+    try {
+      Y.applyUpdate(this.document, syncPayload(message), connection);
+    } catch (error) {
+      logger.error(
+        "document.update.apply_failed",
+        "document",
+        "Could not apply a browser's update.",
+        { pageId: this.ids.pageId },
+        error,
+      );
+      this.closeUnapplied(connection);
+      return;
+    }
+    // A resync reply holds the edits a lock dropped.
+    if (type === SYNC_STEP2 && connection.state?.lockResync !== undefined) this.finishLockResync(connection);
   }
 
   override onCustomMessage(connection: Connection<ConnectionAuth>, message: string) {
