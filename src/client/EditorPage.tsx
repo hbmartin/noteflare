@@ -289,6 +289,8 @@ export function EditorPage({
   const [backlinksOpen, setBacklinksOpen] = useState(false);
   const [schemaUpgrade, setSchemaUpgrade] = useState(false);
   const [sizeWarning, setSizeWarning] = useState<{ bytes: number; readOnly: boolean } | null>(null);
+  // The room reports a page lock as soon as it applies it, ahead of the page list.
+  const [roomLocked, setRoomLocked] = useState(false);
   const recoveryKey = `notes:recovery:${member.user.id}:${member.workspace.id}:${page.id}`;
   const [recovery, setRecovery] = useState<RecoveryEntry[]>(() => {
     const entries = new Map(recoveryEntries(recoveryKey).map((entry) => [entry.key, entry]));
@@ -430,6 +432,7 @@ export function EditorPage({
     status === "connected" &&
     connectionSynced &&
     member.role !== "viewer" &&
+    !roomLocked &&
     !sizeWarning?.readOnly &&
     !schemaUpgrade &&
     !storageError &&
@@ -810,7 +813,8 @@ export function EditorPage({
     const customMessage = (message: string) => {
       if (!active || !next) return;
       try {
-        const value = JSON.parse(message) as { type: string; bytes: number; readOnly: boolean };
+        const value = JSON.parse(message) as { type: string; bytes: number; readOnly: boolean; locked?: unknown };
+        if (value.type === "page-lock" && typeof value.locked === "boolean") setRoomLocked(value.locked);
         if (value.type === "document-schema-upgrade") setSchemaUpgrade(true);
         if (value.type === "document-size") setSizeWarning(value);
         if (value.type === "document-update-ack" && next && !next.hasUnsyncedChanges) writePending(false);

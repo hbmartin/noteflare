@@ -278,7 +278,7 @@ stateDiagram-v2
 
 `WorkspaceEvents` is also a `YServer`, but clients use it as a read-only broadcast channel, not a shared document. It pushes `pages-upserted`, `pages-removed`, `task-list-invalidated`, `workspace-invalidated` and similar events (`WorkspaceEvent` in `src/shared/types.ts`). It keeps durable stream positions, so a reconnecting client can tell whether it missed anything. It holds **no authoritative data**. Losing one costs freshness, not content.
 
-It is also the **fence** for realtime access. D1 triggers on membership and space tables increase a per-workspace revision in `realtime_revocations`. When the request finishes, `withRealtimeAccessTracking` pushes that revision out to every registered room:
+It is also the **fence** for realtime access. D1 triggers on sessions, membership, space, and page-lock changes increase a per-workspace revision in `realtime_revocations`, and record in `realtime_revocation_scopes` whom that revision affects. When the request finishes, `withRealtimeAccessTracking` pushes it out to every registered room:
 
 ```mermaid
 sequenceDiagram
@@ -296,6 +296,15 @@ sequenceDiagram
   WE-->>D1: completed_revision = revision
   Note over D1,WE: If fan-out fails, the cron drains pending revisions,<br/>and new handshakes block until the fence completes
 ```
+
+Each grant carries its user, session, and the revision it was issued at. A room closes a socket only if the workspace fence, or a fence for that socket's user or session, is above that revision:
+
+- **Session**: deleting a session row. Signing out one device leaves the member's other devices connected.
+- **User**: the member's workspace role, space role, or space membership changes.
+- **Workspace**: space visibility, a page moving between spaces, or an account protection reset. These fence everyone, as every revision did before scopes existed.
+- **Page**: locking or unlocking. The page's document room rereads the lock and switches open editors to read-only, or back, in place. Nobody reconnects.
+
+The coordinator reads the scopes for every revision since its last import. A failed read or an oversized batch falls back to a workspace fence. A grant issued before an unrelated revocation still connects. Fences live in each room's SQLite storage, so they survive hibernation. Spent scope rows are pruned once every grant they could stop has expired.
 
 Because WebSocket grants also expire after at most five minutes, a missed fence is bounded in time.
 

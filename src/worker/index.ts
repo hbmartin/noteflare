@@ -7469,6 +7469,8 @@ async function handlePartyRequest(request: Request, env: Env) {
   // been bounded by then, so nothing unvalidated reaches the log.
   let room: string | null = null;
   let connectionRole: Role | null = null;
+  // The room applies the page lock itself, so an unlock restores editing in place.
+  let pageLocked: boolean | null = null;
   try {
     assertSameOrigin(request, env.BETTER_AUTH_URL);
     const member = await requireMember(request, env);
@@ -7487,7 +7489,7 @@ async function handlePartyRequest(request: Request, env: Env) {
         throw new HttpError(409, "stale_epoch", "Reload this page to connect to its current document version.");
       }
       connectionRole =
-        (page.kind === "diagram" && url.searchParams.get("mode") === "read") || page.locked_at
+        page.kind === "diagram" && url.searchParams.get("mode") === "read"
           ? "viewer"
           : (page.effective_role ?? member.role);
     } else {
@@ -7509,9 +7511,10 @@ async function handlePartyRequest(request: Request, env: Env) {
       if (currentPage.content_epoch !== ids.epoch)
         throw new HttpError(409, "stale_epoch", "Reload this document version.");
       connectionRole =
-        (currentPage.kind === "diagram" && url.searchParams.get("mode") === "read") || currentPage.locked_at
+        currentPage.kind === "diagram" && url.searchParams.get("mode") === "read"
           ? "viewer"
           : (currentPage.effective_role ?? currentMember.role);
+      pageLocked = Boolean(currentPage.locked_at);
     } else connectionRole = currentMember.role;
     const placement = locationHint(member.workspace.locationHint ?? undefined);
     // Awaited so a rejection from the room fetch is enveloped and logged
@@ -7527,9 +7530,13 @@ async function handlePartyRequest(request: Request, env: Env) {
           "x-notes-expires-at",
           "x-notes-internal",
           "x-notes-auth-generation",
+          "x-notes-session-id",
+          "x-notes-page-locked",
         ])
           headers.delete(name);
         headers.set("x-notes-user-id", member.user.id);
+        headers.set("x-notes-session-id", member.session.id);
+        if (pageLocked !== null) headers.set("x-notes-page-locked", pageLocked ? "1" : "0");
         headers.set("x-notes-workspace-id", member.workspace.id);
         headers.set("x-notes-role", connectionRole ?? member.role);
         headers.set("x-notes-expires-at", String(expiresAt));

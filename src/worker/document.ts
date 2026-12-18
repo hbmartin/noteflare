@@ -48,6 +48,13 @@ import { broadcastWorkspaceEvent } from "./workspace-events";
 import { webhookEventStatements } from "./webhooks";
 import { logger, recordMetric, traced, withDurableObjectContext } from "./observability";
 import { pageStateSql, spaceEditableSql } from "./page-visibility";
+import {
+  applySubjectFences,
+  parseRoomRevocation,
+  pruneSubjectFences,
+  SUBJECT_FENCES_DDL,
+  subjectFence,
+} from "./realtime-fences";
 
 const COMPACTION_DELAY_MS = 30_000;
 const ALARM_RETRY_DELAY_MS = 5_000;
@@ -68,6 +75,8 @@ function uuidFromHash(hash: string) {
 
 export interface ConnectionAuth {
   userId: string;
+  sessionId?: string;
+  /** The page's own role; a page lock makes every role read-only without changing it. */
   role: "owner" | "editor" | "viewer";
   expiresAt: number;
   authGeneration?: number;
@@ -689,6 +698,8 @@ export class Document extends YServer {
   private pendingAuthorId: string | null = null;
   private pendingAuthors = new Set<string>();
   private requiredCapabilities: string[] | null = null;
+  /** Lazily loaded from realtime_page_lock; null when the room has never seen the lock. */
+  private pageLock: { locked: boolean; generation: number } | null | undefined = undefined;
   private pendingMentionActors = new Map<string, string | null>();
   private mentionTracker: MentionTargetTracker | null = null;
   private observedMentionRoot: Y.XmlFragment | Y.Map<Y.Map<unknown>> | null = null;
@@ -738,6 +749,13 @@ export class Document extends YServer {
     this.state.storage.sql.exec(
       "CREATE TABLE IF NOT EXISTS realtime_access_fence(id INTEGER PRIMARY KEY,generation INTEGER NOT NULL); INSERT OR IGNORE INTO realtime_access_fence VALUES(1,0)",
     );
+    this.state.storage.sql.exec(SUBJECT_FENCES_DDL);
+    // The page lock as of a live-access generation. A newer grant or a reread
+    // after a page-scoped revocation replaces it; an older one never does.
+    this.state.storage.sql.exec(
+      "CREATE TABLE IF NOT EXISTS realtime_page_lock(id INTEGER PRIMARY KEY CHECK(id=1),locked INTEGER NOT NULL,generation INTEGER NOT NULL)",
+    );
+    this.pageLock = undefined;
     this.observedMentionRoot?.unobserveDeep(this.mentionObserver);
     this.observedMentionDocument?.off("update", this.updateObserver);
     this.observedMentionRoot = null;
@@ -961,6 +979,47 @@ export class Document extends YServer {
     return doc;
   }
 
+  /** A grant is fenced by the workspace fence or by its own user or session fence. */
+  private connectionFenced(state: {
+    userId: string;
+    sessionId?: string | undefined;
+    authGeneration?: number | undefined;
+  }) {
+    const workspace = this.state.storage.sql
+      .exec<{ generation: number }>("SELECT generation FROM realtime_access_fence WHERE id=1")
+      .one().generation;
+    return (state.authGeneration ?? 0) < Math.max(workspace, subjectFence(this.state.storage.sql, state));
+  }
+
+  private pageLocked() {
+    if (this.pageLock === undefined)
+      this.pageLock =
+        this.state.storage.sql
+          .exec<{ locked: number; generation: number }>("SELECT locked,generation FROM realtime_page_lock WHERE id=1")
+          .toArray()
+          .map((row) => ({ locked: Boolean(row.locked), generation: row.generation }))[0] ?? null;
+    return Boolean(this.pageLock?.locked);
+  }
+
+  /** Records a lock state no older than the current one and reports whether it changed. */
+  private recordPageLock(locked: boolean, generation: number) {
+    const before = this.pageLocked();
+    if (this.pageLock && generation < this.pageLock.generation) return false;
+    this.state.storage.sql.exec(
+      "INSERT INTO realtime_page_lock VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET locked=excluded.locked,generation=excluded.generation",
+      locked ? 1 : 0,
+      generation,
+    );
+    this.pageLock = { locked, generation };
+    return before !== locked;
+  }
+
+  private announcePageLock(connection?: Connection<ConnectionAuth>) {
+    const message = JSON.stringify({ type: "page-lock", locked: this.pageLocked() });
+    if (connection) this.sendCustomMessage(connection, message);
+    else this.broadcastCustomMessage(message);
+  }
+
   override async onConnect(connection: Connection<ConnectionAuth>, context: ConnectionContext) {
     const connections = Array.from(this.getConnections());
     if (connections.length > 30) {
@@ -975,26 +1034,38 @@ export class Document extends YServer {
     const role = context.request.headers.get("x-notes-role") as ConnectionAuth["role"] | null;
     const expiresAt = Number(context.request.headers.get("x-notes-expires-at"));
     const authGeneration = Number(context.request.headers.get("x-notes-auth-generation") ?? 0);
-    const minimumGeneration = this.state.storage.sql
-      .exec<{ generation: number }>("SELECT generation FROM realtime_access_fence WHERE id=1")
-      .one().generation;
-    if (authGeneration < minimumGeneration) {
-      connection.close(4403, "Access changed. Reconnect to continue.");
-      return;
-    }
+    const sessionId = context.request.headers.get("x-notes-session-id") || undefined;
     if (!userId || !role || !expiresAt) {
       connection.close(4401, "Authorization missing.");
       return;
+    }
+    if (this.connectionFenced({ userId, sessionId, authGeneration })) {
+      connection.close(4403, "Access changed. Reconnect to continue.");
+      return;
+    }
+    // The handshake read the lock after registering this generation, so it is
+    // at least as new as any lock change the room learned about before it.
+    const lockHeader = context.request.headers.get("x-notes-page-locked");
+    if (lockHeader === "1" || lockHeader === "0") {
+      if (this.recordPageLock(lockHeader === "1", authGeneration)) this.announcePageLock();
     }
     const editorCapabilities = (new URL(context.request.url).searchParams.get("editorCapabilities") ?? "")
       .slice(0, 2000)
       .split(",")
       .filter((value) => /^[a-z0-9-]{1,80}$/.test(value))
       .slice(0, 50);
-    connection.setState({ userId, role, expiresAt, editorCapabilities, authGeneration });
+    connection.setState({
+      userId,
+      ...(sessionId ? { sessionId } : {}),
+      role,
+      expiresAt,
+      editorCapabilities,
+      authGeneration,
+    });
     await this.scheduleAlarm(expiresAt);
     await super.onConnect(connection, context);
     this.warnMissingCapabilities(connection);
+    this.announcePageLock(connection);
     if (this.metadata.read_only || this.metadata.snapshot_bytes >= WARN_BYTES) {
       this.sendCustomMessage(
         connection,
@@ -1014,6 +1085,7 @@ export class Document extends YServer {
       this.transition ||
       this.metadata.read_only ||
       connection.state?.role === "viewer" ||
+      this.pageLocked() ||
       this.missingCapabilities(connection).length ||
       !connection.state ||
       connection.state.expiresAt <= Date.now(),
@@ -1065,10 +1137,7 @@ export class Document extends YServer {
       connection.close(4401, "Authorization expired. Reconnect to continue.");
       return;
     }
-    const fence = this.state.storage.sql
-      .exec<{ generation: number }>("SELECT generation FROM realtime_access_fence WHERE id=1")
-      .one().generation;
-    if ((state.authGeneration ?? 0) < fence) {
+    if (this.connectionFenced(state)) {
       connection.close(4403, "Access changed. Reconnect to continue.");
       return;
     }
@@ -1212,20 +1281,35 @@ export class Document extends YServer {
         this.state.storage.sql.exec("INSERT INTO audit_identity(id,workspace_id) VALUES(1,?)", workspaceId);
     }
     if (request.method === "POST" && url.pathname === "/revoke-access") {
-      const body = await request.json<{ generation?: unknown }>();
-      if (!Number.isSafeInteger(body.generation) || Number(body.generation) < 0)
-        return new Response("Invalid generation", { status: 400 });
+      const revocation = parseRoomRevocation(await request.json<unknown>().catch(() => null));
+      if (!revocation) return new Response("Invalid generation", { status: 400 });
       this.state.storage.sql.exec(
         "UPDATE realtime_access_fence SET generation=max(generation,?) WHERE id=1",
-        Number(body.generation),
+        revocation.generation,
       );
-      const floor = this.state.storage.sql
-        .exec<{ generation: number }>("SELECT generation FROM realtime_access_fence WHERE id=1")
-        .one().generation;
+      applySubjectFences(
+        this.state.storage.sql,
+        revocation.subjects.filter((fence) => fence.scope !== "page"),
+      );
       for (const connection of this.getConnections<ConnectionAuth>()) {
-        if ((connection.state?.authGeneration ?? 0) < floor)
+        if (!connection.state || this.connectionFenced(connection.state))
           connection.close(4403, "Access changed. Reconnect to continue.");
       }
+      const lock = revocation.subjects.find((fence) => fence.scope === "page" && fence.subject === this.ids.pageId);
+      if (lock) {
+        // A lock switches open editors to read-only in place; nobody reconnects.
+        // A failed read is retried by the coordinator before it reports completion.
+        const page = await this.bindings.DB.prepare("SELECT locked_at FROM pages WHERE id=?")
+          .bind(this.ids.pageId)
+          .first<{ locked_at: number | null }>();
+        if (page && this.recordPageLock(page.locked_at !== null, lock.generation)) this.announcePageLock();
+      }
+      pruneSubjectFences(
+        this.state.storage.sql,
+        this.state.storage.sql
+          .exec<{ generation: number }>("SELECT generation FROM realtime_access_fence WHERE id=1")
+          .one().generation,
+      );
       return new Response(null, { status: 204 });
     }
     if (request.method === "GET" && url.pathname.endsWith("/content")) {

@@ -6,9 +6,20 @@ import { ID_PATTERN, parseWorkspaceEvent } from "../shared/validation";
 import type { Env } from "./env";
 import { correlationHeaders, logger, withDurableObjectContext } from "./observability";
 import { pageJson, type PageJsonRow } from "./page-row";
+import {
+  applySubjectFences,
+  pruneSubjectFences,
+  REALTIME_SUBJECT_BATCH_LIMIT,
+  SUBJECT_FENCES_DDL,
+  subjectFence,
+  type RealtimeGrantIdentity,
+  type RealtimeSubjectFence,
+  type RealtimeSubjectScope,
+} from "./realtime-fences";
 
 export interface EventConnectionAuth {
   userId: string;
+  sessionId?: string;
   expiresAt: number;
   authGeneration?: number;
   __ypsAwarenessIds?: number[];
@@ -90,7 +101,12 @@ export class WorkspaceEvents extends YServer {
       CREATE TABLE IF NOT EXISTS realtime_room_fences(room TEXT PRIMARY KEY,generation INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS realtime_legacy_scan(id INTEGER PRIMARY KEY,deadline INTEGER NOT NULL,cursor TEXT NOT NULL,complete INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS workspace_event_stream_v2(id INTEGER PRIMARY KEY CHECK(id=1),stream_id TEXT NOT NULL,seq INTEGER NOT NULL);
-      CREATE TABLE IF NOT EXISTS workspace_private_event_positions(user_id TEXT PRIMARY KEY,seq INTEGER NOT NULL);`);
+      CREATE TABLE IF NOT EXISTS workspace_private_event_positions(user_id TEXT PRIMARY KEY,seq INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS realtime_scope_control(id INTEGER PRIMARY KEY CHECK(id=1),workspace_fence INTEGER NOT NULL,scope_floor INTEGER NOT NULL);
+      INSERT OR IGNORE INTO realtime_scope_control SELECT 1,generation,generation FROM realtime_control WHERE id=1;`);
+    // Every revision before scoped fences was workspace-wide, so an existing
+    // coordinator starts with its whole generation as the workspace fence.
+    this.state.storage.sql.exec(SUBJECT_FENCES_DDL);
     this.state.storage.sql.exec("INSERT OR IGNORE INTO realtime_legacy_scan VALUES(1,?,'',0)", Date.now() + 5 * 60_000);
     this.state.storage.sql.exec("INSERT OR IGNORE INTO workspace_event_stream_v2 VALUES(1,?,0)", crypto.randomUUID());
   }
@@ -144,6 +160,110 @@ export class WorkspaceEvents extends YServer {
       .one().generation;
   }
 
+  private scopeControl() {
+    return this.state.storage.sql
+      .exec<{ workspace_fence: number; scope_floor: number }>(
+        "SELECT workspace_fence,scope_floor FROM realtime_scope_control WHERE id=1",
+      )
+      .one();
+  }
+
+  /** The generation a grant must reach: the workspace fence or its own user or session fence. */
+  private grantFence(grant: RealtimeGrantIdentity) {
+    return Math.max(this.scopeControl().workspace_fence, subjectFence(this.state.storage.sql, grant));
+  }
+
+  private fenced(state: Pick<EventConnectionAuth, "userId" | "sessionId" | "authGeneration"> | null | undefined) {
+    return !state || (state.authGeneration ?? 0) < this.grantFence(state);
+  }
+
+  /**
+   * Reads what each revision since the last import affected. Anything that
+   * cannot be attributed, including a failed read, fences every grant.
+   */
+  private async importRevocations(requested: number) {
+    const { scope_floor: floor } = this.scopeControl();
+    let target = Math.max(requested, this.authGeneration());
+    let workspaceFence = target;
+    let subjects: RealtimeSubjectFence[] = [];
+    try {
+      const [revocation, scopes] = await this.bindings.DB.batch([
+        this.bindings.DB.prepare(
+          "SELECT revision,workspace_revision FROM realtime_revocations WHERE workspace_id=?",
+        ).bind(this.state.id.name),
+        this.bindings.DB.prepare(
+          `SELECT scope,subject,user_id,revision FROM realtime_revocation_scopes
+           WHERE workspace_id=? AND revision>? ORDER BY revision,scope,subject LIMIT ?`,
+        ).bind(this.state.id.name, floor, REALTIME_SUBJECT_BATCH_LIMIT + 1),
+      ]);
+      const row = (revocation!.results as Array<{ revision: number; workspace_revision: number }>)[0];
+      const rows = scopes!.results as Array<{
+        scope: RealtimeSubjectScope;
+        subject: string;
+        user_id: string | null;
+        revision: number;
+      }>;
+      if (row && row.revision >= requested && rows.length <= REALTIME_SUBJECT_BATCH_LIMIT) {
+        target = Math.max(target, row.revision);
+        workspaceFence = row.workspace_revision;
+        subjects = rows
+          .filter((scope) => scope.revision <= row.revision)
+          .map((scope) => ({
+            scope: scope.scope,
+            subject: scope.subject,
+            userId: scope.user_id,
+            generation: scope.revision,
+          }));
+      }
+    } catch (error) {
+      logger.warn(
+        "workspace_events.revocation_scope.unavailable",
+        "workspace-events",
+        "Revocation scopes could not be read; fencing every live grant.",
+        { workspaceId: this.state.id.name },
+        error,
+      );
+    }
+    applySubjectFences(this.state.storage.sql, subjects);
+    this.state.storage.sql.exec(
+      "UPDATE realtime_scope_control SET workspace_fence=max(workspace_fence,?),scope_floor=max(scope_floor,?) WHERE id=1",
+      workspaceFence,
+      target,
+    );
+    this.state.storage.sql.exec("UPDATE realtime_control SET generation=max(generation,?) WHERE id=1", target);
+  }
+
+  /** The fences one room still needs, or null when it already has them. */
+  private roomRevocation(room: string, generation: number) {
+    const acknowledged =
+      this.state.storage.sql
+        .exec<{ generation: number }>("SELECT generation FROM realtime_room_fences WHERE room=?", room)
+        .toArray()[0]?.generation ?? -1;
+    const { workspace_fence: workspaceFence } = this.scopeControl();
+    // Only the page's own document room acts on a page scope.
+    const page = room.startsWith("table:") ? "" : room.slice(0, room.indexOf("~"));
+    const subjects = this.state.storage.sql
+      .exec<{ scope: RealtimeSubjectScope; subject: string; user_id: string | null; generation: number }>(
+        `SELECT scope,subject,user_id,generation FROM realtime_subject_fences
+         WHERE generation>? AND (scope<>'page' OR subject=?) ORDER BY generation,scope,subject LIMIT ?`,
+        acknowledged,
+        page,
+        REALTIME_SUBJECT_BATCH_LIMIT + 1,
+      )
+      .toArray();
+    if (subjects.length > REALTIME_SUBJECT_BATCH_LIMIT) return { generation, subjects: [] };
+    if (!subjects.length && workspaceFence <= acknowledged) return null;
+    return {
+      generation: workspaceFence,
+      subjects: subjects.map((fence) => ({
+        scope: fence.scope,
+        subject: fence.subject,
+        userId: fence.user_id,
+        generation: fence.generation,
+      })),
+    };
+  }
+
   private async drainRevocations() {
     this.state.storage.sql.exec(
       "DELETE FROM realtime_fanout WHERE NOT EXISTS (SELECT 1 FROM realtime_rooms WHERE realtime_rooms.room=realtime_fanout.room AND expires_at>?)",
@@ -154,18 +274,21 @@ export class WorkspaceEvents extends YServer {
       .toArray();
     await Promise.allSettled(
       pending.map(async (item) => {
-        const response = await (
-          item.room.startsWith("table:")
-            ? this.bindings.TABLE.getByName(item.room.slice(6))
-            : this.bindings.DOCUMENT.getByName(item.room)
-        ).fetch(
-          new Request("https://document.internal/revoke-access", {
-            method: "POST",
-            headers: { "x-notes-internal": this.bindings.BETTER_AUTH_SECRET },
-            body: JSON.stringify({ generation: item.generation }),
-          }),
-        );
-        if (response.ok || response.status === 404 || response.status === 410) {
+        const revocation = this.roomRevocation(item.room, item.generation);
+        const response = !revocation
+          ? null
+          : await (
+              item.room.startsWith("table:")
+                ? this.bindings.TABLE.getByName(item.room.slice(6))
+                : this.bindings.DOCUMENT.getByName(item.room)
+            ).fetch(
+              new Request("https://document.internal/revoke-access", {
+                method: "POST",
+                headers: { "x-notes-internal": this.bindings.BETTER_AUTH_SECRET },
+                body: JSON.stringify(revocation),
+              }),
+            );
+        if (!response || response.ok || response.status === 404 || response.status === 410) {
           this.state.storage.sql.exec(
             "INSERT INTO realtime_room_fences VALUES(?,?) ON CONFLICT(room) DO UPDATE SET generation=max(generation,excluded.generation)",
             item.room,
@@ -181,22 +304,27 @@ export class WorkspaceEvents extends YServer {
     );
     const count = this.state.storage.sql.exec<{ n: number }>("SELECT COUNT(*) n FROM realtime_fanout").one().n;
     if (count) await this.scheduleAlarm(Date.now() + 2_000);
+    // A room with pending fanout may still need an old fence.
+    else pruneSubjectFences(this.state.storage.sql, this.scopeControl().workspace_fence);
     return count === 0;
   }
 
   override async onConnect(connection: Connection<EventConnectionAuth>, context: ConnectionContext) {
     const userId = context.request.headers.get("x-notes-user-id");
+    const sessionId = context.request.headers.get("x-notes-session-id") || undefined;
     const expiresAt = Number(context.request.headers.get("x-notes-expires-at"));
     const authGeneration = Number(context.request.headers.get("x-notes-auth-generation") ?? 0);
-    if (authGeneration < this.authGeneration()) {
-      connection.close(4403, "Access changed. Reconnect to continue.");
-      return;
-    }
     if (!userId || !expiresAt) {
       connection.close(4401, "Authorization missing.");
       return;
     }
-    connection.setState({ userId, expiresAt, authGeneration });
+    const state: EventConnectionAuth = { userId, ...(sessionId ? { sessionId } : {}), expiresAt, authGeneration };
+    // A grant issued before an unrelated member's revocation still connects.
+    if (this.fenced(state)) {
+      connection.close(4403, "Access changed. Reconnect to continue.");
+      return;
+    }
+    connection.setState(state);
     // Send the position before any await: nothing can be broadcast to this
     // connection until it returns, so no event can precede the hello.
     this.sendCustomMessage(connection, JSON.stringify(this.streamHello(userId)));
@@ -209,7 +337,7 @@ export class WorkspaceEvents extends YServer {
   }
 
   override onMessage(connection: Connection<EventConnectionAuth>, message: WSMessage) {
-    if (!connection.state || (connection.state.authGeneration ?? 0) < this.authGeneration()) {
+    if (!connection.state || this.fenced(connection.state)) {
       connection.close(4403, "Access changed. Reconnect to continue.");
       return;
     }
@@ -303,15 +431,14 @@ export class WorkspaceEvents extends YServer {
         return Response.json({ generation });
       }
       const previousGeneration = this.authGeneration();
-      this.state.storage.sql.exec("UPDATE realtime_control SET generation=max(generation,?) WHERE id=1", generation);
+      await this.importRevocations(generation);
       // Revoked members reconnect into a fresh load; anyone else reloads on their
       // next connection. Alarm retries repeat this request for the same
       // generation, and those must not make every connected browser reload.
       if (this.authGeneration() > previousGeneration) this.markStreamGap();
       await this.scheduleAlarm(Date.now() + 2_000);
       for (const connection of this.getConnections<EventConnectionAuth>()) {
-        if ((connection.state?.authGeneration ?? 0) < this.authGeneration())
-          connection.close(4403, "Access changed. Reconnect to continue.");
+        if (this.fenced(connection.state)) connection.close(4403, "Access changed. Reconnect to continue.");
       }
       let discoveryComplete = true;
       // Cover grants issued by the previous deployment, before room registration existed.
@@ -346,8 +473,7 @@ export class WorkspaceEvents extends YServer {
         this.authGeneration(),
       );
       for (const connection of this.getConnections<EventConnectionAuth>()) {
-        if ((connection.state?.authGeneration ?? 0) < this.authGeneration())
-          connection.close(4403, "Access changed. Reconnect to continue.");
+        if (this.fenced(connection.state)) connection.close(4403, "Access changed. Reconnect to continue.");
       }
       const drained = await this.drainRevocations();
       const complete = discoveryComplete && drained;

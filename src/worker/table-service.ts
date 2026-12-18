@@ -124,6 +124,7 @@ async function fetchResolvedTable(
     pageId,
     workspaceId: member.workspace.id,
     userId: member.user.id,
+    sessionId: member.session.id,
     generation: registry.generation,
     expiresAt,
     ...(path.startsWith("/socket")

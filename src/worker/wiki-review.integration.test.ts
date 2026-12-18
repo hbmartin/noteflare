@@ -165,8 +165,9 @@ describe("wiki review forward migration", () => {
         "SELECT revision,completed_revision,last_attempted_at FROM realtime_revocations WHERE workspace_id='wiki'",
       ).first(),
     ).toEqual({ revision: 8, completed_revision: 7, last_attempted_at: 123 });
+    // 0126 adds workspace_revision and starts every earlier revision as workspace-wide.
     expect(await env.DB.prepare("SELECT * FROM realtime_revocations WHERE workspace_id='private'").first()).toEqual(
-      privateIntent,
+      privateIntent && { ...privateIntent, workspace_revision: privateIntent.revision },
     );
     expect(await env.DB.prepare("SELECT * FROM realtime_revocations WHERE workspace_id='other'").first()).toBeNull();
     expect((await env.DB.prepare("SELECT page_id FROM search_heading_backfill").all()).results).toEqual([

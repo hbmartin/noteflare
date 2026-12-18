@@ -82,6 +82,14 @@ import { acceptedPageDeletionSql } from "./deletion-policy";
 import { logger } from "./observability";
 import { publicTaskRowIds } from "./public-task-rows";
 import { pageStateSql, spaceVisibleSql } from "./page-visibility";
+import {
+  applySubjectFences,
+  durableRealtimeFence,
+  parseRoomRevocation,
+  pruneSubjectFences,
+  SUBJECT_FENCES_DDL,
+  subjectFence,
+} from "./realtime-fences";
 
 export type ProjectionStatement = { sql: string; binds: (string | number | null)[] };
 const REPAIR_ENTITY_LIMIT = 100;
@@ -130,6 +138,8 @@ export type TableActor = {
   pageId: string;
   workspaceId: string;
   userId: string;
+  /** The signed-in session behind the grant, so signing out one device fences only its sockets. */
+  sessionId?: string;
   generation: number;
   expiresAt: number;
   socketExpiresAt?: number;
@@ -345,6 +355,7 @@ export class TableAuthority extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS alarm_deadlines(id INTEGER PRIMARY KEY,value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS access_fence(id INTEGER PRIMARY KEY,generation INTEGER NOT NULL);
       INSERT OR IGNORE INTO access_fence VALUES(1,0);
+      ${SUBJECT_FENCES_DDL};
       CREATE TABLE IF NOT EXISTS properties(id TEXT PRIMARY KEY,value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS rows(id TEXT PRIMARY KEY,position REAL NOT NULL,created_at INTEGER NOT NULL,created_by TEXT,edited_at INTEGER NOT NULL,edited_by TEXT,detail_page_id TEXT);
       CREATE TABLE IF NOT EXISTS row_revisions(id TEXT PRIMARY KEY,revision INTEGER NOT NULL);
@@ -392,6 +403,12 @@ export class TableAuthority extends DurableObject<Env> {
         });
       });
     }
+  }
+  /** The room's own fence for a grant: workspace-wide, or for its member or session. */
+  private localFence(actor: Pick<TableActor, "userId" | "sessionId">) {
+    const workspace = this.rows<{ generation: number }>("SELECT generation FROM access_fence WHERE id=1")[0]!
+      .generation;
+    return Math.max(workspace, subjectFence(this.ctx.storage.sql, actor));
   }
   private rows<T>(sql: string, ...binds: (string | number | null)[]): T[] {
     return this.ctx.storage.sql.exec(sql, ...binds).toArray() as unknown as T[];
@@ -659,12 +676,9 @@ export class TableAuthority extends DurableObject<Env> {
       return fail("This table is read-only.", 403, "read_only");
     if (write && page.locked_at) return fail("This page is locked. Unlock it to edit.", 409, "page_locked");
     if (actor.authGeneration !== undefined) {
-      const current =
-        (await this.env.DB.prepare("SELECT revision FROM realtime_revocations WHERE workspace_id=?")
-          .bind(actor.workspaceId)
-          .first<number>("revision")) ?? 0;
-      const fence = this.rows<{ generation: number }>("SELECT generation FROM access_fence WHERE id=1")[0]!.generation;
-      if (actor.authGeneration < Math.max(current, fence))
+      // Only a workspace-wide change, or one naming this member or session, fences the grant.
+      const current = await durableRealtimeFence(this.env.DB, actor.workspaceId, actor);
+      if (actor.authGeneration < Math.max(current, this.localFence(actor)))
         return fail("Access changed. Reconnect to continue.", 403, "table_forbidden");
     }
     return { ...actor, taskList: Boolean(page.is_task_list) };
@@ -677,18 +691,26 @@ export class TableAuthority extends DurableObject<Env> {
       if (path === "/revoke-access") {
         if (request.headers.get("x-notes-internal") !== this.env.BETTER_AUTH_SECRET)
           return new Response("Forbidden", { status: 403 });
-        const body = await request.json<{ generation?: unknown }>();
-        if (!Number.isSafeInteger(body.generation) || Number(body.generation) < 0)
-          return new Response("Invalid generation", { status: 422 });
+        const revocation = parseRoomRevocation(await request.json<unknown>().catch(() => null));
+        if (!revocation) return new Response("Invalid generation", { status: 422 });
         this.ctx.storage.sql.exec(
           "UPDATE access_fence SET generation=max(generation,?) WHERE id=1",
-          Number(body.generation),
+          revocation.generation,
         );
-        const floor = this.rows<{ generation: number }>("SELECT generation FROM access_fence WHERE id=1")[0]!
-          .generation;
-        for (const socket of this.ctx.getWebSockets())
-          if (((socket.deserializeAttachment() as TableActor)?.authGeneration ?? 0) < floor)
+        // Table writes check the page lock on every request, so page scopes need no action here.
+        applySubjectFences(
+          this.ctx.storage.sql,
+          revocation.subjects.filter((fence) => fence.scope !== "page"),
+        );
+        for (const socket of this.ctx.getWebSockets()) {
+          const socketActor = socket.deserializeAttachment() as TableActor | null;
+          if (!socketActor || (socketActor.authGeneration ?? 0) < this.localFence(socketActor))
             socket.close(4403, "Access changed. Reconnect to continue.");
+        }
+        pruneSubjectFences(
+          this.ctx.storage.sql,
+          this.rows<{ generation: number }>("SELECT generation FROM access_fence WHERE id=1")[0]!.generation,
+        );
         return new Response(null, { status: 204 });
       }
       if (path === "/row-deletion-proof" || path === "/deletion-evidence") {
@@ -1116,6 +1138,7 @@ export class TableAuthority extends DurableObject<Env> {
               generation: source.generation,
               expiresAt: Date.now() + 60_000,
               ...(actor.authGeneration === undefined ? {} : { authGeneration: actor.authGeneration }),
+              ...(actor.sessionId === undefined ? {} : { sessionId: actor.sessionId }),
             };
             try {
               if (source.id === actor.pageId)
@@ -1344,6 +1367,7 @@ export class TableAuthority extends DurableObject<Env> {
       generation: target.generation,
       expiresAt: Date.now() + 60_000,
       ...(actor.authGeneration === undefined ? {} : { authGeneration: actor.authGeneration }),
+      ...(actor.sessionId === undefined ? {} : { sessionId: actor.sessionId }),
       ...(actor.authorization ? { authorization: actor.authorization } : {}),
     };
     const response = await this.env.TABLE.getByName(targetPageId).fetch(
