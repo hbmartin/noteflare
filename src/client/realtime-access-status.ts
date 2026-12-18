@@ -60,6 +60,11 @@ export function acceptRealtimeAccessStatus(
   });
   return true;
 }
+/** Whether a response says sockets its change should close may still be open, because rooms were not all told yet. */
+export const liveAccessPending = (headers: Headers) => headers.get("X-Notes-Realtime-Status") === "pending";
+/** Follows a sign-out notice when liveAccessPending. */
+export const LIVE_ACCESS_PENDING_NOTICE =
+  "Pages already open there stay connected until live access finishes updating, which can take a few minutes.";
 export function failRealtimeAccessCheck(requestAccount: RealtimeAccessAccount | null) {
   if (requestAccount && requestAccount === account) update({ error: "Live access status could not be confirmed." });
 }

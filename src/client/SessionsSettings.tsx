@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
-import { api, apiErrorMessage } from "./api";
+import { api, apiErrorMessage, type ApiInit } from "./api";
+import { LIVE_ACCESS_PENDING_NOTICE, liveAccessPending } from "./realtime-access-status";
 
 export type SessionSummary = {
   id: string;
@@ -9,6 +10,7 @@ export type SessionSummary = {
   signedInAt: number;
   lastActiveAt: number;
 };
+export type SessionList = { sessions: SessionSummary[]; total: number };
 
 const day = new Intl.DateTimeFormat(undefined, { dateStyle: "medium" });
 const moment = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
@@ -16,22 +18,33 @@ const moment = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeSty
 /** The member's own signed-in browsers, with sign-out for any but this one. */
 export function SessionsSettings() {
   const [sessions, setSessions] = useState<SessionSummary[] | null>(null),
+    [total, setTotal] = useState(0),
     [busy, setBusy] = useState(false),
     [error, setError] = useState(""),
     [notice, setNotice] = useState("");
   const load = useCallback(
-    () => api<{ sessions: SessionSummary[] }>("/api/sessions").then((data) => setSessions(data.sessions)),
+    () =>
+      api<SessionList>("/api/sessions").then((data) => {
+        setSessions(data.sessions);
+        setTotal(data.total);
+      }),
     [],
   );
   useEffect(() => {
     void load().catch((cause) => setError(apiErrorMessage(cause, "Signed-in devices could not be loaded.")));
   }, [load]);
-  async function signOut(action: () => Promise<{ count: number }>, describe: (count: number) => string) {
+  async function signOut(action: (init: ApiInit) => Promise<{ count: number }>, describe: (count: number) => string) {
     setBusy(true);
     setError("");
     setNotice("");
+    let pending = false;
     try {
-      setNotice(describe((await action()).count));
+      const { count } = await action({
+        onResponseHeaders: (headers) => {
+          pending = liveAccessPending(headers);
+        },
+      });
+      setNotice(pending ? `${describe(count)} ${LIVE_ACCESS_PENDING_NOTICE}` : describe(count));
     } catch (cause) {
       setError(apiErrorMessage(cause, "The session could not be signed out. Try again."));
     } finally {
@@ -40,12 +53,14 @@ export function SessionsSettings() {
     }
   }
   const others = sessions?.filter((session) => !session.current) ?? [];
+  const hidden = Math.max(0, total - (sessions?.length ?? 0));
   return (
     <section className="sessions-settings" aria-labelledby="signed-in-devices">
       <h3 id="signed-in-devices">Signed-in devices</h3>
       <p className="muted">
-        Sign out a browser you no longer use or do not recognize. It loses access at once, including pages already open.
-        Networks are shown approximately, and last activity is updated about once a day.
+        Sign out a browser you no longer use or do not recognize. It cannot load anything more, and pages already open
+        on it close once live access updates. Networks are shown approximately, and last activity is updated about once
+        a day.
       </p>
       {error && (
         <p role="alert" className="form-error">
@@ -78,7 +93,7 @@ export function SessionsSettings() {
                 aria-label={`Sign out ${session.device}, signed in ${moment.format(session.signedInAt)}`}
                 onClick={() =>
                   void signOut(
-                    () => api(`/api/sessions/${encodeURIComponent(session.id)}`, { method: "DELETE" }),
+                    (init) => api(`/api/sessions/${encodeURIComponent(session.id)}`, { ...init, method: "DELETE" }),
                     () => `Signed out ${session.device}.`,
                   )
                 }
@@ -89,14 +104,20 @@ export function SessionsSettings() {
           </li>
         ))}
       </ul>
-      {others.length > 0 && (
+      {hidden > 0 && (
+        <p className="muted">
+          {hidden} more signed-in {hidden === 1 ? "session is" : "sessions are"} not shown. Sign out all other sessions
+          includes {hidden === 1 ? "it" : "them"}.
+        </p>
+      )}
+      {(others.length > 0 || hidden > 0) && (
         <button
           type="button"
           disabled={busy}
           onClick={() => {
             if (confirm("Sign out every other browser? This device stays signed in."))
               void signOut(
-                () => api("/api/sessions/sign-out-others", { method: "POST" }),
+                (init) => api("/api/sessions/sign-out-others", { ...init, method: "POST" }),
                 (count) => `Signed out ${count} other ${count === 1 ? "session" : "sessions"}.`,
               );
           }}

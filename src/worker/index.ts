@@ -1786,7 +1786,7 @@ app.delete("/api/members/:id", async (c) => {
 
 app.get("/api/sessions", async (c) => {
   const member = await requireMember(c.req.raw, c.env);
-  return c.json({ sessions: await listSessions(c.env, member) });
+  return c.json(await listSessions(c.env, member));
 });
 
 app.delete("/api/sessions/:id", async (c) => {

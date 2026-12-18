@@ -27,7 +27,7 @@ it("lists this device first and signs out one or all of the other sessions", asy
     session("phone", { device: "Chrome on Android" }),
   ];
   vi.mocked(api).mockImplementation(async (path, init) => {
-    if (path === "/api/sessions") return { sessions };
+    if (path === "/api/sessions") return { sessions, total: sessions.length };
     if (path === "/api/sessions/laptop" && init?.method === "DELETE") {
       sessions = sessions.filter((item) => item.id !== "laptop");
       return { count: 1 };
@@ -66,7 +66,8 @@ it("lists this device first and signs out one or all of the other sessions", asy
 
 it("reports a failed sign-out and keeps the list", async () => {
   vi.mocked(api).mockImplementation(async (path, init) => {
-    if (path === "/api/sessions") return { sessions: [session("here", { current: true }), session("laptop")] };
+    if (path === "/api/sessions")
+      return { sessions: [session("here", { current: true }), session("laptop")], total: 2 };
     if (init?.method === "DELETE")
       throw new ApiClientError(404, "session_not_found", "That session has already ended.");
     throw new Error(path);
@@ -79,4 +80,37 @@ it("reports a failed sign-out and keeps the list", async () => {
   });
   expect(screen.getByRole("alert")).toHaveTextContent("That session has already ended.");
   expect(screen.getAllByRole("listitem")).toHaveLength(2);
+});
+
+it("says when pages open on the signed-out device may stay connected for now", async () => {
+  vi.mocked(api).mockImplementation(async (path, init) => {
+    if (path === "/api/sessions")
+      return { sessions: [session("here", { current: true }), session("laptop")], total: 2 };
+    if (init?.method === "DELETE") {
+      init.onResponseHeaders?.(new Headers({ "X-Notes-Realtime-Status": "pending" }));
+      return { count: 1 };
+    }
+    throw new Error(path);
+  });
+  await act(async () => {
+    render(<SessionsSettings />);
+  });
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: /^Sign out Firefox on Linux/ }));
+  });
+  expect(
+    screen.getByText(/^Signed out Firefox on Linux\. Pages already open there stay connected/),
+  ).toBeInTheDocument();
+});
+
+it("counts live sessions beyond the listed ones and offers to sign them out", async () => {
+  vi.mocked(api).mockImplementation(async (path) => {
+    if (path === "/api/sessions") return { sessions: [session("here", { current: true })], total: 3 };
+    throw new Error(path);
+  });
+  await act(async () => {
+    render(<SessionsSettings />);
+  });
+  expect(screen.getByText(/^2 more signed-in sessions are not shown/)).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Sign out all other sessions" })).toBeInTheDocument();
 });

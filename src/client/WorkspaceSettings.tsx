@@ -1,4 +1,6 @@
 import {
+  LIVE_ACCESS_PENDING_NOTICE,
+  liveAccessPending,
   requestRealtimeAccessCheck,
   requestRealtimeAccessReconciliation,
   useRealtimeAccessStatus,
@@ -77,8 +79,14 @@ export function WorkspaceSettings({
   }, [load, member.role]);
   // Owner sign-outs need a factor verified in the last five minutes; the server says so when one is missing.
   async function signOut(path: string, describe: (count: number) => string) {
-    const { count } = await api<{ count: number }>(path, { method: "POST" });
-    setNotice(describe(count));
+    let pending = false;
+    const { count } = await api<{ count: number }>(path, {
+      method: "POST",
+      onResponseHeaders: (headers) => {
+        pending = liveAccessPending(headers);
+      },
+    });
+    setNotice(pending ? `${describe(count)} ${LIVE_ACCESS_PENDING_NOTICE}` : describe(count));
   }
   async function invite(role: "editor" | "viewer") {
     const result = await api<{ invite: { token: string } }>("/api/invites", { method: "POST", body: json({ role }) });
