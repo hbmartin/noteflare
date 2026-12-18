@@ -192,10 +192,15 @@ describe("member sessions", () => {
     expect(await others.json()).toEqual({ count: 2 });
     expect(await sessionIds(owner.userId)).toEqual([current]);
     expect((await SELF.fetch(request(owner.cookie, "/api/me"))).status).toBe(200);
-    expect(await signOutEvents()).toEqual([
-      expect.objectContaining({ actor_id: owner.userId, metadata: { reason: "session_revoked", count: 1 } }),
-      expect.objectContaining({ actor_id: owner.userId, metadata: { reason: "other_sessions", count: 2 } }),
-    ]);
+    // Both events share a target and the ids are random, so the assertion does not depend on their order.
+    const events = await signOutEvents();
+    expect(events.map((event) => [event.actor_id, event.metadata])).toEqual(
+      expect.arrayContaining([
+        [owner.userId, { reason: "session_revoked", count: 1 }],
+        [owner.userId, { reason: "other_sessions", count: 2 }],
+      ]),
+    );
+    expect(events).toHaveLength(2);
   });
 
   it("cannot sign out another account's session", async () => {
