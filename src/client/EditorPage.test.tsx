@@ -374,7 +374,9 @@ describe("EditorPage close reconciliation", () => {
     );
     // The member's own role comes back without waiting for the page tree.
     expect(title).not.toHaveAttribute("readonly");
-    await vi.waitFor(() => expect(onPageChanged).toHaveBeenCalledWith(unlocked), { timeout: 3_000 });
+    await vi.waitFor(() => expect(onPageChanged).toHaveBeenCalledWith(unlocked, expect.any(Number)), {
+      timeout: 3_000,
+    });
   });
 
   it("shows the saved title after a conflicting change and saves the refused title only when asked", async () => {

@@ -241,7 +241,7 @@ it("reloads the page when its room reports an unlock the page tree has not caugh
   );
   expect(onPageChanged).not.toHaveBeenCalled();
   await act(async () => vi.advanceTimersByTimeAsync(1_000));
-  expect(onPageChanged).toHaveBeenCalledWith(unlocked);
+  expect(onPageChanged).toHaveBeenCalledWith(unlocked, expect.any(Number));
 });
 
 /** Shows a diagram whose canvas renders and connects, and returns a way to send room messages and new metadata. */
