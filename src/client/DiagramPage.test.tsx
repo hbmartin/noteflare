@@ -286,8 +286,31 @@ async function showCanvas(initial: Page) {
     notice: (locked: boolean, revision: number) =>
       act(async () => next.emit("custom-message", JSON.stringify({ type: "page-lock", locked, revision }))),
     metadata: (current: Page) => view.rerender(<DiagramPage {...props} page={current} />),
+    onPageChanged: props.onPageChanged,
+    unmount: () => view.unmount(),
   };
 }
+
+/** The title saves the diagram page has sent, oldest first. */
+const titleSaves = () =>
+  vi
+    .mocked(fetch)
+    .mock.calls.filter(([, init]) => init?.method === "PATCH")
+    .map(([, init]) => JSON.parse(String(init?.body)) as { title: string; revision: number });
+
+/** Answers title saves with `save`, page reloads with `reload`, and anything else with no comments. */
+function answerTitleRequests(
+  save: (body: { revision: number; title: string }) => Response,
+  reload: () => Promise<Response>,
+) {
+  vi.mocked(fetch).mockImplementation(async (input, init) => {
+    if (init?.method === "PATCH") return save(JSON.parse(String(init.body)) as { revision: number; title: string });
+    return String(input).endsWith(`/api/pages/${page.id}`) ? reload() : Response.json({ threads: [] });
+  });
+}
+
+const refused = (code: "stale_revision" | "page_locked", message: string) =>
+  Response.json({ error: { code, message } }, { status: 409 });
 
 it("lets the canvas follow the room's unlock at once but keeps the title read-only until page metadata does", async () => {
   const unlocked = { ...page, revision: 2, lock: null };
@@ -323,29 +346,75 @@ it("keeps a title draft through metadata changes and saves it against the revisi
   expect(JSON.parse(String(save?.[1]?.body))).toEqual({ title: "Unsaved title", revision: 1 });
 });
 
-it("keeps a conflicting title draft and saves it against the latest revision after review", async () => {
+it("shows the saved title after a conflicting change and saves the refused title only when asked", async () => {
   const latest = { ...page, revision: 4, title: "Renamed elsewhere" };
-  const { title } = await showCanvas(page);
-  vi.mocked(fetch).mockImplementation(async (input, init) => {
-    if (init?.method === "PATCH") {
-      const body = JSON.parse(String(init.body)) as { revision: number };
-      return body.revision === latest.revision
-        ? Response.json({ page: { ...latest, revision: 5, title: "Mine" } })
-        : Response.json({ error: { code: "revision_conflict", message: "Page changed." } }, { status: 409 });
-    }
-    return String(input).endsWith(`/api/pages/${page.id}`)
-      ? Response.json({ page: latest })
-      : Response.json({ threads: [] });
-  });
+  const { title, metadata, onPageChanged } = await showCanvas(page);
+  answerTitleRequests(
+    (body) =>
+      body.revision === latest.revision
+        ? Response.json({ page: { ...latest, revision: 5, title: body.title } })
+        : refused("stale_revision", "The page metadata changed. Reload and try again."),
+    async () => Response.json({ page: latest }),
+  );
   fireEvent.change(title, { target: { value: "Mine" } });
   await act(async () => fireEvent.blur(title));
-  expect(title).toHaveValue("Mine");
-  expect(screen.getByText("Page metadata changed. Your title was kept; review it and try again.")).toBeVisible();
+  expect(onPageChanged).toHaveBeenLastCalledWith(latest);
+  metadata(latest);
+  expect(title).toHaveValue("Renamed elsewhere");
+  expect(screen.getByText(/The page changed before your title “Mine” was saved/)).toBeVisible();
 
+  // Focusing the field, say to copy the saved title, and leaving it saves nothing.
+  await act(async () => {
+    fireEvent.focus(title);
+    fireEvent.blur(title);
+  });
+  expect(titleSaves()).toEqual([{ title: "Mine", revision: 1 }]);
+
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Save my title" })));
+  expect(titleSaves()).toEqual([
+    { title: "Mine", revision: 1 },
+    { title: "Mine", revision: 4 },
+  ]);
+  expect(screen.queryByText(/The page changed before/)).not.toBeInTheDocument();
+});
+
+it("keeps a title refused by a lock, with guidance, until the page is unlocked", async () => {
+  const locked = { ...page, revision: 2, lock: { at: 1, by: "owner" } };
+  const { title, metadata } = await showCanvas(page);
+  answerTitleRequests(
+    () => refused("page_locked", "This page is locked. Unlock it to edit."),
+    async () => Response.json({ page: locked }),
+  );
+  fireEvent.change(title, { target: { value: "Mine" } });
   await act(async () => fireEvent.blur(title));
-  const saves = vi
-    .mocked(fetch)
-    .mock.calls.filter(([, init]) => init?.method === "PATCH")
-    .map(([, init]) => JSON.parse(String(init?.body)) as { revision: number });
-  expect(saves.map((save) => save.revision)).toEqual([1, 4]);
+  metadata(locked);
+  expect(title).toHaveValue("Diagram");
+  expect(
+    screen.getByText(/The page was locked before your title “Mine” was saved\. Save it once the page is unlocked\./),
+  ).toBeVisible();
+  expect(screen.getByRole("button", { name: "Save my title" })).toBeDisabled();
+
+  metadata({ ...page, revision: 3 });
+  expect(screen.getByRole("button", { name: "Save my title" })).toBeEnabled();
+  fireEvent.click(screen.getByRole("button", { name: "Keep the saved title" }));
+  expect(screen.queryByText(/The page was locked before/)).not.toBeInTheDocument();
+  expect(titleSaves()).toEqual([{ title: "Mine", revision: 1 }]);
+});
+
+it("drops a refused title's metadata reload once the diagram closes", async () => {
+  let answer: (response: Response) => void = () => {};
+  const { title, onPageChanged, unmount } = await showCanvas(page);
+  answerTitleRequests(
+    () => refused("stale_revision", "The page metadata changed. Reload and try again."),
+    () =>
+      new Promise<Response>((resolve) => {
+        answer = resolve;
+      }),
+  );
+  fireEvent.change(title, { target: { value: "Mine" } });
+  await act(async () => fireEvent.blur(title));
+  // The diagram is archived and closes before the reload answers with metadata from before the archive.
+  unmount();
+  await act(async () => answer(Response.json({ page: { ...page, revision: 4 } })));
+  expect(onPageChanged).not.toHaveBeenCalled();
 });

@@ -57,6 +57,8 @@ import type {
 } from "../shared/types";
 import { ApiClientError, api, apiErrorMessage, json } from "./api";
 import { useContentMember, useRoomPageLock } from "./page-lock-state";
+import { usePageTitleDraft } from "./page-title-draft";
+import { UnsavedTitleNotice } from "./UnsavedTitleNotice";
 import { BacklinksPanel } from "./BacklinksPanel";
 import { createNetworkCollaboration, type NetworkCollaborationBundle, userColor } from "./collaboration";
 import { uploadAttachment } from "./uploads";
@@ -1201,13 +1203,11 @@ export function DiagramPage({
   commentsRevision = 0,
 }: DiagramPageProps) {
   const { locked, followRoomLock } = useRoomPageLock(page, onPageChanged);
+  const title = usePageTitleDraft(page, onPageChanged);
   const member = useContentMember(accessMember, locked);
   const [bundle, setBundle] = useState<NetworkCollaborationBundle | null>(null);
   const [ready, setReady] = useState(false);
   const [status, setStatus] = useState<"offline" | "connecting" | "connected">("connecting");
-  // A title draft keeps its text, and the page revision it was started from, through any metadata that arrives
-  // before it is saved. Saving sends that revision, so a change made meanwhile is reported instead of overwritten.
-  const [titleDraft, setTitleDraft] = useState<{ pageId: string; revision: number; value: string } | null>(null);
   const [error, setError] = useState("");
   const [panel, setPanel] = useState<"comments" | "history" | "backlinks" | null>(null);
   const [anchor, setAnchor] = useState<CommentAnchor | null>(null);
@@ -1224,8 +1224,6 @@ export function DiagramPage({
     () => false,
   );
   const [sizeWarning, setSizeWarning] = useState<{ bytes: number; readOnly: boolean } | null>(null);
-  const draft = titleDraft?.pageId === page.id ? titleDraft : null;
-  const title = draft?.value ?? page.title;
   useEffect(() => {
     const next = createNetworkCollaboration(page.id, page.contentEpoch, setStatus);
     let active = true;
@@ -1302,40 +1300,9 @@ export function DiagramPage({
 
   const connected = status === "connected" && Boolean(bundle?.synced) && ready;
   const online = useOnlineStatus();
+  const titleWritable = member.role !== "viewer" && !page.lock && connected;
   const editable =
     online && member.role !== "viewer" && connected && !sizeWarning?.readOnly && !schemaUpgrade && !restoreQuarantine;
-
-  async function saveTitle() {
-    if (!draft) return;
-    const normalized = draft.value.trim() || "Untitled";
-    if (normalized === page.title) {
-      setTitleDraft(null);
-      return;
-    }
-    try {
-      const result = await api<{ page: Page }>(`/api/pages/${page.id}`, {
-        method: "PATCH",
-        body: json({ title: normalized, revision: draft.revision }),
-      });
-      setTitleDraft((current) => (current === draft ? null : current));
-      setError("");
-      onPageChanged(result.page);
-    } catch (cause) {
-      if (cause instanceof ApiClientError && cause.status === 409) {
-        try {
-          // Move the draft onto the latest revision, so saving it again after review replaces the newer title.
-          const latest = await api<{ page: Page }>(`/api/pages/${page.id}`);
-          setTitleDraft((current) => (current === draft ? { ...draft, revision: latest.page.revision } : current));
-          onPageChanged(latest.page);
-        } catch {
-          // Keep the draft even when refreshing the conflicting metadata fails.
-        }
-        setError("Page metadata changed. Your title was kept; review it and try again.");
-        return;
-      }
-      setError(apiErrorMessage(cause, "The title could not be saved."));
-    }
-  }
 
   return (
     <main className="page-canvas diagram-page">
@@ -1404,23 +1371,25 @@ export function DiagramPage({
           <input
             className="page-title diagram-title"
             aria-label="Page title"
-            value={title}
+            value={title.value}
             // The title saves through page metadata, so it is read-only while metadata shows the page locked. The
             // canvas edits through the room and follows the room's lock notice at once.
-            readOnly={member.role === "viewer" || Boolean(page.lock) || !connected}
-            onChange={(event) => {
-              const value = event.target.value;
-              setTitleDraft((current) => ({
-                pageId: page.id,
-                revision: current?.pageId === page.id ? current.revision : page.revision,
-                value,
-              }));
-            }}
-            onBlur={() => void saveTitle()}
+            readOnly={!titleWritable}
+            onChange={(event) => title.change(event.target.value)}
+            onBlur={() => title.save()}
             onKeyDown={(event) => {
               if (event.key === "Enter") event.currentTarget.blur();
             }}
           />
+          {title.unsaved ? (
+            <UnsavedTitleNotice
+              unsaved={title.unsaved}
+              canSave={titleWritable}
+              onSave={() => title.retry()}
+              onDiscard={() => title.discard()}
+            />
+          ) : null}
+          {title.error ? <p className="form-error">{title.error}</p> : null}
           {metadata}
           {error ? <p className="form-error">{error}</p> : null}
           {bundle && ready ? (
