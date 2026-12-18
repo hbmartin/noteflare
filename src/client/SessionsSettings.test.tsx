@@ -99,7 +99,7 @@ it("says when pages open on the signed-out device may stay connected for now", a
     fireEvent.click(screen.getByRole("button", { name: /^Sign out Firefox on Linux/ }));
   });
   expect(
-    screen.getByText(/^Signed out Firefox on Linux\. Pages already open there stay connected/),
+    screen.getByText(/^Signed out Firefox on Linux\. Some pages already open there may stay connected/),
   ).toBeInTheDocument();
 });
 

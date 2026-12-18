@@ -169,7 +169,9 @@ it("lets an owner sign a teammate out after verifying a factor", async () => {
   await act(async () => {
     fireEvent.click(screen.getByRole("button", { name: "Sign out everyone else" }));
   });
-  expect(screen.getByText(/^Signed out 3 sessions\. Pages already open there stay connected/)).toBeInTheDocument();
+  expect(
+    screen.getByText(/^Signed out 3 sessions\. Some pages already open there may stay connected/),
+  ).toBeInTheDocument();
   expect(signOuts).toEqual(["/api/members/teammate/sign-out", "/api/members/sign-out-everyone"]);
 });
 
