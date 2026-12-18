@@ -23,6 +23,13 @@ function follow(initial: Page) {
   return { view, notice, wait, onPageChanged };
 }
 
+/** A reload that never answers until its signal aborts it. */
+function stalled(_path: string, init?: { signal?: AbortSignal | null | undefined }) {
+  return new Promise<never>((_resolve, reject) =>
+    init?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError"))),
+  );
+}
+
 beforeEach(() => vi.useFakeTimers());
 afterEach(() => {
   vi.useRealTimers();
@@ -35,13 +42,11 @@ it("reloads metadata that is behind the room, with backoff, even when both say u
     .mockResolvedValueOnce({ page: lockedAt(2) })
     .mockResolvedValueOnce({ page: unlockedAt(3) });
   const { view, notice, wait, onPageChanged } = follow(page);
-  expect(view.result.current.metadataCurrent).toBe(true);
 
   // The room announces a lock and an unlock that metadata at revision 1 has not seen.
   await notice(true, 2);
   await notice(false, 3);
   expect(view.result.current.locked).toBe(false);
-  expect(view.result.current.metadataCurrent).toBe(false);
 
   await wait(1_000);
   expect(api).toHaveBeenCalledTimes(1);
@@ -52,10 +57,10 @@ it("reloads metadata that is behind the room, with backoff, even when both say u
   expect(api).toHaveBeenCalledTimes(2);
   expect(onPageChanged).toHaveBeenLastCalledWith(lockedAt(2));
   // Revision 2 is still behind the room, so it reloads again.
-  expect(view.result.current.metadataCurrent).toBe(false);
   await wait(1_000);
   expect(api).toHaveBeenCalledTimes(3);
-  expect(view.result.current).toMatchObject({ locked: false, metadataCurrent: true });
+  expect(onPageChanged).toHaveBeenLastCalledWith(unlockedAt(3));
+  expect(view.result.current.locked).toBe(false);
 
   await wait(60_000);
   expect(api).toHaveBeenCalledTimes(3);
@@ -68,13 +73,41 @@ it("reloads again for a newer notice that keeps the same lock", async () => {
   const { view, notice, wait } = follow(lockedAt(1));
   await notice(true, 2);
   await wait(1_000);
-  expect(view.result.current.metadataCurrent).toBe(true);
+  expect(api).toHaveBeenCalledTimes(1);
 
   await notice(true, 4);
-  expect(view.result.current.metadataCurrent).toBe(false);
   await wait(1_000);
   expect(api).toHaveBeenCalledTimes(2);
-  expect(view.result.current).toMatchObject({ locked: true, metadataCurrent: true });
+  expect(view.result.current.locked).toBe(true);
+  await wait(60_000);
+  expect(api).toHaveBeenCalledTimes(2);
+});
+
+it("gives each reload a deadline, so a stalled request is retried", async () => {
+  vi.mocked(api)
+    .mockImplementationOnce(stalled)
+    .mockResolvedValueOnce({ page: unlockedAt(2) });
+  const { notice, wait, onPageChanged } = follow(lockedAt(1));
+  await notice(false, 2);
+  await wait(1_000);
+  expect(api).toHaveBeenCalledTimes(1);
+  // The first request never answers. It is abandoned after 15 seconds and tried again two seconds later.
+  await wait(15_000);
+  expect(api).toHaveBeenCalledTimes(1);
+  await wait(2_000);
+  expect(api).toHaveBeenCalledTimes(2);
+  expect(onPageChanged).toHaveBeenLastCalledWith(unlockedAt(2));
+});
+
+it("stops reloading once metadata keeps answering older than the room, as after a D1 restore", async () => {
+  vi.mocked(api).mockResolvedValue({ page: unlockedAt(1) });
+  const { view, notice, wait } = follow(page);
+  await notice(false, 2);
+  await wait(1_000 + 2_000 + 4_000);
+  expect(api).toHaveBeenCalledTimes(3);
+  await wait(120_000);
+  expect(api).toHaveBeenCalledTimes(3);
+  expect(view.result.current.locked).toBe(false);
 });
 
 it("treats a notice without a revision as a reason to check metadata, not as the lock", async () => {
@@ -85,17 +118,16 @@ it("treats a notice without a revision as a reason to check metadata, not as the
 
   // A notice that agrees with metadata changes nothing.
   await notice(false);
-  expect(view.result.current.metadataCurrent).toBe(true);
   await wait(5_000);
   expect(api).not.toHaveBeenCalled();
 
   // One that disagrees, from a room still running older code, is checked against a reload, retried on failure.
   await notice(true);
-  expect(view.result.current).toMatchObject({ locked: false, metadataCurrent: false });
+  expect(view.result.current.locked).toBe(false);
   await wait(1_000);
   await wait(2_000);
   expect(api).toHaveBeenCalledTimes(2);
-  expect(view.result.current).toMatchObject({ locked: false, metadataCurrent: true });
+  expect(view.result.current.locked).toBe(false);
   await wait(60_000);
   expect(api).toHaveBeenCalledTimes(2);
 
@@ -103,4 +135,23 @@ it("treats a notice without a revision as a reason to check metadata, not as the
   await notice(true);
   await wait(1_000);
   expect(api).toHaveBeenCalledTimes(3);
+});
+
+it("does not let a notice without a revision replace a newer one or cancel a pending check", async () => {
+  vi.mocked(api)
+    .mockResolvedValueOnce({ page: unlockedAt(3) })
+    .mockResolvedValueOnce({ page: unlockedAt(3) });
+  const { notice, wait, onPageChanged } = follow(page);
+  // The room knows of an unlock at revision 3. An older room's notice that agrees with stale metadata follows it.
+  await notice(false, 3);
+  await notice(false);
+  await wait(1_000);
+  expect(api).toHaveBeenCalledTimes(1);
+  expect(onPageChanged).toHaveBeenLastCalledWith(unlockedAt(3));
+
+  // An older room's lock asks for a check, and its quick unlock, which agrees with metadata, does not cancel it.
+  await notice(true);
+  await notice(false);
+  await wait(1_000);
+  expect(api).toHaveBeenCalledTimes(2);
 });
