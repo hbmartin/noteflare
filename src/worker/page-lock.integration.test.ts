@@ -223,6 +223,9 @@ describe("page lock", () => {
     onMessage(connection: unknown, message: ArrayBuffer): Promise<void>;
     onCustomMessage(connection: unknown, message: string): void;
     flushPendingUpdates(): void;
+    pageLock: { locked: boolean; generation: number; revision: number } | null | undefined;
+    recordPageLock(locked: boolean, generation: number, revision: number): void;
+    setLockResync(connection: unknown, lockResync: number | undefined): void;
   };
 
   /** Opens a live connection to a page's room and records what it receives. */
@@ -446,6 +449,43 @@ describe("page lock", () => {
       previousInsert(sql);
     });
     live.socket.close();
+  });
+
+  it("tells open editors when the room learns a newer revision, even with the same lock", async () => {
+    const { cookie } = await bootstrap();
+    const page = await createPage(cookie, "diagram");
+    const first = await openRoom(cookie, page);
+    expect(first.notices).toEqual([{ locked: false, revision: page.revision }]);
+
+    // A rename moves the revision on. The next handshake reads it, and the open editor hears about it too.
+    const renamed = await call(cookie, `/api/pages/${page.id}`, "PATCH", { title: "Renamed", revision: page.revision });
+    expect(renamed.status).toBe(200);
+    const revision = (await renamed.json<{ page: Page }>()).page.revision;
+    const second = await openRoom(cookie, page);
+    await eventually(() => (first.notices.length === 2 ? true : undefined));
+    expect(first.notices.at(-1)).toEqual({ locked: false, revision });
+    expect(second.notices).toEqual([{ locked: false, revision }]);
+
+    // The page is locked, then unlocked and locked again before the room rereads it: the reread finds it still
+    // locked, at a newer revision. Editors hear about that revision, and nobody is asked to resync.
+    const lockResponse = await lock(cookie, { id: page.id, revision }, true);
+    expect(lockResponse.status).toBe(200);
+    const locked = (await lockResponse.json<{ page: Page }>()).page;
+    await eventually(() => (first.notices.length === 3 ? true : undefined));
+    const framesBefore = first.binaryFrames();
+    await runInDurableObject(first.room, (instance) => {
+      const room = instance as unknown as Room;
+      for (const connection of room.getConnections()) room.setLockResync(connection, 0);
+      room.recordPageLock(true, room.pageLock!.generation + 1, locked.revision + 2);
+    });
+    await eventually(() => (first.notices.length === 4 && second.notices.length === 3 ? true : undefined));
+    expect(first.notices.slice(2)).toEqual([
+      { locked: true, revision: locked.revision },
+      { locked: true, revision: locked.revision + 2 },
+    ]);
+    expect(first.binaryFrames()).toBe(framesBefore);
+    first.socket.close();
+    second.socket.close();
   });
 
   it("rejects table writes while the table page is locked", async () => {

@@ -1096,17 +1096,20 @@ export class Document extends YServer {
   }
 
   /**
-   * Records a lock state no older than the current one and reports whether the lock changed. Within one
-   * generation, a read at a lower page revision is older.
+   * Records a lock state no older than the current one; within one generation, a read at a lower page revision is
+   * older. Open editors hear about a lock change, and also about a newer revision with the same lock: a browser may
+   * hold metadata newer than the room's last notice, and would otherwise ignore that notice until its metadata
+   * caught up. Only an unlock asks the connections the lock interrupted to resync. A joining connection is told
+   * separately, so it is left out of the broadcast.
    */
-  private recordPageLock(locked: boolean, generation: number, revision: number) {
+  private recordPageLock(locked: boolean, generation: number, revision: number, joining?: Connection) {
     const before = this.pageLocked();
     const current = this.pageLock;
     if (
       current &&
       (generation < current.generation || (generation === current.generation && revision < current.revision))
     )
-      return false;
+      return;
     this.state.storage.transactionSync(() => {
       this.state.storage.sql.exec(
         "INSERT INTO realtime_page_lock(id,locked,generation) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET locked=excluded.locked,generation=excluded.generation",
@@ -1121,27 +1124,26 @@ export class Document extends YServer {
       );
     });
     this.pageLock = { locked, generation, revision };
-    return before !== locked;
+    if (before !== locked || revision > (current?.revision ?? -1)) this.announcePageLock(undefined, joining);
+    if (before && !locked) this.requestLockResyncs();
   }
 
   /**
    * The notice carries the page revision the lock was read at, so a browser can tell which of it and page metadata
    * is newer.
    */
-  private announcePageLock(connection?: Connection<ConnectionAuth>) {
+  private announcePageLock(connection?: Connection<ConnectionAuth>, exclude?: Connection) {
     const message = JSON.stringify({
       type: "page-lock",
       locked: this.pageLocked(),
       revision: this.pageLock?.revision ?? 0,
     });
     if (connection) this.sendCustomMessage(connection, message);
-    else this.broadcastCustomMessage(message);
+    else this.broadcastCustomMessage(message, exclude);
   }
 
-  /** Tells every connection about a lock change and, on unlock, asks each one the lock interrupted to resync. */
-  private pageLockChanged() {
-    this.announcePageLock();
-    if (this.pageLocked()) return;
+  /** After an unlock, asks each connection the lock interrupted for the edits it dropped. */
+  private requestLockResyncs() {
     const request = syncStep1Message(this.document);
     for (const connection of this.getConnections<ConnectionAuth>()) {
       if (connection.state?.lockResync === undefined || this.isReadOnly(connection)) continue;
@@ -1225,7 +1227,7 @@ export class Document extends YServer {
     const lockHeader = context.request.headers.get("x-notes-page-locked");
     if (lockHeader === "1" || lockHeader === "0") {
       const revision = Number(context.request.headers.get("x-notes-page-revision") ?? 0) || 0;
-      if (this.recordPageLock(lockHeader === "1", authGeneration, revision)) this.pageLockChanged();
+      this.recordPageLock(lockHeader === "1", authGeneration, revision, connection);
     }
     const editorCapabilities = (new URL(context.request.url).searchParams.get("editorCapabilities") ?? "")
       .slice(0, 2000)
@@ -1506,8 +1508,7 @@ export class Document extends YServer {
         const page = await this.bindings.DB.prepare("SELECT locked_at,revision FROM pages WHERE id=?")
           .bind(this.ids.pageId)
           .first<{ locked_at: number | null; revision: number }>();
-        if (page && this.recordPageLock(page.locked_at !== null, lock.generation, page.revision))
-          this.pageLockChanged();
+        if (page) this.recordPageLock(page.locked_at !== null, lock.generation, page.revision);
       }
       pruneSubjectFences(
         this.state.storage.sql,
