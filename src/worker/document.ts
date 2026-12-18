@@ -755,7 +755,7 @@ export class Document extends YServer {
   private pendingAuthors = new Set<string>();
   private requiredCapabilities: string[] | null = null;
   /** Lazily loaded from realtime_page_lock; null when the room has never seen the lock. */
-  private pageLock: { locked: boolean; generation: number } | null | undefined = undefined;
+  private pageLock: { locked: boolean; generation: number; revision: number } | null | undefined = undefined;
   private pendingMentionActors = new Map<string, string | null>();
   private mentionTracker: MentionTargetTracker | null = null;
   private observedMentionRoot: Y.XmlFragment | Y.Map<Y.Map<unknown>> | null = null;
@@ -808,9 +808,18 @@ export class Document extends YServer {
     this.state.storage.sql.exec(SUBJECT_FENCES_DDL);
     // The page lock as of a live-access generation. A newer grant or a reread
     // after a page-scoped revocation replaces it; an older one never does.
+    // revision is the page revision the lock was read at, which browsers use
+    // to tell this room's notice apart from newer page metadata.
     this.state.storage.sql.exec(
-      "CREATE TABLE IF NOT EXISTS realtime_page_lock(id INTEGER PRIMARY KEY CHECK(id=1),locked INTEGER NOT NULL,generation INTEGER NOT NULL)",
+      "CREATE TABLE IF NOT EXISTS realtime_page_lock(id INTEGER PRIMARY KEY CHECK(id=1),locked INTEGER NOT NULL,generation INTEGER NOT NULL,revision INTEGER NOT NULL DEFAULT 0)",
     );
+    if (
+      !this.state.storage.sql
+        .exec<{ name: string }>("PRAGMA table_info(realtime_page_lock)")
+        .toArray()
+        .some((column) => column.name === "revision")
+    )
+      this.state.storage.sql.exec("ALTER TABLE realtime_page_lock ADD COLUMN revision INTEGER NOT NULL DEFAULT 0");
     this.pageLock = undefined;
     this.observedMentionRoot?.unobserveDeep(this.mentionObserver);
     this.observedMentionDocument?.off("update", this.updateObserver);
@@ -1051,27 +1060,49 @@ export class Document extends YServer {
     if (this.pageLock === undefined)
       this.pageLock =
         this.state.storage.sql
-          .exec<{ locked: number; generation: number }>("SELECT locked,generation FROM realtime_page_lock WHERE id=1")
+          .exec<{
+            locked: number;
+            generation: number;
+            revision: number;
+          }>("SELECT locked,generation,revision FROM realtime_page_lock WHERE id=1")
           .toArray()
-          .map((row) => ({ locked: Boolean(row.locked), generation: row.generation }))[0] ?? null;
+          .map((row) => ({ locked: Boolean(row.locked), generation: row.generation, revision: row.revision }))[0] ??
+        null;
     return Boolean(this.pageLock?.locked);
   }
 
-  /** Records a lock state no older than the current one and reports whether it changed. */
-  private recordPageLock(locked: boolean, generation: number) {
+  /**
+   * Records a lock state no older than the current one and reports whether the lock changed. Within one
+   * generation, a read at a lower page revision is older.
+   */
+  private recordPageLock(locked: boolean, generation: number, revision: number) {
     const before = this.pageLocked();
-    if (this.pageLock && generation < this.pageLock.generation) return false;
+    const current = this.pageLock;
+    if (
+      current &&
+      (generation < current.generation || (generation === current.generation && revision < current.revision))
+    )
+      return false;
     this.state.storage.sql.exec(
-      "INSERT INTO realtime_page_lock VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET locked=excluded.locked,generation=excluded.generation",
+      "INSERT INTO realtime_page_lock(id,locked,generation,revision) VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET locked=excluded.locked,generation=excluded.generation,revision=excluded.revision",
       locked ? 1 : 0,
       generation,
+      revision,
     );
-    this.pageLock = { locked, generation };
+    this.pageLock = { locked, generation, revision };
     return before !== locked;
   }
 
+  /**
+   * The notice carries the page revision the lock was read at, so a browser can tell which of it and page metadata
+   * is newer.
+   */
   private announcePageLock(connection?: Connection<ConnectionAuth>) {
-    const message = JSON.stringify({ type: "page-lock", locked: this.pageLocked() });
+    const message = JSON.stringify({
+      type: "page-lock",
+      locked: this.pageLocked(),
+      revision: this.pageLock?.revision ?? 0,
+    });
     if (connection) this.sendCustomMessage(connection, message);
     else this.broadcastCustomMessage(message);
   }
@@ -1162,7 +1193,8 @@ export class Document extends YServer {
     // at least as new as any lock change the room learned about before it.
     const lockHeader = context.request.headers.get("x-notes-page-locked");
     if (lockHeader === "1" || lockHeader === "0") {
-      if (this.recordPageLock(lockHeader === "1", authGeneration)) this.pageLockChanged();
+      const revision = Number(context.request.headers.get("x-notes-page-revision") ?? 0) || 0;
+      if (this.recordPageLock(lockHeader === "1", authGeneration, revision)) this.pageLockChanged();
     }
     const editorCapabilities = (new URL(context.request.url).searchParams.get("editorCapabilities") ?? "")
       .slice(0, 2000)
@@ -1440,10 +1472,11 @@ export class Document extends YServer {
       if (lock) {
         // A lock switches open editors to read-only in place; nobody reconnects.
         // A failed read is retried by the coordinator before it reports completion.
-        const page = await this.bindings.DB.prepare("SELECT locked_at FROM pages WHERE id=?")
+        const page = await this.bindings.DB.prepare("SELECT locked_at,revision FROM pages WHERE id=?")
           .bind(this.ids.pageId)
-          .first<{ locked_at: number | null }>();
-        if (page && this.recordPageLock(page.locked_at !== null, lock.generation)) this.pageLockChanged();
+          .first<{ locked_at: number | null; revision: number }>();
+        if (page && this.recordPageLock(page.locked_at !== null, lock.generation, page.revision))
+          this.pageLockChanged();
       }
       pruneSubjectFences(
         this.state.storage.sql,

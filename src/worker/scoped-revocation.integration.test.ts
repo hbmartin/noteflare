@@ -467,10 +467,24 @@ describe("scoped realtime revocation", () => {
     const joined = await open(editor, `/parties/document/${room}`);
     await outcome(joined);
     expect(lockMessages(joined)).toEqual([true]);
-    await lock(false, locked.revision);
+    const unlocked = await lock(false, locked.revision);
     await until(() => lockMessages(editorSocket).length === 3);
     expect(lockMessages(editorSocket)).toEqual([false, true, false]);
     expect(await readOnly()).toEqual([false, false, false]);
+    // Each notice names the page revision the room read the lock at, so a browser can tell it from newer metadata.
+    const notices = (live: Live) =>
+      live.messages
+        .filter((message) => message.type === "page-lock")
+        .map((message) => ({ locked: message.locked, revision: message.revision }));
+    expect(notices(editorSocket)).toEqual([
+      { locked: false, revision: page.page.revision },
+      { locked: true, revision: locked.revision },
+      { locked: false, revision: unlocked.revision },
+    ]);
+    expect(notices(joined)).toEqual([
+      { locked: true, revision: locked.revision },
+      { locked: false, revision: unlocked.revision },
+    ]);
     expect([editorSocket.code(), ownerSocket.code(), joined.code()]).toEqual([null, null, null]);
   });
 

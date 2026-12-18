@@ -236,7 +236,9 @@ it("reloads the page when its room reports an unlock the page tree has not caugh
       onSelectPage={vi.fn()}
     />,
   );
-  await act(async () => next.emit("custom-message", JSON.stringify({ type: "page-lock", locked: false })));
+  await act(async () =>
+    next.emit("custom-message", JSON.stringify({ type: "page-lock", locked: false, revision: unlocked.revision })),
+  );
   expect(onPageChanged).not.toHaveBeenCalled();
   await act(async () => vi.advanceTimersByTimeAsync(1_000));
   expect(onPageChanged).toHaveBeenCalledWith(unlocked);
