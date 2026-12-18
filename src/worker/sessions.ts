@@ -23,7 +23,7 @@ type SessionRow = {
   ipAddress: string | null;
   userAgent: string | null;
 };
-type Member = { user: { id: string }; session: { id: string }; workspace: { id: string } };
+export type SessionActor = { user: { id: string }; session: { id: string }; workspace: { id: string } };
 
 const timestamp = (value: string | number) => new Date(value).getTime();
 
@@ -78,7 +78,7 @@ export function approximateNetwork(address: string | null) {
     .join(":")}::/48`;
 }
 
-export async function listSessions(env: Env, member: Member): Promise<SessionSummary[]> {
+export async function listSessions(env: Env, member: SessionActor): Promise<SessionSummary[]> {
   const rows = await env.DB.prepare(
     `SELECT id, createdAt, updatedAt, ipAddress, userAgent FROM session
       WHERE userId=? AND expiresAt>${SQL_NOW_ISO} ORDER BY updatedAt DESC, id DESC LIMIT 100`,
@@ -112,7 +112,7 @@ async function deleteSessions(env: Env, where: string, binds: unknown[]) {
  * Signs out one of the member's other sessions. Deleting the row ends its HTTP access at once, and the session
  * delete trigger closes its live connections.
  */
-export async function revokeSession(env: Env, member: Member, sessionId: string) {
+export async function revokeSession(env: Env, member: SessionActor, sessionId: string) {
   if (sessionId === member.session.id)
     throw new HttpError(409, "current_session", "Use Sign out to end the session on this device.");
   await trackRealtimeUser(env, member.user.id);
@@ -128,7 +128,7 @@ export async function revokeSession(env: Env, member: Member, sessionId: string)
   return { count };
 }
 
-export async function revokeOtherSessions(env: Env, member: Member) {
+export async function revokeOtherSessions(env: Env, member: SessionActor) {
   await trackRealtimeUser(env, member.user.id);
   const { count } = await deleteSessions(env, "userId=? AND id<>?", [member.user.id, member.session.id]);
   if (count)
@@ -142,7 +142,7 @@ export async function revokeOtherSessions(env: Env, member: Member) {
   return { count };
 }
 
-async function ownerAuthorization(env: Env, member: Member) {
+async function ownerAuthorization(env: Env, member: SessionActor) {
   try {
     return await freshSecurityAuthorization(env, member.user.id, member.session.id);
   } catch (error) {
@@ -158,7 +158,7 @@ async function ownerAuthorization(env: Env, member: Member) {
 }
 
 // Each signed-out account gets its own event, attributed to the owner who acted.
-async function auditOwnerSignOut(env: Env, member: Member, users: Map<string, number>, reason: string) {
+async function auditOwnerSignOut(env: Env, member: SessionActor, users: Map<string, number>, reason: string) {
   await Promise.all(
     [...users].map(([userId, count]) =>
       recordSecurityAudit(env, {
@@ -177,7 +177,7 @@ async function auditOwnerSignOut(env: Env, member: Member, users: Map<string, nu
  * An owner signs a teammate out of every session. The owner must have verified a factor in the last five
  * minutes; the delete rechecks that proof so it cannot lapse between the check and the write.
  */
-export async function signOutMember(env: Env, member: Member, userId: string) {
+export async function signOutMember(env: Env, member: SessionActor, userId: string) {
   if (userId === member.user.id)
     throw new HttpError(409, "current_user", "Manage your own sessions under Signed-in devices.");
   const authorization = await ownerAuthorization(env, member);
@@ -198,7 +198,7 @@ export async function signOutMember(env: Env, member: Member, userId: string) {
 }
 
 /** An owner signs out every session in the workspace except the one they are using, including their own others. */
-export async function signOutEveryoneElse(env: Env, member: Member) {
+export async function signOutEveryoneElse(env: Env, member: SessionActor) {
   const authorization = await ownerAuthorization(env, member);
   await trackRealtimeWorkspace(env, member.workspace.id);
   const guard = freshSecurityGuard(authorization);

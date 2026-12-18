@@ -4,7 +4,7 @@ import { Children, cloneElement, isValidElement, type ReactNode } from "react";
 /** One-click reactions shown before BlockNote's full emoji picker on each comment. */
 export const QUICK_REACTIONS = ["👍", "❤️", "😄", "🎉", "👀", "✅"] as const;
 
-type EmojiSelect = (emoji: { native: string }) => unknown;
+export type EmojiSelect = (emoji: { native: string }) => unknown;
 type CommentCardProps = ComponentProps["Comments"]["Comment"];
 
 /**

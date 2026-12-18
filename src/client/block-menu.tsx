@@ -19,7 +19,7 @@ import type { ReactNode } from "react";
 import { yUndoPluginKey } from "y-prosemirror";
 import { remapFeatureSlice } from "./editor-copy";
 
-type AnyEditor = BlockNoteEditor<any, any, any>;
+export type AnyEditor = BlockNoteEditor<any, any, any>;
 type LocatedBlock = { node: PMNode; pos: number; parent: PMNode; index: number };
 
 function locate(doc: PMNode, id: string) {
@@ -107,7 +107,7 @@ function MenuItem({ label, onClick }: { label: string; onClick: () => void }) {
  * The drag handle menu: block actions, then BlockNote's delete, color and table header items. `children` adds
  * items such as Copy link to block.
  */
-export function BlockMenuItems({ children }: { children?: ReactNode }) {
+function BlockMenuItems({ children }: { children?: ReactNode }) {
   const dict = useDictionary();
   const editor = useBlockNoteEditor<any, any, any>();
   const suggestionMenu = useExtension(SuggestionMenu);

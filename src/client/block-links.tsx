@@ -54,7 +54,7 @@ export function revealBlock(root: HTMLElement, id: string) {
 }
 
 /** How long a revealed block stays anchored while the content above it settles. */
-export const KEEP_IN_VIEW_MS = 10_000;
+const KEEP_IN_VIEW_MS = 10_000;
 const USER_SCROLL_EVENTS = ["wheel", "touchstart", "keydown", "pointerdown"] as const;
 
 /**

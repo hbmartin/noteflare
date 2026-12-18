@@ -206,7 +206,7 @@ export async function reconcileRealtimeAccessStatus(
  * A scope row is spent once every room has applied it and every grant it could
  * stop has expired. A pending revocation keeps its rows for the coordinator.
  */
-export async function pruneRealtimeRevocationScopes(env: Env, now = Date.now()) {
+async function pruneRealtimeRevocationScopes(env: Env, now = Date.now()) {
   await env.DB.prepare(
     `DELETE FROM realtime_revocation_scopes WHERE (workspace_id,scope,subject) IN (
        SELECT scope.workspace_id,scope.scope,scope.subject FROM realtime_revocation_scopes scope
