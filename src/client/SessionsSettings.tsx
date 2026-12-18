@@ -10,7 +10,7 @@ export type SessionSummary = {
   signedInAt: number;
   lastActiveAt: number;
 };
-export type SessionList = { sessions: SessionSummary[]; total: number };
+type SessionList = { sessions: SessionSummary[]; total: number };
 
 const day = new Intl.DateTimeFormat(undefined, { dateStyle: "medium" });
 const moment = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
