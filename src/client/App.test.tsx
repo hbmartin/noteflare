@@ -495,6 +495,23 @@ describe("App error handling", () => {
     });
   });
 
+  it("keeps an archived page out of the tree when its open page reports older metadata late", async () => {
+    const target = { ...page, id: "late-target", title: "Late target" };
+    mockShellApi({ pages: [page, target] });
+    render(<App />);
+    const inTree = () => screen.queryAllByRole("treeitem").some((item) => item.textContent?.includes("Late target"));
+    await waitFor(() => expect(inTree()).toBe(true));
+    await act(async () => window.dispatchEvent(new CustomEvent(PAGE_NAVIGATE_EVENT, { detail: target.id })));
+    await waitFor(() => expect(mocks.editorRender.mock.calls.at(-1)?.[0].page.id).toBe(target.id));
+    const { onPageChanged } = mocks.editorRender.mock.calls.at(-1)![0] as EditorPageProps;
+
+    act(() => dispatchWorkspaceEvent({ type: "pages-removed", pageIds: [target.id], permanently: false }));
+    await waitFor(() => expect(inTree()).toBe(false));
+    // A reload the page started before the archive answers afterwards.
+    act(() => onPageChanged({ ...target, revision: target.revision + 1 }));
+    expect(inTree()).toBe(false);
+  });
+
   it("keeps a legacy cleanup warning visible while moving it to the account hash", async () => {
     const accountKey = "user\0workspace";
     const rawKey = `notes:offline-purge-warning:${accountKey}`;
