@@ -53,12 +53,24 @@ export function canAddAfterBlock(doc: PMNode, id: string) {
   return Boolean(block && !isTabPanel(block.node));
 }
 
-// Each action is its own undo step, like the tab strip's moves.
-function undoableStep(editor: AnyEditor, change: Parameters<AnyEditor["transact"]>[0]) {
+// Each action is its own undo step, like the tab strip's moves, so Undo never also removes text typed just before
+// or after it.
+function undoableStep<T>(editor: AnyEditor, change: () => T) {
   const undo = yUndoPluginKey.getState(editor.prosemirrorState)?.undoManager;
   undo?.stopCapturing();
-  editor.transact(change);
-  undo?.stopCapturing();
+  try {
+    return change();
+  } finally {
+    undo?.stopCapturing();
+  }
+}
+
+// A comment belongs to the text it was left on. A copy that kept the thread id would join the original's anchor,
+// so selecting the thread would highlight both copies and everything between them.
+function withoutComments(node: PMNode): PMNode {
+  const marks = node.marks.filter((mark) => mark.type.name !== "comment");
+  if (node.isText) return marks.length === node.marks.length ? node : node.mark(marks);
+  return node.type.create(node.attrs, Fragment.fromArray([...node.content.content].map(withoutComments)), marks);
 }
 
 /**
@@ -72,23 +84,28 @@ export function moveBlock(editor: AnyEditor, id: string, delta: -1 | 1) {
   const sibling = block.parent.child(block.index + delta);
   const from = delta < 0 ? block.pos - sibling.nodeSize : block.pos;
   const to = from + sibling.nodeSize + block.node.nodeSize;
-  undoableStep(editor, (tr) => tr.replaceWith(from, to, delta < 0 ? [block.node, sibling] : [sibling, block.node]));
+  undoableStep(editor, () =>
+    editor.transact((tr) => tr.replaceWith(from, to, delta < 0 ? [block.node, sibling] : [sibling, block.node])),
+  );
   return true;
 }
 
-/** Inserts a copy of the block and its children right after it, with fresh block, row and footnote ids. */
+/**
+ * Inserts a copy of the block and its children right after it, with fresh block, row and footnote ids and without
+ * the original's comments.
+ */
 export function duplicateBlock(editor: AnyEditor, id: string) {
   const block = locate(editor.prosemirrorState.doc, id);
   if (!block || isTabPanel(block.node)) return null;
-  const copy = remapFeatureSlice(new Slice(Fragment.from(block.node), 0, 0)).content.firstChild!;
-  undoableStep(editor, (tr) => tr.insert(block.pos + block.node.nodeSize, copy));
+  const copy = withoutComments(remapFeatureSlice(new Slice(Fragment.from(block.node), 0, 0)).content.firstChild!);
+  undoableStep(editor, () => editor.transact((tr) => tr.insert(block.pos + block.node.nodeSize, copy)));
   return String(copy.attrs.id);
 }
 
 /** Adds an empty paragraph after the block and puts the cursor in it. */
 export function insertBlockBelow(editor: AnyEditor, id: string) {
   if (!canAddAfterBlock(editor.prosemirrorState.doc, id)) return null;
-  const [inserted] = editor.insertBlocks([{ type: "paragraph" }], id, "after");
+  const [inserted] = undoableStep(editor, () => editor.insertBlocks([{ type: "paragraph" }], id, "after"));
   if (!inserted) return null;
   editor.setTextCursorPosition(inserted, "start");
   return inserted.id;
