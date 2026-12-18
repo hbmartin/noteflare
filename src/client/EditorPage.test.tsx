@@ -405,7 +405,7 @@ describe("EditorPage close reconciliation", () => {
     const title = screen.getByRole("textbox", { name: "Page title" });
     fireEvent.change(title, { target: { value: "Mine" } });
     await act(async () => fireEvent.blur(title));
-    expect(props.onPageChanged).toHaveBeenLastCalledWith(latest);
+    expect(props.onPageChanged).toHaveBeenLastCalledWith(latest, expect.any(Number));
     view.rerender(<EditorPage {...props} page={latest} />);
     expect(title).toHaveValue("Renamed elsewhere");
     expect(screen.getByText(/The page changed before your title “Mine” was saved/)).toBeVisible();

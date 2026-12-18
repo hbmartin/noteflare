@@ -1331,6 +1331,7 @@ export function EditorPage({
           {title.unsaved && (
             <UnsavedTitleNotice
               unsaved={title.unsaved}
+              ready={title.retryReady}
               canSave={editable && !taskList}
               onSave={() => title.retry()}
               onDiscard={() => title.discard()}

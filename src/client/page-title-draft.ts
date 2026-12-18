@@ -1,32 +1,41 @@
 import { useEffect, useRef, useState } from "react";
 import type { Page } from "../shared/types";
 import { ApiClientError, api, apiErrorMessage, json } from "./api";
+import { type PageChanged, pageRequestOrder } from "./page-request-order";
 
 /** A title being typed, and the page revision it started from. */
 type TitleDraft = { pageId: string; revision: number; value: string };
 
 /**
  * A title the server refused because the page changed or was locked first. The field shows the saved title again,
- * and this one waits until the member saves it explicitly or keeps the saved title.
+ * and this one waits until the member saves it explicitly or keeps the saved title. `shownAt` is the page revision
+ * the field has to show before saving it again is offered, or null until the saved metadata has loaded.
  */
-export type UnsavedTitle = { pageId: string; value: string; reason: "changed" | "locked" };
+export type UnsavedTitle = { pageId: string; value: string; reason: "changed" | "locked"; shownAt: number | null };
 
 /**
  * The editable title of an open page. A draft keeps its text, and the revision it started from, through any
- * metadata that arrives before it is saved, and saving sends that revision. If the page changed or was locked
- * meanwhile, the field shows the saved title, and the refused title is kept apart as `unsaved`. Leaving the field
- * never saves it; only `retry` does, against the page as shown.
+ * metadata that arrives before it is saved, and saving sends that revision. Saves go one at a time: one asked for
+ * while another is in flight waits for it, and a draft typed meanwhile continues from the revision that save
+ * produced. If the page changed or was locked first, the field shows the saved title, and the refused title is kept
+ * apart as `unsaved`. Leaving the field never saves it; only `retry` does, once the field shows the saved metadata.
  */
-export function usePageTitleDraft(page: Page, onPageChanged: (page: Page) => void) {
+export function usePageTitleDraft(page: Page, onPageChanged: PageChanged) {
+  const pageId = page.id;
   const [draft, setDraft] = useState<TitleDraft | null>(null);
+  // The latest draft, for saves that finish or start after the render that asked for them.
+  const draftRef = useRef<TitleDraft | null>(null);
   const [unsaved, setUnsaved] = useState<UnsavedTitle | null>(null);
   const [error, setError] = useState<{ pageId: string; message: string } | null>(null);
-  const saving = useRef(0);
-  const submitting = useRef<TitleDraft | null>(null);
+  const pageRef = useRef(page);
+  useEffect(() => {
+    pageRef.current = page;
+  }, [page]);
+  const inFlight = useRef<TitleDraft | null>(null);
+  const queued = useRef(false);
   // A refused save reloads metadata to show the saved title. Leaving or closing the page ends that reload, so a
   // late answer cannot publish metadata for a page archived meanwhile. Saves themselves are never aborted: a title
   // saved as the member leaves still reaches the page tree.
-  const pageId = page.id;
   const refreshes = useRef<{ pageId: string; controller: AbortController } | null>(null);
   useEffect(() => {
     const controller = new AbortController();
@@ -34,27 +43,37 @@ export function usePageTitleDraft(page: Page, onPageChanged: (page: Page) => voi
     return () => controller.abort();
   }, [pageId]);
 
-  const current = draft?.pageId === page.id ? draft : null;
-  const pending = unsaved?.pageId === page.id ? unsaved : null;
+  const current = draft?.pageId === pageId ? draft : null;
+  const pending = unsaved?.pageId === pageId ? unsaved : null;
+  const retryReady = pending !== null && pending.shownAt !== null && page.revision >= pending.shownAt;
+
+  function putDraft(next: TitleDraft | null) {
+    draftRef.current = next;
+    setDraft(next);
+  }
 
   async function submit(next: TitleDraft) {
+    const shown = pageRef.current;
     const title = next.value.trim() || "Untitled";
-    if (title === page.title) {
-      setDraft((latest) => (latest === next ? null : latest));
+    if (shown.id === next.pageId && title === shown.title) {
+      if (draftRef.current === next) putDraft(null);
       return;
     }
     const refresh = refreshes.current?.pageId === next.pageId ? refreshes.current.controller.signal : undefined;
-    submitting.current = next;
-    saving.current += 1;
+    inFlight.current = next;
+    const requestedAt = pageRequestOrder();
     try {
       const result = await api<{ page: Page }>(`/api/pages/${encodeURIComponent(next.pageId)}`, {
         method: "PATCH",
         body: json({ title, revision: next.revision }),
       });
-      setDraft((latest) => (latest === next ? null : latest));
-      setUnsaved((latest) => (latest?.pageId === next.pageId ? null : latest));
+      // A draft typed during this save started from the same revision, and this save is the only change since.
+      const latest = draftRef.current;
+      if (latest === next) putDraft(null);
+      else if (latest !== null && latest.pageId === next.pageId && latest.revision === next.revision)
+        putDraft({ ...latest, revision: result.page.revision });
       setError(null);
-      onPageChanged(result.page);
+      onPageChanged(result.page, requestedAt);
     } catch (cause) {
       const reason =
         cause instanceof ApiClientError && cause.status === 409
@@ -68,59 +87,75 @@ export function usePageTitleDraft(page: Page, onPageChanged: (page: Page) => voi
         setError({ pageId: next.pageId, message: apiErrorMessage(cause, "The title could not be saved.") });
         return;
       }
-      setDraft((latest) => (latest === next ? null : latest));
-      setUnsaved({ pageId: next.pageId, value: next.value, reason });
+      if (draftRef.current === next) putDraft(null);
+      const refused: UnsavedTitle = { pageId: next.pageId, value: next.value, reason, shownAt: null };
+      setUnsaved(refused);
       setError(null);
       if (refresh && !refresh.aborted) {
+        const reloadedAt = pageRequestOrder();
         api<{ page: Page }>(`/api/pages/${encodeURIComponent(next.pageId)}`, { signal: refresh }).then(
           ({ page: latest }) => {
-            if (!refresh.aborted) onPageChanged(latest);
+            if (refresh.aborted) return;
+            setUnsaved((shownNow) => (shownNow === refused ? { ...refused, shownAt: latest.revision } : shownNow));
+            onPageChanged(latest, reloadedAt);
           },
           () => {
-            // The saved title then follows the next metadata the page receives.
+            if (refresh.aborted) return;
+            // Without the saved metadata, the first metadata newer than the refused save's can be reviewed.
+            setUnsaved((shownNow) => (shownNow === refused ? { ...refused, shownAt: next.revision + 1 } : shownNow));
           },
         );
       }
     } finally {
-      saving.current -= 1;
-      if (submitting.current === next) submitting.current = null;
+      inFlight.current = null;
+      if (queued.current) {
+        queued.current = false;
+        const latest = draftRef.current;
+        if (latest !== null) void submit(latest);
+      }
     }
+  }
+
+  /** Sends `next` now, or after the save in flight. */
+  function send(next: TitleDraft) {
+    if (inFlight.current === null) void submit(next);
+    else if (inFlight.current !== next) queued.current = true;
   }
 
   return {
     /** The text the title field shows. */
     value: current?.value ?? page.title,
-    error: error?.pageId === page.id ? error.message : "",
+    error: error?.pageId === pageId ? error.message : "",
     unsaved: pending,
+    /** Whether the field shows the saved metadata a refused title has to be reviewed against. */
+    retryReady,
     /** Whether a typed or refused title would be lost by leaving. */
     dirty: current !== null || pending !== null,
-    saving: () => saving.current > 0,
+    saving: () => inFlight.current !== null,
     change(value: string) {
       setError(null);
-      setDraft((latest) => ({
-        pageId: page.id,
-        revision: latest?.pageId === page.id ? latest.revision : page.revision,
-        value,
-      }));
+      const latest = draftRef.current;
+      putDraft({ pageId, revision: latest?.pageId === pageId ? latest.revision : page.revision, value });
     },
     /** Saves the typed title, as the field loses focus. */
     save() {
-      if (current !== null && submitting.current !== current) void submit(current);
+      const latest = draftRef.current;
+      if (latest !== null && latest.pageId === pageId) send(latest);
     },
     /** Saves the refused title over the saved one the page now shows. */
     retry() {
-      if (pending === null) return;
-      const next = { pageId: page.id, revision: page.revision, value: pending.value };
+      if (pending === null || !retryReady) return;
+      const next = { pageId, revision: page.revision, value: pending.value };
       setUnsaved(null);
-      setDraft(next);
-      void submit(next);
+      putDraft(next);
+      send(next);
     },
     /** Keeps the saved title and forgets the refused one. */
     discard() {
       setUnsaved(null);
     },
     showError(message: string) {
-      setError({ pageId: page.id, message });
+      setError({ pageId, message });
     },
   };
 }

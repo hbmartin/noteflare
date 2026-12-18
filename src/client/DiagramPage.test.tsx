@@ -358,7 +358,7 @@ it("shows the saved title after a conflicting change and saves the refused title
   );
   fireEvent.change(title, { target: { value: "Mine" } });
   await act(async () => fireEvent.blur(title));
-  expect(onPageChanged).toHaveBeenLastCalledWith(latest);
+  expect(onPageChanged).toHaveBeenLastCalledWith(latest, expect.any(Number));
   metadata(latest);
   expect(title).toHaveValue("Renamed elsewhere");
   expect(screen.getByText(/The page changed before your title “Mine” was saved/)).toBeVisible();
@@ -399,6 +399,31 @@ it("keeps a title refused by a lock, with guidance, until the page is unlocked",
   fireEvent.click(screen.getByRole("button", { name: "Keep the saved title" }));
   expect(screen.queryByText(/The page was locked before/)).not.toBeInTheDocument();
   expect(titleSaves()).toEqual([{ title: "Mine", revision: 1 }]);
+});
+
+it("waits for the saved metadata before offering to save a title the lock refused", async () => {
+  const locked = { ...page, revision: 2, lock: { at: 1, by: "owner" } };
+  let answer: (response: Response) => void = () => {};
+  const { title, metadata } = await showCanvas(page);
+  answerTitleRequests(
+    () => refused("page_locked", "This page is locked. Unlock it to edit."),
+    () =>
+      new Promise<Response>((resolve) => {
+        answer = resolve;
+      }),
+  );
+  fireEvent.change(title, { target: { value: "Mine" } });
+  await act(async () => fireEvent.blur(title));
+  // Metadata here still says unlocked, and no room notice has arrived, but the server has just refused the save.
+  expect(screen.getByRole("button", { name: "Save my title" })).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: "Save my title" }));
+  expect(titleSaves()).toHaveLength(1);
+
+  await act(async () => answer(Response.json({ page: locked })));
+  metadata(locked);
+  expect(screen.getByRole("button", { name: "Save my title" })).toBeDisabled();
+  metadata({ ...page, revision: 3 });
+  expect(screen.getByRole("button", { name: "Save my title" })).toBeEnabled();
 });
 
 it("drops a refused title's metadata reload once the diagram closes", async () => {
