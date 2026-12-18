@@ -177,8 +177,10 @@ async function ownerAuthorization(env: Env, member: SessionActor) {
 
 /**
  * Deletes sessions for an owner. The request's member snapshot and factor check can be stale by the time of the
- * write, so one transaction first rechecks that the actor is still an owner with fresh proof, then deletes under
- * the same conditions. The check tells a refused request apart from an authorized one with nothing to delete.
+ * write, so the guarded delete itself requires that the actor is still an owner with fresh proof. If it removes
+ * rows, those conditions held. If it removes none, a check in the same transaction, run after the delete, tells a
+ * refused request apart from an authorized one with nothing to delete. SQLite reads the clock per statement and
+ * time only moves forward, so a proof that had lapsed at the delete has lapsed at the check too.
  */
 async function ownerDeleteSessions(
   env: Env,
@@ -189,23 +191,25 @@ async function ownerDeleteSessions(
 ) {
   const guard = freshSecurityGuard(authorization);
   const owner = "EXISTS(SELECT 1 FROM workspace_members WHERE workspace_id=? AND user_id=? AND role='owner')";
-  const [check, removed] = await env.DB.batch<unknown>([
-    env.DB.prepare(`SELECT ${owner} AS owner, (${guard.sql}) AS fresh`).bind(
-      member.workspace.id,
-      member.user.id,
-      ...guard.binds,
-    ),
+  const [removed, check] = await env.DB.batch<unknown>([
     env.DB.prepare(`DELETE FROM session WHERE ${where} AND ${owner} AND ${guard.sql} ${DELETED_SESSIONS}`).bind(
       ...binds,
       member.workspace.id,
       member.user.id,
       ...guard.binds,
     ),
+    env.DB.prepare(`SELECT ${owner} AS owner, (${guard.sql}) AS fresh`).bind(
+      member.workspace.id,
+      member.user.id,
+      ...guard.binds,
+    ),
   ]);
+  const rows = removed!.results as DeletedSession[];
+  if (rows.length) return signedOut(rows);
   const state = check!.results[0] as { owner: number; fresh: number } | undefined;
   if (!state?.owner) throw new HttpError(403, "owner_required", "Only a workspace owner can do that.");
   if (!state.fresh) throw verificationRequired();
-  return signedOut(removed!.results as DeletedSession[]);
+  return signedOut(rows);
 }
 
 // Each signed-out account gets its own event, attributed to the owner who acted. Accounts whose only removed
