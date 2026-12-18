@@ -155,7 +155,7 @@ export async function listWebhookSubscriptions(env: Env, member: MemberContext) 
     `SELECT subscription.*, integration.name integration_name FROM webhook_subscriptions subscription
        JOIN integrations integration ON integration.id = subscription.integration_id
       WHERE integration.workspace_id = ? AND subscription.status <> 'deleted'
-      ORDER BY subscription.created_at DESC`,
+      ORDER BY subscription.created_at DESC, subscription.id DESC`,
   )
     .bind(member.workspace.id)
     .all<SubscriptionRow>();
@@ -329,7 +329,7 @@ export async function listWebhookDeliveries(env: Env, member: MemberContext, sub
        JOIN webhook_subscriptions subscription ON subscription.id = delivery.subscription_id
        JOIN integrations integration ON integration.id = subscription.integration_id
       WHERE integration.workspace_id = ? AND (? IS NULL OR delivery.subscription_id = ?)
-      ORDER BY delivery.created_at DESC LIMIT 200`,
+      ORDER BY delivery.created_at DESC, delivery.id DESC LIMIT 200`,
   )
     .bind(member.workspace.id, subscriptionId ?? null, subscriptionId ?? null)
     .all<Record<string, unknown>>();

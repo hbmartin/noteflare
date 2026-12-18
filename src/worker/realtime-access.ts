@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import type { Env } from "./env";
 import { HttpError } from "./http";
 import { correlationHeaders, logger } from "./observability";
+import { REALTIME_SUBJECT_RETENTION_MS } from "./realtime-fences";
 
 import type { RealtimeAccessStatus } from "../shared/realtime-access";
 type ImpactScope = {
@@ -201,12 +202,33 @@ export async function reconcileRealtimeAccessStatus(
   }
   return realtimeAccessStatus(env, workspaceId);
 }
+/**
+ * A scope row is spent once every room has applied it and every grant it could
+ * stop has expired. A pending revocation keeps its rows for the coordinator.
+ */
+async function pruneRealtimeRevocationScopes(env: Env, now = Date.now()) {
+  await env.DB.prepare(
+    `DELETE FROM realtime_revocation_scopes WHERE (workspace_id,scope,subject) IN (
+       SELECT scope.workspace_id,scope.scope,scope.subject FROM realtime_revocation_scopes scope
+       WHERE scope.created_at<? AND NOT EXISTS(SELECT 1 FROM realtime_revocations r
+         WHERE r.workspace_id=scope.workspace_id AND r.completed_revision<scope.revision)
+       LIMIT 500)`,
+  )
+    .bind(now - REALTIME_SUBJECT_RETENTION_MS)
+    .run();
+}
 /** Fair, bounded maintenance. Batch completion is not global completion. */
 export async function drainRealtimeRevocationsBatch(env: Env) {
   const rows = await env.DB.prepare(
     "SELECT workspace_id FROM realtime_revocations WHERE revision>completed_revision ORDER BY last_attempted_at,workspace_id LIMIT 10",
   ).all<{ workspace_id: string }>();
   for (const row of rows.results) await flushRealtimeRevocations(env, row.workspace_id);
+  try {
+    await pruneRealtimeRevocationScopes(env);
+  } catch (error) {
+    // Spent scope rows only cost storage; the next maintenance run retries.
+    logger.warn("realtime.scope_prune.failed", "realtime", "Spent live-access scopes could not be pruned.", {}, error);
+  }
   return !(await env.DB.prepare(
     "SELECT 1 pending FROM realtime_revocations WHERE revision>completed_revision LIMIT 1",
   ).first());

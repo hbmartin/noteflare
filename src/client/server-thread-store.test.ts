@@ -94,6 +94,59 @@ describe("ServerThreadStore", () => {
     expect(onError).toHaveBeenLastCalledWith("");
   });
 
+  it("lets a second click on the viewer's own reaction remove it", async () => {
+    const reacted = thread({
+      comments: [
+        {
+          ...thread().comments[0]!,
+          reactions: [
+            { emoji: "👍", createdAt: 2, userIds: ["user-1"], users: [{ id: "user-1", name: "Ada" }] },
+            { emoji: "🎉", createdAt: 2, userIds: ["user-2"], users: [{ id: "user-2", name: "Grace" }] },
+          ],
+        },
+      ],
+    });
+    mockedApi.mockResolvedValueOnce({ threads: [reacted] });
+    const store = new ServerThreadStore("page-1", "user-1", vi.fn());
+    await store.refresh();
+    const comment = store.getThread("thread-1").comments[0]!;
+
+    expect(store.auth.canAddReaction(comment)).toBe(true);
+    expect(store.auth.canAddReaction(comment, "👍")).toBe(false);
+    expect(store.auth.canDeleteReaction(comment, "👍")).toBe(true);
+    expect(store.auth.canAddReaction(comment, "🎉")).toBe(true);
+    expect(store.auth.canDeleteReaction(comment, "🎉")).toBe(false);
+    expect(store.auth.canAddReaction(comment, "👀")).toBe(true);
+    expect(store.auth.canDeleteReaction(comment)).toBe(true);
+
+    const offline = new ServerThreadStore("page-1", "user-1", vi.fn(), () => false);
+    expect(offline.auth.canAddReaction(comment, "👀")).toBe(false);
+    expect(offline.auth.canDeleteReaction(comment, "👍")).toBe(false);
+  });
+
+  it("republishes threads when the connection that gates comment actions opens or closes", async () => {
+    mockedApi.mockResolvedValueOnce({ threads: [thread()] });
+    const store = new ServerThreadStore("page-1", "user-1", vi.fn());
+    await store.refresh();
+    const listener = vi.fn();
+    store.subscribe(listener);
+    listener.mockClear();
+    const before = store.getThread("thread-1");
+
+    store.connectionChanged(true);
+    expect(listener).toHaveBeenCalledTimes(1);
+    const after = store.getThread("thread-1");
+    // New objects make BlockNote re-render each comment and ask for its permissions again.
+    expect(after).not.toBe(before);
+    expect(after.comments[0]).not.toBe(before.comments[0]);
+    expect(after).toEqual(before);
+
+    store.connectionChanged(true);
+    expect(listener).toHaveBeenCalledTimes(1);
+    store.connectionChanged(false);
+    expect(listener).toHaveBeenCalledTimes(2);
+  });
+
   it("keeps its local projection synchronized after replies and soft deletion", async () => {
     const replied = thread({
       comments: [

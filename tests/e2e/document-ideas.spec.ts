@@ -86,6 +86,48 @@ test("block links remain usable through fragment history and clipboard denial", 
   await context.setOffline(false);
 });
 
+test("a linked block stays in view while content above it finishes loading", async ({ page }) => {
+  await signInOwner(page);
+  const tree = await (await page.request.get("/api/pages/tree")).json();
+  const created = await (
+    await page.request.post("/api/pages", {
+      data: { kind: "document", title: `Settling block link ${Date.now()}`, spaceId: tree.pages[0].spaceId },
+    })
+  ).json();
+  await page.goto(`/?page=${created.page.id}`);
+  const editor = await editableDocument(page, created.page.id);
+  await editor.click();
+  for (let line = 1; line <= 40; line += 1) {
+    await page.keyboard.insertText(`Line ${line}`);
+    await page.keyboard.press("Enter");
+  }
+  await page.keyboard.insertText("Deep target");
+  const target = editor.locator(".bn-block-outer[data-id]").filter({ hasText: "Deep target" }).last();
+  const id = await target.getAttribute("data-id");
+  const above = await editor
+    .locator(".bn-block-outer[data-id]")
+    .evaluateAll((blocks) => blocks.slice(2, 14).map((block) => block.getAttribute("data-id")!));
+  await page.locator(".workspace-content").evaluate((content) => {
+    content.scrollTop = 0;
+  });
+  await expect(target).not.toBeInViewport();
+  await page.evaluate(
+    ({ linked, growing }) => {
+      location.hash = `block=${linked}`;
+      // Stand in for images above the target that finish loading while the smooth scroll is still running.
+      window.setTimeout(() => {
+        const style = document.createElement("style");
+        style.dataset.testid = "late-images";
+        style.textContent = `${growing.map((block) => `.bn-block-outer[data-id="${block}"]`).join(",")} { padding-top: 300px; }`;
+        document.head.append(style);
+      }, 150);
+    },
+    { linked: id!, growing: above },
+  );
+  await expect(page.getByTestId("late-images")).toBeAttached();
+  await expect(target).toBeInViewport();
+});
+
 test("live diagram embeds show remote edits with local zoom", async ({ page, context }) => {
   await signInOwner(page);
   const tree = await (await page.request.get("/api/pages/tree")).json();

@@ -2,6 +2,7 @@ import { observeUntilAborted } from "./retry";
 import { registerAuthorizationPreservation } from "./authorization-lifecycle";
 import { useOnlineStatus } from "./online-status";
 import { CommentDraftContext, DraftCommentsControllers, DraftThreadsSidebar } from "./CommentDrafts";
+import { QuickReactions } from "./comment-quick-reactions";
 import { createPortal } from "react-dom";
 import type { ReactNode } from "react";
 
@@ -24,6 +25,7 @@ import {
 import { createContext, useContext, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { DiagramEmbedContext } from "./diagram-embed-context";
 import { BlockLinkControls, BlockLinkSideMenu } from "./block-links";
+import { NotesSideMenu } from "./block-menu";
 import { WritingPanel } from "./WritingPanel";
 import {
   applyWriting,
@@ -287,6 +289,8 @@ export function EditorPage({
   const [backlinksOpen, setBacklinksOpen] = useState(false);
   const [schemaUpgrade, setSchemaUpgrade] = useState(false);
   const [sizeWarning, setSizeWarning] = useState<{ bytes: number; readOnly: boolean } | null>(null);
+  // The room reports a page lock as soon as it applies it, ahead of the page list.
+  const [roomLocked, setRoomLocked] = useState(false);
   const recoveryKey = `notes:recovery:${member.user.id}:${member.workspace.id}:${page.id}`;
   const [recovery, setRecovery] = useState<RecoveryEntry[]>(() => {
     const entries = new Map(recoveryEntries(recoveryKey).map((entry) => [entry.key, entry]));
@@ -428,6 +432,7 @@ export function EditorPage({
     status === "connected" &&
     connectionSynced &&
     member.role !== "viewer" &&
+    !roomLocked &&
     !sizeWarning?.readOnly &&
     !schemaUpgrade &&
     !storageError &&
@@ -808,7 +813,8 @@ export function EditorPage({
     const customMessage = (message: string) => {
       if (!active || !next) return;
       try {
-        const value = JSON.parse(message) as { type: string; bytes: number; readOnly: boolean };
+        const value = JSON.parse(message) as { type: string; bytes: number; readOnly: boolean; locked?: unknown };
+        if (value.type === "page-lock" && typeof value.locked === "boolean") setRoomLocked(value.locked);
         if (value.type === "document-schema-upgrade") setSchemaUpgrade(true);
         if (value.type === "document-size") setSizeWarning(value);
         if (value.type === "document-update-ack" && next && !next.hasUnsyncedChanges) writePending(false);
@@ -1396,6 +1402,7 @@ export function EditorPage({
                 member={member}
                 editable={editable}
                 offline={status === "offline"}
+                connected={online && status === "connected" && connectionSynced}
                 panelTarget={panelTarget}
                 commentsOpen={commentsVisible}
                 pageId={page.id}
@@ -1641,6 +1648,7 @@ function MountedCollaborativeEditor({
   member,
   editable,
   offline,
+  connected,
   commentsOpen,
   panelTarget,
   pageId,
@@ -1661,6 +1669,8 @@ function MountedCollaborativeEditor({
   editable: boolean;
   commentsOpen: boolean;
   offline: boolean;
+  /** Whether the room is online, connected and synchronized, which comment actions require. */
+  connected: boolean;
   panelTarget: HTMLDivElement | null;
   pageId: string;
   isTemplate: boolean;
@@ -1713,6 +1723,9 @@ function MountedCollaborativeEditor({
     void threadStore.refresh(commentsRevision);
   }, [commentsRevision, threadStore]);
   useEffect(() => threadStore.initialize(), [threadStore]);
+  useEffect(() => {
+    threadStore.connectionChanged(connected);
+  }, [connected, threadStore]);
   useEffect(() => {
     const panel = commentsPanel.current;
     if (!commentsOpen || !panelTarget || !panel) return undefined;
@@ -2228,7 +2241,7 @@ function MountedCollaborativeEditor({
                 slashMenu={false}
                 emojiPicker={false}
                 formattingToolbar={false}
-                {...(member.features?.blockLinks ? { sideMenu: false } : {})}
+                sideMenu={false}
                 comments={false}
               >
                 <CommentDraftContext.Provider
@@ -2239,8 +2252,10 @@ function MountedCollaborativeEditor({
                     ready: online && bundle.provider.wsconnected && bundle.provider.synced,
                   }}
                 >
-                  <DraftCommentsControllers />
-                  {member.features?.blockLinks && <SideMenuController sideMenu={BlockLinkSideMenu} />}
+                  <QuickReactions>
+                    <DraftCommentsControllers />
+                  </QuickReactions>
+                  <SideMenuController sideMenu={member.features?.blockLinks ? BlockLinkSideMenu : NotesSideMenu} />
                   <WritingLaunchContext.Provider value={launchWriting}>
                     <FormattingToolbarController formattingToolbar={WritingFormattingToolbar} />
                   </WritingLaunchContext.Provider>
@@ -2271,7 +2286,9 @@ function MountedCollaborativeEditor({
                               : "Connect to compose comments and reactions. Existing discussion remains readable."}
                         </p>
                         {commentError && <p className="form-error">{commentError}</p>}
-                        <DraftThreadsSidebar />
+                        <QuickReactions>
+                          <DraftThreadsSidebar />
+                        </QuickReactions>
                       </div>,
                       panelTarget,
                     )}

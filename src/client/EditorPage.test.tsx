@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { useMemo } from "react";
+import { useMemo, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Page } from "../shared/types";
 import type { ClientMemberContext } from "../shared/types";
@@ -128,7 +128,11 @@ vi.mock("./CommentDrafts", async () => {
     DraftThreadsSidebar: () => <div data-testid="thread-sidebar" />,
   };
 });
+vi.mock("./comment-quick-reactions", () => ({
+  QuickReactions: ({ children }: { children: ReactNode }) => children,
+}));
 vi.mock("@blocknote/react", () => ({
+  SideMenuController: () => null,
   getDefaultReactSlashMenuItems: () => [],
   getDefaultReactEmojiPickerItems: async () =>
     ["😀", "😄", "😁"].map((id) => ({ id, onItemClick: () => mocks.emojiPicked(id) })),
@@ -276,6 +280,32 @@ describe("EditorPage close reconciliation", () => {
     });
     expect(screen.getByRole("textbox", { name: "Page title" })).toHaveAttribute("readonly");
     expect(screen.getByText("Reading cached copy · connect to edit")).toBeInTheDocument();
+  });
+
+  it("follows the room's page lock without reconnecting", async () => {
+    mocks.api.mockResolvedValue({ page });
+    render(
+      <EditorPage
+        page={page}
+        member={member}
+        onPageChanged={vi.fn()}
+        onPageUnavailable={vi.fn()}
+        onAccessDenied={vi.fn()}
+        onSelectPage={vi.fn()}
+        backlinksRevision={0}
+      />,
+    );
+    await act(async () => Promise.resolve());
+    const title = screen.getByRole("textbox", { name: "Page title" });
+    expect(title).not.toHaveAttribute("readonly");
+    const customMessage = mocks.handlers.get("custom-message")!;
+    await act(async () => customMessage(JSON.stringify({ type: "page-lock", locked: true })));
+    expect(title).toHaveAttribute("readonly");
+    await act(async () => customMessage(JSON.stringify({ type: "page-lock", locked: "yes" })));
+    expect(title).toHaveAttribute("readonly");
+    await act(async () => customMessage(JSON.stringify({ type: "page-lock", locked: false })));
+    expect(title).not.toHaveAttribute("readonly");
+    expect(mocks.provider.connect).not.toHaveBeenCalled();
   });
 
   it("offers a personal reading mode only while the page is writable", async () => {

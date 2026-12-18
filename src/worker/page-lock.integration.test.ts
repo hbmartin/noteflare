@@ -158,7 +158,7 @@ describe("page lock", () => {
     expect((await moved.json<{ page: Page }>()).page).toMatchObject({ parentId: nested.id, lock: page.lock });
   });
 
-  it("connects editors to a locked document as viewers", async () => {
+  it("connects editors to a locked document read-only, keeping their role for an unlock", async () => {
     const { cookie } = await bootstrap();
     const page = await lockedPage(cookie);
     const response = await SELF.fetch(
@@ -172,7 +172,8 @@ describe("page lock", () => {
         isReadOnly(connection: unknown): boolean;
       };
       const [connection] = Array.from(room.getConnections());
-      expect(connection!.state.role).toBe("viewer");
+      // The room applies the lock, so unlocking restores editing without a reconnect.
+      expect(connection!.state.role).toBe("owner");
       expect(room.isReadOnly(connection)).toBe(true);
     });
     response.webSocket!.close();

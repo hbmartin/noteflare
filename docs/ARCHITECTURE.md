@@ -152,6 +152,7 @@ Some conventions are enforced mechanically:
 - **Middleware registration goes through `registerMetricMiddleware`.** Semgrep rules in `.semgrep/middleware.yml` (`pnpm check:middleware`) reject direct `app.use`, aliasing, new Hono apps and routes with more than one handler. This keeps route-level metric names accurate.
 - **Authorization is explicit in each handler.** `requireMember` resolves the session, workspace and role (`owner`, `editor` or `viewer`). `pageForMember` and `spaceForMember` apply space membership and private-space visibility. The only global Hono middleware records metric route names, so no middleware performs authorization for you.
 - **Page visibility is written once.** `src/worker/page-visibility.ts` owns the SQL for which pages a principal can see: `pageStateSql` (never a staged import; archived pages and templates by option) for every principal, `spaceVisibleSql` and `spaceEditableSql` for members, and `memberPageVisibleSql` combining them. Semgrep rules in `.semgrep/access.yml` (`pnpm check:access`) reject hand-written `import_job_id IS NULL` and space-visibility predicates elsewhere in the Worker. A query that deliberately needs different rules keeps its SQL with a `nosemgrep: page-visibility-inline -- <reason>` comment, and a unit test rejects opt-outs without a reason.
+- **Paged lists sort by a unique key last.** An `OFFSET` page ends its `ORDER BY` with the row id, and a row-value cursor such as `(created_at, id) > (?, ?)` ends with it too, so rows that share a timestamp are never skipped or repeated between pages. Semgrep rules in `.semgrep/pagination.yml` (`pnpm check:pagination`) reject paged queries without that tiebreaker.
 - **Errors use `HttpError(status, code, message)`.** They are serialized to `{ error: { code, message, details } }`. Unexpected errors are logged and returned as a generic 500.
 - **Read replication is opt-in per route.** `read-session.ts` routes chosen read paths (`tree`, `backlinks`, `search`, `v1`) through a D1 session when `D1_READ_REPLICATION_ENABLED` is set.
 
@@ -277,7 +278,7 @@ stateDiagram-v2
 
 `WorkspaceEvents` is also a `YServer`, but clients use it as a read-only broadcast channel, not a shared document. It pushes `pages-upserted`, `pages-removed`, `task-list-invalidated`, `workspace-invalidated` and similar events (`WorkspaceEvent` in `src/shared/types.ts`). It keeps durable stream positions, so a reconnecting client can tell whether it missed anything. It holds **no authoritative data**. Losing one costs freshness, not content.
 
-It is also the **fence** for realtime access. D1 triggers on membership and space tables increase a per-workspace revision in `realtime_revocations`. When the request finishes, `withRealtimeAccessTracking` pushes that revision out to every registered room:
+It is also the **fence** for realtime access. D1 triggers on sessions, membership, space, and page-lock changes increase a per-workspace revision in `realtime_revocations`, and record in `realtime_revocation_scopes` whom that revision affects. When the request finishes, `withRealtimeAccessTracking` pushes it out to every registered room:
 
 ```mermaid
 sequenceDiagram
@@ -295,6 +296,15 @@ sequenceDiagram
   WE-->>D1: completed_revision = revision
   Note over D1,WE: If fan-out fails, the cron drains pending revisions,<br/>and new handshakes block until the fence completes
 ```
+
+Each grant carries its user, session, and the revision it was issued at. A room closes a socket only if the workspace fence, or a fence for that socket's user or session, is above that revision:
+
+- **Session**: deleting a session row. Signing out one device leaves the member's other devices connected.
+- **User**: the member's workspace role, space role, or space membership changes.
+- **Workspace**: space visibility, a page moving between spaces, or an account protection reset. These fence everyone, as every revision did before scopes existed.
+- **Page**: locking or unlocking. The page's document room rereads the lock and switches open editors to read-only, or back, in place. Nobody reconnects.
+
+The coordinator reads the scopes for every revision since its last import. A failed read or an oversized batch falls back to a workspace fence. A grant issued before an unrelated revocation still connects. Fences live in each room's SQLite storage, so they survive hibernation. Spent scope rows are pruned once every grant they could stop has expired.
 
 Because WebSocket grants also expire after at most five minutes, a missed fence is bounded in time.
 

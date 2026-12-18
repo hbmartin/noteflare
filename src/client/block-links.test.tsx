@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { createRef } from "react";
 import type { CollaborationBundle } from "./collaboration";
-import { BlockLinkControls, blockLink, blockTarget, revealBlock } from "./block-links";
+import { BlockLinkControls, blockLink, blockTarget, keepBlockInView, revealBlock } from "./block-links";
 
 describe("private block links", () => {
   it("encodes stable IDs and replaces unrelated page targets", () => {
@@ -33,6 +33,89 @@ describe("private block links", () => {
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
     root.remove();
+  });
+});
+
+describe("keeping a linked block in view", () => {
+  let resize: ResizeObserverCallback | undefined;
+  const disconnect = vi.fn();
+  let height = 400;
+  function setup() {
+    const root = document.createElement("div");
+    root.innerHTML = `<div class="bn-editor"><div class="bn-block-outer" data-id="image"></div><div class="bn-block-outer" data-id="target"></div></div>`;
+    document.body.appendChild(root);
+    const editor = root.querySelector<HTMLElement>(".bn-editor")!;
+    vi.spyOn(editor, "getBoundingClientRect").mockImplementation(() => ({ height }) as DOMRect);
+    const target = root.querySelector<HTMLElement>('[data-id="target"]')!;
+    target.scrollIntoView = vi.fn();
+    return { root, target };
+  }
+  beforeEach(() => {
+    vi.useFakeTimers();
+    height = 400;
+    disconnect.mockClear();
+    vi.stubGlobal("matchMedia", () => ({ matches: false }));
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(callback: ResizeObserverCallback) {
+          resize = callback;
+        }
+        observe() {}
+        disconnect() {
+          disconnect();
+          resize = undefined;
+        }
+      },
+    );
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    document.body.replaceChildren();
+    resize = undefined;
+  });
+  const grow = (next: number) => {
+    height = next;
+    resize?.([], {} as ResizeObserver);
+  };
+
+  it("re-centers the block when content above it changes height", () => {
+    const { root, target } = setup();
+    keepBlockInView(root, "target");
+    grow(400);
+    expect(target.scrollIntoView).not.toHaveBeenCalled();
+    grow(900);
+    expect(target.scrollIntoView).toHaveBeenCalledWith({ block: "center", behavior: "smooth" });
+  });
+
+  it("stops once the reader scrolls, after the time limit, or when released", () => {
+    for (const finish of [
+      () => window.dispatchEvent(new WheelEvent("wheel")),
+      () => window.dispatchEvent(new KeyboardEvent("keydown", { key: "PageDown" })),
+      () => vi.advanceTimersByTime(10_000),
+    ]) {
+      const { root, target } = setup();
+      keepBlockInView(root, "target");
+      finish();
+      expect(disconnect).toHaveBeenCalled();
+      disconnect.mockClear();
+      grow(height + 500);
+      expect(target.scrollIntoView).not.toHaveBeenCalled();
+      document.body.replaceChildren();
+    }
+    const { root } = setup();
+    keepBlockInView(root, "target")();
+    expect(disconnect).toHaveBeenCalledOnce();
+  });
+
+  it("stops when the block is removed", () => {
+    const { root, target } = setup();
+    keepBlockInView(root, "target");
+    target.remove();
+    grow(900);
+    expect(disconnect).toHaveBeenCalledOnce();
   });
 });
 

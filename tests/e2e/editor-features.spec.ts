@@ -862,6 +862,77 @@ test("touch dismissal of the mention display menu keeps the preview closed", asy
   await expect(page.locator(".mention-preview")).toHaveCount(0);
 });
 
+test("the block menu moves, duplicates and inserts blocks", async ({ page }, testInfo) => {
+  test.skip(testInfo.project.use.hasTouch === true, "Requires a desktop mouse");
+  await signInOwner(page);
+  await documentPage(page, "Block menu");
+  const editor = page.locator(".bn-editor");
+  await editor.click();
+  await page.keyboard.insertText("Alpha");
+  await page.keyboard.press("Enter");
+  await page.keyboard.insertText("Beta");
+  const texts = editor.locator(".bn-block-outer[data-id] .bn-inline-content");
+  const openMenu = async (text: string) => {
+    await editor.locator(".bn-block-outer[data-id]").filter({ hasText: text }).first().hover();
+    await page.locator('[data-test="dragHandle"]').click();
+  };
+
+  await openMenu("Beta");
+  await expect(page.getByRole("menuitem", { name: "Move down" })).toHaveCount(0);
+  await page.getByRole("menuitem", { name: "Move up" }).click();
+  await expect(texts).toHaveText(["Beta", "Alpha"]);
+  await openMenu("Beta");
+  await page.getByRole("menuitem", { name: "Duplicate" }).click();
+  await expect(texts).toHaveText(["Beta", "Beta", "Alpha"]);
+  // Each block action is its own undo step.
+  await texts.last().click();
+  await page.keyboard.press("ControlOrMeta+z");
+  await expect(texts).toHaveText(["Beta", "Alpha"]);
+  await openMenu("Alpha");
+  await page.getByRole("menuitem", { name: "Insert below" }).click();
+  await expect(page.locator(".bn-suggestion-menu")).toBeVisible();
+  await page.keyboard.insertText("Gamma");
+  await page.keyboard.press("Escape");
+  await expect(texts).toHaveText(["Beta", "Alpha", "Gamma"]);
+});
+
+test("touch block menu opens from a tap handle inside the screen", async ({ page }, testInfo) => {
+  test.skip(!testInfo.project.use.hasTouch, "Requires touch input");
+  await signInOwner(page);
+  await documentPage(page, "Touch block menu");
+  const editor = page.locator(".bn-editor");
+  await editor.tap();
+  await page.keyboard.insertText("Alpha");
+  await page.keyboard.press("Enter");
+  await page.keyboard.insertText("Beta");
+  const texts = editor.locator(".bn-block-outer[data-id] .bn-inline-content");
+  const handle = page.locator('.bn-side-menu [draggable="true"]');
+  // BlockNote's handle sat off the left edge of phone screens; it must now fit, at a 24px touch target.
+  const expectHandleOnScreen = async () => {
+    await expect(handle).toBeVisible();
+    const box = (await handle.boundingBox())!;
+    const width = page.viewportSize()!.width;
+    expect(box.x).toBeGreaterThanOrEqual(0);
+    expect(box.x + box.width).toBeLessThanOrEqual(width);
+    expect(Math.round(box.width)).toBeGreaterThanOrEqual(24);
+    expect(Math.round(box.height)).toBeGreaterThanOrEqual(24);
+  };
+
+  await texts.filter({ hasText: "Beta" }).tap();
+  await expectHandleOnScreen();
+  await expect(page.locator(".bn-side-menu").getByRole("button", { name: "Add block" })).toBeHidden();
+  await handle.tap();
+  await page.getByRole("menuitem", { name: "Move up" }).tap();
+  await expect(texts).toHaveText(["Beta", "Alpha"]);
+
+  await texts.filter({ hasText: "Alpha" }).tap();
+  await expectHandleOnScreen();
+  await handle.tap();
+  await page.getByRole("menuitem", { name: "Insert below" }).tap();
+  await expect(page.locator(".bn-suggestion-menu")).toBeVisible();
+  await expect(texts).toHaveCount(3);
+});
+
 test("diagram drags switch between grid and angle snap before the drop", async ({ page }, testInfo) => {
   test.skip(testInfo.project.use.hasTouch === true, "Requires a desktop mouse and keyboard");
   await signInOwner(page);

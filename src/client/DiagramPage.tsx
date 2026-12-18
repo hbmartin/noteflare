@@ -1219,13 +1219,15 @@ export function DiagramPage({
     () => false,
   );
   const [sizeWarning, setSizeWarning] = useState<{ bytes: number; readOnly: boolean } | null>(null);
+  const [roomLocked, setRoomLocked] = useState(false);
   const title = titleEdit.pageId === page.id && titleEdit.revision === page.revision ? titleEdit.value : page.title;
   useEffect(() => {
     const next = createNetworkCollaboration(page.id, page.contentEpoch, setStatus);
     let active = true;
     const custom = (message: string) => {
       try {
-        const value = JSON.parse(message) as { type?: unknown; bytes?: unknown; readOnly?: unknown };
+        const value = JSON.parse(message) as { type?: unknown; bytes?: unknown; readOnly?: unknown; locked?: unknown };
+        if (value.type === "page-lock" && typeof value.locked === "boolean") setRoomLocked(value.locked);
         if (value.type === "document-schema-upgrade") setSchemaUpgrade(true);
         if (value.type === "document-size" && typeof value.bytes === "number")
           setSizeWarning({ bytes: value.bytes, readOnly: value.readOnly === true });
@@ -1290,7 +1292,13 @@ export function DiagramPage({
   const connected = status === "connected" && Boolean(bundle?.synced) && ready;
   const online = useOnlineStatus();
   const editable =
-    online && member.role !== "viewer" && connected && !sizeWarning?.readOnly && !schemaUpgrade && !restoreQuarantine;
+    online &&
+    member.role !== "viewer" &&
+    !roomLocked &&
+    connected &&
+    !sizeWarning?.readOnly &&
+    !schemaUpgrade &&
+    !restoreQuarantine;
 
   async function saveTitle() {
     const normalized = title.trim() || "Untitled";

@@ -9,6 +9,7 @@ import {
   deliverWebhook,
   fanoutWebhookEvent,
   listWebhookDeliveries,
+  listWebhookSubscriptions,
   safeWebhookUrl,
   sendWebhookVerification,
   verifyWebhookSubscription,
@@ -64,6 +65,64 @@ afterEach(() => {
 });
 
 describe("Notion-compatible webhooks", () => {
+  it("lists subscriptions and deliveries that share a timestamp in a stable order", async () => {
+    const { me, pageId } = await bootstrap();
+    const member: MemberContext = {
+      user: me.user,
+      workspace: me.workspace,
+      role: "owner",
+      session: { id: "test", expiresAt: new Date(Date.now() + 60_000) },
+    };
+    const integrationId = crypto.randomUUID();
+    const botId = crypto.randomUUID();
+    const timestamp = Date.now();
+    const subscriptionIds = ["subscription-b", "subscription-c", "subscription-a"];
+    const deliveryIds = ["delivery-b", "delivery-c", "delivery-a"];
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO user (id, name, email, emailVerified, createdAt, updatedAt, account_type)
+         VALUES (?, 'Webhook bot', ?, 1, ?, ?, 'bot')`,
+      ).bind(botId, `${botId}@integrations.invalid`, timestamp, timestamp),
+      env.DB.prepare(
+        `INSERT INTO integrations (id, workspace_id, bot_user_id, name, read_content, created_by, created_at, updated_at)
+         VALUES (?, ?, ?, 'Webhook integration', 1, ?, ?, ?)`,
+      ).bind(integrationId, me.workspace.id, botId, me.user.id, timestamp, timestamp),
+      ...subscriptionIds.map((id) =>
+        env.DB.prepare(
+          `INSERT INTO webhook_subscriptions
+             (id, integration_id, url, events_json, status, encrypted_verification_token, verification_token_hash,
+              created_by, created_at, updated_at)
+           VALUES (?, ?, 'https://hooks.example.test/notion', '["page.content_updated"]', 'active', 'sealed', ?, ?, ?, ?)`,
+        ).bind(id, integrationId, `hash-${id}`, me.user.id, timestamp, timestamp),
+      ),
+      ...deliveryIds.map((id) =>
+        env.DB.prepare(
+          `INSERT INTO webhook_events (id, workspace_id, event_type, entity_type, entity_id, page_id, actor_id, source_key, created_at)
+           VALUES (?, ?, 'page.content_updated', 'page', ?, ?, ?, ?, ?)`,
+        ).bind(`event-${id}`, me.workspace.id, pageId, pageId, me.user.id, `source-${id}`, timestamp),
+      ),
+      ...deliveryIds.map((id) =>
+        env.DB.prepare(
+          `INSERT INTO webhook_deliveries (id, event_id, subscription_id, status, created_at, updated_at)
+           VALUES (?, ?, 'subscription-a', 'sent', ?, ?)`,
+        ).bind(id, `event-${id}`, timestamp, timestamp),
+      ),
+    ]);
+
+    const subscriptions = await listWebhookSubscriptions(env, member);
+    expect(subscriptions.map((subscription) => subscription.id)).toEqual([
+      "subscription-c",
+      "subscription-b",
+      "subscription-a",
+    ]);
+    const deliveries = await listWebhookDeliveries(env, member, "subscription-a");
+    expect(deliveries.map((delivery) => (delivery as Record<string, unknown>).id)).toEqual([
+      "delivery-c",
+      "delivery-b",
+      "delivery-a",
+    ]);
+  });
+
   it("accepts public HTTPS hosts and rejects local or literal-IP destinations", () => {
     expect(safeWebhookUrl("https://hooks.example.test/notion#ignored")).toBe("https://hooks.example.test/notion");
     expect(() => safeWebhookUrl("not a URL")).toThrow("Enter a valid HTTPS webhook URL.");

@@ -2,17 +2,21 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { ClientMemberContext } from "../shared/types";
-import { api } from "./api";
+import { api, ApiClientError } from "./api";
 import { useRealtimeAccessCoordinator } from "./RealtimeAccessCoordinator";
 import { WorkspaceSettings } from "./WorkspaceSettings";
 import { setRealtimeAccessAccount, acceptRealtimeAccessStatus, realtimeAccessAccount } from "./realtime-access-status";
 vi.mock("./api", async (original) => ({ ...(await original<typeof import("./api")>()), api: vi.fn() }));
 vi.mock("./SecurityScreen", () => ({ SecurityScreen: () => null }));
+vi.mock("./SessionsSettings", () => ({ SessionsSettings: () => null }));
 vi.mock("./SlackSettings", () => ({ SlackSettings: () => null }));
 vi.mock("./OAuthConnectionsSettings", () => ({ OAuthConnectionsSettings: () => null }));
 vi.mock("./WritingSettings", () => ({ WritingSettings: () => null }));
 vi.mock("./IntegrationsSettings", () => ({ IntegrationsSettings: () => null }));
 vi.mock("./ThemeControl", () => ({ ThemeControl: () => null }));
+vi.mock("./PlatformSettings", () => ({ PlatformSettings: () => null }));
+vi.mock("./EncryptionKeysSettings", () => ({ EncryptionKeysSettings: () => null }));
+vi.mock("./PublicationSettings", () => ({ PublicationSettings: () => null }));
 beforeEach(() => {
   vi.useFakeTimers();
   setRealtimeAccessAccount("settings-regression");
@@ -116,4 +120,71 @@ it.each(["editor", "viewer"])("hides owner-only pending controls from %s", async
   expect(screen.queryByText(/live access refresh pending/)).toBeNull();
   expect(screen.queryByRole("button", { name: "Retry live access refresh" })).toBeNull();
   expect(vi.mocked(api).mock.calls.some(([path]) => path.includes("/api/security/realtime"))).toBe(false);
+});
+it("lets an owner sign a teammate out after verifying a factor", async () => {
+  let verified = false;
+  const signOuts: string[] = [];
+  vi.mocked(api).mockImplementation(async (path, init) => {
+    if (path === "/api/members")
+      return {
+        members: [
+          { id: "owner", name: "Owner", email: "owner@test", role: "owner" },
+          { id: "teammate", name: "Teammate", email: "team@test", role: "editor" },
+        ],
+      };
+    if (path.endsWith("/status")) return { revision: 1, completedRevision: 1, complete: true };
+    if (init?.method === "POST" && (path === "/api/members/teammate/sign-out" || path.endsWith("/sign-out-everyone"))) {
+      if (!verified)
+        throw new ApiClientError(403, "verification_required", "Verify an authenticator code or passkey again.");
+      signOuts.push(path);
+      return { count: path.endsWith("everyone") ? 3 : 2 };
+    }
+    throw new Error(path);
+  });
+  vi.spyOn(window, "confirm").mockReturnValue(true);
+  await act(async () => {
+    render(
+      <CoordinatedSettings
+        member={{ role: "owner", user: { id: "owner", name: "Owner" } } as ClientMemberContext}
+        spaces={[]}
+        pages={[]}
+      />,
+    );
+  });
+  expect(screen.queryByRole("button", { name: "Sign out Owner everywhere" })).toBeNull();
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Sign out Teammate everywhere" }));
+  });
+  expect(screen.getByRole("alert")).toHaveTextContent("Verify an authenticator code or passkey again.");
+  expect(screen.getByRole("link", { name: "Verify in Security" })).toHaveAttribute("href", "#settings-security");
+
+  verified = true;
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Sign out Teammate everywhere" }));
+  });
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.getByText("Signed Teammate out of 2 sessions.")).toBeInTheDocument();
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Sign out everyone else" }));
+  });
+  expect(screen.getByText("Signed out 3 sessions.")).toBeInTheDocument();
+  expect(signOuts).toEqual(["/api/members/teammate/sign-out", "/api/members/sign-out-everyone"]);
+});
+
+it("does not offer sign-out controls to members who are not owners", async () => {
+  vi.mocked(api).mockImplementation(async (path) => {
+    if (path === "/api/members")
+      return { members: [{ id: "teammate", name: "Teammate", email: "team@test", role: "editor" }] };
+    throw new Error(path);
+  });
+  await act(async () => {
+    render(
+      <CoordinatedSettings
+        member={{ role: "editor", user: { id: "member", name: "Member" } } as ClientMemberContext}
+        spaces={[]}
+        pages={[]}
+      />,
+    );
+  });
+  expect(screen.queryByRole("button", { name: /^Sign out/ })).toBeNull();
 });

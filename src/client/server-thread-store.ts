@@ -69,15 +69,17 @@ class ServerThreadStoreAuth extends ThreadStoreAuth {
   canUnresolveThread(thread: ThreadData) {
     return this.canResolveThread(thread);
   }
-  canAddReaction() {
-    return this.ready();
+  // BlockNote removes a reaction only when it may not add that emoji, so an emoji the viewer already
+  // chose must report false here for a second click to remove it.
+  canAddReaction(comment: CommentData, emoji?: string) {
+    return this.ready() && (!emoji || !this.hasReacted(comment, emoji));
   }
   canDeleteReaction(comment: CommentData, emoji?: string) {
-    return (
-      this.ready() &&
-      comment.reactions.some(
-        (reaction) => (!emoji || reaction.emoji === emoji) && reaction.userIds.includes(this.userId),
-      )
+    return this.ready() && this.hasReacted(comment, emoji);
+  }
+  private hasReacted(comment: CommentData, emoji?: string) {
+    return comment.reactions.some(
+      (reaction) => (!emoji || reaction.emoji === emoji) && reaction.userIds.includes(this.userId),
     );
   }
 }
@@ -120,6 +122,7 @@ export class ServerThreadStore extends ThreadStore {
   private readonly threads = new Map<string, ThreadData>();
   private readonly users = new Map<string, SessionUser>();
   private readonly listeners = new Set<(threads: Map<string, ThreadData>) => void>();
+  private lastConnected: boolean | undefined;
   private refreshGeneration = 0;
   private readonly pendingOperations = new Map<string, { body: string; id: string }>();
 
@@ -172,6 +175,18 @@ export class ServerThreadStore extends ThreadStore {
       } catch {
         this.onError("Comment posted. The saved draft could not be removed from this device.");
       }
+  }
+  /**
+   * BlockNote reads comment permissions only when a thread renders. Publish fresh thread objects after the
+   * connection that gates them opens or closes, so action toolbars rendered earlier show the current actions.
+   */
+  connectionChanged(connected: boolean) {
+    if (connected === this.lastConnected) return;
+    this.lastConnected = connected;
+    for (const [id, thread] of this.threads) {
+      this.threads.set(id, { ...thread, comments: thread.comments.map((comment) => ({ ...comment })) });
+    }
+    this.publish();
   }
   private publish() {
     const snapshot = this.getThreads();

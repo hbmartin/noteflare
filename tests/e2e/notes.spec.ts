@@ -261,6 +261,17 @@ test("renders server comments, watch state, notifications, and Slack configurati
   await page.getByRole("button", { name: "Comments", exact: true }).click();
   const comments = page.locator(".comments-panel");
   await expect(comments).toContainText(commentText);
+  // A quick reaction adds the viewer's reaction in one click, and a second click removes it again.
+  // Comment actions need a synchronized connection, so wait for the room before hovering.
+  await expect(page.locator(".sync-state")).toHaveCount(0);
+  const comment = comments.locator(".bn-thread-comment").filter({ hasText: commentText }).first();
+  const celebrate = comment.getByRole("button", { name: "React with 🎉" });
+  await comment.hover();
+  await celebrate.click();
+  await expect(comment.locator(".bn-comment-reaction")).toContainText("🎉");
+  await comment.hover();
+  await celebrate.click();
+  await expect(comment.locator(".bn-comment-reaction")).toHaveCount(0);
   await page.getByRole("button", { name: "Page actions", exact: true }).click();
   await expect(page.getByRole("button", { name: "Mute this page" })).toBeVisible();
   await page.getByRole("button", { name: "Page actions", exact: true }).click();
@@ -298,6 +309,20 @@ test("renders server comments, watch state, notifications, and Slack configurati
     slackAccessibility.violations.filter(
       (violation) => violation.impact === "critical" || violation.impact === "serious",
     ),
+  ).toEqual([]);
+});
+
+test("lists signed-in devices and owner sign-out controls accessibly", async ({ page }) => {
+  await signIn(page);
+  await openSidebar(page);
+  await page.getByRole("button", { name: /Members/ }).click();
+  const devices = page.locator(".sessions-settings");
+  await expect(devices.getByRole("heading", { name: "Signed-in devices" })).toBeVisible();
+  await expect(devices.getByRole("listitem").filter({ hasText: "This device" })).toHaveCount(1);
+  await expect(page.getByRole("button", { name: "Sign out everyone else" })).toBeVisible();
+  const accessibility = await new AxeBuilder({ page }).include(".sessions-settings").analyze();
+  expect(
+    accessibility.violations.filter((violation) => violation.impact === "critical" || violation.impact === "serious"),
   ).toEqual([]);
 });
 

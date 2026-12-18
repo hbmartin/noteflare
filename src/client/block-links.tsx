@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
 import { SideMenuExtension } from "@blocknote/core/extensions";
-import { AddBlockButton, DragHandleButton, SideMenu, useBlockNoteEditor, useExtensionState } from "@blocknote/react";
+import { useBlockNoteEditor, useComponentsContext, useExtensionState } from "@blocknote/react";
+import { BlockSideMenu } from "./block-menu";
 import type { CollaborationBundle } from "./collaboration";
 
 const COPY_EVENT = "notes:copy-block-link";
@@ -30,8 +31,13 @@ export function blockTarget(hash: string) {
   }
 }
 
+const findBlock = (root: HTMLElement, id: string) =>
+  [...root.querySelectorAll<HTMLElement>(BLOCK_SELECTOR)].find((element) => element.dataset.id === id);
+const scrollBehavior = (): ScrollBehavior =>
+  window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth";
+
 export function revealBlock(root: HTMLElement, id: string) {
-  const block = [...root.querySelectorAll<HTMLElement>(BLOCK_SELECTOR)].find((element) => element.dataset.id === id);
+  const block = findBlock(root, id);
   if (!block) return false;
   for (let ancestor = block.parentElement; ancestor && ancestor !== root; ancestor = ancestor.parentElement) {
     if (!ancestor.matches(".bn-block")) continue;
@@ -42,32 +48,63 @@ export function revealBlock(root: HTMLElement, id: string) {
   }
   window.requestAnimationFrame(() => {
     if (!block.isConnected) return;
-    block.scrollIntoView?.({
-      block: "center",
-      behavior: window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
-    });
+    block.scrollIntoView?.({ block: "center", behavior: scrollBehavior() });
   });
   return true;
 }
 
+/** How long a revealed block stays anchored while the content above it settles. */
+const KEEP_IN_VIEW_MS = 10_000;
+const USER_SCROLL_EVENTS = ["wheel", "touchstart", "keydown", "pointerdown"] as const;
+
+/**
+ * Keeps a revealed block centered while the editor's height changes, for example as images above it load
+ * during or after the jump. It stops when the user scrolls or interacts, after KEEP_IN_VIEW_MS, or when the
+ * returned function is called.
+ */
+export function keepBlockInView(root: HTMLElement, id: string, duration = KEEP_IN_VIEW_MS) {
+  if (typeof ResizeObserver === "undefined") return () => undefined;
+  const content = root.querySelector<HTMLElement>(".bn-editor") ?? root;
+  let height = content.getBoundingClientRect().height;
+  const observer = new ResizeObserver(() => {
+    const next = content.getBoundingClientRect().height;
+    if (next === height) return;
+    height = next;
+    const block = findBlock(root, id);
+    if (block) block.scrollIntoView?.({ block: "center", behavior: scrollBehavior() });
+    else stop();
+  });
+  const timer = window.setTimeout(() => stop(), duration);
+  function stop() {
+    observer.disconnect();
+    window.clearTimeout(timer);
+    for (const type of USER_SCROLL_EVENTS) window.removeEventListener(type, stop, true);
+  }
+  for (const type of USER_SCROLL_EVENTS) window.addEventListener(type, stop, { capture: true, passive: true });
+  observer.observe(content);
+  return stop;
+}
+
 export function BlockLinkSideMenu() {
   const editor = useBlockNoteEditor();
+  const Components = useComponentsContext()!;
   const block = useExtensionState(SideMenuExtension, { editor, selector: (state) => state?.block });
+  const copy = () => {
+    if (block) window.dispatchEvent(new CustomEvent(COPY_EVENT, { detail: block.id }));
+  };
   return (
-    <SideMenu>
-      <AddBlockButton />
-      <DragHandleButton />
-      <button
-        type="button"
-        aria-label="Copy link to block"
-        title="Copy link to block"
-        onClick={() => {
-          if (block) window.dispatchEvent(new CustomEvent(COPY_EVENT, { detail: block.id }));
-        }}
-      >
+    // The menu item keeps the action on touch screens, where only the drag handle shows.
+    <BlockSideMenu
+      menuItems={
+        <Components.Generic.Menu.Item className="bn-menu-item" onClick={copy}>
+          Copy link to block
+        </Components.Generic.Menu.Item>
+      }
+    >
+      <button type="button" aria-label="Copy link to block" title="Copy link to block" onClick={copy}>
         ↗
       </button>
-    </SideMenu>
+    </BlockSideMenu>
   );
 }
 
@@ -109,11 +146,13 @@ export function BlockLinkControls({
     let timer: number | undefined;
     let frame: number | undefined;
     let target: string | null = null;
+    let release: (() => void) | undefined;
     const observer = new MutationObserver(() => scheduleAttempt());
     const attempt = () => {
       frame = undefined;
       if (!target) return;
       if (revealBlock(shell, target)) {
+        release = keepBlockInView(shell, target);
         setHighlight(target);
         timer = window.setTimeout(() => {
           if (active) setHighlight(null);
@@ -142,6 +181,8 @@ export function BlockLinkControls({
     };
     const navigate = () => {
       setHighlight(null);
+      release?.();
+      release = undefined;
       if (timer !== undefined) window.clearTimeout(timer);
       const page = new URL(window.location.href).searchParams.get("page");
       target = page === pageId ? blockTarget(window.location.hash) : null;
@@ -184,6 +225,7 @@ export function BlockLinkControls({
     return () => {
       active = false;
       observer.disconnect();
+      release?.();
       retryPending.current = null;
       if (frame !== undefined) window.cancelAnimationFrame(frame);
       if (timer !== undefined) window.clearTimeout(timer);
