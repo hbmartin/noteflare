@@ -4,6 +4,7 @@ import "@blocknote/mantine/style.css";
 import { localStorageColorSchemeManager, MantineProvider } from "@mantine/core";
 import { App } from "./App";
 import "./styles.css";
+import "./editor-colors.css";
 
 export default function SupportedApp() {
   return (

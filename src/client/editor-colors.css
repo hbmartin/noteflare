@@ -1,0 +1,139 @@
+/*
+ * Editor text and highlight colors for both themes.
+ *
+ * BlockNote 0.55 hard-codes its light palette for these attributes, so dark mode showed light highlight
+ * backgrounds under light text. Every value below keeps WCAG AA contrast (4.5:1) for a text color on the
+ * page, comment and panel surfaces, for body text on every highlight, and for every text color on every
+ * highlight. editor-colors.test.ts checks those pairs. The `:root` prefix outranks BlockNote's selectors
+ * whatever order the stylesheets load in.
+ */
+:root {
+  --notes-color-gray-text: #676662;
+  --notes-color-gray-background: #ebeced;
+  --notes-color-brown-text: #64473a;
+  --notes-color-brown-background: #e9e5e3;
+  --notes-color-red-text: #b82c27;
+  --notes-color-red-background: #fbe4e4;
+  --notes-color-orange-text: #9a4f08;
+  --notes-color-orange-background: #f6e9d9;
+  --notes-color-yellow-text: #7d5d00;
+  --notes-color-yellow-background: #fbf3db;
+  --notes-color-green-text: #4d6461;
+  --notes-color-green-background: #ddedea;
+  --notes-color-blue-text: #0a6690;
+  --notes-color-blue-background: #ddebf1;
+  --notes-color-purple-text: #6940a5;
+  --notes-color-purple-background: #eae4f2;
+  --notes-color-pink-text: #ad1a72;
+  --notes-color-pink-background: #f4dfeb;
+}
+:root[data-mantine-color-scheme="dark"] {
+  --notes-color-gray-text: #a8a7a3;
+  --notes-color-gray-background: #373835;
+  --notes-color-brown-text: #c79f8b;
+  --notes-color-brown-background: #43322a;
+  --notes-color-red-text: #f58b84;
+  --notes-color-red-background: #4d2826;
+  --notes-color-orange-text: #ec9a5b;
+  --notes-color-orange-background: #4b3220;
+  --notes-color-yellow-text: #e2bb4f;
+  --notes-color-yellow-background: #463b1c;
+  --notes-color-green-text: #86b5ad;
+  --notes-color-green-background: #243b37;
+  --notes-color-blue-text: #6cb6e4;
+  --notes-color-blue-background: #1f3b4f;
+  --notes-color-purple-text: #b59ae6;
+  --notes-color-purple-background: #382c4d;
+  --notes-color-pink-text: #ee8cc3;
+  --notes-color-pink-background: #4a2840;
+}
+:root [data-style-type="textColor"][data-value="gray"],
+:root [data-text-color="gray"],
+:root .bn-block:has(> .bn-block-content[data-text-color="gray"]) {
+  color: var(--notes-color-gray-text);
+}
+:root [data-style-type="textColor"][data-value="brown"],
+:root [data-text-color="brown"],
+:root .bn-block:has(> .bn-block-content[data-text-color="brown"]) {
+  color: var(--notes-color-brown-text);
+}
+:root [data-style-type="textColor"][data-value="red"],
+:root [data-text-color="red"],
+:root .bn-block:has(> .bn-block-content[data-text-color="red"]) {
+  color: var(--notes-color-red-text);
+}
+:root [data-style-type="textColor"][data-value="orange"],
+:root [data-text-color="orange"],
+:root .bn-block:has(> .bn-block-content[data-text-color="orange"]) {
+  color: var(--notes-color-orange-text);
+}
+:root [data-style-type="textColor"][data-value="yellow"],
+:root [data-text-color="yellow"],
+:root .bn-block:has(> .bn-block-content[data-text-color="yellow"]) {
+  color: var(--notes-color-yellow-text);
+}
+:root [data-style-type="textColor"][data-value="green"],
+:root [data-text-color="green"],
+:root .bn-block:has(> .bn-block-content[data-text-color="green"]) {
+  color: var(--notes-color-green-text);
+}
+:root [data-style-type="textColor"][data-value="blue"],
+:root [data-text-color="blue"],
+:root .bn-block:has(> .bn-block-content[data-text-color="blue"]) {
+  color: var(--notes-color-blue-text);
+}
+:root [data-style-type="textColor"][data-value="purple"],
+:root [data-text-color="purple"],
+:root .bn-block:has(> .bn-block-content[data-text-color="purple"]) {
+  color: var(--notes-color-purple-text);
+}
+:root [data-style-type="textColor"][data-value="pink"],
+:root [data-text-color="pink"],
+:root .bn-block:has(> .bn-block-content[data-text-color="pink"]) {
+  color: var(--notes-color-pink-text);
+}
+:root [data-style-type="backgroundColor"][data-value="gray"],
+:root [data-background-color="gray"],
+:root .bn-block:has(> .bn-block-content[data-background-color="gray"]) {
+  background-color: var(--notes-color-gray-background);
+}
+:root [data-style-type="backgroundColor"][data-value="brown"],
+:root [data-background-color="brown"],
+:root .bn-block:has(> .bn-block-content[data-background-color="brown"]) {
+  background-color: var(--notes-color-brown-background);
+}
+:root [data-style-type="backgroundColor"][data-value="red"],
+:root [data-background-color="red"],
+:root .bn-block:has(> .bn-block-content[data-background-color="red"]) {
+  background-color: var(--notes-color-red-background);
+}
+:root [data-style-type="backgroundColor"][data-value="orange"],
+:root [data-background-color="orange"],
+:root .bn-block:has(> .bn-block-content[data-background-color="orange"]) {
+  background-color: var(--notes-color-orange-background);
+}
+:root [data-style-type="backgroundColor"][data-value="yellow"],
+:root [data-background-color="yellow"],
+:root .bn-block:has(> .bn-block-content[data-background-color="yellow"]) {
+  background-color: var(--notes-color-yellow-background);
+}
+:root [data-style-type="backgroundColor"][data-value="green"],
+:root [data-background-color="green"],
+:root .bn-block:has(> .bn-block-content[data-background-color="green"]) {
+  background-color: var(--notes-color-green-background);
+}
+:root [data-style-type="backgroundColor"][data-value="blue"],
+:root [data-background-color="blue"],
+:root .bn-block:has(> .bn-block-content[data-background-color="blue"]) {
+  background-color: var(--notes-color-blue-background);
+}
+:root [data-style-type="backgroundColor"][data-value="purple"],
+:root [data-background-color="purple"],
+:root .bn-block:has(> .bn-block-content[data-background-color="purple"]) {
+  background-color: var(--notes-color-purple-background);
+}
+:root [data-style-type="backgroundColor"][data-value="pink"],
+:root [data-background-color="pink"],
+:root .bn-block:has(> .bn-block-content[data-background-color="pink"]) {
+  background-color: var(--notes-color-pink-background);
+}
