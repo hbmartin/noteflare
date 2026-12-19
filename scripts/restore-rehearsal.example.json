@@ -1,0 +1,63 @@
+{
+  "version": 1,
+  "id": "drill-01",
+  "path": "copy",
+  "source": "pre-restore",
+  "target": "disposable-copy",
+  "floor": null,
+  "release": "reviewed-build-id",
+  "liveEvidence": "",
+  "inventory": "inventory-01",
+  "d1Changed": false,
+  "before": {
+    "appIngress": null,
+    "publicIngress": null,
+    "queues": null,
+    "cron": null,
+    "workflows": null,
+    "releaseAutomation": null,
+    "maintenance": null
+  },
+  "pausedByRun": [],
+  "workers": {
+    "app": {
+      "name": "app",
+      "release": "reviewed-build-id",
+      "deployed": null,
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_id": "disposable-copy"
+        }
+      ]
+    },
+    "public": {
+      "name": "public",
+      "release": "reviewed-build-id",
+      "deployed": null,
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_id": "disposable-copy"
+        }
+      ]
+    }
+  },
+  "results": {
+    "capture": null,
+    "closeIngress": null,
+    "drain": null,
+    "pauseWriters": null,
+    "restoreD1": null,
+    "migrate": null,
+    "reconcileAccess": null,
+    "verifyObjects": null,
+    "advanceRevisions": null,
+    "rebuildProjections": null,
+    "deployApp": null,
+    "deployPublic": null,
+    "verifyDeliveryHolds": null,
+    "resumeOwned": null,
+    "reviewIngress": null
+  }
+}

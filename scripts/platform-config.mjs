@@ -178,3 +178,12 @@ export function validatePlatformConfiguration(config, { secretNames, publicWorke
     );
   }
 }
+
+/** The deployment preflight and the offline restore review require the same D1 binding. */
+export function reviewedDatabase(config, expected) {
+  const matches = config.d1_databases?.filter((binding) => binding.binding === "DB") ?? [];
+  const id = matches[0]?.database_id;
+  if (matches.length !== 1 || !id || (expected !== undefined && id !== expected))
+    throw new Error("Prepared Workers must share the reviewed database; repeat platform preflight.");
+  return id;
+}
