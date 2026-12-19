@@ -3149,7 +3149,8 @@ function Workspace({
               !pageTree.removals.removedSince(page.id, 0) ||
               pages.some((current) => current.id === page.id)),
         );
-        if (candidates.length !== event.pages.length) void refreshInvalidatedWorkspace();
+        if (event.pages.some((page) => !candidates.includes(page) && !archiveRemovalTombstones.has(page.id)))
+          void refreshInvalidatedWorkspace();
         recordPageUpserts(candidates);
         if (event.sidebarHiddenPageIds) {
           const hidden = new Set(event.sidebarHiddenPageIds);
