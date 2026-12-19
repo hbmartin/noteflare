@@ -253,6 +253,14 @@ export function PluginApp({
   navigationRequest?: number;
 }) {
   const pageList = useRef<HTMLUListElement>(null);
+  const pager = useRef<HTMLButtonElement>(null);
+  const keepPagerFocus = useCallback((jump: HTMLButtonElement | null) => {
+    if (!jump) return undefined;
+    // React detaches this ref before removing the focused jump button on refresh.
+    return () => {
+      if (document.hasFocus() && document.activeElement === jump) moveFocus(pager.current);
+    };
+  }, []);
   const {
     listingSnapshot,
     listingNotice,
@@ -910,6 +918,7 @@ export function PluginApp({
   }
 
   function jumpToNewPages() {
+    if (busy || loadingMore) return;
     const buttons = pageList.current?.querySelectorAll<HTMLButtonElement>("[data-page-id]");
     moveFocus(Array.from(buttons ?? []).find((button) => button.dataset.pageId === listingSnapshot?.firstNewPageId));
   }
@@ -1332,7 +1341,8 @@ export function PluginApp({
 
     // A native key scroll can begin before contact and continue while the thumb is held.
     function noteKeyboardScroll(event: KeyboardEvent) {
-      if (!hasHandoff() && !lastSidebarFocus.current) return;
+      // A notice can arrive after the key press, while the pointer is still down.
+      if (!pointer && !hasHandoff() && !lastSidebarFocus.current) return;
       if (!event.isTrusted || event.defaultPrevented || event.isComposing) return;
       const keyTarget = event.target;
       if (!(keyTarget instanceof Element) || keyTarget.closest("input, textarea, select")) return;
@@ -2205,6 +2215,7 @@ export function PluginApp({
             <>
               <button
                 type="button"
+                ref={pager}
                 aria-disabled={morePagesDisabled}
                 aria-describedby={pagingPausedForCheck ? pagingPauseId : undefined}
                 onClick={morePages}
@@ -2212,7 +2223,7 @@ export function PluginApp({
                 {listing.nextCursor ? "More pages" : "All pages loaded"}
               </button>
               {listingSnapshot.firstNewPageId ? (
-                <button type="button" disabled={busy || loadingMore} onClick={jumpToNewPages}>
+                <button type="button" ref={keepPagerFocus} aria-disabled={busy || loadingMore} onClick={jumpToNewPages}>
                   Jump to new pages
                 </button>
               ) : null}
