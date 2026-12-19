@@ -47,6 +47,7 @@ export async function renamePage(
   pageId: string,
   operationId: string,
   body: Record<string, unknown>,
+  invalidateOnReadFailure?: () => void,
 ) {
   const { revision } = body;
   if (
@@ -88,7 +89,13 @@ export async function renamePage(
     lookup,
   ]);
   const stored = results.at(-1)?.results[0] as Stored | undefined;
-  const current = await pageForMember(env, member, pageId, false, "live");
+  const changed = stored?.attempt_id === attempt;
+  const current = await pageForMember(env, member, pageId, false, "live").catch((error: unknown) => {
+    // Receipt recovery is read-only. This attempt is the only one that can
+    // notify other tabs, even when we can no longer return the page itself.
+    if (changed) invalidateOnReadFailure?.();
+    throw error;
+  });
   if (!stored) {
     requirePageEditor(current);
     requirePageUnlocked(current);
@@ -97,7 +104,7 @@ export async function renamePage(
   }
   if (stored.page_id !== pageId || stored.request_hash !== hash)
     throw new HttpError(409, "idempotency_key_reused", "This operation ID was already used for another rename.");
-  return { changed: stored.attempt_id === attempt, page: pageJson(current), receipt: receipt(stored, operationId) };
+  return { changed, page: pageJson(current), receipt: receipt(stored, operationId) };
 }
 
 export async function pruneExpiredRenames(database: D1Database) {
