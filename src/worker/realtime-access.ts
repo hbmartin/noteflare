@@ -101,7 +101,7 @@ type AccessObservation = { workspaceId: string; status: RealtimeAccessStatus | n
 
 /** Status is independent of the HTTP mutation outcome. Only one fully
  * identified workspace can be considered for the optional detail headers. */
-export function propagationResult(affected: AccessObservation[], unresolved: number) {
+function propagationResult(affected: AccessObservation[], unresolved: number) {
   if (!affected.length && !unresolved) return null;
   const pending = unresolved > 0 || affected.some((item) => !item.status?.complete);
   return {

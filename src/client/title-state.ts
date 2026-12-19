@@ -1,9 +1,8 @@
-type Draft = { value: string; revision: number; explicit: boolean };
 export type Submission = { operationId: string; value: string; revision: number };
 export type RefusedTitle = { value: string; reason: "changed" | "locked"; revision: number; shownAt: number | null };
 
 export type TitleState = {
-  draft: Draft | null;
+  draft: { value: string; revision: number; explicit: boolean } | null;
   pending: (Submission & { phase: "saving" | "checking" | "unknown"; comparedAt?: number }) | null;
   refused: RefusedTitle | null;
   error: string;
@@ -13,7 +12,7 @@ export type TitleState = {
 
 export const cleanTitle: TitleState = { draft: null, pending: null, refused: null, error: "", reviewAt: null };
 
-type TitleEvent =
+export type TitleEvent =
   | { type: "edit"; value: string; revision: number }
   | { type: "submit"; submission: Submission; retry: boolean }
   | { type: "discardDraft" }
