@@ -180,3 +180,17 @@ it("rolls back the title when the receipt cannot be recorded", async () => {
   });
   expect(await (await lookup()).json()).toMatchObject({ receipt: null });
 });
+
+it("preserves a pre-receipt title PATCH across a receipt-aware edit and rollback", async () => {
+  const original = await call(path, "PATCH", { revision: page.revision, title: "Old bundle" });
+  expect(original.status).toBe(200);
+  const prior = await original.json<RenameResult>();
+  expect(prior).not.toHaveProperty("receipt");
+  const upgraded = await (await rename("Updated bundle", prior.page.revision)).json<RenameResult>();
+  expect(upgraded.receipt?.operationId).toBe(operation);
+  const rolledBack = await call(path, "PATCH", { revision: upgraded.page.revision, title: "Rolled back" });
+  expect(rolledBack.status).toBe(200);
+  const after = await rolledBack.json<RenameResult>();
+  expect(after).not.toHaveProperty("receipt");
+  expect(await (await lookup()).json()).toEqual({ page: after.page, receipt: upgraded.receipt });
+});
