@@ -10,8 +10,14 @@ SELECT format('UPDATE pages SET content_epoch = %d, indexed_seq = 0 WHERE id = %
   FROM pages r JOIN live.pages l USING (id) WHERE l.content_epoch > r.content_epoch;
 SELECT format('-- review: page %s has epoch %d, above the live database''s %d', r.id, r.content_epoch, l.content_epoch)
   FROM pages r JOIN live.pages l USING (id) WHERE l.content_epoch < r.content_epoch;
-SELECT format('-- review: page %s; the live database had it in space %s, under %s, %s', r.id, l.space_id,
-              coalesce(l.parent_id, 'no parent'), iif(l.archived_at IS NULL, 'not archived', 'archived'))
+SELECT CASE WHEN r.archived_at IS NOT NULL AND r.workspace_id = l.workspace_id
+                 AND l.space_id IS NOT NULL
+                 AND (NOT EXISTS (SELECT 1 FROM spaces WHERE id = l.space_id)
+                      OR (l.parent_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM pages WHERE id = l.parent_id)))
+            THEN '-- review: archived placement ' || json_object('page',r.id,'space',l.space_id,'parent',l.parent_id)
+            ELSE format('-- review: page %s; the live database had it in space %s, under %s, %s', r.id, l.space_id,
+                        coalesce(l.parent_id, 'no parent'), iif(l.archived_at IS NULL, 'not archived', 'archived'))
+       END
   FROM pages r JOIN live.pages l USING (id)
  WHERE (r.space_id, r.parent_id, r.archived_at IS NULL) IS NOT (l.space_id, l.parent_id, l.archived_at IS NULL);
 

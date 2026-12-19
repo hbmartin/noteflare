@@ -75,11 +75,19 @@ export function usePageTitleDraft(
     if (isPageNotFoundError(cause)) owner?.onPageUnavailable(page.id);
     else if (
       cause instanceof ApiClientError &&
-      (cause.status === 401 || (cause.status === 403 && cause.code !== "read_only"))
+      (cause.status === 401 || (cause.status === 403 && cause.code === "workspace_forbidden"))
     )
       owner?.onAccessDenied(page.id, cause);
     else return false;
     return true;
+  }
+
+  // Revalidation may leave this workspace mounted. Reject obsolete responses,
+  // but keep the original operation available for a read-only receipt check.
+  function canSettle(operationId: string, epoch: number, cause?: unknown) {
+    if (epoch === apiRequestEpoch() && !denied(cause)) return true;
+    dispatch({ type: "unknown", operationId });
+    return false;
   }
 
   function validPage(result: RenameResult) {
@@ -126,16 +134,15 @@ export function usePageTitleDraft(
     try {
       result = await api<RenameResult>(path + "/renames/" + encodeURIComponent(operationId), { signal });
     } catch (cause) {
-      if (signal.aborted || epoch !== apiRequestEpoch() || denied(cause)) return;
+      if (signal.aborted || !canSettle(operationId, epoch, cause)) return;
       try {
         result = await api<RenameResult>(path, { signal });
       } catch (failure) {
-        if (!signal.aborted && epoch === apiRequestEpoch() && !denied(failure))
-          dispatch({ type: "unknown", operationId });
+        if (!signal.aborted && canSettle(operationId, epoch, failure)) dispatch({ type: "unknown", operationId });
         return;
       }
     }
-    if (signal.aborted || epoch !== apiRequestEpoch()) return;
+    if (signal.aborted || !canSettle(operationId, epoch)) return;
     if (!validPage(result)) {
       dispatch({ type: "unknown", operationId });
       return;
@@ -169,7 +176,7 @@ export function usePageTitleDraft(
         body: json({ title, revision }),
       });
     } catch (cause) {
-      if (signal.aborted || epoch !== apiRequestEpoch() || denied(cause)) return;
+      if (signal.aborted || !canSettle(operationId, epoch, cause)) return;
       if (cause instanceof ApiClientError && (cause.notSent || (cause.status >= 400 && cause.status < 500))) {
         if (cause.status === 409 && (cause.code === "stale_revision" || cause.code === "page_locked")) {
           dispatch({ type: "refused", operationId, reason: cause.code === "page_locked" ? "locked" : "changed" });
@@ -182,7 +189,7 @@ export function usePageTitleDraft(
       await check(submission, signal, epoch);
       return;
     }
-    if (epoch !== apiRequestEpoch() || lifetime.current?.account !== account) return;
+    if (lifetime.current?.account !== account || !canSettle(operationId, epoch)) return;
     // A successful legacy PATCH still supplies current metadata. Never infer its commit revision.
     if (
       !matches(result, submission) &&
@@ -216,9 +223,11 @@ export function usePageTitleDraft(
     change(value: string) {
       dispatch({ type: "edit", value, revision: page.revision });
     },
-    save() {
+    save(canSave = true) {
       const draft = current.current.draft;
-      if (draft && !draft.explicit) void submit(draft.value, draft.revision);
+      if (!draft || draft.explicit) return;
+      if (canSave) void submit(draft.value, draft.revision);
+      else dispatch({ type: "defer" });
     },
     saveNewer() {
       const draft = current.current.draft;

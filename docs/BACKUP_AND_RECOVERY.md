@@ -281,7 +281,9 @@ with them, so their content is the recovery point's too.
    [Restart background writers](#restart-background-writers), before cron and the coordinator start again:
    - A page moved or archived after the recovery point: a share of its old parent, or the old parent's space, would
      reach it again. Through the application, move it, and archive or unarchive it, to match the live database. If
-     the restored database lacks the live space or parent page, archive the page and tell its owners.
+     the restored database lacks the live space or parent page, archive the page and tell its owners. Export again
+     after the repair. A remaining `-- review: archived placement` requires [page-specific evidence](#offline-rehearsal)
+     in the rehearsal. A regular placement review still blocks completion.
    - A page whose restored epoch is above the live one: escalate. An epoch only grows, so one of the exports is
      wrong.
 
@@ -702,11 +704,17 @@ offline checks and is ready for operator review. Traffic stays closed. The verif
 perform a restore, change a binding, restart a queue or grant approval. Follow the live runbook separately.
 
 - Set `path` to `rewind` for Time Travel with the same source and target ID, or `copy` with distinct IDs.
-  Record the actual reviewed release and both Workers’ observed D1 bindings. Set each `deployed` only after
-  verifying that Worker. A failed second deployment leaves the first checkpoint intact. Keep both origins
-  closed and repeat the public deployment against the reviewed database.
+  Record the reviewed release and each live Worker's observed D1 binding. On a copy, both start on `source`.
+  Changing the migration configuration leaves the live bindings unchanged. If you temporarily deploy the old
+  app release on the copy after migration, record the verification reference in `workers.app.temporaryDeployment`
+  and its observed `target` binding. Keep `deployed` empty until the reviewed release is verified.
+  Update each Worker's binding, `deployed` and deployment result together. After `deployApp` the app must use
+  `target` while the public Worker still uses `source` until `deployPublic`. If the second deployment fails,
+  keep both origins closed, preserve the first checkpoint and retry the public deployment.
 - Capture `before` as `running` or `paused` for each resource. Record only resources paused by this run in
-  `pausedByRun`. The report lists the resources this run owns for eventual resumption. Confirm the drain,
+  `pausedByRun`. The report lists only owned background writers in `resume`. It lists owned origins separately
+  in `reviewIngress` for the final operator review. Neither list authorizes a restart. The report marks traffic
+  `unverified` until the recorded pauses and `closeIngress` agree. Confirm the drain,
   Workflows, maintenance pause, release automation and any in-flight room compaction with separate evidence.
 - Put evidence references in `results` in order. Leave incomplete steps null. Record the pre-restore maximum page
   revision as `floor` and reference the protected access and epoch export in `liveEvidence`. Once D1 might have
@@ -714,15 +722,23 @@ perform a restore, change a binding, restart a queue or grant approval. Follow t
   [cancellation](#cancel-before-d1-changes) to return to the recorded state.
 - The inventory has the shape `{"runId":"drill-01","id":"inventory-01","objects":[{"key":"example","size":3,"sha256":"…"}]}`.
   Use measured byte counts and hashes from the protected inventory. Include integer `sequence` metadata for
-  every room-owned `current.bin`. Missing or mismatched snapshots require a room check. Never overwrite one.
+  every room-owned `current.bin`. After rebuilding projections, capture fresh evidence. The current snapshot,
+  same-kind projection at the page's epoch and `indexed_seq` must agree. An uninitialized page at sequence zero
+  may lack both a projection and a snapshot. Missing or mismatched snapshots require a room check. Never overwrite one.
 - Resolve every generated change and manual review, including moved subtrees, History, public links,
   publications, integrations and sign-ins. Keep access closed if the intended audience cannot be established.
   Rebuild projections from their owners. D1 tables follow D1 while migrated tables retain room state.
   Transitional states or a changed authority generation need review. Verify skipped and uncertain external
   deliveries remain held before resuming only the resources this run paused.
+- For each `-- review: archived placement`, verify the live destination really is absent from the restored
+  export, confirm the page stays archived and record owner notification in protected evidence. Add a reference
+  for that page to `archivedPlacements`, for example `{"page-id":"archive-review-3"}`. The report counts
+  such closures in `confirmedArchives`. An active page, an available destination, an unexplained epoch increase
+  or another unresolved access difference still blocks the rehearsal.
 
 The [disposable fixtures](../scripts/restore-rehearsal.test.mjs) exercise both paths, the revision repair SQL,
-all table modes and interruption at each checkpoint. Run them with `pnpm test:unit scripts/restore-rehearsal.test.mjs`.
+all table modes, document and diagram snapshots, archived placements and interruption at each checkpoint.
+Run them with `pnpm test:unit scripts/restore-rehearsal.test.mjs`.
 
 ### Operator drill
 
