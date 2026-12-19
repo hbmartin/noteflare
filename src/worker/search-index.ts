@@ -34,16 +34,33 @@ export function refreshPageSearchV2Statements(database: D1Database, pageId: stri
 }
 
 export function refreshPageSearchV2ForIdsStatements(database: D1Database, pageIds: readonly string[]) {
-  const ids = JSON.stringify([...new Set(pageIds)]);
+  return refreshMatchingPages(database, "SELECT value FROM json_each(?)", [JSON.stringify([...new Set(pageIds)])]);
+}
+
+export function refreshRenamedPageSearch(
+  database: D1Database,
+  workspaceId: string,
+  actorId: string,
+  operationId: string,
+  attemptId: string,
+) {
+  return refreshMatchingPages(
+    database,
+    "SELECT page_id FROM page_rename_receipts WHERE workspace_id=? AND actor_id=? AND operation_id=? AND attempt_id=?",
+    [workspaceId, actorId, operationId, attemptId],
+  );
+}
+
+function refreshMatchingPages(database: D1Database, query: string, args: string[]) {
   return [
-    database.prepare(`DELETE FROM page_search_v2 WHERE page_id IN (SELECT value FROM json_each(?))`).bind(ids),
+    database.prepare(`DELETE FROM page_search_v2 WHERE page_id IN (${query})`).bind(...args),
     database
       .prepare(
         `INSERT INTO page_search_v2 ${SEARCH_COLUMNS}
          ${SEARCH_PROJECTION}
-         WHERE p.id IN (SELECT value FROM json_each(?)) AND ${SEARCHABLE_PAGE}`,
+         WHERE p.id IN (${query}) AND ${SEARCHABLE_PAGE}`,
       )
-      .bind(ids),
+      .bind(...args),
   ];
 }
 

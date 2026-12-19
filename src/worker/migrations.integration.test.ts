@@ -7,6 +7,22 @@ import { redriveRound2Outbox } from "./slack-recovery";
 beforeEach(() => reset());
 
 describe("D1 migrations", () => {
+  it.each([false, true])("0128 leaves rename task readiness to the Worker (already observed: %s)", async (observed) => {
+    await applyD1Migrations(
+      env.DB,
+      env.TEST_MIGRATIONS!.filter((migration) => migration.name < "0128"),
+    );
+    if (observed) {
+      await env.DB.prepare(`INSERT INTO observability_task_runs
+        (task_name, last_started_at, execution_token, first_observed_at)
+        VALUES ('page_rename_receipts', 0, 0, 42)`).run();
+    }
+    await applyD1Migrations(env.DB, env.TEST_MIGRATIONS!);
+    const row = await env.DB.prepare(`SELECT first_observed_at, last_succeeded_at FROM observability_task_runs
+      WHERE task_name='page_rename_receipts'`).first();
+    expect(row).toEqual(observed ? { first_observed_at: 42, last_succeeded_at: null } : null);
+  });
+
   it("0123 leaves existing pages unlocked and fences realtime grants only when a lock changes", async () => {
     await applyD1Migrations(
       env.DB,
@@ -1181,6 +1197,7 @@ describe("D1 migrations", () => {
         "page_references",
         "page_create_receipts",
         "page_move_receipts",
+        "page_rename_receipts",
         "prevent_final_owner_demotion",
         "prevent_final_owner_removal",
         "attachment_upload_parts",
@@ -1235,6 +1252,7 @@ describe("D1 migrations", () => {
     expect(indexes.results.map((index) => index.name)).not.toContain("idx_page_create_receipts_page");
     expect(indexes.results.map((index) => index.name)).toContain("idx_page_move_receipts_page");
     expect(indexes.results.map((index) => index.name)).toContain("idx_page_move_receipts_created");
+    expect(indexes.results.map((index) => index.name)).toContain("idx_page_rename_receipts_expiry");
     expect(indexes.results.map((index) => index.name)).toContain("idx_pages_workspace_page");
     expect(indexes.results.map((index) => index.name)).toContain("idx_slack_channels_unique");
     expect(indexes.results.map((index) => index.name)).toContain("idx_comment_threads_page_block");
