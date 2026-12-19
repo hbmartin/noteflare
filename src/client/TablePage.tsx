@@ -23,6 +23,7 @@ import {
   isSuccessfulJsonResponseBodyError,
   json,
 } from "./api";
+import { type PageChanged, pageRequestOrder } from "./page-request-order";
 import { BacklinksPanel } from "./BacklinksPanel";
 import { errorMessageKey } from "./error-messages";
 
@@ -328,7 +329,7 @@ export type TablePageProps = {
   page: Page;
   metadata?: ReactNode;
   member: ClientMemberContext;
-  onPageChanged: (page: Page) => void;
+  onPageChanged: PageChanged;
   onPageUnavailable?: (pageId: string) => void;
   onSelectPage: (pageId: string) => void;
   backlinksRevision: number;
@@ -1745,11 +1746,12 @@ function LegacyTablePage({
   async function saveTitle() {
     const normalized = title.trim() || "Untitled";
     if (normalized === page.title) return;
+    const requestedAt = pageRequestOrder();
     const result = await api<{ page: Page }>(`/api/pages/${page.id}`, {
       method: "PATCH",
       body: json({ title: normalized, revision: page.revision }),
     });
-    onPageChanged(result.page);
+    onPageChanged(result.page, requestedAt);
   }
 
   async function mutation<T>(
@@ -2078,13 +2080,14 @@ function LegacyTablePage({
                 const icon = prompt("Page icon (one emoji, or leave blank to remove)", page.icon ?? "")?.trim();
                 if (icon === undefined) return;
                 try {
+                  const requestedAt = pageRequestOrder();
                   const result = await api<{ page: Page }>(`/api/pages/${page.id}`, {
                     method: "PATCH",
                     body: json({ icon: icon || null, revision: page.revision }),
                   });
                   if (isMounted()) {
                     setIconError(null);
-                    onPageChanged(result.page);
+                    onPageChanged(result.page, requestedAt);
                   }
                 } catch (cause) {
                   if (isMounted()) setIconError(apiErrorMessage(cause, "The page icon could not be saved."));

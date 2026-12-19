@@ -180,7 +180,10 @@ it("separates restore warnings from schema upgrades across the actual keyed remo
   });
   expect(screen.getByText(/cannot be merged/)).toBeVisible();
   expect(screen.queryByText(/Reload to edit linked page cards/)).toBeNull();
-  expect(callbacks.onPageChanged).toHaveBeenCalledWith(expect.objectContaining({ contentEpoch: 2 }));
+  expect(callbacks.onPageChanged).toHaveBeenCalledWith(
+    expect.objectContaining({ contentEpoch: 2 }),
+    expect.any(Number),
+  );
   const fresh = bundle(() => {});
   vi.mocked(createNetworkCollaboration).mockReturnValue(
     fresh as unknown as ReturnType<typeof createNetworkCollaboration>,

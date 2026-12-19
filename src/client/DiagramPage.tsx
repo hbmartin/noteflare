@@ -62,7 +62,7 @@ import { UnsavedTitleNotice } from "./UnsavedTitleNotice";
 import { BacklinksPanel } from "./BacklinksPanel";
 import { createNetworkCollaboration, type NetworkCollaborationBundle, userColor } from "./collaboration";
 import { uploadAttachment } from "./uploads";
-import type { PageChanged } from "./page-request-order";
+import { type PageChanged, pageRequestOrder } from "./page-request-order";
 
 export type DiagramPageProps = {
   restoreOwner?: DiagramRestoreOwner;
@@ -260,7 +260,7 @@ function DiagramHistory({
 }: {
   page: Page;
   member: ClientMemberContext;
-  onRestored: (epoch: number) => void;
+  onRestored: (epoch: number, requestedAt: number) => void;
   onError: (message: string) => void;
 }) {
   const [versions, setVersions] = useState<Version[]>([]);
@@ -308,11 +308,12 @@ function DiagramHistory({
     if (!selected || !confirm(`Restore this diagram from ${new Date(selected.createdAt).toLocaleString()}?`)) return;
     setBusy(true);
     try {
+      const requestedAt = pageRequestOrder();
       const result = await api<{ contentEpoch: number }>(`/api/pages/${page.id}/restore-version`, {
         method: "POST",
         body: json({ versionId: selected.id }),
       });
-      onRestored(result.contentEpoch);
+      onRestored(result.contentEpoch, requestedAt);
       onError("");
     } catch (cause) {
       onError(apiErrorMessage(cause, "The diagram version could not be restored."));
@@ -1253,9 +1254,9 @@ export function DiagramPage({
       },
       hasUnsyncedChanges: () => next.hasUnsyncedChanges,
       quarantine: () => setRestoreQuarantine(true),
-      onPageChanged: (updated) => {
+      onPageChanged: (updated, requestedAt) => {
         notices.observe([updated]);
-        onPageChanged(updated);
+        onPageChanged(updated, requestedAt);
       },
       onPageUnavailable,
       onAccessDenied,
@@ -1418,7 +1419,9 @@ export function DiagramPage({
           <DiagramHistory
             page={page}
             member={member}
-            onRestored={(epoch) => onPageChanged({ ...page, contentEpoch: epoch, revision: page.revision + 1 })}
+            onRestored={(epoch, requestedAt) =>
+              onPageChanged({ ...page, contentEpoch: epoch, revision: page.revision + 1 }, requestedAt)
+            }
             onError={setError}
           />
         ) : null}

@@ -7,6 +7,7 @@ import {
   PageLoadEventBuffer,
   PageRemovalTombstones,
 } from "./page-state";
+import { pageRequestOrder } from "./page-request-order";
 
 function page(id: string, revision: number, title = id): Page {
   return {
@@ -189,6 +190,28 @@ describe("page state reconciliation", () => {
     tombstones.pin(["removed"], 4);
 
     expect(tombstones.applyLoad(new Set(["removed"]), 7)).toEqual(new Set());
+  });
+
+  it("keeps the time of a removal through a delayed duplicate or older report of it", () => {
+    const tombstones = new PageRemovalTombstones();
+    tombstones.pin(["removed"], 5, "same-removal");
+    tombstones.release(["removed"], tombstones.checkpoint());
+    // The page is restored, and an open page asks for its metadata afterwards.
+    const requestedAt = pageRequestOrder();
+
+    tombstones.pin(["removed"], 6, "same-removal");
+    expect(tombstones.removedSince("removed", requestedAt)).toBe(false);
+
+    const later = new PageRemovalTombstones();
+    later.pin(["removed"], 5);
+    const afterRemoval = pageRequestOrder();
+    later.pin(["removed"], 4);
+    expect(later.removedSince("removed", afterRemoval)).toBe(false);
+
+    // A new removal still counts.
+    later.release(["removed"], later.checkpoint());
+    later.pin(["removed"], 7);
+    expect(later.removedSince("removed", afterRemoval)).toBe(true);
   });
 
   it("does not advance the removal checkpoint for an empty pin", () => {

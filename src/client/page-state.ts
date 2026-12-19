@@ -70,7 +70,6 @@ export class PageRemovalTombstones {
     const ids = [...new Set(pageIds)];
     if (!ids.length) return;
     const removedAt = pageRequestOrder();
-    for (const pageId of ids) this.removedAt.set(pageId, removedAt);
     let operation = operationId ? this.seenOperations.get(operationId) : undefined;
     if (operationId) {
       if (!operation) {
@@ -94,6 +93,8 @@ export class PageRemovalTombstones {
       ) {
         continue;
       }
+      // A duplicate or older report of a removal leaves the time of the removal it repeats.
+      this.removedAt.set(pageId, removedAt);
       pinGeneration ??= ++this.latestPinGeneration;
       if (operation) operation.pinGeneration = pinGeneration;
       this.entries.set(pageId, {

@@ -56,6 +56,7 @@ import {
   json,
   onApiUnauthorized,
 } from "./api";
+import { pageRequestOrder } from "./page-request-order";
 import { createWorkspaceEvents } from "./collaboration";
 import { clearLiveRecoveryCopies, EditorPage } from "./EditorPage";
 import { errorMessageKey } from "./error-messages";
@@ -2927,11 +2928,12 @@ function Workspace({
   async function togglePageLock(page: Page) {
     setPendingOrganizationAction(`lock:${page.id}`);
     try {
+      const requestedAt = pageRequestOrder();
       const result = await api<{ page: Page }>(`/api/pages/${encodeURIComponent(page.id)}/lock`, {
         method: "POST",
         body: json({ locked: !page.lock, revision: page.revision }),
       });
-      updatePage(result.page);
+      updatePage(result.page, requestedAt);
       clearWorkspaceErrors({ source: "organization" });
     } catch (error) {
       reportWorkspaceError(
@@ -3971,11 +3973,11 @@ function Workspace({
     dispatchPageAction({ type: "clear-pending-selection", pageId: pendingSelectionId });
   }
   const updatePage = useCallback(
-    (page: Page, requestedAt?: number) => {
-      // An open page can report metadata it requested before the page was archived; the archive stands, also after
+    (page: Page, requestedAt: number) => {
+      // Metadata a request started before the page was archived is from before the archive, which stands, also after
       // the page tree has confirmed it and released its tombstone.
       if (archiveRemovalTombstones.has(page.id)) return;
-      if (requestedAt !== undefined && archiveRemovalTombstones.removedSince(page.id, requestedAt)) return;
+      if (archiveRemovalTombstones.removedSince(page.id, requestedAt)) return;
       recordPageUpserts([page]);
       dispatchPageAction({ type: "merge", pages: [page] });
     },
@@ -4771,11 +4773,12 @@ function Workspace({
                         <button
                           aria-pressed={Boolean(activeSelected.fullWidth)}
                           onClick={() => {
+                            const requestedAt = pageRequestOrder();
                             void api<{ page: Page }>(`/api/pages/${activeSelected.id}`, {
                               method: "PATCH",
                               body: json({ fullWidth: !activeSelected.fullWidth, revision: activeSelected.revision }),
                             })
-                              .then(({ page }) => updatePage(page))
+                              .then(({ page }) => updatePage(page, requestedAt))
                               .catch((error) =>
                                 reportWorkspaceError(
                                   { source: "organization" },

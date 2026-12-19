@@ -16,4 +16,4 @@ export function pageRequestOrder() {
  * Publishes page metadata an open page received. `requestedAt` is the {@link pageRequestOrder} position taken when
  * the request was sent, if the metadata came from one.
  */
-export type PageChanged = (page: Page, requestedAt?: number) => void;
+export type PageChanged = (page: Page, requestedAt: number) => void;
