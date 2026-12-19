@@ -1,3 +1,4 @@
+import { preparePageLock, permitsContentChange } from "./page-lock";
 import { backgroundUsage } from "./usage";
 import { imageDerivative } from "./images";
 import { readSession, type ReadDatabase } from "./read-session";
@@ -635,7 +636,7 @@ async function mutateDocument(
   const lock = await env.DB.prepare("SELECT locked_at FROM pages WHERE id=? AND workspace_id=?")
     .bind(page.id, principal.workspaceId)
     .first<{ locked_at: number | null }>();
-  if (lock?.locked_at) throw lockedPageError();
+  if (lock && !permitsContentChange(lock)) throw lockedPageError();
   const unknownOutcome = () =>
     options.expectedSequence !== undefined && !options.operationId
       ? new UnknownMutationOutcome()
@@ -1136,7 +1137,7 @@ notionApi.patch("/pages/:pageId/markdown", async (c) => {
   capability(principal, "updateContent");
   capability(principal, "readContent");
   const page = await accessiblePage(c.env, principal, c.req.param("pageId"));
-  if (page.locked_at) throw lockedPageError();
+  if (!permitsContentChange(page)) throw lockedPageError();
   const input = await body(c.req.raw);
   if (input.allow_async !== undefined && typeof input.allow_async !== "boolean")
     throw new NotionError(400, "validation_error", "allow_async must be a boolean.");
@@ -1607,7 +1608,7 @@ async function changePage(c: Context<ApiContext>, mode?: "move" | "trash") {
     if (input.is_locked !== undefined && typeof input.is_locked !== "boolean")
       throw new NotionError(400, "validation_error", "is_locked must be true or false.");
     // Title, icon and cover are page content: they change only while the page is, or is becoming, unlocked.
-    if (page.locked_at && input.is_locked !== false && (title !== null || icon !== undefined || cover !== undefined))
+    if (!permitsContentChange(page, input.is_locked) && (title !== null || icon !== undefined || cover !== undefined))
       throw lockedPageError();
     const eventType: WebhookEventType =
       inTrash === true ? "page.deleted" : inTrash === false ? "page.undeleted" : "page.properties_updated";
@@ -1628,15 +1629,16 @@ async function changePage(c: Context<ApiContext>, mode?: "move" | "trash") {
     const statements: D1PreparedStatement[] = [];
     if (typeof input.is_locked === "boolean")
       statements.push(
-        c.env.DB.prepare(
-          "UPDATE pages SET locked_at=?, locked_by=? WHERE id=? AND (locked_at IS NULL) <> (? IS NULL)",
-        ).bind(
-          input.is_locked ? timestamp : null,
-          input.is_locked ? principal.botUserId : null,
-          page.id,
-          input.is_locked ? timestamp : null,
-        ),
+        preparePageLock(c.env.DB, {
+          kind: "combined",
+          locked: input.is_locked,
+          timestamp,
+          actor: principal.botUserId,
+          pageId: page.id,
+          workspaceId: principal.workspaceId,
+        }),
       );
+    const disconnectIndex = statements.length;
     if (inTrash === true) {
       statements.push(
         c.env.DB.prepare(
@@ -1779,7 +1781,7 @@ async function changePage(c: Context<ApiContext>, mode?: "move" | "trash") {
     }
     if (inTrash === true) {
       backgroundUsage(c.executionCtx, c.env, "page.archive_disconnect", { workspaceId: principal.workspaceId }, (env) =>
-        processArchiveDisconnectTargets(env, mutationResults[0]?.results ?? []).catch((error) =>
+        processArchiveDisconnectTargets(env, mutationResults[disconnectIndex]?.results ?? []).catch((error) =>
           logger.error("notion_api.archive_disconnect.failed", "notion-api", "Archive disconnect failed.", {}, error),
         ),
       );
