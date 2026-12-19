@@ -4851,6 +4851,40 @@ describe("Worker integration", () => {
     expect(result.pendingPageIdsTruncated).toBe(true);
   });
 
+  it("invalidates other tabs when a committed rename cannot return its page", async () => {
+    const { cookie, workspaceId, pageId } = await bootstrap();
+    const revision = await env.DB.prepare("SELECT revision FROM pages WHERE id=?")
+      .bind(pageId)
+      .first<number>("revision");
+    const operationId = crypto.randomUUID();
+    const delivered: Array<{ workspaceId: string; event: WorkspaceEvent }> = [];
+    const database = databaseWithBatchInterceptor(env.DB, async (_, run) => {
+      const results = await run();
+      // Lose access between the guarded write and the fresh read of the page.
+      const receipt = results.at(-1)?.results[0];
+      if (receipt && typeof receipt === "object" && "attempt_id" in receipt) {
+        await env.DB.prepare("UPDATE pages SET archived_at=1 WHERE id=?").bind(pageId).run();
+      }
+      return results;
+    });
+    const context = createExecutionContext();
+    const response = await worker.fetch(
+      authenticatedRequest(cookie, `/api/pages/${pageId}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json", "x-notes-operation-id": operationId },
+        body: JSON.stringify({ title: "Committed", revision }),
+      }),
+      envWithCapturedWorkspaceEvents(envWithDatabase(env, database), delivered),
+      context,
+    );
+    await waitOnExecutionContext(context);
+    expect(response.status).toBe(404);
+    expect(delivered).toEqual([{ workspaceId, event: { type: "workspace-invalidated" } }]);
+    await env.DB.prepare("UPDATE pages SET archived_at=NULL WHERE id=?").bind(pageId).run();
+    const lookup = await SELF.fetch(authenticatedRequest(cookie, `/api/pages/${pageId}/renames/${operationId}`));
+    expect(await lookup.json()).toMatchObject({ page: { title: "Committed" }, receipt: { operationId } });
+  });
+
   it("copies the archive operation id into the workspace event", async () => {
     const installed = await bootstrap();
     const operationId = "archive-operation";
