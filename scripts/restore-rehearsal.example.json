@@ -19,15 +19,17 @@
     "maintenance": null
   },
   "pausedByRun": [],
+  "archivedPlacements": {},
   "workers": {
     "app": {
       "name": "app",
       "release": "reviewed-build-id",
       "deployed": null,
+      "temporaryDeployment": null,
       "d1_databases": [
         {
           "binding": "DB",
-          "database_id": "disposable-copy"
+          "database_id": "pre-restore"
         }
       ]
     },
@@ -38,7 +40,7 @@
       "d1_databases": [
         {
           "binding": "DB",
-          "database_id": "disposable-copy"
+          "database_id": "pre-restore"
         }
       ]
     }

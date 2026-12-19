@@ -7,15 +7,8 @@ import { planRestoreData, restoreColumnSql, restoreForeignKeySql } from "./d1-re
 import { reviewedDatabase } from "./platform-config.mjs";
 
 const sql = (name) => readFileSync(new URL(`./restore-${name}-v1.sql`, import.meta.url), "utf8");
-export const writers = [
-  "appIngress",
-  "publicIngress",
-  "queues",
-  "cron",
-  "workflows",
-  "releaseAutomation",
-  "maintenance",
-];
+const ingress = ["appIngress", "publicIngress"];
+export const writers = [...ingress, "queues", "cron", "workflows", "releaseAutomation", "maintenance"];
 export const phases = [
   "capture",
   "closeIngress",
@@ -46,35 +39,36 @@ export function checkpoint(run) {
     failures.push("missing-identity");
   if (!["rewind", "copy"].includes(run.path) || (run.path === "rewind") !== (run.source === run.target))
     failures.push("database-path");
-  const resume = [];
+  const owned = [];
+  const paused = Array.isArray(run.pausedByRun) ? run.pausedByRun : [];
   for (const writer of writers) {
     const state = run.before?.[writer];
     if (!["running", "paused"].includes(state)) failures.push("missing-state:" + writer);
-    if (state === "running" && run.pausedByRun?.includes(writer)) resume.push(writer);
+    if (state === "running" && paused.includes(writer)) owned.push(writer);
   }
-  if (!Array.isArray(run.pausedByRun) || run.pausedByRun.some((writer) => !resume.includes(writer)))
-    failures.push("pause-ownership");
+  if (!Array.isArray(run.pausedByRun) || paused.length !== owned.length) failures.push("pause-ownership");
   const results = run.results ?? {};
   const next = phases.find((phase) => !present(results[phase]));
   const index = next ? phases.indexOf(next) : phases.length;
   if (next && phases.slice(index + 1).some((phase) => present(results[phase]))) failures.push("out-of-order");
-  if (
-    present(results.pauseWriters) &&
-    writers.some((writer) => run.before?.[writer] === "running" && !resume.includes(writer))
-  )
-    failures.push("writers-active");
+  const stopped = (writer) => run.before?.[writer] === "paused" || owned.includes(writer);
+  const closed = present(results.closeIngress) && ingress.every(stopped);
+  if (present(results.closeIngress) && !closed) failures.push("ingress-active");
+  if (present(results.pauseWriters) && !writers.every(stopped)) failures.push("writers-active");
   for (const [role, phase] of [
     ["app", "deployApp"],
     ["public", "deployPublic"],
   ]) {
     const worker = run.workers?.[role];
     try {
-      reviewedDatabase(worker, run.target);
-      if (
-        !present(worker.name) ||
-        worker.release !== run.release ||
-        (present(results[phase]) && worker.deployed !== run.release)
-      )
+      const deployed = present(results[phase]);
+      // The copy runbook can point the old app release at the new DB temporarily
+      // after migration. Changing the local migration config alone proves nothing.
+      const temporary = present(worker.temporaryDeployment);
+      if (temporary && (run.path !== "copy" || role !== "app" || !present(results.migrate)))
+        failures.push(role + "-temporary-deployment");
+      reviewedDatabase(worker, deployed || temporary ? run.target : run.source);
+      if (!present(worker.name) || worker.release !== run.release || (deployed && worker.deployed !== run.release))
         failures.push(role + "-release");
     } catch {
       failures.push(role + "-binding");
@@ -88,46 +82,53 @@ export function checkpoint(run) {
   return {
     next: next ?? "operatorReview",
     direction: changed ? "recover-forward" : "cancellation-possible",
-    resume,
+    resume: owned.filter((writer) => !ingress.includes(writer)),
+    reviewIngress: owned.filter((writer) => ingress.includes(writer)),
+    traffic: closed ? "closed" : "unverified",
     failures,
   };
 }
 
-function compareObjects(db, inventory) {
+export function compareObjects(db, inventory) {
   const entries = new Map();
   for (const item of inventory) {
     if (!present(item.key) || entries.has(item.key) || !Number.isSafeInteger(item.size) || item.size < 0)
       throw new Error("Invalid or duplicate inventory entry");
     entries.set(item.key, item);
   }
-  const sequences = new Map(
-    db
-      .prepare(
-        "SELECT r2_key,sequence FROM document_projections UNION ALL SELECT r2_key,sequence FROM diagram_projections",
-      )
-      .all()
-      .map((row) => [row.r2_key, row.sequence]),
-  );
+  // Count an object once even if both its manifest and room checks fail.
+  const mismatches = new Set();
   let references = 0,
-    mismatches = 0,
     roomChecks = 0;
   for (const { r2_key: key, size, content_sha256: hash } of db.prepare(sql("r2-manifest")).iterate()) {
     references++;
     const item = entries.get(key);
-    const room = key.endsWith("/current.bin");
-    if (room) roomChecks++;
-    if (
-      !item ||
-      (size !== null && size !== item.size) ||
-      (hash !== null && hash !== item.sha256) ||
-      (room &&
-        (!Number.isSafeInteger(item.sequence) ||
-          item.sequence < 0 ||
-          (sequences.has(key) && item.sequence !== sequences.get(key))))
-    )
-      mismatches++;
+    if (!item || (size !== null && size !== item.size) || (hash !== null && hash !== item.sha256)) mismatches.add(key);
   }
-  return { references, mismatches, roomChecks };
+  // A projection's object key points to JSON. Match the room-owned binary
+  // against its page instead, including empty pages with an unexpected snapshot.
+  const rooms = db.prepare(`WITH projections AS (
+    SELECT 'document' kind, page_id, content_epoch, sequence FROM document_projections
+    UNION ALL SELECT 'diagram', page_id, content_epoch, sequence FROM diagram_projections
+  )
+  SELECT format('%s/%s/epochs/%d/current.bin', iif(p.kind = 'diagram', 'diagrams', 'documents'), p.id, p.content_epoch) key,
+         p.indexed_seq, x.sequence, x.kind = p.kind AND x.content_epoch = p.content_epoch AS current
+    FROM pages p LEFT JOIN projections x ON p.id = x.page_id
+   WHERE p.kind IN ('document','diagram')`);
+  for (const { key, indexed_seq, sequence, current } of rooms.iterate()) {
+    const item = entries.get(key);
+    if (!item && sequence === null && indexed_seq === 0) continue;
+    roomChecks++;
+    if (
+      !current ||
+      !Number.isSafeInteger(sequence) ||
+      sequence < 0 ||
+      sequence !== indexed_seq ||
+      sequence !== item?.sequence
+    )
+      mismatches.add(key);
+  }
+  return { references, mismatches: mismatches.size, roomChecks };
 }
 
 export async function rehearse(run, live, restored, inventory) {
@@ -145,7 +146,10 @@ export async function rehearse(run, live, restored, inventory) {
       .trim()
       .split(/;\s*\n/);
     if (statements.shift() !== "ATTACH 'live.db' AS live") throw new Error("Unknown reconciliation format");
+    const archivedPlacement = "-- review: archived placement ";
+    const evidence = run.archivedPlacements;
     let changes = 0,
+      confirmedArchives = 0,
       reviews = 0;
     for (const statement of statements) {
       if (statement.startsWith("CREATE TEMP VIEW ")) {
@@ -155,7 +159,17 @@ export async function rehearse(run, live, restored, inventory) {
       db.exec("PRAGMA query_only=ON");
       // Generated reconciliation statements may contain private values. Never run or print them.
       for (const row of db.prepare(statement).iterate()) {
-        if (Object.values(row)[0].startsWith("-- review")) reviews++;
+        const line = Object.values(row)[0];
+        if (line.startsWith(archivedPlacement)) {
+          // Only the query can identify an already archived page whose live
+          // destination is missing. Evidence must cover this specific page.
+          const { page } = JSON.parse(line.slice(archivedPlacement.length));
+          if (evidence && typeof evidence === "object" && !Array.isArray(evidence) && present(evidence[page])) {
+            confirmedArchives++;
+            continue;
+          }
+        }
+        if (line.startsWith("-- review")) reviews++;
         else changes++;
       }
     }
@@ -229,6 +243,7 @@ export async function rehearse(run, live, restored, inventory) {
       before: run.before,
       ...plan,
       changes,
+      confirmedArchives,
       reviews,
       floor,
       tables,
@@ -236,7 +251,6 @@ export async function rehearse(run, live, restored, inventory) {
       replayTables,
       checkedPages: integrity.checkedPages,
       ok: plan.failures.length === 0,
-      traffic: "closed",
     };
   } finally {
     db.close();
