@@ -14,6 +14,11 @@ vi.mock("./collaboration", async (original) => ({
 }));
 const page = {
   id: "diagram",
+  parentId: null,
+  position: "a0",
+  icon: null,
+  createdAt: 1,
+  updatedAt: 1,
   workspaceId: "wiki",
   spaceId: "space",
   contentEpoch: 1,

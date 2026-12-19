@@ -1991,6 +1991,8 @@ function Workspace({
   const organizationLoadGenerationRef = useRef(0);
   const pageTagsLoadGenerationRef = useRef(0);
   const selectedIdRef = useCommittedRef(selectedId);
+  const titleNavigation = useRef<(() => boolean) | null>(null);
+  const currentPageUrl = useRef(window.location.href);
   const pendingSelectionIdRef = useCommittedRef(pendingSelectionId);
   const selectedSpaceIdRef = useRef<string | null>(null);
   const setSidebarHiddenPage = useCallback(
@@ -2220,6 +2222,7 @@ function Workspace({
   );
   const navigateToPage = useCallback(
     (pageId: string, knownPage?: Page) => {
+      if (pageId !== selectedIdRef.current && titleNavigation.current?.() === false) return false;
       setWritingLaunch((current) => (current?.pageId === pageId ? current : null));
       startupNavigation.current!.lookupPending = false;
       const page = knownPage ?? pages.find((candidate) => candidate.id === pageId);
@@ -2234,8 +2237,10 @@ function Workspace({
       dispatchPageAction({ type: "select", pageId });
       setView("pages");
       closeSidebar(true);
+      return true;
     },
     [
+      selectedIdRef,
       cancelPageAccessRequest,
       closeSidebar,
       loadPageForNavigation,
@@ -2258,8 +2263,15 @@ function Workspace({
       const params = new URL(window.location.href).searchParams;
       const id = params.get("page");
       if (id && (id !== selectedIdRef.current || pendingSelectionIdRef.current)) {
-        navigateToPage(id);
+        if (!navigateToPage(id)) {
+          history.pushState(null, "", currentPageUrl.current);
+          return;
+        }
       } else {
+        if (workspaceView(params.get("view"), id) !== "pages" && titleNavigation.current?.() === false) {
+          history.pushState(null, "", currentPageUrl.current);
+          return;
+        }
         cancelPageAccessRequest();
         const pending = pendingSelectionIdRef.current;
         if (pending) dispatchPageAction({ type: "clear-pending-selection", pageId: pending });
@@ -2877,6 +2889,7 @@ function Workspace({
 
   const selectSpace = useCallback(
     (spaceId: string) => {
+      if (titleNavigation.current?.() === false) return;
       setActiveSpaceId(spaceId);
       localStorage.setItem(`notes:active-space:${member.workspace.id}`, spaceId);
       const firstPage = pages.find((page) => page.spaceId === spaceId);
@@ -3061,10 +3074,7 @@ function Workspace({
       const data = await api<{ page: Page }>(`/api/pages/${encodeURIComponent(job.result.pageId)}`);
       recordPageUpserts([data.page]);
       dispatchPageAction({ type: "merge", pages: [data.page] });
-      setActiveSpaceId(data.page.spaceId);
-      localStorage.setItem(`notes:active-space:${member.workspace.id}`, data.page.spaceId);
-      setActivitiesOpen(false);
-      navigateToPage(data.page.id, data.page);
+      if (navigateToPage(data.page.id, data.page)) setActivitiesOpen(false);
     } catch (error) {
       setJobsError(apiErrorMessage(error, "The completed page could not be opened."));
     } finally {
@@ -3367,15 +3377,15 @@ function Workspace({
     const navigate = (event: Event) => {
       const pageId = (event as CustomEvent<string>).detail;
       if (!pageId) return;
+      if (event.cancelable) event.preventDefault();
+      if (!navigateToPage(pageId)) return;
       if (event.cancelable) {
-        event.preventDefault();
         const current = new URL(window.location.href);
         if (current.searchParams.get("page") !== pageId || current.searchParams.has("view")) {
           const destination = new URL(`/?page=${encodeURIComponent(pageId)}`, current);
           history.pushState(null, "", destination);
         }
       }
-      navigateToPage(pageId);
     };
     window.addEventListener(PAGE_NAVIGATE_EVENT, navigate);
     return () => window.removeEventListener(PAGE_NAVIGATE_EVENT, navigate);
@@ -3456,6 +3466,7 @@ function Workspace({
     if (pageId) url.searchParams.set("page", pageId);
     else url.searchParams.delete("page");
     if (url.href !== window.location.href) history.replaceState(null, "", url);
+    currentPageUrl.current = url.href;
   }, [pagesLoaded, pendingSelectionId, resolvedSelectedId, view]);
   const tree = useMemo(() => buildTree(activePages), [activePages]);
   const breadcrumbs = useMemo(() => {
@@ -3697,6 +3708,8 @@ function Workspace({
     }
   }
   async function archive(page: Page) {
+    if (selectedId && pageSubtreeIds(pages, page.id).includes(selectedId) && titleNavigation.current?.() === false)
+      return;
     if (!confirm(`Move “${page.title}” and its children to trash?`)) return;
     closeSidebar(true);
     const signal = workspaceAbortController.current.signal;
@@ -3918,6 +3931,7 @@ function Workspace({
   // so navigating without closing it strands the reader behind the thing they
   // just opened. Selecting a page already closes it; these do the same.
   function showTrash() {
+    if (titleNavigation.current?.() === false) return;
     setWritingLaunch(null);
     cancelPendingSelection();
     closeSidebar(true);
@@ -3927,6 +3941,7 @@ function Workspace({
   function showView(
     next: "search" | "home" | "tasks" | "mentions" | "templates" | "settings" | "activity" | "writing",
   ) {
+    if (titleNavigation.current?.() === false) return;
     cancelPendingSelection();
     setWritingLaunch(null);
     if (next === "templates") void loadOrganization();
@@ -4932,6 +4947,7 @@ function Workspace({
               />
             ) : activeSelected.kind === "document" ? (
               <EditorPage
+                titleNavigation={titleNavigation}
                 key={`${activeSelected.id}:${activeSelected.contentEpoch}`}
                 page={activeSelected}
                 taskList={
@@ -4965,6 +4981,7 @@ function Workspace({
             ) : (
               <Suspense fallback={<div className="editor-loading">Loading the diagram editor…</div>}>
                 <DiagramPage
+                  titleNavigation={titleNavigation}
                   restoreOwner={diagramRestores}
                   key={`${activeSelected.id}:${activeSelected.contentEpoch}`}
                   page={activeSelected}

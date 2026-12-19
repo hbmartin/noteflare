@@ -59,8 +59,8 @@ import { projectDocument, type ProseMirrorJson } from "../shared/document-projec
 import { diffDocuments } from "../shared/block-diff";
 import { ApiClientError, api, apiErrorMessage, json } from "./api";
 import { useContentMember, useRoomPageLock } from "./page-lock-state";
-import { usePageTitleDraft } from "./page-title-draft";
-import { UnsavedTitleNotice } from "./UnsavedTitleNotice";
+import { usePageTitleDraft, type TitleNavigation } from "./page-title-draft";
+import { PageTitleField } from "./PageTitleField";
 import { BacklinksPanel } from "./BacklinksPanel";
 import { ReadingInsights } from "./ReadingInsights";
 import {
@@ -201,6 +201,7 @@ export type EditorPageProps = {
   member: ClientMemberContext;
   spaceName?: string;
   onPageChanged: PageChanged;
+  titleNavigation?: TitleNavigation;
   onPageUnavailable: (pageId: string) => void;
   onAccessDenied: (pageId: string, error: ApiClientError) => void;
   onSelectPage: (pageId: string) => void;
@@ -217,6 +218,7 @@ export function EditorPage({
   member: accessMember,
   spaceName = "Space",
   onPageChanged,
+  titleNavigation,
   onPageUnavailable,
   onAccessDenied,
   onSelectPage,
@@ -226,7 +228,12 @@ export function EditorPage({
   onWritingLaunchConsumed,
 }: EditorPageProps) {
   const { locked, followRoomLock } = useRoomPageLock(page, onPageChanged);
-  const title = usePageTitleDraft(page, onPageChanged);
+  const title = usePageTitleDraft(page, onPageChanged, {
+    userId: accessMember.user.id,
+    navigation: titleNavigation,
+    onPageUnavailable,
+    onAccessDenied,
+  });
   const member = useContentMember(accessMember, locked);
   const [bundle, setBundle] = useState<CollaborationBundle | null>(null);
   const [status, setStatus] = useState<"offline" | "connecting" | "connected">("connecting");
@@ -1318,29 +1325,12 @@ export function EditorPage({
       >
         <article className="document-paper">
           {page.icon && <div className="page-heading-icon">{page.icon}</div>}
-          <input
-            className="page-title"
-            value={title.value}
-            onChange={(event) => title.change(event.target.value)}
-            onBlur={() => title.save()}
-            onKeyDown={(event) => {
-              if (event.key === "Enter") event.currentTarget.blur();
-            }}
-            readOnly={!editable || Boolean(taskList)}
-            aria-label="Page title"
+          <PageTitleField
+            title={title}
+            readOnly={!editable || !!taskList}
+            canSave={editable && !taskList && !page.lock}
           />
           {metadata}
-          {title.unsaved && (
-            <UnsavedTitleNotice
-              unsaved={title.unsaved}
-              shown={title.unsavedShown}
-              // A room can report an unlock before metadata reaches it, and saving would send the locked revision.
-              canSave={editable && !taskList && !page.lock}
-              onSave={() => title.retry()}
-              onDiscard={() => title.discard()}
-            />
-          )}
-          {title.error && <p className="form-error">{title.error}</p>}
           {editorError && (
             <p className="form-error" role="alert">
               {editorError}
