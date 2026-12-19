@@ -1181,6 +1181,7 @@ describe("D1 migrations", () => {
         "page_references",
         "page_create_receipts",
         "page_move_receipts",
+        "page_rename_receipts",
         "prevent_final_owner_demotion",
         "prevent_final_owner_removal",
         "attachment_upload_parts",
@@ -1235,6 +1236,7 @@ describe("D1 migrations", () => {
     expect(indexes.results.map((index) => index.name)).not.toContain("idx_page_create_receipts_page");
     expect(indexes.results.map((index) => index.name)).toContain("idx_page_move_receipts_page");
     expect(indexes.results.map((index) => index.name)).toContain("idx_page_move_receipts_created");
+    expect(indexes.results.map((index) => index.name)).toContain("idx_page_rename_receipts_expiry");
     expect(indexes.results.map((index) => index.name)).toContain("idx_pages_workspace_page");
     expect(indexes.results.map((index) => index.name)).toContain("idx_slack_channels_unique");
     expect(indexes.results.map((index) => index.name)).toContain("idx_comment_threads_page_block");

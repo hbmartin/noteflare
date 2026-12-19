@@ -3,6 +3,7 @@ export const SCHEDULED_TASK_NAMES = [
   "deletion_jobs",
   "upload_reaps",
   "page_move_receipts",
+  "page_rename_receipts",
   "queued_jobs",
   "notion_markdown_tasks",
   "outbox",
