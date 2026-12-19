@@ -15,7 +15,7 @@ export class PageLoadEventBuffer {
     if (!this.recording) return;
     for (const page of incoming) {
       const previous = this.upserts.get(page.id);
-      if (!previous || page.revision >= previous.revision) this.upserts.set(page.id, page);
+      if (!previous || supersedes(previous, page)) this.upserts.set(page.id, page);
       this.removals.delete(page.id);
     }
   }
@@ -175,6 +175,12 @@ export class PageRemovalTombstones {
   }
 }
 
+// A delayed snapshot can tie a local restore's provisional revision.
+// Membership comes from the snapshot, but a retained page cannot go back to a retired room.
+function supersedes(previous: Page, next: Page) {
+  return next.revision >= previous.revision && next.contentEpoch >= previous.contentEpoch;
+}
+
 function samePage(left: Page, right: Page) {
   return PAGE_FIELDS.every((field) => left[field] === right[field]);
 }
@@ -184,7 +190,7 @@ export function mergePages(current: Page[], incoming: Page[]) {
   let changed = false;
   for (const page of incoming) {
     const previous = pages.get(page.id);
-    if (!previous || (page.revision >= previous.revision && !samePage(previous, page))) {
+    if (!previous || (supersedes(previous, page) && !samePage(previous, page))) {
       pages.set(page.id, page);
       changed = true;
     }
@@ -197,7 +203,7 @@ export function mergePageSnapshot(current: Page[], snapshot: Page[]) {
   let changed = current.length !== snapshot.length;
   const next = snapshot.map((page, index) => {
     const previous = existing.get(page.id);
-    const merged = previous && (previous.revision > page.revision || samePage(previous, page)) ? previous : page;
+    const merged = previous && (!supersedes(previous, page) || samePage(previous, page)) ? previous : page;
     if (current[index] !== merged) changed = true;
     return merged;
   });
@@ -225,8 +231,7 @@ export function observeMetadata(current: Page[], page: Page) {
     existing.workspaceId !== page.workspaceId ||
     page.archivedAt !== null ||
     existing.archivedAt !== null ||
-    page.contentEpoch < existing.contentEpoch ||
-    page.revision < existing.revision ||
+    !supersedes(existing, page) ||
     samePage(existing, page)
   )
     return current;

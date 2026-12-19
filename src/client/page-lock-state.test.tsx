@@ -183,6 +183,55 @@ it("treats a notice without a revision as a reason to check metadata, not as the
   expect(api).toHaveBeenCalledTimes(3);
 });
 
+it.each([false, true])(
+  "rechecks only a remaining legacy mismatch when newer metadata wins the race (locked=%s)",
+  async (locked) => {
+    const read = deferredPage();
+    const latest = locked ? lockedAt(2) : unlockedAt(2);
+    vi.mocked(api).mockReturnValueOnce(read.promise).mockResolvedValue({ page: latest });
+    const { notice, view, wait, onPageChanged } = follow(lockedAt(1));
+    await notice(false);
+    await wait(1_000);
+    view.rerender({ current: latest });
+    await act(async () => read.resolve({ page: lockedAt(1) }));
+    expect(onPageChanged).not.toHaveBeenCalled();
+    expect(view.result.current.locked).toBe(locked);
+    expect(view.result.current.retryNeeded).toBe(false);
+    await wait(60_000);
+    expect(api).toHaveBeenCalledTimes(locked ? 2 : 1);
+    expect(view.result.current.locked).toBe(locked);
+    expect(view.result.current.retryNeeded).toBe(false);
+  },
+);
+
+it("retains an unresolved legacy mismatch if the response predates the entire check", async () => {
+  vi.mocked(api).mockResolvedValue({ page: unlockedAt(1) });
+  const { notice, view, wait, onPageChanged } = follow(unlockedAt(2));
+  await notice(true);
+  await wait(60_000);
+  expect(api).toHaveBeenCalledTimes(1);
+  expect(onPageChanged).not.toHaveBeenCalled();
+  expect(view.result.current.locked).toBe(true);
+  expect(view.result.current.retryNeeded).toBe(true);
+});
+
+it("rejects a retired epoch and switches sessions when a retry discovers a newer one", async () => {
+  const restored = { ...unlockedAt(3), contentEpoch: 3 };
+  vi.mocked(api)
+    .mockResolvedValueOnce({ page: { ...unlockedAt(3), contentEpoch: 1 } })
+    .mockResolvedValue({ page: restored });
+  const { notice, wait, view, onPageChanged } = follow({ ...lockedAt(2), contentEpoch: 2 });
+  await notice(false);
+  await wait(1_000);
+  expect(view.result.current.retryNeeded).toBe(true);
+  expect(onPageChanged).not.toHaveBeenCalled();
+  act(() => view.result.current.retry());
+  await wait(1_000);
+  expect(onPageChanged).toHaveBeenCalledWith(restored, expect.any(Number));
+  expect(view.result.current.locked).toBe(false);
+  expect(view.result.current.retryNeeded).toBe(false);
+});
+
 it("does not let a notice without a revision replace a newer one or cancel a pending check", async () => {
   vi.mocked(api)
     .mockResolvedValueOnce({ page: unlockedAt(3) })

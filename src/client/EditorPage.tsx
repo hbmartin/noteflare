@@ -228,12 +228,24 @@ export function EditorPage({
   writingLaunchRequest,
   onWritingLaunchConsumed,
 }: EditorPageProps) {
-  const { locked, followRoomLock, retryNeeded, retry } = useRoomPageLock(page, onPageChanged, accessMember.user.id);
+  const preserveDraftForRecovery = useRef<((reason: "access" | "epoch") => boolean) | null>(null);
+  const { locked, effectiveLock, followRoomLock, retryNeeded, retry } = useRoomPageLock(
+    page,
+    (updated, requestedAt) => {
+      if (updated.contentEpoch > page.contentEpoch) preserveDraftForRecovery.current?.("epoch");
+      onPageChanged(updated, requestedAt);
+    },
+    accessMember.user.id,
+  );
   const title = usePageTitleDraft(page, onPageChanged, {
     userId: accessMember.user.id,
     navigation: titleNavigation,
-    onPageUnavailable,
-    onAccessDenied,
+    onPageUnavailable(id) {
+      if (!preserveDraftForRecovery.current?.("access")) onPageUnavailable(id);
+    },
+    onAccessDenied(id, error) {
+      if (!preserveDraftForRecovery.current?.("access")) onAccessDenied(id, error);
+    },
   });
   const member = useContentMember(accessMember, locked);
   const [bundle, setBundle] = useState<CollaborationBundle | null>(null);
@@ -843,6 +855,19 @@ export function EditorPage({
       }
     };
     next.provider.on("custom-message", customMessage);
+    // A title request can discover access loss before the room does. Check
+    // pending work at response time, including edits made after submission.
+    const preserveDraft = (reason: "access" | "epoch" = "access") => {
+      if (!active || (!pendingActive && !next?.hasUnsyncedChanges)) return false;
+      quarantine(currentStorageKey, reason);
+      if (reason === "access") setAccessQuarantine(true);
+      return true;
+    };
+    preserveDraftForRecovery.current = (reason) => {
+      if (!preserveDraft(reason)) return false;
+      next?.suspend();
+      return true;
+    };
     const closeReconciler = createDocumentCloseReconciler({
       page: { id: page.id, contentEpoch: page.contentEpoch },
       provider: { connect: () => next?.resume(), disconnect: () => next?.suspend() },
@@ -852,18 +877,14 @@ export function EditorPage({
       hasUnsyncedChanges: () => next?.hasUnsyncedChanges ?? false,
       quarantine,
       onPageChanged,
-      onPageUnavailable,
+      onPageUnavailable: (id) => {
+        if (!preserveDraft()) onPageUnavailable(id);
+      },
       onAccessDenied: (id, error) => {
-        if (next?.hasUnsyncedChanges) {
-          quarantine(currentStorageKey, "access");
-          setAccessQuarantine(true);
-        } else onAccessDenied(id, error);
+        if (!preserveDraft()) onAccessDenied(id, error);
       },
       onUnauthorized: () => {
-        if (next?.hasUnsyncedChanges) {
-          quarantine(currentStorageKey, "access");
-          setAccessQuarantine(true);
-        } else {
+        if (!preserveDraft()) {
           onAccessDenied(page.id, new ApiClientError(401, "unauthorized", "Sign in again to edit this page."));
         }
       },
@@ -927,6 +948,7 @@ export function EditorPage({
     })();
     return () => {
       active = false;
+      preserveDraftForRecovery.current = null;
       stopPreserving();
       closeReconciler.destroy();
       next?.provider.off("custom-message", customMessage);
@@ -1373,6 +1395,7 @@ export function EditorPage({
                 bundle={bundle}
                 member={member}
                 editable={editable}
+                retainUploads={accessMember.role !== "viewer" && !effectiveLock}
                 offline={status === "offline"}
                 connected={online && status === "connected" && connectionSynced}
                 panelTarget={panelTarget}
@@ -1621,6 +1644,7 @@ function MountedCollaborativeEditor({
   bundle,
   member,
   editable,
+  retainUploads,
   offline,
   connected,
   commentsOpen,
@@ -1641,6 +1665,7 @@ function MountedCollaborativeEditor({
   bundle: CollaborationBundle;
   member: ClientMemberContext;
   editable: boolean;
+  retainUploads: boolean;
   commentsOpen: boolean;
   offline: boolean;
   /** Whether the room is online, connected and synchronized, which comment actions require. */
@@ -1723,8 +1748,9 @@ function MountedCollaborativeEditor({
   useEffect(() => () => uploads.dispose(), [uploads]);
   useEffect(() => {
     uploads.setReady(editable);
-    if (member.role === "viewer") uploads.dispose();
-  }, [editable, uploads, member.role]);
+    // A temporary lock check gates insertion but must not discard local files.
+    if (!retainUploads) uploads.dispose();
+  }, [editable, uploads, retainUploads]);
   const options = useMemo(
     () => editorOptions(bundle, member, threadStore, uploads),
     [bundle, member, threadStore, uploads],

@@ -3,7 +3,7 @@ import { act, renderHook } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { hasPendingWork } from "../browser/pending-work";
 import type { Page } from "../shared/types";
-import { ApiClientError, api } from "./api";
+import { ApiClientError, api, invalidateUnauthorizedRequests } from "./api";
 import { usePageTitleDraft } from "./page-title-draft";
 
 vi.mock("./api", async (importOriginal) => ({ ...(await importOriginal<typeof import("./api")>()), api: vi.fn() }));
@@ -259,6 +259,60 @@ it("warns about newer text and isolates the next page from a late save", async (
   view.unmount();
   expect(hasPendingWork()).toBe(false);
 });
+
+it.each(["request_failed", "invalid_origin", "read_only", "workspace_access_changed"])(
+  "keeps the title draft and page open on a %s refusal",
+  async (code) => {
+    const owner = { userId: "owner", onPageUnavailable: vi.fn(), onAccessDenied: vi.fn() };
+    vi.mocked(api).mockRejectedValueOnce(new ApiClientError(403, code, "Cannot save this title."));
+    const { result } = renderHook(() => usePageTitleDraft(page, vi.fn(), owner));
+    act(() => result.current.change("Mine"));
+    await act(async () => result.current.save());
+    expect(result.current).toMatchObject({
+      value: "Mine",
+      pending: null,
+      explicit: true,
+      error: "Cannot save this title.",
+    });
+    expect(owner.onPageUnavailable).not.toHaveBeenCalled();
+    expect(owner.onAccessDenied).not.toHaveBeenCalled();
+  },
+);
+
+it.each(["PATCH", "receipt", "fallback"])(
+  "allows checking the original receipt after revalidation interrupts the %s",
+  async (step) => {
+    const reply = deferred<unknown>();
+    const owner = { userId: "owner", onPageUnavailable: vi.fn(), onAccessDenied: vi.fn() };
+    const changed = vi.fn();
+    if (step !== "PATCH") vi.mocked(api).mockRejectedValueOnce(new TypeError("Lost reply"));
+    if (step === "fallback") vi.mocked(api).mockRejectedValueOnce(new TypeError("Lost lookup"));
+    vi.mocked(api).mockImplementationOnce(() => reply.promise);
+    const { result } = renderHook(() => usePageTitleDraft(page, changed, owner));
+    act(() => result.current.change("Mine"));
+    await act(async () => result.current.save());
+    expect(result.current.saving()).toBe(true);
+    act(() => result.current.change("Later"));
+    const saved = { ...page, revision: 2, title: "Mine" };
+    const answer = { page: saved, receipt: { operationId: operationId(), pageId: page.id, committedRevision: 2 } };
+    invalidateUnauthorizedRequests();
+    await act(async () => {
+      if (step === "PATCH") reply.resolve(answer);
+      else reply.reject(new ApiClientError(404, "page_not_found", "Obsolete response"));
+    });
+    expect(changed).not.toHaveBeenCalled();
+    expect(owner.onPageUnavailable).not.toHaveBeenCalled();
+    expect(result.current.pending?.phase).toBe("unknown");
+    expect(result.current.saving()).toBe(false);
+    vi.mocked(api).mockResolvedValueOnce(answer);
+    await act(async () => result.current.check());
+    expect(vi.mocked(api).mock.calls.at(-1)?.[0]).toBe("/api/pages/page/renames/" + operationId());
+    expect(changed).toHaveBeenCalledWith(saved, expect.any(Number));
+    expect(result.current.pending).toBeNull();
+    expect(result.current.value).toBe("Later");
+    expect(sent()).toHaveLength(1);
+  },
+);
 
 it("ends the current view when access is lost while checking a save", async () => {
   const owner = { userId: "owner", onPageUnavailable: vi.fn(), onAccessDenied: vi.fn() };

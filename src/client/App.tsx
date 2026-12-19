@@ -553,6 +553,8 @@ function restoredEventRoot(pages: Page[]) {
   return roots.length === 1 ? roots[0]! : null;
 }
 
+const unavailablePageMessage = "This page is unavailable while its access is being confirmed. Try again.";
+
 type WorkspacePageState = {
   pages: Page[];
   pagesLoaded: boolean;
@@ -1798,23 +1800,24 @@ function Workspace({
     [member.user.id, member.workspace.id],
   );
   const diagramRestoresRef = useCommittedRef(diagramRestores);
-  const [{ pages, pagesLoaded, selectedId, pendingSelectionId }, dispatchRawPageAction] = useReducer(
-    workspacePageReducer,
-    undefined,
-    () => ({
-      pages: [],
-      pagesLoaded: false,
-      selectedId: startupNavigation.current!.pageId,
-      pendingSelectionId: startupNavigation.current!.pageId,
-      pendingRestoredRoot: null,
-    }),
-  );
+  const [pageState, setPageState] = useState<WorkspacePageState>(() => ({
+    pages: [],
+    pagesLoaded: false,
+    selectedId: startupNavigation.current!.pageId,
+    pendingSelectionId: startupNavigation.current!.pageId,
+    pendingRestoredRoot: null,
+  }));
+  const { pages, pagesLoaded, selectedId, pendingSelectionId } = pageState;
+  // Consecutive workspace events can arrive before React renders. Run the reducer
+  // once per action and use the same result for the next event and the view.
+  const latestPageState = useRef(pageState);
   const dispatchPageAction = useCallback(
-    (action: Parameters<typeof dispatchRawPageAction>[0]) => {
+    (action: WorkspacePageAction) => {
       if (action.type === "observe") diagramRestoresRef.current.observe([action.page]);
       if ("pages" in action) diagramRestoresRef.current.observe(action.pages);
       if (action.type === "remove") diagramRestoresRef.current.remove(action.pageIds);
-      dispatchRawPageAction(action);
+      latestPageState.current = workspacePageReducer(latestPageState.current, action);
+      setPageState(latestPageState.current);
     },
     [diagramRestoresRef],
   );
@@ -2175,6 +2178,12 @@ function Workspace({
         );
         if (activePageAccessRequestRef.current !== activeRequest) return;
         if (page.id !== pageId || !pageTree.accepts(page, started)) {
+          if (activeRequest.restoring) {
+            localStorage.removeItem(lastPageStorageKey);
+            setView("home");
+          } else {
+            reportWorkspaceError(errorAttempt, unavailablePageMessage);
+          }
           dispatchPageAction({ type: "clear-pending-selection", pageId });
           return;
         }
@@ -3076,7 +3085,10 @@ function Workspace({
     setPendingJobId(job.id);
     try {
       const data = await api<{ page: Page }>(`/api/pages/${encodeURIComponent(job.result.pageId)}`);
-      if (data.page.id !== job.result.pageId || !pageTree.accepts(data.page, started)) return;
+      if (data.page.id !== job.result.pageId || !pageTree.accepts(data.page, started)) {
+        setJobsError(unavailablePageMessage);
+        return;
+      }
       recordPageUpserts([data.page]);
       dispatchPageAction({ type: "merge", pages: [data.page] });
       if (navigateToPage(data.page.id, data.page)) setActivitiesOpen(false);
@@ -3142,15 +3154,22 @@ function Workspace({
           : null;
         const restoredPagesNeedConfirmation =
           event.restored === true && event.pages.some((page) => archiveRemovalTombstones.has(page.id));
-        const candidates = event.pages.filter(
-          (page) =>
-            page.workspaceId === pageTree.workspaceId &&
-            (event.restored ||
-              !pageTree.removals.removedSince(page.id, 0) ||
-              pages.some((current) => current.id === page.id)),
-        );
-        if (event.pages.some((page) => !candidates.includes(page) && !archiveRemovalTombstones.has(page.id)))
-          void refreshInvalidatedWorkspace();
+        let needsRefresh = false;
+        const candidates = event.pages.filter((page) => {
+          if (page.workspaceId !== pageTree.workspaceId) return false;
+          if (
+            event.restored ||
+            !pageTree.removals.removedSince(page.id, 0) ||
+            latestPageState.current.pages.some((current) => current.id === page.id)
+          )
+            return true;
+          // A tree read cannot admit a template or a hidden row detail. Direct
+          // navigation still verifies membership before opening those pages.
+          const hidden = event.sidebarHiddenPageIds?.includes(page.id) ?? sidebarHiddenPageIdsRef.current.has(page.id);
+          if (!page.isTemplate && !hidden && !archiveRemovalTombstones.has(page.id)) needsRefresh = true;
+          return false;
+        });
+        if (needsRefresh) void refreshInvalidatedWorkspace();
         recordPageUpserts(candidates);
         if (event.sidebarHiddenPageIds) {
           const hidden = new Set(event.sidebarHiddenPageIds);
@@ -3215,7 +3234,6 @@ function Workspace({
       member.user.id,
       selectedId,
       reconcileRestoredEvent,
-      pages,
       pageTree,
       recordPageUpserts,
       refreshTrash,
