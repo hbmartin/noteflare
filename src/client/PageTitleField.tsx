@@ -21,9 +21,7 @@ export function PageTitleField({
         aria-label="Page title"
         value={title.value}
         onChange={(event) => title.change(event.target.value)}
-        onBlur={() => {
-          if (canSave) title.save();
-        }}
+        onBlur={() => title.save(canSave)}
         onKeyDown={(event) => {
           if (event.key === "Enter" && !event.nativeEvent.isComposing) event.currentTarget.blur();
         }}
@@ -51,7 +49,7 @@ export function PageTitleField({
       {title.explicit && (
         <div className="notice unsaved-title">
           <output>
-            {!pending && title.error ? "Title unsaved" : "Newer title unsaved"}
+            {pending || title.unsaved ? "Newer title unsaved" : "Title unsaved"}
             {!pending && title.canSubmit && <> · Current title is “{title.savedTitle}”</>}
           </output>
           <button type="button" disabled={!canSave || !title.canSubmit} onClick={() => title.saveNewer()}>

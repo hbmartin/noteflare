@@ -14,6 +14,3 @@ CREATE TABLE page_rename_receipts (
 );
 CREATE INDEX idx_page_rename_receipts_page ON page_rename_receipts(workspace_id, page_id);
 CREATE INDEX idx_page_rename_receipts_expiry ON page_rename_receipts(expires_at);
-
-INSERT INTO observability_task_runs(task_name, last_started_at, last_succeeded_at)
-VALUES ('page_rename_receipts', unixepoch() * 1000, unixepoch() * 1000);

@@ -228,11 +228,16 @@ export function EditorPage({
   onWritingLaunchConsumed,
 }: EditorPageProps) {
   const { locked, followRoomLock } = useRoomPageLock(page, onPageChanged);
+  const preserveDraftOnAccessLoss = useRef<(() => boolean) | null>(null);
   const title = usePageTitleDraft(page, onPageChanged, {
     userId: accessMember.user.id,
     navigation: titleNavigation,
-    onPageUnavailable,
-    onAccessDenied,
+    onPageUnavailable(id) {
+      if (!preserveDraftOnAccessLoss.current?.()) onPageUnavailable(id);
+    },
+    onAccessDenied(id, error) {
+      if (!preserveDraftOnAccessLoss.current?.()) onAccessDenied(id, error);
+    },
   });
   const member = useContentMember(accessMember, locked);
   const [bundle, setBundle] = useState<CollaborationBundle | null>(null);
@@ -827,6 +832,19 @@ export function EditorPage({
       }
     };
     next.provider.on("custom-message", customMessage);
+    // A title request can discover access loss before the room does. Check
+    // pending work at response time, including edits made after submission.
+    const preserveDraft = () => {
+      if (!active || (!pendingActive && !next?.hasUnsyncedChanges)) return false;
+      quarantine(currentStorageKey, "access");
+      setAccessQuarantine(true);
+      return true;
+    };
+    preserveDraftOnAccessLoss.current = () => {
+      if (!preserveDraft()) return false;
+      next?.suspend();
+      return true;
+    };
     const closeReconciler = createDocumentCloseReconciler({
       page: { id: page.id, contentEpoch: page.contentEpoch },
       provider: { connect: () => next?.resume(), disconnect: () => next?.suspend() },
@@ -836,18 +854,14 @@ export function EditorPage({
       hasUnsyncedChanges: () => next?.hasUnsyncedChanges ?? false,
       quarantine,
       onPageChanged,
-      onPageUnavailable,
+      onPageUnavailable: (id) => {
+        if (!preserveDraft()) onPageUnavailable(id);
+      },
       onAccessDenied: (id, error) => {
-        if (next?.hasUnsyncedChanges) {
-          quarantine(currentStorageKey, "access");
-          setAccessQuarantine(true);
-        } else onAccessDenied(id, error);
+        if (!preserveDraft()) onAccessDenied(id, error);
       },
       onUnauthorized: () => {
-        if (next?.hasUnsyncedChanges) {
-          quarantine(currentStorageKey, "access");
-          setAccessQuarantine(true);
-        } else {
+        if (!preserveDraft()) {
           onAccessDenied(page.id, new ApiClientError(401, "unauthorized", "Sign in again to edit this page."));
         }
       },
@@ -911,6 +925,7 @@ export function EditorPage({
     })();
     return () => {
       active = false;
+      preserveDraftOnAccessLoss.current = null;
       stopPreserving();
       closeReconciler.destroy();
       next?.provider.off("custom-message", customMessage);
