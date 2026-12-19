@@ -239,6 +239,10 @@ export class PageTree {
   readonly removals = new PageRemovalTombstones();
   readonly events = new PageLoadEventBuffer();
   constructor(readonly workspaceId: string) {}
+  beginLookup(pageId: string) {
+    const started = pageRequestOrder();
+    return (page: Page) => page.id === pageId && this.accepts(page, started);
+  }
   accepts(page: Page, requestedAt: number) {
     return (
       page.workspaceId === this.workspaceId &&

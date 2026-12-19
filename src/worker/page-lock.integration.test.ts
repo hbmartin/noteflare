@@ -414,8 +414,9 @@ describe("page lock", () => {
   });
 
   it("keeps the room's lock table writable by the previous release", async () => {
-    const { cookie } = await bootstrap();
-    const live = await openRoom(cookie, await createPage(cookie, "diagram"));
+    // Schema compatibility is local to the room. Use its real SQLite storage
+    // without installing an unrelated workspace or opening a browser session.
+    const stub = env.DOCUMENT.getByName(crypto.randomUUID() + "~1");
     // The previous release inserts three positional values. A fourth column, even with a default, rejects them.
     const previousInsert = (storage: SqlStorage) =>
       storage.exec(
@@ -423,12 +424,13 @@ describe("page lock", () => {
         1,
         99,
       );
-    await runInDurableObject(live.room, (_room, state) => {
+    await runInDurableObject(stub, (_room, state) => {
+      ensurePageLockSchema(state.storage.sql);
       previousInsert(state.storage.sql);
     });
 
     // A room the release before this one opened has the revision as a fourth column. It moves out on start.
-    await runInDurableObject(live.room, (_room, state) => {
+    await runInDurableObject(stub, (_room, state) => {
       const sql = state.storage.sql;
       sql.exec("DROP TABLE realtime_page_lock");
       sql.exec("DROP TABLE realtime_page_lock_revision");
@@ -448,7 +450,14 @@ describe("page lock", () => {
       ]);
       previousInsert(sql);
     });
-    live.socket.close();
+    await runInDurableObject(stub, (_room, state) => {
+      const sql = state.storage.sql;
+      ensurePageLockSchema(sql);
+      expect(sql.exec("SELECT locked,generation FROM realtime_page_lock").toArray()).toEqual([
+        { locked: 1, generation: 99 },
+      ]);
+      previousInsert(sql);
+    });
   });
 
   it("tells open editors when the room learns a newer revision, even with the same lock", async () => {

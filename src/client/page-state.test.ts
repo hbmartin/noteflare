@@ -307,3 +307,14 @@ describe("tree ownership", () => {
     expect(observeMetadata([], next)).toEqual([]);
   });
 });
+
+it("invalidates direct lookups on removal even after a later authorized restore", () => {
+  const tree = new PageTree("workspace");
+  const accept = tree.beginLookup("visible");
+  expect(accept(page("other", 1))).toBe(false);
+  expect(accept({ ...page("visible", 1), workspaceId: "other" })).toBe(false);
+  tree.remove(["visible"], 1, "A");
+  tree.removals.release(["visible"], tree.removals.checkpoint());
+  expect(accept(page("visible", 2))).toBe(false);
+  expect(tree.beginLookup("visible")(page("visible", 3))).toBe(true);
+});
