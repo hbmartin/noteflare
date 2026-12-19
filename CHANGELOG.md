@@ -4,6 +4,8 @@ User-visible and operator-relevant changes. The dated summaries below are retros
 
 ## Unreleased
 
+- Documents and diagrams check a conflicting lock once. If the mismatch persists, editing pauses until a fresh check succeeds. Retry is available beside the title.
+
 - Late page edits no longer add missing entries to the sidebar. Repeated archive notifications preserve later restores.
 
 - Documents and diagrams save a first title on blur or Enter. Text typed during that save waits for **Save title**. A lost response starts a read-only check, and leaving with unsaved text asks for confirmation.
