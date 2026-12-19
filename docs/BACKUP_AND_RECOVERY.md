@@ -75,6 +75,25 @@ belongs to this sequence alone: the sections it links to don't repeat each other
 here. The commands target the coordinated production deployment; see
 [Stop background writers](#stop-background-writers) for other environments.
 
+#### What a restore rolls back
+
+A restore takes D1 back to the recovery point, and puts back the R2 objects the restored database references that
+the live bucket has lost. It doesn't take collaborative content back:
+
+- A document or diagram room keeps its content in its own Durable Object: a SQLite log, and its state in memory.
+  Browsers that edited the page also merge their saved copy back into the room while its epoch is unchanged.
+- With Table Authority enabled, each table's Durable Object owns its rows and rebuilds their D1 projection.
+
+These keep their latest state after the restore. They write it back to D1 projections and to the page's
+`current.bin` on their own alarms: a room compacts while it has changes, and retries every 30 seconds after a failed
+compaction. Nothing in this procedure can pause them, so it never overwrites an R2 key they own. Until a room that is
+ahead of the restored database next compacts, the content integrity scan reports its page as
+`canonical_revision_changed`.
+
+To take a page's content back to the recovery point as well, restore it from History once the restore is done, with
+[Restore one document to a prior version](#restore-one-document-to-a-prior-version). That starts a new epoch, and
+browsers' saved copies are never merged into it.
+
 Before you stop anything:
 
 - For a backup file, rehearse the import in an empty scratch database, using the application revision that matches
@@ -86,8 +105,10 @@ Before you stop anything:
   pnpm wrangler d1 execute notes-restore-rehearsal --remote --file backup.sql
   ```
 
-- For a backup file, get the R2 copy ready, but don't write it to the live bucket yet. Until background writers stop,
-  a pending permanent deletion in the live database can delete a key as soon as you restore it.
+- Get an R2 copy ready, on both paths, but don't write it to the live bucket yet. Until background writers stop, a
+  pending permanent deletion in the live database can delete a key as soon as you restore it. Time Travel needs one
+  too: it brings back attachment and page records whose objects were deleted after the recovery point. Use the
+  newest copy taken before the deletions you're undoing, and older copies for objects it lacks.
 - Confirm that the live Worker has the platform coordinator's restore pause: in
   [Data Studio](https://developers.cloudflare.com/durable-objects/observability/data-studio/), the `maintenance`
   object of the `PlatformCoordinator` namespace has a `queue_dispatch_cooldown_reset` table. If it doesn't, release a
@@ -125,11 +146,19 @@ Then restore:
    - From a backup file, [switch production to the restored database](#switch-production-to-a-restored-database).
      It imports the backup and applies pending migrations.
 
-5. From a backup file, restore R2 keys without changing them. With background writers stopped, cleanup that the
-   discarded database scheduled can no longer delete them.
+5. Copy back the R2 objects the live bucket has lost, on both paths, under their original keys. Copy only keys
+   that are absent from the live bucket, for example with `rclone copy --ignore-existing`, and never overwrite one
+   that exists:
+   - A room owns its `current.bin` and rewrites it (see [What a restore rolls back](#what-a-restore-rolls-back)).
+   - Versions, attachments and projections never change under a given key, so an existing one already matches.
+
+   With background writers stopped, cleanup that the discarded database scheduled can no longer delete what you
+   copy. [Restart background writers](#restart-background-writers) checks every reference before traffic reopens.
+
 6. [Advance revisions](#advance-revisions-after-a-d1-restore). Run it once: each run reconnects every live connection.
-7. Reset the platform coordinator and release its pause, with steps 2 and 3 of
-   [Pause and reset the platform coordinator](#pause-and-reset-the-platform-coordinator).
+7. Reset the platform coordinator with step 2 of
+   [Pause and reset the platform coordinator](#pause-and-reset-the-platform-coordinator). Leave it paused:
+   [Restart background writers](#restart-background-writers) releases it once the release is confirmed.
 8. [Restart background writers](#restart-background-writers). It checks the restored data before traffic reopens.
 
 To stop before step 4 changes D1, follow [Cancel before D1 changes](#cancel-before-d1-changes) instead.
@@ -194,10 +223,13 @@ Application traffic isn't the only thing that writes to D1 and R2:
 - The delivery queue's consumer delivers delayed messages and retries failed ones.
 - The platform coordinator runs maintenance and platform jobs on its own alarm, whether or not cron is running.
 - Workflow instances that have already started keep running their jobs.
+- Document and diagram rooms, and Table Authority when it's enabled, write their own content on their own alarms.
+  Nothing here stops them; [What a restore rolls back](#what-a-restore-rolls-back) explains why that's safe.
 
-Stop all of them once, as step 1 of [Restore metadata and objects](#restore-metadata-and-objects). Keep them stopped
-until [Restart background writers](#restart-background-writers) or
-[Cancel before D1 changes](#cancel-before-d1-changes).
+Stop all the others once, as step 1 of [Restore metadata and objects](#restore-metadata-and-objects). Keep them
+stopped until [Restart background writers](#restart-background-writers) or
+[Cancel before D1 changes](#cancel-before-d1-changes). Both undo only what this restore stopped: anything already
+paused before it began stays paused.
 
 These commands target the coordinated production deployment: the Worker `cloudflare-realtime-notes`, the delivery
 queue `cloudflare-realtime-notes-delivery`, the Workflow `cloudflare-realtime-notes-jobs` and the `deploy.yml`
@@ -227,7 +259,8 @@ release steps with that deployment's own release.
 
    Repeat the list until it returns nothing.
 
-3. Record the original state once. Keep the record until the restore is done.
+3. Record the original state once. Keep the record until the restore is done. The reads use a private curl config
+   with `header = "Authorization: Bearer <token>"` for an API token that can read Workers scripts and Queues.
    - Whether the Deploy workflow was enabled, from step 2.
    - The live cron expressions:
 
@@ -238,21 +271,30 @@ release steps with that deployment's own release.
      ```
 
    - The cron triggers in `wrangler.jsonc`: `*/15 * * * *` unless you changed them.
+   - Whether delivery is already paused on each queue the restore will pause: the delivery queue, and the
+     `PLATFORM_QUEUE` queue if the live Worker binds one. The settings read in step 2 of
+     [Restore metadata and objects](#restore-metadata-and-objects) lists the live bindings without its `jq` filter.
+     `wrangler queues info` prints a queue's ID but not this setting, so read it from the Queues API:
+
+     ```sh
+     pnpm wrangler queues info cloudflare-realtime-notes-delivery
+     curl --config /absolute/path/cloudflare-api-curl.conf --silent \
+       "https://api.cloudflare.com/client/v4/accounts/<account id>/queues/<queue id>" \
+       | jq '.result.settings.delivery_paused'
+     ```
 
    The restart's release deploys the checked-in triggers, whatever the live list was. If the two differ, decide now
    which schedule production should have after the restore. If that isn't the checked-in one, merge the change to
    `main` before the restart; with releases disabled, the merge doesn't deploy it. Don't record the schedules again:
    after step 6 they're empty.
 
-4. Pause queue delivery, so delayed messages and retries wait instead of writing. Don't purge the queue.
+4. Pause delivery on each queue from step 3 that isn't paused already, so delayed messages and retries wait instead
+   of writing, and record that this restore paused it. Leave a queue that was already paused as it is. Don't purge
+   a queue.
 
    ```sh
    pnpm wrangler queues pause-delivery cloudflare-realtime-notes-delivery --env production
    ```
-
-   Check the live bindings with the settings read in step 2 of
-   [Restore metadata and objects](#restore-metadata-and-objects), which only reads, without its `jq` filter. If they
-   include a `PLATFORM_QUEUE`, pause its queue too.
 
 5. Request the platform coordinator's pause with step 1 of
    [Pause and reset the platform coordinator](#pause-and-reset-the-platform-coordinator), and wait for
@@ -272,27 +314,30 @@ release steps with that deployment's own release.
    If an invocation started later, wait until 15 minutes after its start and check again. Use Workers Logs rather
    than the dashboard's Past Cron Events, which can lag by up to 30 minutes.
 
-8. Pause the Workflow instances that are still running. Nothing is left to start new ones.
+8. Pause the Workflow instances that are still running. Traffic, cron, queues and the coordinator can no longer start
+   new ones, but a running Slack capture instance can start its own replacement.
 
    ```sh
    pnpm wrangler workflows instances list cloudflare-realtime-notes-jobs --json --per-page 100
    pnpm wrangler workflows instances pause cloudflare-realtime-notes-jobs <instance id>
    ```
 
-   Read every page of the list.
-   - Pause each instance whose status is `queued`, `running`, `waiting` or `waitingForPause`, and record its ID.
-   - An instance pauses once its current step ends, so list again until every recorded instance reads `paused` or
-     has finished.
+   Read every page of each listing.
+   - In the first listing, record the instances that are already `paused` or `waitingForPause` as not this
+     restore's. Leave them as they are, now and when the restore ends.
+   - Pause each instance whose status is `queued`, `running` or `waiting`, and record it as paused before D1 changed.
+   - List again and pause anything new. Stop once two listings in a row have nothing new to pause, and every
+     instance you paused reads `paused` or has finished. An instance pauses once its current step ends.
 
 Until the restart, every deployment keeps `triggers.crons` set to `[]`, including one that binds a replacement
-database. Traffic stays blocked, queue delivery and the recorded Workflow instances stay paused, and the coordinator
-stays paused until step 7 of the restore.
+database. Traffic stays blocked, the queues and Workflow instances this restore paused stay paused, and the
+coordinator stays paused until the restart releases it.
 
 ### Restart background writers
 
-Restart once the restore is complete: revisions are advanced, the coordinator has applied its reset, and its pause
-is released (`pause_ack=0`). Until step 6, keep application traffic blocked, apart from operators in step 5, and
-keep queue delivery and the recorded Workflow instances paused.
+Restart once the restore is complete: revisions are advanced, and the coordinator has applied its reset but is still
+paused. Until step 7, keep application traffic blocked, apart from operators in step 6, and keep the queues and
+Workflow instances this restore paused as they are.
 
 1. After a switch to a restored database, merge the pull request with the `wrangler.jsonc` change. Then note the
    commit the release must deploy:
@@ -331,8 +376,28 @@ keep queue delivery and the recorded Workflow instances paused.
    [Stop background writers](#stop-background-writers): it must return the cron triggers in `wrangler.jsonc`, the
    schedule you settled on there. The live `DB` binding must match `d1 info` and `wrangler.jsonc`, checked with the
    commands in step 2 of [Restore metadata and objects](#restore-metadata-and-objects).
-5. Open access to operators only, for example by allowing their addresses through the edge block. Before enabling
+5. Release the coordinator's pause with step 3 of
+   [Pause and reset the platform coordinator](#pause-and-reset-the-platform-coordinator), and wait for
+   `pause_ack=0`. It stays paused until here, so it can't run jobs while the release might still fail.
+6. Open access to operators only, for example by allowing their addresses through the edge block. Before enabling
    edits, check the restored data:
+   - Check that every restored reference resolves to an R2 object. Run the metadata check, then the content scan once
+     for each workspace, signed in as one of its owners. The content scan only reads D1 and R2, and takes the
+     canonical origin and the owner's session cookie, as `INTEGRITY_BASE_URL` and `INTEGRITY_SESSION_COOKIE`, from a
+     private env file outside the checkout.
+
+     ```sh
+     node scripts/integrity.mjs --metadata --remote --env production
+     node --env-file=/absolute/path/integrity.env scripts/integrity.mjs --content
+     ```
+
+     Copy back each object the scan reports as missing or the wrong size, under its original key, from an older R2
+     copy: `missing_attachment_object`, `attachment_size_mismatch`, `missing_version_object`,
+     `missing_projection_object`, and `canonical_content_incomplete` for a missing `current.bin`. Run the scan again
+     until only objects that no copy has remain. List those. Delete their attachment records through the
+     application, as [Attachment object missing](#attachment-object-missing) says, and tell the owners which pages
+     lost content. `canonical_revision_changed` is expected for a page whose room is ahead of the restored database.
+
    - Verify full-text search and fuzzy title search for an existing page, and again after creating or renaming a
      page.
    - Check attachment authorization, and current and historical snapshot reads.
@@ -341,28 +406,38 @@ keep queue delivery and the recorded Workflow instances paused.
 
    Then work through [Recovery validation](#recovery-validation).
 
-6. Resume queue delivery, including any `PLATFORM_QUEUE` queue you paused. Resume each Workflow instance you
-   recorded. Then reopen application traffic.
+7. End the pauses this restore made, then reopen application traffic.
 
    ```sh
-   pnpm wrangler queues resume-delivery cloudflare-realtime-notes-delivery --env production
+   pnpm wrangler workflows instances terminate cloudflare-realtime-notes-jobs <instance id>
    pnpm wrangler workflows instances resume cloudflare-realtime-notes-jobs <instance id>
+   pnpm wrangler queues resume-delivery cloudflare-realtime-notes-delivery --env production
    ```
 
-   As it runs, a resumed instance checks that the restored database has its job running at the same attempt, and
-   stops when it doesn't.
+   - Terminate each instance you recorded as paused before D1 changed. Don't resume it: Workflows keep each
+     completed step's result outside D1, so a resumed instance would skip steps whose writes the restore took back.
+     - Cron then fails the running job of each instance that ended, or requeues a Slack capture on a fresh instance.
+     - A queued job starts on a fresh instance.
+     - Members can retry a failed job, which starts a new attempt from the restored inputs.
+   - Resume each instance recorded as paused after D1 changed, if it still reads `paused`. These only exist after a
+     failed release, below; they started from the restored database.
+   - Resume delivery on each queue this restore paused, if its `delivery_paused` still reads `true` in the Queues API
+     read from step 3 of [Stop background writers](#stop-background-writers).
+   - Leave alone the instances and queues that were paused before the restore began.
 
-7. If the Deploy workflow was disabled before the restore, disable it again.
+8. If the Deploy workflow was disabled before the restore, disable it again.
 
 If the release fails, cron may already be running. The release applies migrations, then uploads the application
 Worker, which brings back the checked-in cron. Only after that does it upload the public Worker, run the health check
-and list deployments. A failure at any of those later points leaves cron writing to the restored database. Before
-you retry:
+and list deployments. A failure at any of those later points leaves cron writing to the restored database. The
+coordinator is still paused. Before you retry:
 
 - Repeat the schedules read. If it isn't empty, turn cron off and let it drain again, with steps 6 and 7 of
   [Stop background writers](#stop-background-writers).
-- Keep traffic blocked, and queue delivery and the recorded Workflow instances paused, and fix the release. If the
-  health check failed, confirm that the edge block lets `GET /api/health` through on the canonical origin.
+- Repeat the Workflow inventory in step 8 of Stop background writers: a cron tick can start instances for queued
+  jobs. Pause each instance that isn't recorded yet, and record it as paused after D1 changed.
+- Keep traffic blocked, the queues and instances this restore paused as they are, and fix the release. If the health
+  check failed, confirm that the edge block lets `GET /api/health` through on the canonical origin.
 
 Then repeat steps 2 to 4 with a new dispatch. Don't restore cron by hand: the next release replaces it.
 
@@ -370,15 +445,16 @@ Then repeat steps 2 to 4 with a new dispatch. Don't restore cron by hand: the ne
 
 D1 is unchanged until you restore with Time Travel, or until step 2 of
 [Switch production to a restored database](#switch-production-to-a-restored-database) deletes the live database. To
-stop before then, undo only the controls you changed, in reverse order. Skip the revision step and the coordinator
-reset: the database they correct hasn't changed.
+stop before then, undo only the controls this restore changed, in reverse order, and leave anything that was paused
+before it began. Skip the revision step and the coordinator reset: the database they correct hasn't changed.
 
-1. Resume the Workflow instances you recorded.
+1. Resume each Workflow instance you paused that still reads `paused`. Its completed steps match the unchanged
+   database.
 2. Deploy the Worker revision already live with the cron expressions you recorded. Repeat the schedules read until it
    returns them.
 3. Release the coordinator's pause with step 3 of
    [Pause and reset the platform coordinator](#pause-and-reset-the-platform-coordinator), without requesting a reset.
-4. Resume queue delivery.
+4. Resume delivery on each queue this restore paused, if it still reads as paused.
 5. If the Deploy workflow was enabled before the restore, enable it again.
 6. Reopen application traffic.
 
@@ -466,6 +542,11 @@ Repeat the permanent-deletion portion with a disposable diagram and confirm its 
 
 Queries for steps 6 and 7 are in [Operations](OPERATIONS.md#inspecting-the-work-queues). Step 7 may
 take up to an hour if the first cleanup attempt fails.
+
+Rehearse a whole [restore](#restore-metadata-and-objects) in staging as well, with its names changed as
+[Stop background writers](#stop-background-writers) describes. Restore to a point in the middle of an import. Once
+the restore ends, its job must fail, or be requeued, and run again from the restored inputs. It must not resume
+where its Workflow instance left off.
 
 ## AI writing history and connection keys
 
