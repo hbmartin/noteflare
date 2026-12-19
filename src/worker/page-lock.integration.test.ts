@@ -1,4 +1,5 @@
 import {
+  abortAllDurableObjects,
   applyD1Migrations,
   createExecutionContext,
   env,
@@ -11,7 +12,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import * as Y from "yjs";
 import { enrollAccount } from "../../tests/helpers/security";
 import type { Page } from "../shared/types";
-import { ensurePageLockSchema, type ConnectionAuth } from "./document";
+import type { ConnectionAuth } from "./document";
 import type { Env } from "./env";
 import worker from "./index";
 
@@ -414,8 +415,20 @@ describe("page lock", () => {
   });
 
   it("keeps the room's lock table writable by the previous release", async () => {
-    const { cookie } = await bootstrap();
-    const live = await openRoom(cookie, await createPage(cookie, "diagram"));
+    // Start a dedicated room through the real fetch path. Reacquire its stub
+    // after eviction so each check exercises startup against persisted SQLite.
+    const name = crypto.randomUUID() + "~1";
+    const start = async () => {
+      const room = env.DOCUMENT.getByName(name);
+      const response = await room.fetch(
+        new Request("https://document.internal/noop", {
+          headers: { "x-notes-internal": env.BETTER_AUTH_SECRET },
+        }),
+      );
+      await response.body?.cancel();
+      return room;
+    };
+    const stub = await start();
     // The previous release inserts three positional values. A fourth column, even with a default, rejects them.
     const previousInsert = (storage: SqlStorage) =>
       storage.exec(
@@ -423,12 +436,12 @@ describe("page lock", () => {
         1,
         99,
       );
-    await runInDurableObject(live.room, (_room, state) => {
+    await runInDurableObject(stub, (_room, state) => {
       previousInsert(state.storage.sql);
     });
 
     // A room the release before this one opened has the revision as a fourth column. It moves out on start.
-    await runInDurableObject(live.room, (_room, state) => {
+    await runInDurableObject(stub, (_room, state) => {
       const sql = state.storage.sql;
       sql.exec("DROP TABLE realtime_page_lock");
       sql.exec("DROP TABLE realtime_page_lock_revision");
@@ -436,7 +449,10 @@ describe("page lock", () => {
         "CREATE TABLE realtime_page_lock(id INTEGER PRIMARY KEY CHECK(id=1),locked INTEGER NOT NULL,generation INTEGER NOT NULL,revision INTEGER NOT NULL DEFAULT 0)",
       );
       sql.exec("INSERT INTO realtime_page_lock VALUES(1,1,5,7)");
-      ensurePageLockSchema(sql);
+    });
+    await abortAllDurableObjects();
+    await runInDurableObject(await start(), (_room, state) => {
+      const sql = state.storage.sql;
       expect(
         sql
           .exec<{ name: string }>("PRAGMA table_info(realtime_page_lock)")
@@ -448,7 +464,14 @@ describe("page lock", () => {
       ]);
       previousInsert(sql);
     });
-    live.socket.close();
+    await abortAllDurableObjects();
+    await runInDurableObject(await start(), (_room, state) => {
+      const sql = state.storage.sql;
+      expect(sql.exec("SELECT locked,generation FROM realtime_page_lock").toArray()).toEqual([
+        { locked: 1, generation: 99 },
+      ]);
+      previousInsert(sql);
+    });
   });
 
   it("tells open editors when the room learns a newer revision, even with the same lock", async () => {
