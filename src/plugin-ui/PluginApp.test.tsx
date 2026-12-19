@@ -2681,6 +2681,27 @@ describe("NoteFlare embedded editor", () => {
     },
   );
 
+  it("keeps one pager through duplicate rows and ignores activations after the last batch", async () => {
+    const { api, page } = fixture();
+    const first = { ...page, kind: "document" as const };
+    const next = { ...first, id: "next", title: "Next page" };
+    api.pages
+      .mockResolvedValueOnce({ pages: [first], nextCursor: "more" })
+      .mockResolvedValueOnce({ pages: [first, next], nextCursor: "last" })
+      .mockResolvedValueOnce({ pages: [next], nextCursor: null });
+    render(<PluginApp api={api} initialPageId={page.id} />);
+    const pager = await screen.findByRole("button", { name: "More pages" });
+    await act(async () => fireEvent.click(pager));
+    expect(screen.getByText("2 pages loaded.")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Jump to new pages" }));
+    expect(screen.getByRole("button", { name: next.title })).toHaveFocus();
+    await act(async () => fireEvent.click(pager));
+    expect(screen.getByRole("button", { name: "All pages loaded" })).toBe(pager);
+    expect(screen.queryByRole("button", { name: "Jump to new pages" })).toBeNull();
+    fireEvent.click(pager);
+    expect(api.pages).toHaveBeenCalledTimes(3);
+  });
+
   it("keeps the loaded page and continuation after saving Markdown", async () => {
     const { api, page } = fixture();
     const later = { ...page, id: "later", title: "Later page" };

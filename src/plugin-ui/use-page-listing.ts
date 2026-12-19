@@ -11,11 +11,9 @@ type ListingWindow = {
 };
 type RefreshRequest = { rebuild: boolean };
 type RefreshStatus = "tail" | "rebuild" | null;
-export type ListingVersion = { folderId: symbol; revision: number };
-type ListingSnapshot = ListingVersion & { listing: PluginPages };
+type ListingSnapshot = { listing: PluginPages; showPager: boolean; firstNewPageId?: string | undefined };
 type Folder = {
-  id: symbol;
-  revision: number;
+  showPager: boolean;
   spaceId: string;
   parentId?: string | undefined;
   window: ListingWindow;
@@ -43,10 +41,7 @@ function extendWindow(window: ListingWindow, lastBatch: PluginPages, lastBatchCu
   };
 }
 
-export function usePageListing(
-  api: PluginApi,
-  onLastBatch: (version: ListingVersion, firstNewPageId?: string) => void,
-) {
+export function usePageListing(api: PluginApi) {
   const [listingSnapshot, setListingSnapshot] = useState<ListingSnapshot | null>(null);
   const [listingNotice, setListingNotice] = useState("");
   const [loadingMore, setLoadingMore] = useState(false);
@@ -76,10 +71,10 @@ export function usePageListing(
 
   function replaceListing(spaceId: string, parentId: string | undefined, next: PluginPages | null) {
     const location = next
-      ? { id: Symbol(), revision: 1, spaceId, parentId, window: firstBatch(next), loadingMore: false }
+      ? { showPager: !!next.nextCursor, spaceId, parentId, window: firstBatch(next), loadingMore: false }
       : null;
     folder.current = location;
-    if (location && next) showListing({ folderId: location.id, revision: location.revision, listing: next });
+    if (location && next) showListing({ showPager: location.showPager, listing: next });
     else setListingSnapshot(null);
     setListingNotice("");
     setLoadingMore(false);
@@ -88,15 +83,13 @@ export function usePageListing(
   }
 
   function commitWindow(location: Folder, next: ListingWindow) {
-    const previous = location.window;
-    const nextListing = appendPages(next.earlierPages, next.lastBatch);
-    const version = { folderId: location.id, revision: ++location.revision };
-    if (previous.lastBatch.nextCursor && !nextListing.nextCursor) {
-      const previousIds = new Set([...previous.earlierPages, ...previous.lastBatch.pages].map((page) => page.id));
-      onLastBatch(version, nextListing.pages.find((page) => !previousIds.has(page.id))?.id);
-    }
+    const listing = appendPages(next.earlierPages, next.lastBatch);
+    // Only explicit continuations have a jump target. A refresh can reorder or remove those rows.
+    const appended = next.batchCount > location.window.batchCount;
+    const firstNewPageId = appended ? listing.pages[next.earlierPages.length]?.id : undefined;
     location.window = next;
-    showListing({ ...version, listing: nextListing });
+    location.showPager ||= !!listing.nextCursor;
+    showListing({ listing, showPager: location.showPager, firstNewPageId });
   }
 
   async function refreshListing(location: Folder, request: RefreshRequest) {
