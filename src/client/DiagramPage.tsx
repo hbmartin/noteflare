@@ -62,13 +62,14 @@ import { UnsavedTitleNotice } from "./UnsavedTitleNotice";
 import { BacklinksPanel } from "./BacklinksPanel";
 import { createNetworkCollaboration, type NetworkCollaborationBundle, userColor } from "./collaboration";
 import { uploadAttachment } from "./uploads";
+import type { PageChanged } from "./page-request-order";
 
 export type DiagramPageProps = {
   restoreOwner?: DiagramRestoreOwner;
   page: Page;
   metadata?: ReactNode;
   member: ClientMemberContext;
-  onPageChanged: (page: Page) => void;
+  onPageChanged: PageChanged;
   onPageUnavailable: (pageId: string) => void;
   onAccessDenied: (pageId: string, error: ApiClientError) => void;
   onSelectPage: (pageId: string) => void;
@@ -1384,6 +1385,7 @@ export function DiagramPage({
           {title.unsaved ? (
             <UnsavedTitleNotice
               unsaved={title.unsaved}
+              ready={title.retryReady}
               canSave={titleWritable}
               onSave={() => title.retry()}
               onDiscard={() => title.discard()}

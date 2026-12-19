@@ -106,6 +106,7 @@ import {
   rememberOfflineAccount,
   storageEpoch,
 } from "./offline-catalog";
+import type { PageChanged } from "./page-request-order";
 
 const ACCOUNT_CATALOG_WARNING = "The offline page list could not be updated yet.";
 const PENDING_CATALOG_WARNING = "Local changes are saved, but the offline page list could not be updated yet.";
@@ -199,7 +200,7 @@ export type EditorPageProps = {
   taskList?: Page | undefined;
   member: ClientMemberContext;
   spaceName?: string;
-  onPageChanged: (page: Page) => void;
+  onPageChanged: PageChanged;
   onPageUnavailable: (pageId: string) => void;
   onAccessDenied: (pageId: string, error: ApiClientError) => void;
   onSelectPage: (pageId: string) => void;
@@ -1330,6 +1331,7 @@ export function EditorPage({
           {title.unsaved && (
             <UnsavedTitleNotice
               unsaved={title.unsaved}
+              ready={title.retryReady}
               canSave={editable && !taskList}
               onSave={() => title.retry()}
               onDiscard={() => title.discard()}

@@ -55,13 +55,13 @@ it("reloads metadata that is behind the room, with backoff, even when both say u
   expect(api).toHaveBeenCalledTimes(1);
   await wait(1);
   expect(api).toHaveBeenCalledTimes(2);
-  expect(onPageChanged).toHaveBeenLastCalledWith(lockedAt(2));
+  expect(onPageChanged).toHaveBeenLastCalledWith(lockedAt(2), expect.any(Number));
   // Revision 2 is still behind the room, so it reloads again, and the wait keeps growing.
   await wait(3_999);
   expect(api).toHaveBeenCalledTimes(2);
   await wait(1);
   expect(api).toHaveBeenCalledTimes(3);
-  expect(onPageChanged).toHaveBeenLastCalledWith(unlockedAt(3));
+  expect(onPageChanged).toHaveBeenLastCalledWith(unlockedAt(3), expect.any(Number));
   expect(view.result.current.locked).toBe(false);
 
   await wait(60_000);
@@ -98,7 +98,7 @@ it("gives each reload a deadline, so a stalled request is retried", async () => 
   expect(api).toHaveBeenCalledTimes(1);
   await wait(2_000);
   expect(api).toHaveBeenCalledTimes(2);
-  expect(onPageChanged).toHaveBeenLastCalledWith(unlockedAt(2));
+  expect(onPageChanged).toHaveBeenLastCalledWith(unlockedAt(2), expect.any(Number));
 });
 
 it("stops reloading once metadata keeps answering older than the room, as after a D1 restore", async () => {
@@ -121,7 +121,7 @@ it("keeps one reload budget for a room revision while metadata creeps toward it"
   await notice(false, 9);
   await wait(1_000);
   expect(api).toHaveBeenCalledTimes(1);
-  expect(onPageChanged).toHaveBeenLastCalledWith(unlockedAt(2));
+  expect(onPageChanged).toHaveBeenLastCalledWith(unlockedAt(2), expect.any(Number));
   // Each newer revision restarts the reload, but neither the backoff nor the limit starts over.
   await wait(1_999);
   expect(api).toHaveBeenCalledTimes(1);
@@ -129,7 +129,7 @@ it("keeps one reload budget for a room revision while metadata creeps toward it"
   expect(api).toHaveBeenCalledTimes(2);
   await wait(4_000);
   expect(api).toHaveBeenCalledTimes(3);
-  expect(onPageChanged).toHaveBeenLastCalledWith(unlockedAt(4));
+  expect(onPageChanged).toHaveBeenLastCalledWith(unlockedAt(4), expect.any(Number));
   await wait(120_000);
   expect(api).toHaveBeenCalledTimes(3);
 });
@@ -142,7 +142,7 @@ it("follows a restored unlock that the room announces above a lock kept from dis
   await notice(false, restored.revision);
   expect(view.result.current.locked).toBe(false);
   await wait(1_000);
-  expect(onPageChanged).toHaveBeenLastCalledWith(restored);
+  expect(onPageChanged).toHaveBeenLastCalledWith(restored, expect.any(Number));
   expect(view.result.current.locked).toBe(false);
 });
 
@@ -183,7 +183,7 @@ it("does not let a notice without a revision replace a newer one or cancel a pen
   await notice(false);
   await wait(1_000);
   expect(api).toHaveBeenCalledTimes(1);
-  expect(onPageChanged).toHaveBeenLastCalledWith(unlockedAt(3));
+  expect(onPageChanged).toHaveBeenLastCalledWith(unlockedAt(3), expect.any(Number));
 
   // An older room's lock asks for a check, and its quick unlock, which agrees with metadata, does not cancel it.
   await notice(true);
@@ -206,7 +206,7 @@ it("checks again when metadata changes to disagree with an older room's last not
   act(() => view.rerender({ current: lockedAt(2) }));
   await wait(1_000);
   expect(api).toHaveBeenCalledTimes(1);
-  expect(onPageChanged).toHaveBeenLastCalledWith(unlockedAt(3));
+  expect(onPageChanged).toHaveBeenLastCalledWith(unlockedAt(3), expect.any(Number));
   expect(view.result.current.locked).toBe(false);
 
   // A check that confirms what metadata says settles that revision; it is not repeated.
@@ -216,4 +216,32 @@ it("checks again when metadata changes to disagree with an older room's last not
   await wait(60_000);
   expect(api).toHaveBeenCalledTimes(2);
   expect(view.result.current.locked).toBe(true);
+});
+
+it("keeps a check that metadata started pending through later notices of either kind", async () => {
+  vi.mocked(api).mockResolvedValue({ page: unlockedAt(3) });
+  const { view, notice, wait, onPageChanged } = follow(page);
+  await notice(false);
+  // Locked metadata at revision 2 contradicts the older room's notice and starts a check. A room with revisions then
+  // agrees with that metadata, and the older room's next notice agrees too; neither cancels the check.
+  act(() => view.rerender({ current: lockedAt(2) }));
+  await notice(true, 2);
+  await notice(true);
+  await wait(1_000);
+  expect(api).toHaveBeenCalledTimes(1);
+  expect(onPageChanged).toHaveBeenLastCalledWith(unlockedAt(3), expect.any(Number));
+  expect(view.result.current.locked).toBe(false);
+  await wait(60_000);
+  expect(api).toHaveBeenCalledTimes(1);
+});
+
+it("sends one reload for a room revision and an older room's check that are pending together", async () => {
+  vi.mocked(api).mockResolvedValue({ page: lockedAt(4) });
+  const { notice, wait } = follow(page);
+  await notice(true);
+  await notice(true, 4);
+  await wait(1_000);
+  expect(api).toHaveBeenCalledTimes(1);
+  await wait(60_000);
+  expect(api).toHaveBeenCalledTimes(1);
 });

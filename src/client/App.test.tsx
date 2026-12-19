@@ -11,6 +11,7 @@ import { App, PageLockNotice, fallbackPageId, useCommittedRef } from "./App";
 import { PAGE_NAVIGATE_EVENT } from "./mentions";
 import { PageLoadEventBuffer } from "./page-state";
 import { sha256Hex } from "../shared/import-integrity";
+import { pageRequestOrder } from "./page-request-order";
 
 // Rendering the full workspace under coverage can exceed the default one-second wait on CI.
 configure({ asyncUtilTimeout: 3000 });
@@ -497,18 +498,29 @@ describe("App error handling", () => {
 
   it("keeps an archived page out of the tree when its open page reports older metadata late", async () => {
     const target = { ...page, id: "late-target", title: "Late target" };
-    mockShellApi({ pages: [page, target] });
+    const pages = [page, target];
+    mockShellApi({ pages });
     render(<App />);
     const inTree = () => screen.queryAllByRole("treeitem").some((item) => item.textContent?.includes("Late target"));
+    const treeLoads = () => vi.mocked(api).mock.calls.filter(([path]) => path === "/api/pages/tree").length;
     await waitFor(() => expect(inTree()).toBe(true));
     await act(async () => window.dispatchEvent(new CustomEvent(PAGE_NAVIGATE_EVENT, { detail: target.id })));
     await waitFor(() => expect(mocks.editorRender.mock.calls.at(-1)?.[0].page.id).toBe(target.id));
     const { onPageChanged } = mocks.editorRender.mock.calls.at(-1)![0] as EditorPageProps;
-
+    // The open page sends a request, and the page is archived before it answers.
+    const requestedAt = pageRequestOrder();
+    pages.splice(pages.indexOf(target), 1);
     act(() => dispatchWorkspaceEvent({ type: "pages-removed", pageIds: [target.id], permanently: false }));
     await waitFor(() => expect(inTree()).toBe(false));
-    // A reload the page started before the archive answers afterwards.
-    act(() => onPageChanged({ ...target, revision: target.revision + 1 }));
+    act(() => onPageChanged({ ...target, revision: target.revision + 1 }, requestedAt));
+    expect(inTree()).toBe(false);
+
+    // A fresh tree confirms the archive, so the tree stops tracking the removal. The answer still predates it.
+    const loads = treeLoads();
+    act(() => dispatchWorkspaceEvent({ type: "workspace-invalidated" }));
+    await waitFor(() => expect(treeLoads()).toBeGreaterThan(loads));
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+    act(() => onPageChanged({ ...target, revision: target.revision + 1 }, requestedAt));
     expect(inTree()).toBe(false);
   });
 

@@ -140,6 +140,18 @@ async function outcome(live: Live) {
   return live.code();
 }
 
+/** Runs the runbook's post-restore file as written, one statement at a time. */
+async function runRestoreStep() {
+  const statements = restoreSql
+    .split("\n")
+    .filter((line) => !line.startsWith("--"))
+    .join("\n")
+    .split(/;[ \t]*$/m)
+    .map((statement) => statement.trim())
+    .filter(Boolean);
+  for (const statement of statements) await env.DB.prepare(statement).run();
+}
+
 const lockMessages = (live: Live) =>
   live.messages.filter((message) => message.type === "page-lock").map((message) => message.locked);
 
@@ -350,16 +362,8 @@ describe("scoped realtime revocation", () => {
     expect(refused.status).toBe(503);
     expect((await refused.json<{ error: { code: string } }>()).error.code).toBe("realtime_revocation_pending");
 
-    // The runbook's file, run as written, then delivered by maintenance.
-    const statements = restoreSql
-      .split("\n")
-      .filter((line) => !line.startsWith("--"))
-      .join("\n")
-      .split(/;[ \t]*$/m)
-      .map((statement) => statement.trim())
-      .filter(Boolean);
-    expect(statements).toHaveLength(2);
-    for (const statement of statements) await env.DB.prepare(statement).run();
+    // The runbook's file, then delivered by maintenance.
+    await runRestoreStep();
     expect(await flushRealtimeRevocations(env, owner.workspaceId)).toBe(true);
     expect(await before.closed).toBe(4403);
 
@@ -372,6 +376,83 @@ describe("scoped realtime revocation", () => {
     expect(await outcome(after)).toBeNull();
     expect(notices(after)).toEqual([{ locked: false, revision: restored.revision }]);
     after.socket.close();
+  });
+
+  it("the post-restore step lifts page revisions above any seen, across restores from older backups", async () => {
+    const owner = await bootstrap();
+    const read = async () =>
+      (await (await SELF.fetch(request(owner.cookie, `/api/pages/${owner.pageId}`))).json<{ page: Page }>()).page;
+    const original = await read();
+    const restoreStep = async () => {
+      // Real restores are minutes apart; this keeps each run at least a few milliseconds after the last change.
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      await runRestoreStep();
+      return (await read()).revision;
+    };
+    // Two restores, each followed by a change that open tabs see.
+    const seen: number[] = [];
+    for (const locked of [true, false]) {
+      const revision = await restoreStep();
+      const response = await SELF.fetch(
+        request(owner.cookie, `/api/pages/${owner.pageId}/lock`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ locked, revision }),
+        }),
+      );
+      expect(response.status).toBe(200);
+      seen.push((await response.json<{ page: Page }>()).page.revision);
+      expect(await flushRealtimeRevocations(env, owner.workspaceId)).toBe(true);
+    }
+    // A restore from the original backup brings back its revision, from before either run.
+    await env.DB.prepare("UPDATE pages SET locked_at=NULL,locked_by=NULL,revision=? WHERE id=?")
+      .bind(original.revision, owner.pageId)
+      .run();
+    expect(await restoreStep()).toBeGreaterThan(Math.max(...seen));
+  });
+
+  it("the post-restore step leaves semantic search state as it found it", async () => {
+    const owner = await bootstrap();
+    const created = await SELF.fetch(
+      request(owner.cookie, "/api/pages", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ kind: "document" }),
+      }),
+    );
+    expect(created.status).toBe(201);
+    const unindexed = (await created.json<{ page: Page }>()).page;
+    // One page is indexed and searchable; the other has no semantic state at all.
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO semantic_dirty(page_id,workspace_id,generation,updated_at,pending) VALUES(?,?,5,123,0)
+         ON CONFLICT(page_id) DO UPDATE SET generation=5,updated_at=123,pending=0`,
+      ).bind(owner.pageId, owner.workspaceId),
+      env.DB.prepare("DELETE FROM semantic_dirty WHERE page_id=?").bind(unindexed.id),
+    ]);
+    const semanticState = async () =>
+      (
+        await env.DB.prepare(
+          "SELECT page_id,workspace_id,generation,updated_at,pending FROM semantic_dirty WHERE workspace_id=? ORDER BY page_id",
+        )
+          .bind(owner.workspaceId)
+          .all()
+      ).results;
+    const pageRevisions = async () =>
+      (
+        await env.DB.prepare("SELECT revision FROM pages WHERE id IN (?,?) ORDER BY id")
+          .bind(owner.pageId, unindexed.id)
+          .all<{ revision: number }>()
+      ).results.map((row) => row.revision);
+    const before = await semanticState();
+    const revisionsBefore = await pageRevisions();
+
+    await runRestoreStep();
+    expect(await semanticState()).toEqual(before);
+    const revisionsAfter = await pageRevisions();
+    expect(revisionsAfter[0]).toBeGreaterThan(revisionsBefore[0]!);
+    expect(revisionsAfter[1]).toBeGreaterThan(revisionsBefore[1]!);
+    expect(await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE name='restore_semantic_dirty'").first()).toBeNull();
   });
 
   it("a role change closes only that member's document, event, and table sockets", async () => {

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ClientMemberContext, Page } from "../shared/types";
 import { api } from "./api";
+import { type PageChanged, pageRequestOrder } from "./page-request-order";
 
 /** How long a room's lock notice waits for the page tree to agree before the page is reloaded. */
 const LOCK_RECONCILE_DELAY_MS = 1_000;
@@ -55,7 +56,7 @@ type LegacyNotices = {
  * disagrees with metadata, now or after metadata changes, the page is reloaded to check, and a later notice that
  * agrees does not cancel that check.
  */
-export function useRoomPageLock(page: Page, onPageChanged: (page: Page) => void) {
+export function useRoomPageLock(page: Page, onPageChanged: PageChanged) {
   const pageId = page.id;
   const pageRevision = page.revision;
   const metadataLocked = Boolean(page.lock);
@@ -69,76 +70,70 @@ export function useRoomPageLock(page: Page, onPageChanged: (page: Page) => void)
   const roomLocked = current !== null && current.revision >= pageRevision ? current.locked : null;
   const target = current !== null && current.revision > pageRevision ? current.revision : null;
   const notices = legacy?.pageId === pageId ? legacy : null;
-  const legacyCheck =
+  // Metadata that disagrees with an older room's last notice, at a revision no check has settled, records a check
+  // as it renders. Once recorded the check stays pending, so a later notice that clears the disagreement cannot
+  // cancel it.
+  if (
     notices !== null &&
-    (notices.requested > notices.checked ||
-      (notices.locked !== null && notices.locked !== metadataLocked && !notices.settled.includes(pageRevision)))
-      ? notices.requested
-      : null;
+    notices.requested === notices.checked &&
+    notices.locked !== null &&
+    notices.locked !== metadataLocked &&
+    !notices.settled.includes(pageRevision)
+  ) {
+    setLegacy({ ...notices, requested: notices.requested + 1 });
+  }
+  const legacyCheck = notices !== null && notices.requested > notices.checked ? notices.requested : null;
 
   // Reloads made toward the room's latest revision. They outlive the effect, which restarts whenever metadata
   // changes, so metadata that advances without reaching the room cannot restart the backoff or the limit.
   const budget = useRef<{ pageId: string; target: number; attempts: number; behind: number } | null>(null);
+  // One reload serves both the room's revision and a pending check, so they never send two requests at once.
   useEffect(() => {
-    if (target === null) return undefined;
-    if (budget.current?.pageId !== pageId || budget.current.target !== target) {
-      budget.current = { pageId, target, attempts: 0, behind: 0 };
+    let spent: { pageId: string; target: number; attempts: number; behind: number } | null = null;
+    if (target !== null) {
+      if (budget.current?.pageId !== pageId || budget.current.target !== target) {
+        budget.current = { pageId, target, attempts: 0, behind: 0 };
+      }
+      spent = budget.current;
     }
-    const spent = budget.current;
-    const controller = new AbortController();
-    let timer: number | undefined;
-    const schedule = () => {
-      if (spent.behind < LOCK_RECONCILE_BEHIND_LIMIT) timer = window.setTimeout(load, reconcileDelay(spent.attempts));
-    };
-    const load = () => {
-      reloadPage(pageId, controller.signal).then(
-        (loaded) => {
-          if (controller.signal.aborted) return;
-          spent.attempts += 1;
-          if (loaded.revision < target) spent.behind += 1;
-          if (loaded.revision >= pageRevision) onPageChanged(loaded);
-          if (loaded.revision < target && !controller.signal.aborted) schedule();
-        },
-        () => {
-          if (controller.signal.aborted) return;
-          spent.attempts += 1;
-          schedule();
-        },
-      );
-    };
-    schedule();
-    return () => {
-      window.clearTimeout(timer);
-      controller.abort();
-    };
-  }, [target, pageId, pageRevision, onPageChanged]);
-
-  useEffect(() => {
-    if (legacyCheck === null) return undefined;
+    const chasing = () => spent !== null && spent.behind < LOCK_RECONCILE_BEHIND_LIMIT;
+    const check = legacyCheck;
+    if (!chasing() && check === null) return undefined;
     const controller = new AbortController();
     let timer: number | undefined;
     let failures = 0;
+    let checking = check !== null;
     const schedule = () => {
-      timer = window.setTimeout(load, reconcileDelay(failures));
+      timer = window.setTimeout(load, reconcileDelay(spent?.attempts ?? failures));
     };
     const load = () => {
+      const requestedAt = pageRequestOrder();
       reloadPage(pageId, controller.signal).then(
         (loaded) => {
           if (controller.signal.aborted) return;
-          setLegacy((previous) =>
-            previous?.pageId === pageId
-              ? {
-                  ...previous,
-                  checked: Math.max(previous.checked, legacyCheck),
-                  settled: [pageRevision, loaded.revision],
-                }
-              : previous,
-          );
-          if (loaded.revision >= pageRevision) onPageChanged(loaded);
+          if (spent) {
+            spent.attempts += 1;
+            if (loaded.revision < spent.target) spent.behind += 1;
+          }
+          if (checking && check !== null) {
+            checking = false;
+            setLegacy((previous) =>
+              previous?.pageId === pageId
+                ? {
+                    ...previous,
+                    checked: Math.max(previous.checked, check),
+                    settled: [pageRevision, loaded.revision],
+                  }
+                : previous,
+            );
+          }
+          if (loaded.revision >= pageRevision) onPageChanged(loaded, requestedAt);
+          if (!controller.signal.aborted && spent && loaded.revision < spent.target && chasing()) schedule();
         },
         () => {
           if (controller.signal.aborted) return;
-          failures += 1;
+          if (spent) spent.attempts += 1;
+          else failures += 1;
           schedule();
         },
       );
@@ -148,7 +143,7 @@ export function useRoomPageLock(page: Page, onPageChanged: (page: Page) => void)
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [legacyCheck, pageId, pageRevision, onPageChanged]);
+  }, [target, legacyCheck, pageId, pageRevision, onPageChanged]);
 
   /** Follows a room's `page-lock` message; one without a boolean `locked` is ignored. */
   const followRoomLock = useCallback(

@@ -374,7 +374,9 @@ describe("EditorPage close reconciliation", () => {
     );
     // The member's own role comes back without waiting for the page tree.
     expect(title).not.toHaveAttribute("readonly");
-    await vi.waitFor(() => expect(onPageChanged).toHaveBeenCalledWith(unlocked), { timeout: 3_000 });
+    await vi.waitFor(() => expect(onPageChanged).toHaveBeenCalledWith(unlocked, expect.any(Number)), {
+      timeout: 3_000,
+    });
   });
 
   it("shows the saved title after a conflicting change and saves the refused title only when asked", async () => {
@@ -403,7 +405,7 @@ describe("EditorPage close reconciliation", () => {
     const title = screen.getByRole("textbox", { name: "Page title" });
     fireEvent.change(title, { target: { value: "Mine" } });
     await act(async () => fireEvent.blur(title));
-    expect(props.onPageChanged).toHaveBeenLastCalledWith(latest);
+    expect(props.onPageChanged).toHaveBeenLastCalledWith(latest, expect.any(Number));
     view.rerender(<EditorPage {...props} page={latest} />);
     expect(title).toHaveValue("Renamed elsewhere");
     expect(screen.getByText(/The page changed before your title “Mine” was saved/)).toBeVisible();

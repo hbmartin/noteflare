@@ -3971,9 +3971,11 @@ function Workspace({
     dispatchPageAction({ type: "clear-pending-selection", pageId: pendingSelectionId });
   }
   const updatePage = useCallback(
-    (page: Page) => {
-      // An open page can report metadata it loaded before the page was archived; the archive stands.
+    (page: Page, requestedAt?: number) => {
+      // An open page can report metadata it requested before the page was archived; the archive stands, also after
+      // the page tree has confirmed it and released its tombstone.
       if (archiveRemovalTombstones.has(page.id)) return;
+      if (requestedAt !== undefined && archiveRemovalTombstones.removedSince(page.id, requestedAt)) return;
       recordPageUpserts([page]);
       dispatchPageAction({ type: "merge", pages: [page] });
     },
