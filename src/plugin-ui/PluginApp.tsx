@@ -17,7 +17,7 @@ import {
 import { MarkdownPreview } from "./MarkdownPreview";
 import { SourcePreview } from "./SourcePreview";
 import type { ContextStatus } from "./model-context";
-import { usePageListing, type ListingVersion, type RecentPage } from "./use-page-listing";
+import { usePageListing, type RecentPage } from "./use-page-listing";
 
 type Destination = { id: string; title: string };
 type Message = { text: string; clearOnPaging?: boolean };
@@ -40,7 +40,6 @@ type NoticeFocus = { token: number; trigger: HTMLElement } & (
 );
 type SidebarFocus = { trigger: HTMLElement; waitForReturn: boolean; ownedFocusWhenQueued: boolean };
 type FocusAttempt = "layout" | "return" | "keyboard";
-type PagerOrigin = { trigger: HTMLButtonElement; folderId: symbol; searchGeneration: number };
 type ScrollPosition = { left: number; top: number; horizontalRange: number; verticalRange: number };
 type ScrollAxisEvidence = {
   pressCoordinate: number;
@@ -253,10 +252,15 @@ export function PluginApp({
   target?: PluginTarget;
   navigationRequest?: number;
 }) {
-  const morePagesButton = useRef<HTMLButtonElement>(null);
   const pageList = useRef<HTMLUListElement>(null);
-  const pagerOrigin = useRef<PagerOrigin | null>(null);
-  const paginationFocus = useRef<(SidebarFocus & ListingVersion & { pageId?: string | undefined }) | null>(null);
+  const pager = useRef<HTMLButtonElement>(null);
+  const keepPagerFocus = useCallback((jump: HTMLButtonElement | null) => {
+    if (!jump) return undefined;
+    // React detaches this ref before removing the focused jump button on refresh.
+    return () => {
+      if (document.hasFocus() && document.activeElement === jump) moveFocus(pager.current);
+    };
+  }, []);
   const {
     listingSnapshot,
     listingNotice,
@@ -270,23 +274,7 @@ export function PluginApp({
     loadMore,
     resetListing,
     invalidateListing,
-  } = usePageListing(api, (version, pageId) => {
-    const trigger = morePagesButton.current;
-    const origin = pagerOrigin.current;
-    const fromPaging =
-      origin?.trigger === trigger &&
-      origin.folderId === version.folderId &&
-      origin.searchGeneration === searchGeneration.current;
-    if (trigger && (focusedSidebarTrigger() === trigger || fromPaging)) {
-      paginationFocus.current = {
-        trigger,
-        ...version,
-        pageId,
-        waitForReturn: sidebarFocusIsDeferred(),
-        ownedFocusWhenQueued: document.hasFocus() && document.activeElement === trigger,
-      };
-    }
-  });
+  } = usePageListing(api);
   const recentHeading = useId();
   const creationNoticeId = useId();
   const pagingPauseId = useId();
@@ -368,10 +356,14 @@ export function PluginApp({
   const recentInFolder = recent.filter((item) => item.spaceId === spaceId && item.parentId === (parentId ?? null));
   const refreshingListing = refreshStatus === "rebuild" || (loadingMore && refreshStatus === "tail");
   const listingProgress = refreshingListing ? "Refreshing navigation…" : loadingMore ? "Loading more pages…" : "";
-  const listingStatus = !search && listing ? listingProgress || listingNotice : "";
+  const listingCount =
+    listingSnapshot?.showPager && listing
+      ? `${listing.pages.length} ${listing.pages.length === 1 ? "page" : "pages"} loaded.`
+      : "";
+  const listingStatus = !search && listing ? listingProgress || listingNotice || listingCount : "";
   const pagingStatus = !search && listing ? paginationError : "";
   const refreshDisabled = busy || loadingMore || refreshStatus === "rebuild";
-  const morePagesDisabled = busy || loadingMore || refreshStatus !== null;
+  const morePagesDisabled = !listing?.nextCursor || busy || loadingMore || refreshStatus !== null;
   const pagingPausedForCheck = refreshStatus === "tail" && !loadingMore;
 
   function report(
@@ -401,7 +393,6 @@ export function PluginApp({
     inFlight.current = null;
     setSaveMode(null);
     setRecovery(null);
-    // oxlint-disable-next-line react/preserve-manual-memoization -- Host context reporting must keep its lifetime guard across renders.
   }, [nextSession]);
   const share = useCallback(
     async (
@@ -811,7 +802,6 @@ export function PluginApp({
       approvalPoll.current = null;
       noticeFocus.current = null;
       lastSidebarFocus.current = null;
-      paginationFocus.current = null;
       deferredCreationOutcomes.current = [];
       connection.current = Symbol();
       invalidateListing();
@@ -927,44 +917,18 @@ export function PluginApp({
     return moveFocus(destination);
   }
 
-  function applyPaginationFocus(attempt: FocusAttempt = "layout") {
-    const focus = paginationFocus.current;
-    if (!focus) return false;
-    if (focus.folderId !== listingSnapshot?.folderId || search || navigation) {
-      paginationFocus.current = null;
-      return false;
-    }
-    const canRestore = canRestoreSidebarFocus(focus, attempt);
-    // The iframe can settle before React commits the listing that removed the pager.
-    if (listingSnapshot.revision < focus.revision) return false;
-    if (focus.pageId !== undefined && !listingSnapshot.listing.pages.some((entry) => entry.id === focus.pageId)) {
-      focus.pageId = undefined;
-    }
-    if (!canRestore) return false;
-    if (document.activeElement !== document.body) {
-      paginationFocus.current = null;
-      return false;
-    }
-    const firstNewPage = Array.from(pageList.current?.querySelectorAll<HTMLButtonElement>("[data-page-id]") ?? []).find(
-      (button) => button.dataset.pageId === focus.pageId,
-    );
-    const destination = firstNewPage ?? searchField.current;
-    if (destination?.matches(":disabled")) return false;
-    paginationFocus.current = null;
-    return moveFocus(destination);
+  function jumpToNewPages() {
+    if (busy || loadingMore) return;
+    const buttons = pageList.current?.querySelectorAll<HTMLButtonElement>("[data-page-id]");
+    moveFocus(Array.from(buttons ?? []).find((button) => button.dataset.pageId === listingSnapshot?.firstNewPageId));
   }
 
   useLayoutEffect(() => {
-    const origin = pagerOrigin.current;
-    if (origin && (origin.folderId !== listingSnapshot?.folderId || search || navigation)) pagerOrigin.current = null;
     applyNoticeFocus();
-    applyPaginationFocus();
   });
 
   const restoreSidebarFocus = useEffectEvent((attempt: "return" | "keyboard") => {
-    const movedToNotice = applyNoticeFocus(attempt);
-    const movedToPage = applyPaginationFocus(attempt);
-    return movedToNotice || movedToPage;
+    return applyNoticeFocus(attempt);
   });
 
   useEffect(() => {
@@ -980,23 +944,18 @@ export function PluginApp({
     let renderedFrames = 0;
 
     function hasHandoff() {
-      return !!(noticeFocus.current || paginationFocus.current || pagerOrigin.current);
+      return noticeFocus.current !== null;
     }
 
     function rememberSidebarFocus(element: EventTarget | null) {
       lastSidebarFocus.current =
-        element instanceof HTMLElement &&
-        (element === morePagesButton.current || creationNotices.current?.contains(element))
-          ? element
-          : null;
+        element instanceof HTMLElement && creationNotices.current?.contains(element) ? element : null;
     }
     function onFocusIn(event: FocusEvent) {
       const element = event.target;
       if (element === document.body) return;
       rememberSidebarFocus(element);
       if (noticeFocus.current && element !== noticeFocus.current.trigger) noticeFocus.current = null;
-      if (paginationFocus.current && element !== paginationFocus.current.trigger) paginationFocus.current = null;
-      if (pagerOrigin.current && element !== pagerOrigin.current.trigger) pagerOrigin.current = null;
       if (pointerFocus.current === "keyboard") clearPointer();
     }
     function forgetOnBlur(event: FocusEvent) {
@@ -1071,8 +1030,6 @@ export function PluginApp({
 
     function discardHandoffs() {
       noticeFocus.current = null;
-      paginationFocus.current = null;
-      pagerOrigin.current = null;
       rememberSidebarFocus(document.hasFocus() ? document.activeElement : null);
     }
 
@@ -1262,13 +1219,11 @@ export function PluginApp({
         const focused = document.hasFocus();
         const onBody = document.activeElement === document.body;
         if (focused && onBody) lastSidebarFocus.current = null;
-        const pageFocus = paginationFocus.current;
         const noticeHandoff = noticeFocus.current;
         const keptFocus =
-          (pageFocus?.trigger === released.trigger && pageFocus.ownedFocusWhenQueued) ||
-          (noticeHandoff?.target === "next" &&
-            noticeHandoff.trigger === released.trigger &&
-            noticeHandoff.ownedFocusWhenQueued);
+          noticeHandoff?.target === "next" &&
+          noticeHandoff.trigger === released.trigger &&
+          noticeHandoff.ownedFocusWhenQueued;
         const draggedScrollbar = released.scrolled && dragsScrollbar(released);
         // An unresolved scroll may have been scroll anchoring under a still thumb. Wait for a key even if the
         // frame is unfocused, as when the release is never seen.
@@ -1386,6 +1341,8 @@ export function PluginApp({
 
     // A native key scroll can begin before contact and continue while the thumb is held.
     function noteKeyboardScroll(event: KeyboardEvent) {
+      // A notice can arrive after the key press, while the pointer is still down.
+      if (!pointer && !hasHandoff() && !lastSidebarFocus.current) return;
       if (!event.isTrusted || event.defaultPrevented || event.isComposing) return;
       const keyTarget = event.target;
       if (!(keyTarget instanceof Element) || keyTarget.closest("input, textarea, select")) return;
@@ -1471,7 +1428,7 @@ export function PluginApp({
       leaveFrame();
       clearPointer();
     };
-  }, []);
+  }, [creationNotices, returningToFrame]);
 
   useLayoutEffect(() => {
     if (navigation) return;
@@ -1999,7 +1956,6 @@ export function PluginApp({
     await next.run({ ...saved, source }, discard && editing && !!page);
   }
   async function find(more = false) {
-    // oxlint-disable-next-line react/immutability -- A new search retires pagination focus from the previous generation.
     if (!more) searchGeneration.current++;
     await task(
       async (token) => {
@@ -2016,15 +1972,7 @@ export function PluginApp({
     const generation = searchGeneration.current;
     setError((message) => (message?.clearOnPaging ? null : message));
     setNotice((message) => (message?.clearOnPaging ? null : message));
-    const trigger = morePagesButton.current;
-    const origin =
-      trigger && document.activeElement === trigger && listingSnapshot
-        ? { trigger, folderId: listingSnapshot.folderId, searchGeneration: generation }
-        : null;
-    pagerOrigin.current = origin;
-    void loadMore(() => searchGeneration.current === generation).finally(() => {
-      if (pagerOrigin.current === origin) pagerOrigin.current = null;
-    });
+    void loadMore(() => searchGeneration.current === generation);
   }
   const shareSelection = (selection: string) => {
     if (page) void share(page, selection);
@@ -2263,17 +2211,22 @@ export function PluginApp({
               More search results
             </button>
           ) : null}
-          {!search && listing?.nextCursor ? (
+          {!search && listingSnapshot?.showPager && listing ? (
             <>
               <button
-                ref={morePagesButton}
                 type="button"
+                ref={pager}
                 aria-disabled={morePagesDisabled}
                 aria-describedby={pagingPausedForCheck ? pagingPauseId : undefined}
                 onClick={morePages}
               >
-                More pages
+                {listing.nextCursor ? "More pages" : "All pages loaded"}
               </button>
+              {listingSnapshot.firstNewPageId ? (
+                <button type="button" ref={keepPagerFocus} aria-disabled={busy || loadingMore} onClick={jumpToNewPages}>
+                  Jump to new pages
+                </button>
+              ) : null}
               {pagingPausedForCheck ? (
                 <p id={pagingPauseId} className="listing-status">
                   Checking for new pages…
