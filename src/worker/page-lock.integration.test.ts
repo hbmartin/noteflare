@@ -8,7 +8,7 @@ import {
   SELF,
   waitOnExecutionContext,
 } from "cloudflare:test";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import * as Y from "yjs";
 import { enrollAccount } from "../../tests/helpers/security";
 import type { Page } from "../shared/types";
@@ -112,8 +112,15 @@ async function eventually<T>(read: () => T | undefined, timeout = 5_000) {
 const errorCode = async (response: Response) => (await response.json<{ error: { code: string } }>()).error.code;
 
 beforeEach(async () => {
-  await reset();
   await applyD1Migrations(env.DB, env.TEST_MIGRATIONS!);
+});
+
+afterEach(async () => {
+  // Evict live rooms before clearing their installation. A storage reset
+  // alone can leave the previous owner visible to the next bootstrap.
+  await abortAllDurableObjects();
+  await env.DB.batch([env.DB.prepare("DELETE FROM workspaces"), env.DB.prepare("DELETE FROM user")]);
+  await reset();
 });
 
 describe("page lock", () => {
