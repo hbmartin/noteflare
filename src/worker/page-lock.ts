@@ -1,20 +1,19 @@
-type Lockable = { locked_at?: number | null };
-
-export function permitsContentChange(page: Lockable, requested?: boolean) {
+export function permitsContentChange(page: { locked_at?: number | null }, requested?: boolean) {
   return !page.locked_at || requested === false;
 }
 
-type LockCommand = {
-  pageId: string;
-  workspaceId: string;
-  actor: string;
-  locked: boolean;
-  timestamp: number;
-} & ({ kind: "standalone"; revision: number } | { kind: "combined" });
-
 /** A standalone lock consumes a revision here. A combined edit consumes it
  * once in the enclosing atomic page batch, even when the lock is unchanged. */
-export function preparePageLock(db: D1Database, command: LockCommand) {
+export function preparePageLock(
+  db: D1Database,
+  command: {
+    pageId: string;
+    workspaceId: string;
+    actor: string;
+    locked: boolean;
+    timestamp: number;
+  } & ({ kind: "standalone"; revision: number } | { kind: "combined" }),
+) {
   const { locked, timestamp, actor, pageId, workspaceId } = command;
   const at = locked ? timestamp : null;
   const by = locked ? actor : null;
