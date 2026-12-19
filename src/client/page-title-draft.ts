@@ -5,17 +5,27 @@ import type { Page } from "../shared/types";
 import { isPage } from "../shared/validation";
 import { ApiClientError, api, apiErrorMessage, apiRequestEpoch, isPageNotFoundError, json } from "./api";
 import { type PageChanged, pageRequestOrder } from "./page-request-order";
-import { cleanTitle, hasUnsentTitle, titleTransition, type Submission, type RefusedTitle } from "./title-state";
+import {
+  cleanTitle,
+  hasUnsentTitle,
+  titleTransition,
+  type Submission,
+  type RefusedTitle,
+  type TitleEvent,
+} from "./title-state";
 
 export type TitleNavigation = RefObject<(() => boolean) | null>;
-type TitleOwner = {
-  userId: string;
-  navigation?: TitleNavigation | undefined;
-  onPageUnavailable: (pageId: string) => void;
-  onAccessDenied: (pageId: string, error: ApiClientError) => void;
-};
 
-export function usePageTitleDraft(page: Page, onPageChanged: PageChanged, owner?: TitleOwner) {
+export function usePageTitleDraft(
+  page: Page,
+  onPageChanged: PageChanged,
+  owner?: {
+    userId: string;
+    navigation?: TitleNavigation | undefined;
+    onPageUnavailable: (pageId: string) => void;
+    onAccessDenied: (pageId: string, error: ApiClientError) => void;
+  },
+) {
   const account = JSON.stringify([owner?.userId, page.workspaceId]);
   const scope = JSON.stringify([account, page.id, page.contentEpoch]);
   const [view, setView] = useState({ scope, state: cleanTitle });
@@ -32,7 +42,7 @@ export function usePageTitleDraft(page: Page, onPageChanged: PageChanged, owner?
     current.current = cleanTitle;
     return () => controller.abort();
   }, [account, scope]);
-  function dispatch(event: Parameters<typeof titleTransition>[1]) {
+  function dispatch(event: TitleEvent) {
     if (lifetime.current?.scope !== scope || lifetime.current.signal.aborted) return;
     current.current = titleTransition(current.current, event);
     setView({ scope, state: current.current });
