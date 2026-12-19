@@ -91,21 +91,24 @@ export function useRoomPageLock(page: Page, onPageChanged: PageChanged, accountI
       void reloadPage(start.id, controller.signal)
         .then(
           (loaded) => {
-            if (
-              controller.signal.aborted ||
-              loaded.id !== start.id ||
-              loaded.workspaceId !== start.workspaceId ||
-              loaded.contentEpoch !== start.contentEpoch ||
-              loaded.revision < latest.current.page.revision
-            )
+            if (controller.signal.aborted || loaded.id !== start.id || loaded.workspaceId !== start.workspaceId) return;
+            const latestRevision = latest.current.page.revision;
+            if (loaded.contentEpoch !== start.contentEpoch) {
+              // Let the page owner retire the old room. Never settle its lock
+              // from a different epoch or move an open page backwards.
+              if (loaded.contentEpoch > start.contentEpoch && loaded.revision >= latestRevision) publish(loaded);
               return;
+            }
+            // A newer tree can beat the read. Finish the old check so the
+            // current revision can settle it or schedule its own mismatch.
+            if (loaded.revision < start.revision && latestRevision === start.revision) return;
             if (legacyCheck !== null)
               setLegacy((previous) =>
                 previous?.pageId === pageId
                   ? { ...previous, checked: legacyCheck, settled: [start.revision, loaded.revision] }
                   : previous,
               );
-            publish(loaded);
+            if (loaded.revision >= latestRevision) publish(loaded);
           },
           () => {
             /* An unavailable read leaves the mismatch unresolved. */
@@ -150,6 +153,7 @@ export function useRoomPageLock(page: Page, onPageChanged: PageChanged, accountI
   );
   const retryNeeded = key !== null && spent === key;
   return {
+    effectiveLock,
     locked:
       effectiveLock || Boolean(evidence && spent?.startsWith(evidence + "#")) || (legacyCheck !== null && !current),
     followRoomLock,
