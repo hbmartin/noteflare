@@ -14,6 +14,7 @@ export const cleanTitle: TitleState = { draft: null, pending: null, refused: nul
 
 export type TitleEvent =
   | { type: "edit"; value: string; revision: number }
+  | { type: "defer" }
   | { type: "submit"; submission: Submission; retry: boolean }
   | { type: "discardDraft" }
   | { type: "discardRefusal" }
@@ -40,6 +41,8 @@ export function titleTransition(state: TitleState, event: TitleEvent): TitleStat
           explicit: !!pending || !!state.refused || !!draft?.explicit,
         },
       };
+    case "defer":
+      return draft ? { ...state, draft: { ...draft, explicit: true } } : state;
     case "submit":
       if (pending) return state;
       return {

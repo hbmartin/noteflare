@@ -423,6 +423,80 @@ describe("EditorPage close reconciliation", () => {
     expect(screen.queryByText(/The page changed before/)).not.toBeInTheDocument();
   });
 
+  it("keeps a title explicitly unsaved if the connection drops before blur", async () => {
+    mocks.api.mockResolvedValue({ page: { ...page, title: "Mine", revision: 2 } });
+    render(
+      <EditorPage
+        page={page}
+        member={member}
+        onPageChanged={vi.fn()}
+        onPageUnavailable={vi.fn()}
+        onAccessDenied={vi.fn()}
+        onSelectPage={vi.fn()}
+        backlinksRevision={0}
+      />,
+    );
+    await act(async () => Promise.resolve());
+    const title = screen.getByLabelText("Page title");
+    fireEvent.change(title, { target: { value: "Mine" } });
+    act(() => mocks.connectionStatus?.("offline"));
+    fireEvent.blur(title);
+    expect(title).toHaveValue("Mine");
+    expect(screen.getByText(/Title unsaved/)).toBeVisible();
+    const save = screen.getByRole("button", { name: "Save title" });
+    expect(save).toBeDisabled();
+    act(() => mocks.connectionStatus?.("connected"));
+    fireEvent.blur(title);
+    expect(save).toBeEnabled();
+    const saves = () => mocks.api.mock.calls.filter(([, options]) => options?.method === "PATCH");
+    expect(saves()).toHaveLength(0);
+    await act(async () => fireEvent.click(save));
+    expect(saves()).toHaveLength(1);
+  });
+
+  it.each(["save", "lookup", "refresh"])(
+    "quarantines unsynced body edits if a title %s discovers lost access",
+    async (step) => {
+      const onPageUnavailable = vi.fn();
+      const onAccessDenied = vi.fn();
+      const missing = new ApiClientError(404, "page_not_found", "Missing");
+      mocks.api.mockImplementation(async (_path: string, init?: RequestInit) => {
+        if (init?.method === "PATCH") {
+          if (step === "lookup") throw new TypeError("Lost reply");
+          if (step === "refresh") throw new ApiClientError(409, "stale_revision", "Refresh");
+          throw missing;
+        }
+        throw new ApiClientError(403, "workspace_forbidden", "Workspace access was removed.");
+      });
+      render(
+        <EditorPage
+          page={page}
+          member={member}
+          onPageChanged={vi.fn()}
+          onPageUnavailable={onPageUnavailable}
+          onAccessDenied={onAccessDenied}
+          onSelectPage={vi.fn()}
+          backlinksRevision={0}
+        />,
+      );
+      await act(async () => Promise.resolve());
+      const title = screen.getByLabelText("Page title");
+      fireEvent.change(title, { target: { value: "Mine" } });
+      await act(async () => {
+        fireEvent.blur(title);
+        mocks.unsynced = true;
+      });
+      expect(onPageUnavailable).not.toHaveBeenCalled();
+      expect(onAccessDenied).not.toHaveBeenCalled();
+      expect(mocks.provider.disconnect).toHaveBeenCalled();
+      expect(title).toHaveAttribute("readonly");
+      expect(screen.getByText(/Current access could not be confirmed/)).toBeVisible();
+      expect(JSON.parse(localStorage.getItem("notes:recovery:user-1:workspace-1:page-1") ?? "null")).toMatchObject([
+        { reason: "access", epoch: 1 },
+      ]);
+    },
+  );
+
   it("offers to save a title the lock refused only once metadata reaches the room's unlock", async () => {
     const locked = { ...page, revision: page.revision + 1, lock: { at: 1, by: "user" } };
     const unlocked = { ...page, revision: page.revision + 2, lock: null };
