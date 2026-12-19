@@ -70,10 +70,12 @@ retain local Yjs state in IndexedDB and resynchronize it; diagrams intentionally
 ### Restore metadata and objects
 
 When the point you need is inside D1 Time Travel's retention window, restore with Time Travel instead. It restores
-the database in place and skips the database steps below. Block application traffic that can write to D1 first,
-and for a Queue-enabled installation, restore through
-[Pause and reset platform Queue recovery](#pause-and-reset-platform-queue-recovery). Either way, before restoring,
-[record the page revision high-water mark](#advance-revisions-after-a-d1-restore).
+the database in place and skips the database steps below. First block application traffic that can write to D1,
+then [stop scheduled work](#stop-scheduled-work). For a Queue-enabled installation, restore through
+[Pause and reset platform Queue recovery](#pause-and-reset-platform-queue-recovery), which does both. Either way,
+before restoring, [record the page revision high-water mark](#advance-revisions-after-a-d1-restore). After
+restoring, [advance revisions](#advance-revisions-after-a-d1-restore), then
+[restart scheduled work](#restart-scheduled-work) before reopening traffic.
 
 To restore from a backup file:
 
@@ -87,18 +89,27 @@ To restore from a backup file:
    ```
 
 2. Restore R2 keys without changing them.
-3. Block application traffic that can write to D1. For a Queue-enabled installation, follow
-   [Pause and reset platform Queue recovery](#pause-and-reset-platform-queue-recovery), which blocks it in its
-   step 1 and switches the database in its step 4. Keep the Worker revision that supports the Queue recovery reset
-   deployed through release acknowledgement.
+3. Block application traffic that can write to D1, then [stop scheduled work](#stop-scheduled-work). For a
+   Queue-enabled installation, follow [Pause and reset platform Queue recovery](#pause-and-reset-platform-queue-recovery)
+   instead, which does both and switches the database in its step 4. Keep the Worker revision that supports the
+   Queue recovery reset deployed through release acknowledgement.
 4. Without the Queue procedure, [switch production to the restored database](#switch-production-to-a-restored-database),
-   then [advance revisions](#advance-revisions-after-a-d1-restore) before reopening traffic. The Queue procedure does
-   both in its own step 4, and a second run reconnects every live connection again.
+   [advance revisions](#advance-revisions-after-a-d1-restore), then
+   [restart scheduled work](#restart-scheduled-work) before reopening traffic. The Queue procedure does all three in
+   its own steps 4 and 5. A second run of the revision step reconnects every live connection again.
 5. Before enabling edits, verify full-text search and fuzzy title search for an
    existing page and after creating or renaming a page. Check attachment
    authorization and current and historical snapshot reads. If you need Worker
    rollback, verify the restored `page_search` compatibility view accepts the
    previous Worker's writes.
+
+Earlier table-only backups require the schema from the matching application
+revision. Create a scratch database at that revision using its migrations. After
+loading the backup into a separate empty database, restore the missing FTS tables,
+explicit indexes, views, and triggers from the scratch schema. Rebuild the FTS
+tables using the projections in `scripts/d1-export.mjs` before enabling edits.
+The dump already records its applied migrations, so normal migration application
+cannot supply the missing objects.
 
 ### Switch production to a restored database
 
@@ -108,12 +119,8 @@ The coordinated production release (the deploy workflow) binds `DB` only to the 
 any other way. A restored copy therefore takes that name, and its ID reaches production as a reviewed change to
 `wrangler.jsonc`. Keep traffic blocked throughout.
 
-1. Stop automatic releases, so that no merge to `main` deploys cron or a binding before the restore is done.
-   Releases start when CI passes on `main`; with the workflow disabled, none start.
-
-   ```sh
-   gh workflow disable deploy.yml
-   ```
+1. [Stop scheduled work](#stop-scheduled-work), so nothing writes to either database and no merge to `main` deploys
+   cron or a binding before the restore is done. Inside the Queue procedure, its steps 1 and 3 already have.
 
 2. Confirm which database is live. Use a private curl config with `header = "Authorization: Bearer <token>"` for an
    API token that can read Workers scripts.
@@ -156,28 +163,66 @@ any other way. A restored copy therefore takes that name, and its ID reaches pro
    pnpm wrangler d1 execute DB --env production --remote --file backup.sql
    ```
 
-7. Point the Worker at the replacement with a temporary deployment of the Worker revision already live, and confirm
-   the live binding with the commands in step 2. Inside the Queue procedure, that deployment keeps cron disabled, as
-   in its step 3. Open a pull request with the `wrangler.jsonc` change, but don't merge it yet.
-8. Merge the pull request once the restore is complete: after you
-   [advance revisions](#advance-revisions-after-a-d1-restore), and inside the Queue procedure, only after its step 5
-   reads `pause_ack=0`. Then start releases again and release `main`. The release deploys the reviewed binding and
-   the checked-in cron triggers.
+7. Point the Worker at the replacement with a temporary deployment of the Worker revision already live, keeping
+   `triggers.crons` set to `[]`, and confirm the live binding with the commands in step 2. Open a pull request with
+   the `wrangler.jsonc` change, but don't merge it yet.
+8. Once revisions are advanced, [restart scheduled work](#restart-scheduled-work), which merges that pull request
+   and releases it.
+
+### Stop scheduled work
+
+The Worker's cron trigger runs deletion jobs, upload cleanup, outbox delivery, digests and reminders. They write to
+D1 even while application traffic is blocked, so stop them on every restore path before restoring D1 or binding a
+replacement, and keep them stopped until revisions are advanced.
+
+1. Stop automatic releases. A release starts when CI passes on `main`, and it deploys the checked-in cron triggers.
+
+   ```sh
+   gh workflow disable deploy.yml
+   ```
+
+2. Save the live cron expressions. Use a private curl config with `header = "Authorization: Bearer <token>"` for an
+   API token that can read Workers scripts.
+
+   ```sh
+   curl --config /absolute/path/cloudflare-api-curl.conf --silent \
+     "https://api.cloudflare.com/client/v4/accounts/<account id>/workers/scripts/cloudflare-realtime-notes/schedules" \
+     | jq '.result.schedules'
+   ```
+
+3. Deploy the Worker revision already live with a temporary configuration that sets `triggers.crons` to `[]`
+   ([removing a cron trigger](https://developers.cloudflare.com/workers/configuration/cron-triggers/#remove-a-cron-trigger)).
+   Repeat the read in step 2 until it returns an empty list.
+4. Allow 15 minutes for propagation, then wait for scheduled invocations already running to finish.
+
+Every deployment until the restart keeps `triggers.crons` set to `[]`, including one that binds a replacement
+database.
+
+### Restart scheduled work
+
+Restart only once the restore is complete: after you [advance revisions](#advance-revisions-after-a-d1-restore),
+and inside the Queue procedure, after its step 5 reads `pause_ack=0`. Keep application traffic blocked, and Queue
+delivery paused, until step 3 passes.
+
+1. After a switch to a restored database, merge the pull request with the `wrangler.jsonc` change.
+2. Start releases again and release `main`. The release deploys the checked-in binding and cron triggers.
+   `gh workflow run` only queues the release, so find its run and wait for it to finish. If the `production`
+   environment asks for approval, approve the run.
 
    ```sh
    gh workflow enable deploy.yml
    gh workflow run deploy.yml --ref main
+   gh run list --workflow deploy.yml --event workflow_dispatch --limit 1 --json databaseId,status,createdAt
+   gh run watch <run id> --exit-status
    ```
 
-   Confirm the live binding again with the commands in step 2: all three IDs must match the replacement.
+3. Confirm that the release took effect. The schedules read in step 2 of [Stop scheduled work](#stop-scheduled-work)
+   must return the cron triggers in `wrangler.jsonc` (`*/15 * * * *` unless you changed them), which should match
+   the expressions you saved. The live `DB` binding must match `d1 info` and `wrangler.jsonc`, checked with the
+   commands in step 2 of [Switch production to a restored database](#switch-production-to-a-restored-database).
 
-Earlier table-only backups require the schema from the matching application
-revision. Create a scratch database at that revision using its migrations. After
-loading the backup into a separate empty database, restore the missing FTS tables,
-explicit indexes, views, and triggers from the scratch schema. Rebuild the FTS
-tables using the projections in `scripts/d1-export.mjs` before enabling edits.
-The dump already records its applied migrations, so normal migration application
-cannot supply the missing objects.
+If the release fails, keep traffic blocked and Queue delivery paused, fix the release, and run it again. Don't
+restore cron by hand: the next release replaces it.
 
 ### Restore one document to a prior version
 
@@ -343,8 +388,9 @@ history.
 
 1. Block application traffic that can write to the target database and pause
    delivery on its platform job queue with `pnpm wrangler queues pause-delivery <queue-name>`.
-   Stop automatic releases with `gh workflow disable deploy.yml`: a release deploys the
-   checked-in cron triggers, which would restart scheduled work during the pause.
+   Stop automatic releases with step 1 of [Stop scheduled work](#stop-scheduled-work): a
+   release deploys the checked-in cron triggers, which would restart scheduled work during
+   the pause.
    Wait for in-flight requests and queue consumers to finish. Leave the application
    Worker's cron enabled until the coordinator acknowledges the pause.
 2. In [Cloudflare Durable Objects Data Studio](https://developers.cloudflare.com/durable-objects/observability/data-studio/),
@@ -366,12 +412,8 @@ history.
    Wait for `pause_ack=1`. An idle coordinator can take until the next cron tick
    to acknowledge the pause. Keep using the same coordinator namespace through cutover.
 
-3. Save the target application Worker's cron expressions, then disable its
-   [Cron Triggers](https://developers.cloudflare.com/workers/configuration/cron-triggers/#remove-a-cron-trigger).
-   For Wrangler-managed Workers, deploy with a temporary configuration that sets
-   `triggers.crons` to `[]`. Confirm removal, allow 15 minutes for propagation, and
-   wait for scheduled invocations already running to finish. The cron also runs
-   digests, reminders, and outbox delivery. The coordinator's own alarm checks
+3. Disable the target application Worker's cron with steps 2 to 4 of
+   [Stop scheduled work](#stop-scheduled-work). The coordinator's own alarm checks
    for reset and release requests about once a minute. Keep cron disabled through
    any binding deployment until step 5.
 
@@ -415,11 +457,9 @@ history.
    WHERE id=1 AND reset_applied=reset_requested;
    ```
 
-   Repeat the read-only `SELECT` from step 2 until `pause_ack=0`. Then restore cron:
-   after a switch to a restored database, with step 8 of
-   [Switch production to a restored database](#switch-production-to-a-restored-database),
-   which merges and releases the reviewed binding. Otherwise restore the saved cron
-   expressions and run `gh workflow enable deploy.yml`. Reopen application traffic, and run
+   Repeat the read-only `SELECT` from step 2 until `pause_ack=0`. Then
+   [restart scheduled work](#restart-scheduled-work). Only once its release has succeeded
+   and its checks pass, reopen application traffic and run
    `pnpm wrangler queues resume-delivery <queue-name>`.
 
 If you cancel before restoring D1 or switching bindings, release the pause in
@@ -427,7 +467,8 @@ step 5. If you have yet to request a reset, the coordinator retains cooldowns,
 wake deadlines, and retries for the current database. After requesting a reset,
 wait for it to be applied before releasing. Release leaves the cleared state
 empty until recovery records new state. After changing D1, complete the reset
-in step 4 before resuming.
+in step 4 before resuming. Either way, [restart scheduled work](#restart-scheduled-work)
+before reopening traffic.
 
 ### Re-arm the restore pause
 
