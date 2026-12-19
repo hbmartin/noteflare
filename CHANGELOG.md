@@ -4,6 +4,8 @@ User-visible and operator-relevant changes. The dated summaries below are retros
 
 ## Unreleased
 
+- A combined lock and trash request through the Notion API now disconnects archived rooms immediately using the correct batch result.
+
 - Documents and diagrams check a conflicting lock once. If the mismatch persists, editing pauses until a fresh check succeeds. Retry is available beside the title.
 
 - Late page edits no longer add missing entries to the sidebar. Repeated archive notifications preserve later restores.

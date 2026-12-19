@@ -1534,51 +1534,60 @@ describe("Notion-compatible API", () => {
     await expect(trashed.json()).resolves.toMatchObject({ in_trash: true });
   });
 
-  it("disconnects every collaborative room in an archived subtree", async () => {
-    const installed = await bootstrap();
-    const createdIntegration = await integration(installed.cookie, installed.pageId);
-    const client = notion(createdIntegration.token);
-    const child = await client.pages.create({
-      parent: { type: "page_id", page_id: installed.pageId },
-      properties: { title: { type: "title", title: [{ text: { content: "Archive child" } }] } },
-    });
-    const grandchild = await client.pages.create({
-      parent: { type: "page_id", page_id: child.id },
-      properties: { title: { type: "title", title: [{ text: { content: "Archive grandchild" } }] } },
-    });
-    const archivedRooms: string[] = [];
-    const document = {
-      getByName(room: string) {
-        return {
-          fetch: async (request: Request) => {
-            if (new URL(request.url).pathname.endsWith("/archive")) archivedRooms.push(room);
-            return Response.json({ archived: true });
-          },
-        };
-      },
-    } as unknown as Cloudflare.Env["DOCUMENT"];
-    const bindings = new Proxy(env, {
-      get(target, property, receiver) {
-        if (property === "DOCUMENT") return document;
-        return Reflect.get(target, property, receiver);
-      },
-    }) as Cloudflare.Env;
-    const context = createExecutionContext();
-    const response = await worker.fetch(
-      notionRequest(createdIntegration.token, `/pages/${child.id}/trash`, { method: "POST" }),
-      bindings,
-      context,
-    );
-    await waitOnExecutionContext(context);
+  it.each([false, true])(
+    "disconnects every collaborative room in an archived subtree (combined lock %s)",
+    async (combined) => {
+      const installed = await bootstrap();
+      const createdIntegration = await integration(installed.cookie, installed.pageId);
+      const client = notion(createdIntegration.token);
+      const child = await client.pages.create({
+        parent: { type: "page_id", page_id: installed.pageId },
+        properties: { title: { type: "title", title: [{ text: { content: "Archive child" } }] } },
+      });
+      const grandchild = await client.pages.create({
+        parent: { type: "page_id", page_id: child.id },
+        properties: { title: { type: "title", title: [{ text: { content: "Archive grandchild" } }] } },
+      });
+      const archivedRooms: string[] = [];
+      const document = {
+        getByName(room: string) {
+          return {
+            fetch: async (request: Request) => {
+              if (new URL(request.url).pathname.endsWith("/archive")) archivedRooms.push(room);
+              return Response.json({ archived: true });
+            },
+          };
+        },
+      } as unknown as Cloudflare.Env["DOCUMENT"];
+      const bindings = new Proxy(env, {
+        get(target, property, receiver) {
+          if (property === "DOCUMENT") return document;
+          return Reflect.get(target, property, receiver);
+        },
+      }) as Cloudflare.Env;
+      const context = createExecutionContext();
+      const response = await worker.fetch(
+        combined
+          ? notionRequest(createdIntegration.token, `/pages/${child.id}`, {
+              method: "PATCH",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ is_locked: true, in_trash: true }),
+            })
+          : notionRequest(createdIntegration.token, `/pages/${child.id}/trash`, { method: "POST" }),
+        bindings,
+        context,
+      );
+      await waitOnExecutionContext(context);
 
-    expect(response.status).toBe(200);
-    expect(new Set(archivedRooms)).toEqual(new Set([`${child.id}~1`, `${grandchild.id}~1`]));
-    await expect(
-      env.DB.prepare(`SELECT COUNT(*) count FROM archive_disconnect_targets WHERE page_id IN (?, ?)`)
-        .bind(child.id, grandchild.id)
-        .first(),
-    ).resolves.toEqual({ count: 0 });
-  });
+      expect(response.status).toBe(200);
+      expect(new Set(archivedRooms)).toEqual(new Set([`${child.id}~1`, `${grandchild.id}~1`]));
+      await expect(
+        env.DB.prepare(`SELECT COUNT(*) count FROM archive_disconnect_targets WHERE page_id IN (?, ?)`)
+          .bind(child.id, grandchild.id)
+          .first(),
+      ).resolves.toEqual({ count: 0 });
+    },
+  );
 
   it("preserves independently archived descendants across Notion trash and restore", async () => {
     const installed = await bootstrap();

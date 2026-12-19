@@ -1,3 +1,4 @@
+import { permitsContentChange } from "./page-lock";
 import { setUsageIdentity } from "./usage";
 import type { Role } from "../shared/types";
 import type { Env, MemberContext } from "./env";
@@ -35,7 +36,7 @@ export function requirePageEditor(page: PageRow) {
 
 /** Content writes stop while a page is locked; structure, comments and sharing do not. */
 export function requirePageUnlocked(page: Pick<PageJsonRow, "locked_at">) {
-  if (page.locked_at) throw new HttpError(409, "page_locked", "This page is locked. Unlock it to edit.");
+  if (!permitsContentChange(page)) throw new HttpError(409, "page_locked", "This page is locked. Unlock it to edit.");
 }
 
 export async function spaceForMember(env: Env, member: MemberContext, spaceId: string) {

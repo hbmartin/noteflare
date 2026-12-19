@@ -1,3 +1,4 @@
+import { preparePageLock } from "./page-lock";
 import { MAX_ATTACHMENT_BYTES } from "../shared/attachment-limits";
 import {
   canonicalOrigin,
@@ -4410,12 +4411,15 @@ app.post("/api/pages/:id/lock", async (c) => {
   if (Boolean(page.locked_at) !== body.locked) {
     const revision = Number(body.revision);
     if (!Number.isSafeInteger(revision)) throw new HttpError(422, "invalid_input", "revision is required.");
-    const result = await c.env.DB.prepare(
-      `UPDATE pages SET locked_at = ?, locked_by = ?, revision = revision + 1
-        WHERE id = ? AND workspace_id = ? AND revision = ? AND archived_at IS NULL`,
-    )
-      .bind(body.locked ? now() : null, body.locked ? member.user.id : null, page.id, member.workspace.id, revision)
-      .run();
+    const result = await preparePageLock(c.env.DB, {
+      kind: "standalone",
+      pageId: page.id,
+      workspaceId: member.workspace.id,
+      actor: member.user.id,
+      locked: body.locked,
+      timestamp: now(),
+      revision,
+    }).run();
     if (!result.meta.changes) throw new HttpError(409, "stale_revision", "The page changed. Reload and try again.");
   }
   const updated = pageJson(await pageForMember(c.env, member, page.id));

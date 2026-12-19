@@ -97,6 +97,19 @@ export async function deleteRejectedSession(env: Env, userId: string, sessionId:
     throw error;
   }
 }
+type AccessObservation = { workspaceId: string; status: RealtimeAccessStatus | null };
+
+/** Status is independent of the HTTP mutation outcome. Only one fully
+ * identified workspace can be considered for the optional detail headers. */
+export function propagationResult(affected: AccessObservation[], unresolved: number) {
+  if (!affected.length && !unresolved) return null;
+  const pending = unresolved > 0 || affected.some((item) => !item.status?.complete);
+  return {
+    status: pending ? "pending" : "complete",
+    only: !unresolved && affected.length === 1 ? affected[0] : undefined,
+  };
+}
+
 /** Preserve committed responses, including authentication cookies and redirects. */
 export async function withRealtimeAccessTracking(
   env: Env,
@@ -123,10 +136,8 @@ export async function withRealtimeAccessTracking(
           /* Durable session-delete triggers retain pending intents. */
         }
       }
-      let changed = scope.unresolvedUsers.size > 0,
-        pending = changed;
       const entries = [...scope.workspaces];
-      const affected: Array<{ workspaceId: string; status: RealtimeAccessStatus | null }> = [];
+      const affected: AccessObservation[] = [];
       let position = 0;
       await Promise.all(
         Array.from({ length: Math.min(4, entries.length) }, async () => {
@@ -136,23 +147,20 @@ export async function withRealtimeAccessTracking(
               const before = await snapshot;
               const after = await realtimeAccessStatus(env, workspaceId);
               if (after.revision <= before && !scope.forced.has(workspaceId)) continue;
-              changed = true;
               const status = await reconcileRealtimeAccessStatus(env, workspaceId, after);
               affected.push({ workspaceId, status });
-              if (!status.complete) pending = true;
             } catch {
-              changed = true;
-              pending = true;
               affected.push({ workspaceId, status: null });
             }
           }
         }),
       );
       if (failed) throw failure;
-      if (!changed) return response!;
+      const propagation = propagationResult(affected, scope.unresolvedUsers.size);
+      if (!propagation) return response!;
       const result = new Response(response!.body, response);
-      result.headers.set("X-Notes-Realtime-Status", pending ? "pending" : "complete");
-      const only = affected.length === 1 && !scope.unresolvedUsers.size ? affected[0] : undefined;
+      result.headers.set("X-Notes-Realtime-Status", propagation.status);
+      const { only } = propagation;
       let detailsAllowed = false;
       if (only?.status && authorizeDetails) {
         try {
