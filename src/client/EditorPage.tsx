@@ -58,6 +58,7 @@ import type { MentionSuggestion, Page } from "../shared/types";
 import { projectDocument, type ProseMirrorJson } from "../shared/document-projection";
 import { diffDocuments } from "../shared/block-diff";
 import { ApiClientError, api, apiErrorMessage, json } from "./api";
+import { pagePermissions } from "./page-session";
 import { useContentMember, useRoomPageLock } from "./page-lock-state";
 import { usePageTitleDraft, type TitleNavigation } from "./page-title-draft";
 import { PageTitleField } from "./PageTitleField";
@@ -227,7 +228,7 @@ export function EditorPage({
   writingLaunchRequest,
   onWritingLaunchConsumed,
 }: EditorPageProps) {
-  const { locked, followRoomLock } = useRoomPageLock(page, onPageChanged);
+  const { locked, followRoomLock, retryNeeded, retry } = useRoomPageLock(page, onPageChanged, accessMember.user.id);
   const title = usePageTitleDraft(page, onPageChanged, {
     userId: accessMember.user.id,
     navigation: titleNavigation,
@@ -237,6 +238,13 @@ export function EditorPage({
   const member = useContentMember(accessMember, locked);
   const [bundle, setBundle] = useState<CollaborationBundle | null>(null);
   const [status, setStatus] = useState<"offline" | "connecting" | "connected">("connecting");
+  useEffect(() => {
+    if (status === "connected") {
+      const timer = window.setTimeout(retry, 0);
+      return () => window.clearTimeout(timer);
+    }
+    return undefined;
+  }, [status, retry]);
   const online = useOnlineStatus();
   const [connectionSynced, setConnectionSynced] = useState(false);
   const [authorizationPaused, setAuthorizationPaused] = useState(false);
@@ -434,19 +442,27 @@ export function EditorPage({
   );
   // Reading mode is a personal, per-visit view: it resets when the page is reopened.
   const [readingMode, setReadingMode] = useState(false);
-  const writable =
-    online &&
-    status === "connected" &&
-    connectionSynced &&
-    member.role !== "viewer" &&
-    !sizeWarning?.readOnly &&
-    !schemaUpgrade &&
-    !storageError &&
-    !recoveryPersistenceFailed &&
-    !writeRecovery &&
-    !storageWriteFailed &&
-    !accessQuarantine;
-  const editable = writable && !readingMode;
+  const {
+    writable,
+    content: editable,
+    title: titleWritable,
+  } = pagePermissions({
+    editor: accessMember.role !== "viewer",
+    synced: online && status === "connected" && connectionSynced,
+    locked,
+    metadataLocked: Boolean(page.lock),
+    reading: readingMode,
+    task: Boolean(taskList),
+    restricted: Boolean(
+      sizeWarning?.readOnly ||
+      schemaUpgrade ||
+      storageError ||
+      recoveryPersistenceFailed ||
+      writeRecovery ||
+      storageWriteFailed ||
+      accessQuarantine,
+    ),
+  });
   const commentsVisible = commentsOpen;
   const [panelTarget, setPanelTarget] = useState<HTMLDivElement | null>(null);
   const [writingOpen, setWritingOpen] = useState(false);
@@ -1325,11 +1341,15 @@ export function EditorPage({
       >
         <article className="document-paper">
           {page.icon && <div className="page-heading-icon">{page.icon}</div>}
-          <PageTitleField
-            title={title}
-            readOnly={!editable || !!taskList}
-            canSave={editable && !taskList && !page.lock}
-          />
+          {retryNeeded && (
+            <output>
+              Unable to confirm this page’s lock. Editing is paused.{" "}
+              <button type="button" onClick={retry}>
+                Retry
+              </button>
+            </output>
+          )}
+          <PageTitleField title={title} readOnly={!editable || !!taskList} canSave={titleWritable} />
           {metadata}
           {editorError && (
             <p className="form-error" role="alert">
