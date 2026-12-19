@@ -1,3 +1,4 @@
+import { ApprovalObserver, onReviewReturn } from "./approval-observer";
 import { useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState } from "react";
 import { PREPARE_SIDEBAR_SAVE } from "../shared/plugin-contracts";
 import type { PluginDocument, PluginSearch, PluginSource, PluginSpaces } from "../shared/plugin-contracts";
@@ -89,12 +90,15 @@ type PendingMutation = {
   acknowledgement?: MutationReceipt;
   approval?: SidebarApproval;
 } & ({ kind: "create"; input: CreateInput } | { kind: "update"; input: SaveInput });
+type UpdateIdentity = Pick<SaveInput, "operation_id" | "page_id" | "expected_revision" | "expected_content_epoch">;
 type DiscardedApproval = {
   checking?: boolean;
   recoveryDeadline?: number;
-  recoveryTimer?: ReturnType<typeof setTimeout>;
-} & ({ kind: "create"; input: CreateInput } | { kind: "update"; input: SaveInput });
-const APPROVAL_POLL_MS = 30_000;
+  reconciled?: boolean;
+} & (
+  | { kind: "create"; input: Pick<CreateInput, "operation_id" | "title"> }
+  | { kind: "update"; input: UpdateIdentity }
+);
 const APPROVAL_RECOVERY_MS = 120_000;
 const UNVERIFIABLE_APPROVAL = { state: "failed", errorCode: "operation_receipt_unverifiable" } as const;
 const SAVED_UNAVAILABLE = "Saved in NoteFlare. This connection can no longer open the saved document.";
@@ -319,9 +323,9 @@ export function PluginApp({
   const discardedSaveResults = useRef(new Map<string, DiscardedSaveResult>());
   // Approval links stay valid after their draft is discarded, so their outcome is followed until it settles.
   const discardedApprovals = useRef(new Map<string, DiscardedApproval>());
-  const approvalChecks = useRef(new Map<string, Promise<SidebarSaveStatus>>());
-  const approvalPoll = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const settleApprovals = useRef<() => void>(() => {});
+  const approvalChecks = useRef(new ApprovalObserver());
+  const [previousCount, setPreviousCount] = useState(0);
+  const [previousMessage, setPreviousMessage] = useState("");
   const connection = useRef(Symbol());
   const draftSession = useRef(0);
   const contextRequest = useRef<symbol | null>(null);
@@ -510,7 +514,7 @@ export function PluginApp({
     }
   }
 
-  function followApproval(mutation: PendingMutation) {
+  function followApproval(mutation: PendingMutation, reconciled = false) {
     const approval = mutation.approval;
     const tracked = discardedApprovals.current;
     if (
@@ -522,11 +526,21 @@ export function PluginApp({
       return;
     const entry: DiscardedApproval =
       mutation.kind === "create"
-        ? { kind: "create", input: mutation.input }
-        : { kind: "update", input: mutation.input };
+        ? { kind: "create", input: { operation_id: mutation.input.operation_id, title: mutation.input.title } }
+        : {
+            kind: "update",
+            input: {
+              operation_id: mutation.input.operation_id,
+              page_id: mutation.input.page_id,
+              expected_revision: mutation.input.expected_revision,
+              expected_content_epoch: mutation.input.expected_content_epoch,
+            },
+          };
+    entry.reconciled = reconciled;
     tracked.set(approval.approvalId, entry);
-    if (approval.kind === "unverifiable") startApprovalRecovery(approval.approvalId, entry);
-    scheduleApprovalPoll();
+    if (approval.kind === "unverifiable") entry.recoveryDeadline = performance.now() + APPROVAL_RECOVERY_MS;
+    setPreviousCount(tracked.size);
+    setPreviousMessage("");
   }
 
   function navigate(
@@ -765,6 +779,27 @@ export function PluginApp({
       try {
         const nextSpaces = await api.spaces();
         if (!current(token)) return;
+        for (const review of nextSpaces.openReviews ?? []) {
+          if (review.pageId === null) {
+            discardedCreates.current.add(review.id);
+            discardedApprovals.current.set(review.id, {
+              kind: "create",
+              input: { operation_id: review.id, title: "Previous document" },
+            });
+          } else if (review.epoch !== null) {
+            discardedApprovals.current.set(review.id, {
+              kind: "update",
+              input: {
+                operation_id: review.id,
+                page_id: review.pageId,
+                expected_content_epoch: review.epoch,
+                expected_revision: 0,
+              },
+            });
+          }
+        }
+        setPreviousCount(discardedApprovals.current.size);
+        setCreationWarnings(new Set(discardedCreates.current));
         loadedApi.current = api;
         setSpaces(nextSpaces);
       } catch (cause) {
@@ -785,13 +820,10 @@ export function PluginApp({
       unconfirmedUpdates.current = new Map();
       discardedCreates.current = new Set();
       discardedSaveResults.current = new Map();
-      for (const entry of discardedApprovals.current.values()) {
-        if (entry.recoveryTimer) clearTimeout(entry.recoveryTimer);
-      }
       discardedApprovals.current = new Map();
-      approvalChecks.current = new Map();
-      if (approvalPoll.current) clearTimeout(approvalPoll.current);
-      approvalPoll.current = null;
+      approvalChecks.current = new ApprovalObserver();
+      setPreviousCount(0);
+      setPreviousMessage("");
       noticeFocus.current = null;
       lastSidebarFocus.current = null;
       deferredCreationOutcomes.current = [];
@@ -802,9 +834,16 @@ export function PluginApp({
     // oxlint-disable-next-line react/exhaustive-effect-dependencies -- Reset helpers are scoped to the host connection lifetime.
   }, [api, current, nextToken, nextSession, abandonDraft, resetListing, invalidateListing, setPage]);
 
-  useEffect(() => {
-    settleApprovals.current = settleDiscardedApprovals;
+  const checkOnReturn = useEffectEvent(() => {
+    settleDiscardedApprovals();
+    if (
+      waitingForApproval?.kind === "waiting" &&
+      pending.current?.approval?.approvalId === waitingForApproval.approvalId &&
+      !inFlight.current
+    )
+      void save();
   });
+  useEffect(() => onReviewReturn(() => checkOnReturn()), []);
 
   useEffect(() => {
     if (!spaces || loadedApi.current !== api) return;
@@ -1589,30 +1628,12 @@ export function PluginApp({
     return true;
   }
 
-  function scheduleApprovalPoll() {
-    if (approvalPoll.current || discardedApprovals.current.size === 0) return;
-    approvalPoll.current = setTimeout(() => {
-      approvalPoll.current = null;
-      settleApprovals.current();
-      scheduleApprovalPoll();
-    }, APPROVAL_POLL_MS);
-  }
-
-  async function readApprovalStatus(approvalId: string) {
-    const checks = approvalChecks.current;
-    const inProgress = checks.get(approvalId);
-    if (inProgress) return inProgress;
-    const check = api.sidebarSaveStatus(approvalId);
-    checks.set(approvalId, check);
-    try {
-      return await check;
-    } finally {
-      checks.delete(approvalId);
-    }
+  function readApprovalStatus(approvalId: string) {
+    return approvalChecks.current.read(api, approvalId);
   }
 
   function recordSidebarUpdate(
-    input: SaveInput,
+    input: UpdateIdentity,
     outcome: { kind: "saved"; receipt: MutationReceipt } | { kind: "saved_without_receipt" | "unconfirmed" },
   ) {
     const update = {
@@ -1640,21 +1661,8 @@ export function PluginApp({
     }
   }
 
-  function startApprovalRecovery(approvalId: string, entry: DiscardedApproval) {
-    if (entry.recoveryDeadline !== undefined) return;
-    entry.recoveryDeadline = performance.now() + APPROVAL_RECOVERY_MS;
-    entry.recoveryTimer = setTimeout(() => {
-      // A check that started inside the window settles the outcome when it returns.
-      if (discardedApprovals.current.get(approvalId) !== entry || entry.checking) return;
-      finishDiscardedApproval(approvalId, entry, UNVERIFIABLE_APPROVAL);
-    }, APPROVAL_RECOVERY_MS);
-  }
-
   async function settleDiscardedApproval(approvalId: string, entry: DiscardedApproval) {
-    if (approvalRecoveryExpired(entry)) {
-      finishDiscardedApproval(approvalId, entry, UNVERIFIABLE_APPROVAL);
-      return;
-    }
+    setPreviousMessage("Checking previous save…");
     const checkedOn = connection.current;
     entry.checking = true;
     // Retryable and transport errors leave the status open.
@@ -1671,32 +1679,37 @@ export function PluginApp({
       entry.checking = false;
     }
     const tracked = discardedApprovals.current;
-    if (connection.current !== checkedOn || tracked.get(approvalId) !== entry) return;
+    if (connection.current !== checkedOn || tracked.get(approvalId) !== entry) return false;
     const unverifiable = recoverable && status?.state === "failed" && isUnverifiableApproval(status.errorCode);
     if (status && status.state !== "pending" && status.state !== "approved" && !unverifiable) {
       finishDiscardedApproval(approvalId, entry, status);
     } else if (approvalRecoveryExpired(entry)) {
       // The window ended during this check, and its result is still inconclusive.
       finishDiscardedApproval(approvalId, entry, UNVERIFIABLE_APPROVAL);
-    } else if (unverifiable) {
-      startApprovalRecovery(approvalId, entry);
+    } else {
+      if (unverifiable) entry.recoveryDeadline ??= performance.now() + APPROVAL_RECOVERY_MS;
+      setPreviousMessage(
+        status?.state === "pending"
+          ? "Still waiting for approval in NoteFlare."
+          : "Previous save unconfirmed. Check again before saving.",
+      );
+      return Boolean(entry.reconciled && unverifiable);
     }
+    return false;
   }
 
   function finishDiscardedApproval(approvalId: string, entry: DiscardedApproval, status: SidebarSaveStatus) {
     const tracked = discardedApprovals.current;
     tracked.delete(approvalId);
-    if (entry.recoveryTimer) clearTimeout(entry.recoveryTimer);
-    if (tracked.size === 0 && approvalPoll.current) {
-      clearTimeout(approvalPoll.current);
-      approvalPoll.current = null;
-    }
+    setPreviousCount(tracked.size);
+    setPreviousMessage("");
     const receipt = status.state === "saved" ? status.receipt : undefined;
     const unconfirmed = isUnverifiableApproval(status.errorCode);
     if (entry.kind === "create") {
       const { operation_id: operation, title: discardedTitle } = entry.input;
       if (receipt) {
-        void submitCreate(entry.input, receipt).catch(() => {});
+        if (settleCreationWarning(operation))
+          announceCreation({ kind: "created", pageId: receipt.id, title: receipt.title, operationId: operation });
       } else if (settleCreationWarning(operation)) {
         const kind = status.state === "saved" ? "saved_unavailable" : unconfirmed ? "unconfirmed" : "rejected";
         announceCreation({ kind, title: discardedTitle, operationId: operation });
@@ -1832,6 +1845,26 @@ export function PluginApp({
     if (!current(token) || inFlight.current || versionBlocksSave || (!pending.current && !fits)) return null;
     if (waitingForApproval && waitingForApproval.approvalId !== pending.current?.approval?.approvalId) return null;
     if (!pending.current && !dirty) return { page };
+    if (!pending.current) {
+      const related = [...discardedApprovals.current].filter(([, entry]) =>
+        creating ? entry.kind === "create" : entry.kind === "update" && entry.input.page_id === page?.id,
+      );
+      if (related.length) {
+        if (related.some(([, entry]) => entry.checking)) return null;
+        const original = draftSession.current;
+        const results = await Promise.all(related.map(([id, entry]) => settleDiscardedApproval(id, entry)));
+        // Only a draft explicitly reconciled against a fresh read may proceed
+        // when the original receipt is still unverifiable. Writes retain its revision guard.
+        if (
+          !results.every(Boolean) ||
+          !current(token) ||
+          draftSession.current !== original ||
+          pending.current ||
+          inFlight.current
+        )
+          return null;
+      }
+    }
     const session = pending.current?.session ?? draftSession.current;
     let mutation = pending.current;
     if (!mutation) {
@@ -2051,6 +2084,14 @@ export function PluginApp({
           </fieldset>
         ))}
       </div>
+      {previousCount > 0 && (
+        <div className="message">
+          <button type="button" onClick={settleDiscardedApprovals}>
+            Check previous save
+          </button>
+          <output>{previousMessage}</output>
+        </div>
+      )}
       <output className={!leavingDocument && discardedSaveNotice ? "message" : undefined}>
         {!leavingDocument && discardedSaveNotice === "rejected"
           ? "A discarded save attempt was rejected. Showing the current document."
@@ -2372,7 +2413,7 @@ export function PluginApp({
                               setError(null);
                               const waiting = pending.current;
                               if (waiting?.approval?.kind !== "waiting") {
-                                if (waiting) followApproval(waiting);
+                                if (waiting) followApproval(waiting, true);
                                 pending.current = null;
                                 setRecovery(null);
                               }

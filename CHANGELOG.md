@@ -4,6 +4,8 @@ User-visible and operator-relevant changes. The dated summaries below are retros
 
 ## Unreleased
 
+- The sidebar offers Check previous save after dismissal, checks on return and recovers open reviews for the current grant after a host restart. Dismissed reviews no longer poll.
+
 - A combined lock and trash request through the Notion API now disconnects archived rooms immediately using the correct batch result.
 
 - Documents and diagrams check a conflicting lock once. If the mismatch persists, editing pauses until a fresh check succeeds. Retry is available beside the title.
