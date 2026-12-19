@@ -297,12 +297,12 @@ describe("tree ownership", () => {
     for (const input of [
       page("hidden", 3),
       page("a", 3),
-      { ...existing[0], workspaceId: "other" },
-      { ...existing[0], revision: 1 },
-      { ...existing[0], archivedAt: 42 },
+      { ...existing[0]!, workspaceId: "other" },
+      { ...existing[0]!, revision: 1 },
+      { ...existing[0]!, archivedAt: 42 },
     ])
       expect(observeMetadata(existing, input)).toBe(existing);
-    const next = { ...existing[0], revision: 3, title: "updated" };
+    const next = { ...existing[0]!, revision: 3, title: "updated" };
     expect(observeMetadata(existing, next)).toEqual([next]);
     expect(observeMetadata([], next)).toEqual([]);
   });
