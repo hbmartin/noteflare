@@ -1,16 +1,16 @@
-import type { UnsavedTitle } from "./page-title-draft";
+import type { UnsavedTitle, UnsavedTitleShown } from "./page-title-draft";
 
 /** Sits with the page title while a refused title waits to be saved explicitly or set aside. */
 export function UnsavedTitleNotice({
   unsaved,
-  ready,
+  shown,
   canSave,
   onSave,
   onDiscard,
 }: {
   unsaved: UnsavedTitle;
-  /** Whether the title field shows the saved metadata yet. */
-  ready: boolean;
+  /** What the title field shows. Saving the refused title is offered only over the saved title. */
+  shown: UnsavedTitleShown;
   canSave: boolean;
   onSave: () => void;
   onDiscard: () => void;
@@ -20,11 +20,13 @@ export function UnsavedTitleNotice({
       <span>
         {unsaved.reason === "locked"
           ? `The page was locked before your title “${unsaved.value}” was saved. Save it once the page is unlocked.`
-          : ready
+          : shown === "saved"
             ? `The page changed before your title “${unsaved.value}” was saved, so the saved title is shown.`
-            : `The page changed before your title “${unsaved.value}” was saved. Loading the saved title…`}
+            : shown === "loading"
+              ? `The page changed before your title “${unsaved.value}” was saved. Loading the saved title…`
+              : `The page changed before your title “${unsaved.value}” was saved.`}
       </span>
-      <button type="button" disabled={!ready || !canSave} onClick={onSave}>
+      <button type="button" disabled={shown !== "saved" || !canSave} onClick={onSave}>
         Save my title
       </button>
       <button type="button" onClick={onDiscard}>

@@ -123,7 +123,7 @@ describe("document close reconciliation", () => {
     await flushPromises();
 
     expect(quarantine).toHaveBeenCalledOnce();
-    expect(onPageChanged).toHaveBeenCalledWith({ ...page, contentEpoch: 2 });
+    expect(onPageChanged).toHaveBeenCalledWith({ ...page, contentEpoch: 2 }, expect.any(Number));
   });
 
   it("cancels an earlier retry when the room is permanently deleted", async () => {

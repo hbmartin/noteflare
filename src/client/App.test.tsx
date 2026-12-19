@@ -524,6 +524,47 @@ describe("App error handling", () => {
     expect(inTree()).toBe(false);
   });
 
+  it("keeps an archived page out of the tree when its cover change answers late", async () => {
+    const target = {
+      ...page,
+      id: "covered-target",
+      title: "Covered target",
+      cover: { attachmentId: "cover-image", x: 0.5, y: 0.5 },
+    };
+    const pages = [page, target];
+    mockShellApi({
+      member: { ...member, features: { expandedEmbeds: false, ...member.features, images: true } },
+      pages,
+    });
+    const shellApi = vi.mocked(api).getMockImplementation()!;
+    let answer: (value: { page: Page }) => void = () => {};
+    vi.mocked(api).mockImplementation((path, init) =>
+      path === `/api/pages/${target.id}/cover`
+        ? new Promise((resolve) => {
+            answer = resolve as typeof answer;
+          })
+        : shellApi(path, init),
+    );
+    render(<App />);
+    const inTree = () => screen.queryAllByRole("treeitem").some((item) => item.textContent?.includes("Covered target"));
+    const treeLoads = () => vi.mocked(api).mock.calls.filter(([path]) => path === "/api/pages/tree").length;
+    await waitFor(() => expect(inTree()).toBe(true));
+    await act(async () => window.dispatchEvent(new CustomEvent(PAGE_NAVIGATE_EVENT, { detail: target.id })));
+    fireEvent.click(await screen.findByRole("button", { name: "Remove cover" }));
+
+    // The page is archived before the cover change answers, and a fresh tree confirms the archive.
+    pages.splice(pages.indexOf(target), 1);
+    act(() => dispatchWorkspaceEvent({ type: "pages-removed", pageIds: [target.id], permanently: false }));
+    await waitFor(() => expect(inTree()).toBe(false));
+    const loads = treeLoads();
+    act(() => dispatchWorkspaceEvent({ type: "workspace-invalidated" }));
+    await waitFor(() => expect(treeLoads()).toBeGreaterThan(loads));
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+
+    await act(async () => answer({ page: { ...target, cover: null, revision: target.revision + 1 } }));
+    expect(inTree()).toBe(false);
+  });
+
   it("keeps a legacy cleanup warning visible while moving it to the account hash", async () => {
     const accountKey = "user\0workspace";
     const rawKey = `notes:offline-purge-warning:${accountKey}`;

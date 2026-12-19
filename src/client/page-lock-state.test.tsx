@@ -245,3 +245,41 @@ it("sends one reload for a room revision and an older room's check that are pend
   await wait(60_000);
   expect(api).toHaveBeenCalledTimes(1);
 });
+
+it("keeps a reload in flight when an older room asks for a check meanwhile, and checks after it", async () => {
+  const signals: AbortSignal[] = [];
+  let answer: (value: { page: Page }) => void = () => {};
+  vi.mocked(api)
+    .mockImplementationOnce((_path, init) => {
+      signals.push(init!.signal!);
+      return new Promise((resolve) => {
+        answer = resolve as typeof answer;
+      });
+    })
+    .mockResolvedValue({ page: unlockedAt(2) });
+  const { notice, wait, onPageChanged } = follow(page);
+  await notice(false, 2);
+  await wait(1_000);
+  expect(api).toHaveBeenCalledTimes(1);
+
+  // An older room's notice disagrees with metadata while the reload is in flight.
+  await notice(true);
+  expect(signals[0]!.aborted).toBe(false);
+  await act(async () => answer({ page: unlockedAt(2) }));
+  expect(onPageChanged).toHaveBeenCalledWith(unlockedAt(2), expect.any(Number));
+  // The check asked for during that reload gets one of its own.
+  await wait(1_000);
+  expect(api).toHaveBeenCalledTimes(2);
+});
+
+it("starts a new check at the base delay after the room's reloads have spent their budget", async () => {
+  vi.mocked(api).mockResolvedValue({ page: unlockedAt(1) });
+  const { notice, wait } = follow(page);
+  await notice(false, 2);
+  await wait(1_000 + 2_000 + 4_000);
+  expect(api).toHaveBeenCalledTimes(3);
+
+  await notice(true);
+  await wait(1_000);
+  expect(api).toHaveBeenCalledTimes(4);
+});

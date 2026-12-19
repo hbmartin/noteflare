@@ -84,66 +84,122 @@ export function useRoomPageLock(page: Page, onPageChanged: PageChanged) {
   }
   const legacyCheck = notices !== null && notices.requested > notices.checked ? notices.requested : null;
 
-  // Reloads made toward the room's latest revision. They outlive the effect, which restarts whenever metadata
-  // changes, so metadata that advances without reaching the room cannot restart the backoff or the limit.
-  const budget = useRef<{ pageId: string; target: number; attempts: number; behind: number } | null>(null);
-  // One reload serves both the room's revision and a pending check, so they never send two requests at once.
+  const pageRevisionRef = useRef(pageRevision);
+  const onPageChangedRef = useRef(onPageChanged);
   useEffect(() => {
-    let spent: { pageId: string; target: number; attempts: number; behind: number } | null = null;
-    if (target !== null) {
-      if (budget.current?.pageId !== pageId || budget.current.target !== target) {
-        budget.current = { pageId, target, attempts: 0, behind: 0 };
-      }
-      spent = budget.current;
-    }
-    const chasing = () => spent !== null && spent.behind < LOCK_RECONCILE_BEHIND_LIMIT;
-    const check = legacyCheck;
-    if (!chasing() && check === null) return undefined;
-    const controller = new AbortController();
+    pageRevisionRef.current = pageRevision;
+    onPageChangedRef.current = onPageChanged;
+  }, [pageRevision, onPageChanged]);
+  // Reloads toward the room's latest revision: how many were made, how many came back behind it, whether one reached
+  // it, and when the next is due. Kept across effect runs, so metadata that advances without reaching the room
+  // cannot restart the backoff or the limit.
+  const budget = useRef<{
+    pageId: string;
+    target: number;
+    attempts: number;
+    behind: number;
+    reached: boolean;
+    dueAt: number;
+  } | null>(null);
+  // The latest check an older room asked for, when it is due, and the latest a finished reload served.
+  const checks = useRef<{ pageId: string; check: number; served: number; failures: number; dueAt: number } | null>(
+    null,
+  );
+  // The reload in flight. A new reason to reload never aborts it; only leaving the page does.
+  const reloading = useRef<{ pageId: string; controller: AbortController } | null>(null);
+  useEffect(
+    () => () => {
+      if (reloading.current?.pageId !== pageId) return;
+      reloading.current.controller.abort();
+      reloading.current = null;
+    },
+    [pageId],
+  );
+  const plan = useRef<() => void>(() => {});
+  // One reload at a time serves every reason pending when it starts, at the earliest time one is due. A reason that
+  // arrives during a reload waits for the next one, at its own time.
+  useEffect(() => {
     let timer: number | undefined;
-    let failures = 0;
-    let checking = check !== null;
-    const schedule = () => {
-      timer = window.setTimeout(load, reconcileDelay(spent?.attempts ?? failures));
-    };
-    const load = () => {
+    const load = (chase: boolean, check: number | null) => {
+      const controller = new AbortController();
+      reloading.current = { pageId, controller };
+      const startedAt = pageRevisionRef.current;
       const requestedAt = pageRequestOrder();
+      const spent = (succeeded: boolean, loaded?: Page) => {
+        const chased = budget.current;
+        if (!chase || chased?.pageId !== pageId) return;
+        chased.attempts += 1;
+        if (loaded && loaded.revision >= chased.target) chased.reached = true;
+        else if (succeeded) chased.behind += 1;
+        chased.dueAt = Date.now() + reconcileDelay(chased.attempts);
+      };
       reloadPage(pageId, controller.signal).then(
         (loaded) => {
           if (controller.signal.aborted) return;
-          if (spent) {
-            spent.attempts += 1;
-            if (loaded.revision < spent.target) spent.behind += 1;
-          }
-          if (checking && check !== null) {
-            checking = false;
+          reloading.current = null;
+          spent(true, loaded);
+          if (check !== null && checks.current?.pageId === pageId) {
+            checks.current.served = Math.max(checks.current.served, check);
             setLegacy((previous) =>
               previous?.pageId === pageId
-                ? {
-                    ...previous,
-                    checked: Math.max(previous.checked, check),
-                    settled: [pageRevision, loaded.revision],
-                  }
+                ? { ...previous, checked: Math.max(previous.checked, check), settled: [startedAt, loaded.revision] }
                 : previous,
             );
           }
-          if (loaded.revision >= pageRevision) onPageChanged(loaded, requestedAt);
-          if (!controller.signal.aborted && spent && loaded.revision < spent.target && chasing()) schedule();
+          if (loaded.revision >= pageRevisionRef.current) onPageChangedRef.current(loaded, requestedAt);
+          plan.current();
         },
         () => {
           if (controller.signal.aborted) return;
-          if (spent) spent.attempts += 1;
-          else failures += 1;
-          schedule();
+          reloading.current = null;
+          spent(false);
+          const pending = checks.current;
+          if (check !== null && pending?.pageId === pageId && pending.check === check) {
+            pending.failures += 1;
+            pending.dueAt = Date.now() + reconcileDelay(pending.failures);
+          }
+          plan.current();
         },
       );
     };
-    schedule();
+    const run = () => {
+      window.clearTimeout(timer);
+      if (reloading.current?.pageId === pageId) return;
+      const now = Date.now();
+      if (target !== null && (budget.current?.pageId !== pageId || budget.current.target !== target)) {
+        budget.current = { pageId, target, attempts: 0, behind: 0, reached: false, dueAt: now + reconcileDelay(0) };
+      }
+      const chase =
+        target !== null && budget.current !== null && !budget.current.reached
+          ? budget.current.behind < LOCK_RECONCILE_BEHIND_LIMIT
+          : false;
+      let pending = checks.current?.pageId === pageId ? checks.current : null;
+      if (legacyCheck !== null && (pending === null || legacyCheck > pending.check)) {
+        // A new check starts at the base delay, whatever the room's reloads have spent.
+        pending = {
+          pageId,
+          check: legacyCheck,
+          served: pending?.served ?? 0,
+          failures: 0,
+          dueAt: now + reconcileDelay(0),
+        };
+        checks.current = pending;
+      }
+      const check = legacyCheck !== null && pending !== null && pending.served < legacyCheck ? legacyCheck : null;
+      if (!chase && check === null) return;
+      const dueAt = Math.min(
+        chase ? budget.current!.dueAt : Number.POSITIVE_INFINITY,
+        check !== null ? pending!.dueAt : Number.POSITIVE_INFINITY,
+      );
+      timer = window.setTimeout(() => load(chase, check), Math.max(0, dueAt - now));
+    };
+    plan.current = run;
+    run();
     return () => {
       window.clearTimeout(timer);
-      controller.abort();
+      plan.current = () => {};
     };
-  }, [target, legacyCheck, pageId, pageRevision, onPageChanged]);
+  }, [target, legacyCheck, pageId]);
 
   /** Follows a room's `page-lock` message; one without a boolean `locked` is ignored. */
   const followRoomLock = useCallback(

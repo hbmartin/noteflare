@@ -4384,6 +4384,9 @@ app.patch("/api/pages/:id", async (c) => {
   // The search row is rebuilt from `pages` in the same batch, so a title change
   // is searchable even when no later compaction rewrites the row. When the
   // revision is stale the refresh only re-derives the unchanged row.
+  // A success commits exactly `revision + 1`. The page returned below is read
+  // afterwards and can include a later change, so title drafts queued behind
+  // this save continue from `revision + 1` (src/client/page-title-draft.ts).
   const [result] = await c.env.DB.batch([
     c.env.DB.prepare(
       `UPDATE pages SET title = ?, icon = ?, full_width = ?, revision = revision + 1, updated_by = ?, updated_at = ?

@@ -13,12 +13,15 @@ type TitleDraft = { pageId: string; revision: number; value: string };
  */
 export type UnsavedTitle = { pageId: string; value: string; reason: "changed" | "locked"; shownAt: number | null };
 
+/** What the title field shows while a refused title waits: the saved title, newer text typed since, or neither yet. */
+export type UnsavedTitleShown = "saved" | "draft" | "loading";
+
 /**
  * The editable title of an open page. A draft keeps its text, and the revision it started from, through any
  * metadata that arrives before it is saved, and saving sends that revision. Saves go one at a time: one asked for
- * while another is in flight waits for it, and a draft typed meanwhile continues from the revision that save
- * produced. If the page changed or was locked first, the field shows the saved title, and the refused title is kept
- * apart as `unsaved`. Leaving the field never saves it; only `retry` does, once the field shows the saved metadata.
+ * while another is in flight waits for it, and drafts continue from the revision that save committed. If the page
+ * changed or was locked first, the refused title is kept apart as `unsaved` and nothing waiting is sent. Leaving the
+ * field never saves a refused title; only `retry` does, once the field shows the saved title.
  */
 export function usePageTitleDraft(page: Page, onPageChanged: PageChanged) {
   const pageId = page.id;
@@ -32,7 +35,10 @@ export function usePageTitleDraft(page: Page, onPageChanged: PageChanged) {
     pageRef.current = page;
   }, [page]);
   const inFlight = useRef<TitleDraft | null>(null);
-  const queued = useRef(false);
+  // The draft the member saved while another save was in flight. Text typed after that waits for its own save.
+  const queued = useRef<TitleDraft | null>(null);
+  // The title the last save committed, which the page can show only after the render that follows it.
+  const confirmed = useRef<{ pageId: string; title: string; revision: number } | null>(null);
   // A refused save reloads metadata to show the saved title. Leaving or closing the page ends that reload, so a
   // late answer cannot publish metadata for a page archived meanwhile. Saves themselves are never aborted: a title
   // saved as the member leaves still reaches the page tree.
@@ -45,81 +51,116 @@ export function usePageTitleDraft(page: Page, onPageChanged: PageChanged) {
 
   const current = draft?.pageId === pageId ? draft : null;
   const pending = unsaved?.pageId === pageId ? unsaved : null;
-  const retryReady = pending !== null && pending.shownAt !== null && page.revision >= pending.shownAt;
+  const unsavedShown: UnsavedTitleShown =
+    current !== null
+      ? "draft"
+      : pending !== null && pending.shownAt !== null && page.revision >= pending.shownAt
+        ? "saved"
+        : "loading";
 
   function putDraft(next: TitleDraft | null) {
     draftRef.current = next;
     setDraft(next);
   }
 
+  /** The newest title this page is known to have, from metadata or from the last save. */
+  function known(forPage: string) {
+    const shown = pageRef.current.id === forPage ? pageRef.current : null;
+    const saved = confirmed.current?.pageId === forPage ? confirmed.current : null;
+    if (saved !== null && (shown === null || saved.revision > shown.revision)) return saved;
+    return shown;
+  }
+
+  function drain() {
+    const next = queued.current;
+    queued.current = null;
+    if (next !== null) void submit(next);
+  }
+
   async function submit(next: TitleDraft) {
-    const shown = pageRef.current;
     const title = next.value.trim() || "Untitled";
-    if (shown.id === next.pageId && title === shown.title) {
+    const latest = known(next.pageId);
+    // Metadata at least as recent as the draft already has its title.
+    if (latest !== null && latest.revision >= next.revision && latest.title === title) {
       if (draftRef.current === next) putDraft(null);
+      drain();
       return;
     }
     const refresh = refreshes.current?.pageId === next.pageId ? refreshes.current.controller.signal : undefined;
     inFlight.current = next;
     const requestedAt = pageRequestOrder();
+    let result: { page: Page };
     try {
-      const result = await api<{ page: Page }>(`/api/pages/${encodeURIComponent(next.pageId)}`, {
+      result = await api<{ page: Page }>(`/api/pages/${encodeURIComponent(next.pageId)}`, {
         method: "PATCH",
         body: json({ title, revision: next.revision }),
       });
-      // A draft typed during this save started from the same revision, and this save is the only change since.
-      const latest = draftRef.current;
-      if (latest === next) putDraft(null);
-      else if (latest !== null && latest.pageId === next.pageId && latest.revision === next.revision)
-        putDraft({ ...latest, revision: result.page.revision });
-      setError(null);
-      onPageChanged(result.page, requestedAt);
     } catch (cause) {
-      const reason =
-        cause instanceof ApiClientError && cause.status === 409
-          ? cause.code === "stale_revision"
-            ? "changed"
-            : cause.code === "page_locked"
-              ? "locked"
-              : null
-          : null;
-      if (reason === null) {
-        setError({ pageId: next.pageId, message: apiErrorMessage(cause, "The title could not be saved.") });
-        return;
-      }
-      if (draftRef.current === next) putDraft(null);
-      const refused: UnsavedTitle = { pageId: next.pageId, value: next.value, reason, shownAt: null };
-      setUnsaved(refused);
-      setError(null);
-      if (refresh && !refresh.aborted) {
-        const reloadedAt = pageRequestOrder();
-        api<{ page: Page }>(`/api/pages/${encodeURIComponent(next.pageId)}`, { signal: refresh }).then(
-          ({ page: latest }) => {
-            if (refresh.aborted) return;
-            setUnsaved((shownNow) => (shownNow === refused ? { ...refused, shownAt: latest.revision } : shownNow));
-            onPageChanged(latest, reloadedAt);
-          },
-          () => {
-            if (refresh.aborted) return;
-            // Without the saved metadata, the first metadata newer than the refused save's can be reviewed.
-            setUnsaved((shownNow) => (shownNow === refused ? { ...refused, shownAt: next.revision + 1 } : shownNow));
-          },
-        );
-      }
-    } finally {
       inFlight.current = null;
-      if (queued.current) {
-        queued.current = false;
-        const latest = draftRef.current;
-        if (latest !== null) void submit(latest);
-      }
+      refused(next, cause, refresh);
+      return;
     }
+    inFlight.current = null;
+    // The server commits a title only at the revision it was sent with, and moves it on by one. The response can
+    // already carry a later save by someone else, which drafts must not skip past.
+    const committed = next.revision + 1;
+    confirmed.current = { pageId: next.pageId, title, revision: committed };
+    const rebase = (later: TitleDraft | null) =>
+      later !== null && later.pageId === next.pageId && later.revision === next.revision
+        ? { ...later, revision: committed }
+        : later;
+    const typed = draftRef.current;
+    const waiting = queued.current;
+    if (typed === next) putDraft(null);
+    else putDraft(rebase(typed));
+    queued.current = waiting === typed ? draftRef.current : rebase(waiting);
+    setError(null);
+    onPageChanged(result.page, requestedAt);
+    drain();
+  }
+
+  function refused(next: TitleDraft, cause: unknown, refresh: AbortSignal | undefined) {
+    const reason =
+      cause instanceof ApiClientError && cause.status === 409
+        ? cause.code === "stale_revision"
+          ? "changed"
+          : cause.code === "page_locked"
+            ? "locked"
+            : null
+        : null;
+    if (reason === null) {
+      setError({ pageId: next.pageId, message: apiErrorMessage(cause, "The title could not be saved.") });
+      // Nothing was committed, so a title saved meanwhile still starts from a current revision.
+      drain();
+      return;
+    }
+    // A title saved or typed meanwhile started from metadata the server just refused. It stays in the field, unsent,
+    // until the member saves it again.
+    queued.current = null;
+    if (draftRef.current === next) putDraft(null);
+    const kept: UnsavedTitle = { pageId: next.pageId, value: next.value, reason, shownAt: null };
+    setUnsaved(kept);
+    setError(null);
+    if (!refresh || refresh.aborted) return;
+    const reloadedAt = pageRequestOrder();
+    api<{ page: Page }>(`/api/pages/${encodeURIComponent(next.pageId)}`, { signal: refresh }).then(
+      ({ page: latest }) => {
+        if (refresh.aborted) return;
+        setUnsaved((shownNow) => (shownNow === kept ? { ...kept, shownAt: latest.revision } : shownNow));
+        onPageChanged(latest, reloadedAt);
+      },
+      () => {
+        if (refresh.aborted) return;
+        // Without the saved metadata, the first metadata newer than the refused save's can be reviewed.
+        setUnsaved((shownNow) => (shownNow === kept ? { ...kept, shownAt: next.revision + 1 } : shownNow));
+      },
+    );
   }
 
   /** Sends `next` now, or after the save in flight. */
   function send(next: TitleDraft) {
     if (inFlight.current === null) void submit(next);
-    else if (inFlight.current !== next) queued.current = true;
+    else if (inFlight.current !== next) queued.current = next;
   }
 
   return {
@@ -127,8 +168,8 @@ export function usePageTitleDraft(page: Page, onPageChanged: PageChanged) {
     value: current?.value ?? page.title,
     error: error?.pageId === pageId ? error.message : "",
     unsaved: pending,
-    /** Whether the field shows the saved metadata a refused title has to be reviewed against. */
-    retryReady,
+    /** What the field shows while `unsaved` waits. */
+    unsavedShown,
     /** Whether a typed or refused title would be lost by leaving. */
     dirty: current !== null || pending !== null,
     saving: () => inFlight.current !== null,
@@ -142,9 +183,9 @@ export function usePageTitleDraft(page: Page, onPageChanged: PageChanged) {
       const latest = draftRef.current;
       if (latest !== null && latest.pageId === pageId) send(latest);
     },
-    /** Saves the refused title over the saved one the page now shows. */
+    /** Saves the refused title over the saved one the field now shows. */
     retry() {
-      if (pending === null || !retryReady) return;
+      if (pending === null || unsavedShown !== "saved") return;
       const next = { pageId, revision: page.revision, value: pending.value };
       setUnsaved(null);
       putDraft(next);

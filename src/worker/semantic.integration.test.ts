@@ -1,5 +1,6 @@
 import { applyD1Migrations, createExecutionContext, env, reset, SELF, waitOnExecutionContext } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { runRestoreStep } from "../../tests/helpers/d1-restore";
 import { enrollAccount } from "../../tests/helpers/security";
 import type { Env, MemberContext } from "./env";
 import type { DocumentContentEnvelope, Page, Space } from "../shared/types";
@@ -183,6 +184,19 @@ describe("semantic evidence and durable indexing", () => {
       [],
     );
   });
+  it("keeps indexed evidence available to AI Writing after the post-restore step", async () => {
+    const fixture = await setup();
+    const page = await fixture.page("Launch guide", "Release the orange rocket after review.");
+    await handleSemanticJob(fixture.bindings, await fixture.job(page));
+    expect((await automaticAiSources(fixture.bindings, fixture.member, "rocket", [], 16000)).sources).toHaveLength(1);
+
+    await runRestoreStep();
+    expect((await semanticMatches(fixture.bindings, fixture.member, "rocket")).matches).toHaveLength(1);
+    const auto = await automaticAiSources(fixture.bindings, fixture.member, "rocket", [], 16000);
+    expect(auto.sources).toHaveLength(1);
+    expect(auto.sources[0]?.provenance).toBe("retrieved");
+  });
+
   it("does not publish a generation changed while the provider was running", async () => {
     const fixture = await setup(),
       page = await fixture.page("Old title", "Sensitive reference.");

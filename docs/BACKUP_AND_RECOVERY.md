@@ -70,7 +70,12 @@ retain local Yjs state in IndexedDB and resynchronize it; diagrams intentionally
 ### Restore metadata and objects
 
 When the point you need is inside D1 Time Travel's retention window, restore with Time Travel instead. It restores
-the database in place and skips the database steps below. To restore from a backup file:
+the database in place and skips the database steps below. Block application traffic that can write to D1 first,
+and for a Queue-enabled installation, restore through
+[Pause and reset platform Queue recovery](#pause-and-reset-platform-queue-recovery). Either way, before restoring,
+[record the page revision high-water mark](#advance-revisions-after-a-d1-restore).
+
+To restore from a backup file:
 
 1. Rehearse the import in an empty scratch database, using the application revision that matches the backup's
    migration history for schema preparation. Applying migrations before importing would collide with the schema
@@ -99,39 +104,19 @@ the database in place and skips the database steps below. To restore from a back
 
 The coordinated production release (the deploy workflow) binds `DB` only to the D1 database named
 `cloudflare-realtime-notes`, and only when its ID matches the production `DB` binding in the reviewed
-`wrangler.jsonc`. Every release deploys that binding, replacing one deployed any other way. A restored copy
-therefore takes that name, and its ID reaches production as a reviewed change to `wrangler.jsonc`. Keep traffic
-blocked throughout.
+`wrangler.jsonc`. Every release deploys that binding, and the checked-in cron triggers, replacing what was deployed
+any other way. A restored copy therefore takes that name, and its ID reaches production as a reviewed change to
+`wrangler.jsonc`. Keep traffic blocked throughout.
 
-1. Export the current database and keep the file. Once you delete the database, this file is the only way back,
-   and the database's Time Travel history goes with it.
-
-   ```sh
-   pnpm wrangler d1 export DB --env production --remote --output pre-restore.sql
-   ```
-
-2. Delete the database and create its replacement under the same name:
+1. Stop automatic releases, so that no merge to `main` deploys cron or a binding before the restore is done.
+   Releases start when CI passes on `main`; with the workflow disabled, none start.
 
    ```sh
-   pnpm wrangler d1 delete cloudflare-realtime-notes
-   pnpm wrangler d1 create cloudflare-realtime-notes
+   gh workflow disable deploy.yml
    ```
 
-3. Put the new database ID in the production `DB` binding of `wrangler.jsonc`. Wrangler uses the ID in that file
-   for `DB`, so make this change before any other command. Then import the backup and apply pending migrations
-   using the normal upgrade procedure.
-
-   ```sh
-   pnpm wrangler d1 execute DB --env production --remote --file backup.sql
-   ```
-
-4. Open a pull request with the `wrangler.jsonc` change, and deploy it with the coordinated release once it merges.
-   Inside the Queue procedure, cron stays disabled until its step 5, and a release deploys the checked-in cron
-   triggers. Until then, point the Worker at the replacement with a temporary deployment that also leaves cron
-   disabled, as in its step 3. In step 5, the release then restores cron and deploys the reviewed binding
-   together.
-5. After each deployment, confirm that the live Worker uses the replacement. Use a private curl config with
-   `header = "Authorization: Bearer <token>"` for an API token that can read Workers scripts.
+2. Confirm which database is live. Use a private curl config with `header = "Authorization: Bearer <token>"` for an
+   API token that can read Workers scripts.
 
    ```sh
    pnpm wrangler d1 info cloudflare-realtime-notes
@@ -140,8 +125,51 @@ blocked throughout.
      | jq '.result.bindings[] | select(.name == "DB")'
    ```
 
-   The database ID of the live `DB` binding, the ID that `d1 info` reports, and the ID in `wrangler.jsonc` must all
-   match.
+   Continue only if three IDs match: the ID `d1 info` reports, the database ID of the live `DB` binding, and the
+   production `DB` binding in `wrangler.jsonc`. They identify the database the next steps export and delete.
+
+3. [Record the page revision high-water mark](#advance-revisions-after-a-d1-restore).
+4. Export the live database, and prove the export restores before deleting anything. Once you delete the database,
+   this file is the only way back, and the database's Time Travel history goes with it. Use `pnpm db:export`:
+   `wrangler d1 export` on its own fails on this schema.
+
+   ```sh
+   pnpm db:export --remote --output pre-restore.sql
+   pnpm wrangler d1 create notes-pre-restore-check
+   pnpm wrangler d1 execute notes-pre-restore-check --remote --file pre-restore.sql
+   ```
+
+   Compare the scratch database's workspace, page and member counts with the live database's.
+
+5. Delete the database and create its replacement under the same name:
+
+   ```sh
+   pnpm wrangler d1 delete cloudflare-realtime-notes
+   pnpm wrangler d1 create cloudflare-realtime-notes
+   ```
+
+6. Put the new database ID in the production `DB` binding of `wrangler.jsonc`. Wrangler uses the ID in that file
+   for `DB`, so make this change before any other command. Then import the backup and apply pending migrations
+   using the normal upgrade procedure.
+
+   ```sh
+   pnpm wrangler d1 execute DB --env production --remote --file backup.sql
+   ```
+
+7. Point the Worker at the replacement with a temporary deployment of the Worker revision already live, and confirm
+   the live binding with the commands in step 2. Inside the Queue procedure, that deployment keeps cron disabled, as
+   in its step 3. Open a pull request with the `wrangler.jsonc` change, but don't merge it yet.
+8. Merge the pull request once the restore is complete: after you
+   [advance revisions](#advance-revisions-after-a-d1-restore), and inside the Queue procedure, only after its step 5
+   reads `pause_ack=0`. Then start releases again and release `main`. The release deploys the reviewed binding and
+   the checked-in cron triggers.
+
+   ```sh
+   gh workflow enable deploy.yml
+   gh workflow run deploy.yml --ref main
+   ```
+
+   Confirm the live binding again with the commands in step 2: all three IDs must match the replacement.
 
 Earlier table-only backups require the schema from the matching application
 revision. Create a scratch database at that revision using its migrations. After
@@ -254,14 +282,26 @@ traffic resumes. [Pause and reset platform Queue recovery](#pause-and-reset-plat
 its step 4. Other restores run it before reopening traffic. Each run reconnects every live connection, so don't
 repeat it for the same restore.
 
-Run it against the database the live Worker uses. First confirm that the production `DB` binding in `wrangler.jsonc`
-has the same database ID as the live Worker's binding, with the commands in step 5 of
-[Switch production to a restored database](#switch-production-to-a-restored-database). Do this after Time Travel
-too: it restores in place, but only a configuration that matches the live binding is current.
+Before restoring, with traffic blocked, record the highest page revision the live database has. Use 0 if it reports
+null.
 
 ```sh
+pnpm wrangler d1 execute DB --env production --remote --command "SELECT max(revision) high_water FROM pages"
+```
+
+After restoring and applying migrations, give it to the restored database, then run the file. The file stops before
+changing anything if the value is missing.
+
+```sh
+pnpm wrangler d1 execute DB --env production --remote --command \
+  "DROP TABLE IF EXISTS restore_revision_floor; CREATE TABLE restore_revision_floor(revision INTEGER NOT NULL); INSERT INTO restore_revision_floor VALUES(<high_water>)"
 pnpm wrangler d1 execute DB --env production --remote --file scripts/realtime-after-d1-restore.sql
 ```
+
+Run both against the database the live Worker uses. First confirm that the production `DB` binding in
+`wrangler.jsonc` has the same database ID as the live Worker's binding, with the commands in step 2 of
+[Switch production to a restored database](#switch-production-to-a-restored-database). Do this after Time Travel
+too: it restores in place, but only a configuration that matches the live binding is current.
 
 Why it's needed: open tabs, document rooms and workspace coordinators keep their own page and live-access
 revisions, which a D1 restore doesn't change. Each trusts the highest revision it has seen. Without this step they
@@ -271,11 +311,12 @@ keep state from history the restored D1 no longer has:
 - Open tabs keep locks and titles that D1 no longer has.
 
 What it does: the file lifts every workspace's live-access revision, and every page's revision, to at least the
-current time in milliseconds. Revisions grow by one per change, far more slowly than the clock, so that is above
-anything earlier history reached. That includes history from before an earlier restore, which a restore from an
-older backup can bring back. Delivering the live-access change reconnects each open live connection once. Rooms
-and tabs then take the restored metadata. A title save that started from discarded metadata reports a conflict.
-Semantic search state is left as the restore found it.
+current time in milliseconds, and every page's revision above the recorded high-water mark too. Revisions grow by
+one per change, far more slowly than the clock. The high-water mark covers revisions from an earlier version of
+this file, which added the clock to them, so a restore from an older backup can't bring them back. Delivering the
+live-access change reconnects each open live connection once. Rooms and tabs then take the restored metadata. A
+title save that started from discarded metadata reports a conflict. Semantic search state is left as the restore
+found it, and a document or diagram index that was current moves with its page, so AI Writing still uses it.
 
 How delivery happens:
 
@@ -302,6 +343,8 @@ history.
 
 1. Block application traffic that can write to the target database and pause
    delivery on its platform job queue with `pnpm wrangler queues pause-delivery <queue-name>`.
+   Stop automatic releases with `gh workflow disable deploy.yml`: a release deploys the
+   checked-in cron triggers, which would restart scheduled work during the pause.
    Wait for in-flight requests and queue consumers to finish. Leave the application
    Worker's cron enabled until the coordinator acknowledges the pause.
 2. In [Cloudflare Durable Objects Data Studio](https://developers.cloudflare.com/durable-objects/observability/data-studio/),
@@ -332,8 +375,10 @@ history.
    for reset and release requests about once a minute. Keep cron disabled through
    any binding deployment until step 5.
 
-4. Restore D1 with Time Travel, or
-   [switch production to the restored database](#switch-production-to-a-restored-database).
+4. [Record the page revision high-water mark](#advance-revisions-after-a-d1-restore), then
+   restore D1 with Time Travel, or
+   [switch production to the restored database](#switch-production-to-a-restored-database),
+   which records it for you.
    Verify its migration history and apply pending migrations using the normal
    upgrade procedure, then [advance revisions](#advance-revisions-after-a-d1-restore). In the
    `maintenance` coordinator from step 2, request the cooldown reset with this
@@ -370,11 +415,12 @@ history.
    WHERE id=1 AND reset_applied=reset_requested;
    ```
 
-   Repeat the read-only `SELECT` from step 2 until `pause_ack=0`. Restore the saved
-   cron expressions, reopen application traffic, and run
-   `pnpm wrangler queues resume-delivery <queue-name>`. After a switch to a
-   restored database, restore cron with the coordinated release of the reviewed
-   binding, and confirm the live binding again.
+   Repeat the read-only `SELECT` from step 2 until `pause_ack=0`. Then restore cron:
+   after a switch to a restored database, with step 8 of
+   [Switch production to a restored database](#switch-production-to-a-restored-database),
+   which merges and releases the reviewed binding. Otherwise restore the saved cron
+   expressions and run `gh workflow enable deploy.yml`. Reopen application traffic, and run
+   `pnpm wrangler queues resume-delivery <queue-name>`.
 
 If you cancel before restoring D1 or switching bindings, release the pause in
 step 5. If you have yet to request a reset, the coordinator retains cooldowns,

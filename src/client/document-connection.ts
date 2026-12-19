@@ -1,5 +1,6 @@
 import type { Page } from "../shared/types";
 import { ApiClientError, api, unauthorizedResolution, unauthorizedAttempt } from "./api";
+import { type PageChanged, pageRequestOrder } from "./page-request-order";
 import { currentAuthorizationAttempt } from "./authorization-lifecycle";
 import { realtimeAccessAccount, subscribeRealtimeAccess } from "./realtime-access-status";
 import { connectionRetryDelay } from "./retry";
@@ -17,7 +18,7 @@ export type DocumentCloseReconcilerOptions = {
   provider: ProviderControl;
   hasUnsyncedChanges: () => boolean;
   quarantine: () => void;
-  onPageChanged: (page: Page) => void;
+  onPageChanged: PageChanged;
   onPageUnavailable: (pageId: string) => void;
   onAccessDenied: (pageId: string, error: ApiClientError) => void;
   onUnauthorized?: () => void;
@@ -91,6 +92,7 @@ export function createDocumentCloseReconciler({
   const reconcile = async (generation: number): Promise<void> => {
     if (!alive() || generation !== check) return;
     try {
+      const requestedAt = pageRequestOrder();
       const result = await api<{ page: Page }>(`/api/pages/${page.id}`);
       if (!alive() || generation !== check) return;
       contradictions = 0;
@@ -100,7 +102,7 @@ export function createDocumentCloseReconciler({
         onPageUnavailable(page.id);
       } else if (result.page.contentEpoch !== page.contentEpoch) {
         terminal();
-        onPageChanged(result.page);
+        onPageChanged(result.page, requestedAt);
       } else schedule(() => void connect(generation), connectionRetryDelay(attempt++));
     } catch (error) {
       if (!alive() || generation !== check) return;
