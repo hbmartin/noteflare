@@ -84,15 +84,27 @@ the live bucket has lost. It doesn't take collaborative content back:
   Browsers that edited the page also merge their saved copy back into the room while its epoch is unchanged.
 - With Table Authority enabled, each table's Durable Object owns its rows and rebuilds their D1 projection.
 
-These keep their latest state after the restore. They write it back to D1 projections and to the page's
-`current.bin` on their own alarms: a room compacts while it has changes, and retries every 30 seconds after a failed
-compaction. Nothing in this procedure can pause them, so it never overwrites an R2 key they own. Until a room that is
-ahead of the restored database next compacts, the content integrity scan reports its page as
-`canonical_revision_changed`.
+These keep their latest state after the restore, so two things in D1 must follow them rather than the recovery
+point. [Reconcile with the live database](#reconcile-with-the-live-database) sees to both:
 
-To take a page's content back to the recovery point as well, restore it from History once the restore is done, with
+- Who can read. Wherever the restored database would let in someone the live database had shut out, through a
+  membership, space visibility, link, integration or sign-in, it takes the live database's state. Otherwise they
+  could read what was written after they lost access.
+- Which epoch each page uses. A page restored from History after the recovery point would point at its earlier,
+  retired epoch again. Its room refuses connections, and History refuses to restore it. Reconcile moves the page
+  forward to the epoch that holds its content.
+
+A room writes its content to D1 projections and to the page's `current.bin` only when it compacts. It compacts after
+a change, and retries every 30 seconds while compaction fails. Nothing in this procedure can pause it, so the
+procedure never overwrites an R2 key a room owns. A room with nothing left to compact never rewrites its projection
+on its own, so search and API reads would show the page as it was at the recovery point.
+[Restart background writers](#restart-background-writers) makes those rooms compact before traffic reopens.
+
+To take a page's content back as well, restore it from History once the restore is done, with
 [Restore one document to a prior version](#restore-one-document-to-a-prior-version). That starts a new epoch, and
-browsers' saved copies are never merged into it.
+browsers' saved copies are never merged into it. History restores a saved version, which can be older or newer than
+the recovery point. Without Table Authority, a table's content is in D1 and the restore takes it back. With Table
+Authority enabled it isn't, and there's no History for tables.
 
 Before you stop anything:
 
@@ -113,6 +125,8 @@ Before you stop anything:
   [Data Studio](https://developers.cloudflare.com/durable-objects/observability/data-studio/), the `maintenance`
   object of the `PlatformCoordinator` namespace has a `queue_dispatch_cooldown_reset` table. If it doesn't, release a
   revision that has it first.
+- Install `sqlite3` with FTS5, which macOS includes, and `rclone`, with a remote for the live bucket and one for each
+  R2 copy. Steps 5 and 6 compare the two databases and the bucket on your machine.
 - Use GitHub CLI 2.87 or later, which prints the run that a dispatch creates.
 
 Then restore:
@@ -132,7 +146,17 @@ Then restore:
    production `DB` binding in `wrangler.jsonc`. They identify the database the next steps read, restore and, for a
    backup file, delete.
 
-3. [Record the page revision high-water mark](#advance-revisions-after-a-d1-restore).
+3. Record the live state. [Record the page revision high-water mark](#advance-revisions-after-a-d1-restore), then
+   export the live database. Step 5 applies its access, sign-ins and page epochs to the restored database, and for a
+   backup file the export is also the way back. Use `pnpm db:export`: `wrangler d1 export` on its own fails on this
+   schema.
+
+   ```sh
+   pnpm db:export --remote --output pre-restore.sql
+   ```
+
+   Keep the export private: it holds credentials and members' writing.
+
 4. Restore D1.
    - With Time Travel, restore to a bookmark or timestamp. Then list the restored database's migrations and apply
      any that are pending, using the normal upgrade procedure. Don't skip this: a point before migration 0126 lacks
@@ -146,20 +170,14 @@ Then restore:
    - From a backup file, [switch production to the restored database](#switch-production-to-a-restored-database).
      It imports the backup and applies pending migrations.
 
-5. Copy back the R2 objects the live bucket has lost, on both paths, under their original keys. Copy only keys
-   that are absent from the live bucket, for example with `rclone copy --ignore-existing`, and never overwrite one
-   that exists:
-   - A room owns its `current.bin` and rewrites it (see [What a restore rolls back](#what-a-restore-rolls-back)).
-   - Versions, attachments and projections never change under a given key, so an existing one already matches.
-
-   With background writers stopped, cleanup that the discarded database scheduled can no longer delete what you
-   copy. [Restart background writers](#restart-background-writers) checks every reference before traffic reopens.
-
-6. [Advance revisions](#advance-revisions-after-a-d1-restore). Run it once: each run reconnects every live connection.
-7. Reset the platform coordinator with step 2 of
+5. [Reconcile with the live database](#reconcile-with-the-live-database).
+6. [Put back and verify R2 objects](#put-back-and-verify-r2-objects).
+7. [Advance revisions](#advance-revisions-after-a-d1-restore). Run it once: each run reconnects every live connection,
+   which then authorizes against the reconciled access.
+8. Reset the platform coordinator with step 2 of
    [Pause and reset the platform coordinator](#pause-and-reset-the-platform-coordinator). Leave it paused:
    [Restart background writers](#restart-background-writers) releases it once the release is confirmed.
-8. [Restart background writers](#restart-background-writers). It checks the restored data before traffic reopens.
+9. [Restart background writers](#restart-background-writers). It checks the restored data before traffic reopens.
 
 To stop before step 4 changes D1, follow [Cancel before D1 changes](#cancel-before-d1-changes) instead.
 
@@ -174,7 +192,7 @@ cannot supply the missing objects.
 ### Switch production to a restored database
 
 Step 4 of [Restore metadata and objects](#restore-metadata-and-objects) runs this for a backup file. By then
-background writers have stopped, the live database is confirmed, and its high-water mark is recorded.
+background writers have stopped, the live database is confirmed, and its high-water mark and export are recorded.
 
 The coordinated production release (the deploy workflow) binds `DB` only to the D1 database named
 `cloudflare-realtime-notes`, and only when its ID matches the production `DB` binding in the reviewed
@@ -182,12 +200,11 @@ The coordinated production release (the deploy workflow) binds `DB` only to the 
 any other way. A restored copy therefore takes that name, and its ID reaches production as a reviewed change to
 `wrangler.jsonc`. Keep traffic blocked throughout.
 
-1. Export the live database, and prove the export restores before deleting anything. Once you delete the database,
-   this file is the only way back, and the database's Time Travel history goes with it. Use `pnpm db:export`:
-   `wrangler d1 export` on its own fails on this schema.
+1. Prove that the live database's export from step 3 of [Restore metadata and objects](#restore-metadata-and-objects)
+   restores, before deleting anything. Once you delete the database, that file is the only way back, and the
+   database's Time Travel history goes with it.
 
    ```sh
-   pnpm db:export --remote --output pre-restore.sql
    pnpm wrangler d1 create notes-pre-restore-check
    pnpm wrangler d1 execute notes-pre-restore-check --remote --file pre-restore.sql
    ```
@@ -213,6 +230,288 @@ any other way. A restored copy therefore takes that name, and its ID reaches pro
    `triggers.crons` set to `[]`. Confirm the live binding with the commands in step 2 of
    [Restore metadata and objects](#restore-metadata-and-objects). Open a pull request with the `wrangler.jsonc`
    change, but don't merge it: [Restart background writers](#restart-background-writers) merges and releases it.
+
+### Reconcile with the live database
+
+Step 5 of [Restore metadata and objects](#restore-metadata-and-objects) runs this, once D1 is restored and its
+migrations are applied. Rooms keep their latest content ([What a restore rolls back](#what-a-restore-rolls-back)),
+so the restored database takes the live database's access, sign-ins and page epochs wherever it would otherwise let
+in more, or point a page at a retired epoch.
+
+It changes only rows that the restored database has. It never adds one that only the live database has: a member,
+link or credential created after the recovery point stays lost, and its owner adds it again. It leaves the rows of
+workspaces and users that the live database no longer has as the restore brought them back. Their rooms were deleted
+with them, so their content is the recovery point's too.
+
+1. Export the restored database, and load both exports into SQLite files on your machine. Keep the files as private
+   as the exports.
+
+   ```sh
+   pnpm db:export --remote --output restored.sql
+   sqlite3 restored.db < restored.sql
+   sqlite3 live.db < pre-restore.sql
+   ```
+
+2. Save the query below as `reconcile.sql` beside them, and generate the changes:
+
+   ```sh
+   sqlite3 restored.db < reconcile.sql > reconcile-changes.sql
+   ```
+
+   If it reports that the two sides of an `EXCEPT` have different numbers of columns, the two databases have
+   different migrations. Apply the missing files from `migrations/` to `live.db` with `sqlite3`, and generate again.
+
+   ```sql
+   ATTACH 'live.db' AS live;
+   CREATE TEMP VIEW live_workspace AS SELECT id FROM live.workspaces;
+   CREATE TEMP VIEW live_user AS SELECT id FROM live.user;
+   CREATE TEMP VIEW workspace_integration AS SELECT id FROM integrations WHERE workspace_id IN live_workspace;
+   CREATE TEMP VIEW workspace_grant AS SELECT id FROM oauth_grants WHERE workspace_id IN live_workspace;
+
+   -- Pages: point each at the epoch that holds its content.
+   SELECT format('UPDATE pages SET content_epoch = %d, indexed_seq = 0 WHERE id = %Q AND content_epoch = %d;',
+                 l.content_epoch, r.id, r.content_epoch)
+     FROM pages r JOIN live.pages l USING (id) WHERE l.content_epoch > r.content_epoch;
+   SELECT format('-- review: page %s has epoch %d, above the live database''s %d', r.id, r.content_epoch, l.content_epoch)
+     FROM pages r JOIN live.pages l USING (id) WHERE l.content_epoch < r.content_epoch;
+   SELECT format('-- review: page %s is in space %s; the live database had it in space %s%s', r.id, r.space_id,
+                 l.space_id, iif(l.space_id IN (SELECT id FROM spaces), '', ', which the restored database lacks'))
+     FROM pages r JOIN live.pages l USING (id) WHERE r.space_id IS NOT l.space_id;
+
+   -- Who can open a space and its pages.
+   SELECT format('UPDATE spaces SET visibility = %Q WHERE id = %Q;', l.visibility, r.id)
+     FROM spaces r JOIN live.spaces l USING (id) WHERE r.visibility <> l.visibility;
+   SELECT format('DELETE FROM workspace_members WHERE workspace_id = %Q AND user_id = %Q;', r.workspace_id, r.user_id)
+     FROM workspace_members r LEFT JOIN live.workspace_members l USING (workspace_id, user_id)
+    WHERE l.user_id IS NULL AND r.workspace_id IN live_workspace;
+   SELECT format('UPDATE workspace_members SET role = %Q WHERE workspace_id = %Q AND user_id = %Q;',
+                 l.role, r.workspace_id, r.user_id)
+     FROM workspace_members r JOIN live.workspace_members l USING (workspace_id, user_id) WHERE r.role <> l.role;
+   SELECT format('DELETE FROM space_members WHERE space_id = %Q AND user_id = %Q;', r.space_id, r.user_id)
+     FROM space_members r LEFT JOIN live.space_members l USING (space_id, user_id)
+    WHERE l.user_id IS NULL AND r.space_id IN (SELECT id FROM live.spaces);
+   SELECT format('UPDATE space_members SET role = %Q WHERE space_id = %Q AND user_id = %Q;',
+                 l.role, r.space_id, r.user_id)
+     FROM space_members r JOIN live.space_members l USING (space_id, user_id) WHERE r.role <> l.role;
+
+   -- Links, invitations and publishing.
+   SELECT format('DELETE FROM share_links WHERE id = %Q;', r.id)
+     FROM share_links r LEFT JOIN live.share_links l USING (id)
+    WHERE l.id IS NULL AND r.workspace_id IN live_workspace;
+   SELECT format('UPDATE share_links SET (revoked_at, revoked_by, password_hash, expires_at, include_subpages, '
+                 || 'allow_indexing, access_generation) = (%s, %s, %s, %s, %d, %d, %d) WHERE id = %Q;',
+                 quote(l.revoked_at), quote(l.revoked_by), quote(l.password_hash), quote(l.expires_at),
+                 l.include_subpages, l.allow_indexing, l.access_generation, r.id)
+     FROM share_links r JOIN live.share_links l USING (id)
+    WHERE (r.revoked_at, r.password_hash, r.expires_at, r.include_subpages, r.allow_indexing, r.access_generation)
+          IS NOT (l.revoked_at, l.password_hash, l.expires_at, l.include_subpages, l.allow_indexing,
+                  l.access_generation);
+   SELECT format('DELETE FROM invites WHERE id = %Q;', id)
+     FROM (SELECT * FROM invites EXCEPT SELECT * FROM live.invites) WHERE workspace_id IN live_workspace;
+   SELECT format('UPDATE publications SET active = 0 WHERE id = %Q;', r.id)
+     FROM publications r LEFT JOIN live.publications l USING (id)
+    WHERE r.active = 1 AND coalesce(l.active, 0) = 0 AND r.workspace_id IN live_workspace;
+   SELECT format('DELETE FROM publication_roots WHERE publication_id = %Q AND page_id = %Q;', publication_id, page_id)
+     FROM (SELECT * FROM publication_roots EXCEPT SELECT * FROM live.publication_roots)
+    WHERE publication_id IN (SELECT id FROM publications WHERE workspace_id IN live_workspace);
+   SELECT format('UPDATE public_forms SET active = 0 WHERE id = %Q;', r.id)
+     FROM public_forms r LEFT JOIN live.public_forms l USING (id)
+    WHERE r.active = 1 AND coalesce(l.active, 0) = 0 AND r.workspace_id IN live_workspace;
+
+   -- Integrations, webhooks, OAuth clients and Slack.
+   SELECT format('UPDATE integrations SET (revoked_at, read_content, insert_content, update_content, read_comments, '
+                 || 'insert_comments, user_information) = (%s, %d, %d, %d, %d, %d, %Q) WHERE id = %Q;',
+                 quote(l.revoked_at), l.read_content, l.insert_content, l.update_content, l.read_comments,
+                 l.insert_comments, l.user_information, r.id)
+     FROM integrations r JOIN live.integrations l USING (id)
+    WHERE (r.revoked_at, r.read_content, r.insert_content, r.update_content, r.read_comments, r.insert_comments,
+           r.user_information)
+          IS NOT (l.revoked_at, l.read_content, l.insert_content, l.update_content, l.read_comments,
+                  l.insert_comments, l.user_information);
+   SELECT format('DELETE FROM integration_tokens WHERE id = %Q;', id)
+     FROM (SELECT * FROM integration_tokens EXCEPT SELECT * FROM live.integration_tokens)
+    WHERE integration_id IN workspace_integration;
+   SELECT format('DELETE FROM integration_grants WHERE integration_id = %Q AND root_page_id = %Q;',
+                 integration_id, root_page_id)
+     FROM (SELECT * FROM integration_grants EXCEPT SELECT * FROM live.integration_grants)
+    WHERE integration_id IN workspace_integration;
+   SELECT format('UPDATE webhook_subscriptions SET status = %Q WHERE id = %Q;', coalesce(l.status, 'deleted'), r.id)
+     FROM webhook_subscriptions r LEFT JOIN live.webhook_subscriptions l USING (id)
+    WHERE r.status IS NOT coalesce(l.status, 'deleted') AND r.integration_id IN workspace_integration;
+   SELECT format('DELETE FROM oauth_grants WHERE id = %Q;', id)
+     FROM (SELECT * FROM oauth_grants EXCEPT SELECT * FROM live.oauth_grants) WHERE workspace_id IN live_workspace;
+   SELECT format('DELETE FROM oauth_access_tokens WHERE token_hash = %Q;', token_hash)
+     FROM (SELECT * FROM oauth_access_tokens EXCEPT SELECT * FROM live.oauth_access_tokens)
+    WHERE grant_id IN workspace_grant;
+   SELECT format('DELETE FROM oauth_refresh_tokens WHERE token_hash = %Q;', token_hash)
+     FROM (SELECT * FROM oauth_refresh_tokens EXCEPT SELECT * FROM live.oauth_refresh_tokens)
+    WHERE grant_id IN workspace_grant;
+   SELECT format('DELETE FROM oauth_authorization_codes WHERE code_hash = %Q;', code_hash)
+     FROM (SELECT * FROM oauth_authorization_codes EXCEPT SELECT * FROM live.oauth_authorization_codes)
+    WHERE workspace_id IN live_workspace;
+   SELECT format('DELETE FROM slack_user_links WHERE installation_id = %Q AND user_id = %Q;',
+                 r.installation_id, r.user_id)
+     FROM slack_user_links r LEFT JOIN live.slack_user_links l USING (installation_id, user_id)
+    WHERE l.user_id IS NULL AND r.user_id IN live_user;
+   SELECT format('DELETE FROM slack_channel_subscriptions WHERE id = %Q;', r.id)
+     FROM slack_channel_subscriptions r LEFT JOIN live.slack_channel_subscriptions l USING (id)
+    WHERE l.id IS NULL AND r.space_id IN (SELECT id FROM live.spaces);
+
+   -- Sign-ins and credentials.
+   SELECT format('DELETE FROM session WHERE id = %Q;', r.id)
+     FROM session r LEFT JOIN live.session l USING (id) WHERE l.id IS NULL AND r.userId IN live_user;
+   SELECT format('DELETE FROM trusted_browsers WHERE id = %Q;', id)
+     FROM (SELECT * FROM trusted_browsers EXCEPT SELECT * FROM live.trusted_browsers) WHERE user_id IN live_user;
+   SELECT format('DELETE FROM verification WHERE id = %Q;', id)
+     FROM (SELECT * FROM verification EXCEPT SELECT * FROM live.verification);
+   SELECT format('DELETE FROM recovery_codes WHERE code_hash = %Q;', r.code_hash)
+     FROM recovery_codes r LEFT JOIN live.recovery_codes l USING (code_hash)
+    WHERE l.code_hash IS NULL AND r.user_id IN live_user;
+   SELECT format('DELETE FROM access_identities WHERE issuer = %Q AND subject = %Q;', r.issuer, r.subject)
+     FROM access_identities r LEFT JOIN live.access_identities l USING (issuer, subject)
+    WHERE l.subject IS NULL AND r.user_id IN live_user;
+   SELECT format('DELETE FROM account WHERE id = %Q;', r.id)
+     FROM account r LEFT JOIN live.account l USING (id) WHERE l.id IS NULL AND r.userId IN live_user;
+   SELECT format('UPDATE account SET password = %s WHERE id = %Q;', quote(l.password), r.id)
+     FROM account r JOIN live.account l USING (id) WHERE r.password IS NOT l.password;
+   SELECT format('DELETE FROM passkey WHERE id = %Q;', r.id)
+     FROM passkey r LEFT JOIN live.passkey l USING (id) WHERE l.id IS NULL AND r.userId IN live_user;
+   SELECT format('UPDATE passkey SET counter = %d WHERE id = %Q;', l.counter, r.id)
+     FROM passkey r JOIN live.passkey l USING (id) WHERE r.counter < l.counter;
+   SELECT format('DELETE FROM twoFactor WHERE id = %Q;', r.id)
+     FROM twoFactor r LEFT JOIN live.twoFactor l USING (id) WHERE l.id IS NULL AND r.userId IN live_user;
+   SELECT format('UPDATE twoFactor SET (secret, backupCodes, verified) = (%Q, %Q, %d) WHERE id = %Q;',
+                 l.secret, l.backupCodes, l.verified, r.id)
+     FROM twoFactor r JOIN live.twoFactor l USING (id)
+    WHERE (r.secret, r.backupCodes, r.verified) IS NOT (l.secret, l.backupCodes, l.verified);
+   SELECT format('UPDATE user SET (email, emailVerified, twoFactorEnabled) = (%Q, %d, %d) WHERE id = %Q;',
+                 l.email, l.emailVerified, l.twoFactorEnabled, r.id)
+     FROM user r JOIN live.user l USING (id)
+    WHERE (r.email, r.emailVerified, r.twoFactorEnabled) IS NOT (l.email, l.emailVerified, l.twoFactorEnabled);
+   SELECT format('UPDATE account_security SET (generation, recovery_required, codes_saved, codes_batch) = '
+                 || '(%d, %d, %d, %s) WHERE user_id = %Q;',
+                 l.generation, l.recovery_required, l.codes_saved, quote(l.codes_batch), r.user_id)
+     FROM account_security r JOIN live.account_security l USING (user_id)
+    WHERE (r.generation, r.recovery_required, r.codes_saved, r.codes_batch)
+          IS NOT (l.generation, l.recovery_required, l.codes_saved, l.codes_batch);
+   ```
+
+3. Read the changes. In the workspaces and for the users the live database still has:
+   - A page moves forward to its live epoch, with `indexed_seq` 0 as a History restore leaves it.
+   - A space takes its live visibility.
+   - A workspace or space member the live database lacks is removed. The others take their live role.
+   - A share link the live database lacks is deleted. The others take its revocation, password, expiry and scope.
+   - A publication or public form that the live database lacks, or has inactive, is deactivated.
+   - An integration takes its live revocation and permissions, and a webhook its live status, or `deleted`.
+   - Sessions, accounts, passkeys, two-factor settings, recovery codes, sign-in identities, Slack user links and
+     Slack channel subscriptions that the live database lacks are deleted. An account takes its live password, a
+     passkey its live counter, and a two-factor setting its live secret.
+   - A user takes their live email and two-factor setting, and their live security generation.
+   - Invitations, integration tokens and page grants, publication pages, OAuth grants, tokens and codes, trusted
+     browsers and verification tokens are deleted, unless the live database has the identical row.
+
+   Lines that start with `-- review` are what it can't change safely. Handle them in step 6 of
+   [Restart background writers](#restart-background-writers), before traffic reopens:
+   - A page that the live database had in another space: move it there through the application. If the restored
+     database lacks that space, move the page to a private space whose members are that space's live members.
+   - A page whose restored epoch is above the live one: escalate. An epoch only grows, so one of the exports is
+     wrong.
+
+4. Apply the changes to the restored database and to the local copy, then generate again:
+
+   ```sh
+   pnpm wrangler d1 execute DB --env production --remote --file reconcile-changes.sql
+   sqlite3 -cmd 'PRAGMA foreign_keys = ON' restored.db < reconcile-changes.sql
+   sqlite3 restored.db < reconcile.sql
+   ```
+
+   The last command must print only the `-- review` lines. The database's triggers run as they do for the
+   application: removing a member or changing a role reaches the rooms as a live-access change, and the database still
+   refuses to remove a workspace's last owner. If wrangler reports an error, resolve the row it names, and repeat
+   from step 1. A fresh export generates only what's still needed.
+
+### Put back and verify R2 objects
+
+Step 6 of [Restore metadata and objects](#restore-metadata-and-objects) runs this on both paths. It follows the
+reconcile step, so it checks the epochs pages now use. With background writers stopped, cleanup that the discarded
+database scheduled can no longer delete what you put back. Below, `<live>` stands for the rclone remote and bucket of
+the live R2 bucket, for example `r2:notes`, and `<copy>` for those of an R2 copy.
+
+Never overwrite an object because a copy has the same key:
+
+- A room owns its `current.bin` and rewrites it (see [What a restore rolls back](#what-a-restore-rolls-back)).
+- Every other key is written once and never changes, so an existing object is replaced only when it's proven wrong.
+
+1. List every key the restored database references, from the local copy that step 5 reconciled. Save the query as
+   `r2-manifest.sql`. It lists each key with the size and SHA-256 that D1 records, where it records them.
+
+   ```sql
+   SELECT r2_key, size, content_sha256 FROM attachments
+   UNION ALL SELECT r2_key, byte_size, NULL FROM page_versions
+   UNION ALL SELECT r2_key, byte_size, content_hash FROM document_projections
+   UNION ALL SELECT r2_key, byte_size, content_hash FROM diagram_projections
+   UNION ALL SELECT thumbnail_r2_key, thumbnail_byte_size, thumbnail_hash FROM diagram_projections
+   UNION ALL
+   SELECT format('%s/%s/epochs/%d/current.bin', iif(kind = 'diagram', 'diagrams', 'documents'), id, content_epoch),
+          NULL, NULL
+     FROM pages
+    WHERE kind IN ('document', 'diagram')
+      AND (indexed_seq > 0 OR id IN (SELECT page_id FROM document_projections
+                                     UNION ALL SELECT page_id FROM diagram_projections));
+   ```
+
+   Then compare it with the live bucket:
+
+   ```sh
+   sqlite3 -tabs restored.db < r2-manifest.sql > manifest.tsv
+   rclone lsf -R --files-only --format ps --separator $'\t' "<live>" > bucket.tsv
+   awk -F '\t' 'FNR == NR { size[$1] = $2; next }
+     !($1 in size) { print "absent\t" $1; next }
+     $2 != "" && size[$1] != $2 { print "size\t" $1 }' bucket.tsv manifest.tsv > r2-problems.tsv
+   ```
+
+2. Copy each `absent` key from the newest R2 copy taken before the deletions you're undoing:
+
+   ```sh
+   awk -F '\t' '$1 == "absent" { print $2 }' r2-problems.tsv > absent.txt
+   rclone copy --ignore-existing --files-from absent.txt "<copy>" "<live>"
+   ```
+
+   Then list the bucket and compare again, into `r2-remaining.tsv` rather than `r2-problems.tsv`, which step 4 uses.
+   Copy the keys still absent from older copies, taking `absent.txt` from `r2-remaining.tsv`, until no copy has any.
+
+3. Replace each `size` key separately. The object under that key isn't the one D1 recorded. Find a copy whose object
+   has the recorded size and, where `manifest.tsv` has a SHA-256, the same digest. Replace only that key:
+   `rclone copyto "<copy>/<key>" "<live>/<key>"`.
+4. Check the digest of each key you put back, where `manifest.tsv` has one:
+
+   ```sh
+   awk -F '\t' 'FNR == NR { put[$2]; next } $3 != "" && ($1 in put)' r2-problems.tsv manifest.tsv |
+     while IFS=$'\t' read -r key size sha256; do
+       actual=$(rclone cat "<live>/${key}" | shasum -a 256 | cut -d ' ' -f 1)
+       [ "${actual}" = "${sha256}" ] || printf 'digest\t%s\n' "${key}"
+     done
+   ```
+
+   Replace a key that prints `digest` as in step 3. A key that no copy had prints `digest` too. A version, and an
+   attachment without a digest such as a multipart upload, can only be checked by size, and a `current.bin` only by
+   being there. Record the keys you put back that way as unverified.
+
+5. List as unrecoverable each key that no copy has with the recorded size and digest. In step 6 of
+   [Restart background writers](#restart-background-writers):
+   - Delete an unrecoverable attachment's record through the application, as
+     [Attachment object missing](#attachment-object-missing) says, and tell the page's owners.
+   - For a missing `current.bin`, follow [R2 current snapshot missing](#r2-current-snapshot-missing).
+   - For a missing projection or thumbnail, make its room compact, as that step describes: compaction writes new
+     ones. Escalate a missing version.
+6. Copy the rest of `assets/`, `documents/` and `diagrams/` without overwriting, for the objects the manifest leaves
+   out, such as image derivatives:
+
+   ```sh
+   for prefix in assets documents diagrams; do
+     rclone copy --ignore-existing "<copy>/${prefix}" "<live>/${prefix}"
+   done
+   ```
 
 ### Stop background writers
 
@@ -381,23 +680,28 @@ Workflow instances this restore paused as they are.
    `pause_ack=0`. It stays paused until here, so it can't run jobs while the release might still fail.
 6. Open access to operators only, for example by allowing their addresses through the edge block. Before enabling
    edits, check the restored data:
-   - Check that every restored reference resolves to an R2 object. Run the metadata check, then the content scan once
-     for each workspace, signed in as one of its owners. The content scan only reads D1 and R2, and takes the
-     canonical origin and the owner's session cookie, as `INTEGRITY_BASE_URL` and `INTEGRITY_SESSION_COOKIE`, from a
-     private env file outside the checkout.
+   - Handle the `-- review` lines from step 3 of [Reconcile with the live database](#reconcile-with-the-live-database),
+     and the unrecoverable keys from step 5 of [Put back and verify R2 objects](#put-back-and-verify-r2-objects).
+   - Run the metadata check, then the content scan once for each workspace, signed in as one of its owners. The
+     content scan only reads D1 and R2, and takes the canonical origin and the owner's session cookie, as
+     `INTEGRITY_BASE_URL` and `INTEGRITY_SESSION_COOKIE`, from a private env file outside the checkout.
 
      ```sh
      node scripts/integrity.mjs --metadata --remote --env production
      node --env-file=/absolute/path/integrity.env scripts/integrity.mjs --content
      ```
 
-     Copy back each object the scan reports as missing or the wrong size, under its original key, from an older R2
-     copy: `missing_attachment_object`, `attachment_size_mismatch`, `missing_version_object`,
-     `missing_projection_object`, and `canonical_content_incomplete` for a missing `current.bin`. Run the scan again
-     until only objects that no copy has remain. List those. Delete their attachment records through the
-     application, as [Attachment object missing](#attachment-object-missing) says, and tell the owners which pages
-     lost content. `canonical_revision_changed` is expected for a page whose room is ahead of the restored database.
+     The scan repeats only part of the R2 verification: it skips a projection whose snapshot doesn't match, and checks
+     a limited number of versions and attachments for each page. It must report no missing or wrong-size object
+     beyond the keys listed as unrecoverable. If it does, go back to
+     [Put back and verify R2 objects](#put-back-and-verify-r2-objects).
 
+   - Make each room that the scan reports as `canonical_revision_changed` compact. The page's projection in D1 doesn't
+     match its room's `current.bin`, and a room with nothing left to compact never rewrites its projection on its
+     own. Open the page as someone who can edit it, type a character and delete it, wait a minute, and scan again.
+     Escalate a page that the scan still reports after its room compacts. If no operator can edit a page, list it:
+     once traffic reopens, ask one of its editors to make any change, and scan until no page remains. Until then,
+     its search results and API reads show it as it was at the recovery point.
    - Verify full-text search and fuzzy title search for an existing page, and again after creating or renaming a
      page.
    - Check attachment authorization, and current and historical snapshot reads.
@@ -414,8 +718,9 @@ Workflow instances this restore paused as they are.
    pnpm wrangler queues resume-delivery cloudflare-realtime-notes-delivery --env production
    ```
 
-   - Terminate each instance you recorded as paused before D1 changed. Don't resume it: Workflows keep each
-     completed step's result outside D1, so a resumed instance would skip steps whose writes the restore took back.
+   - Terminate each instance you recorded as paused before D1 changed, unless it already reads `complete`, `errored`
+     or `terminated`. Don't resume it: Workflows keep each completed step's result outside D1, so a resumed instance
+     would skip steps whose writes the restore took back.
      - Cron then fails the running job of each instance that ended, or requeues a Slack capture on a fresh instance.
      - A queued job starts on a fresh instance.
      - Members can retry a failed job, which starts a new attempt from the restored inputs.
@@ -448,7 +753,8 @@ D1 is unchanged until you restore with Time Travel, or until step 2 of
 stop before then, undo only the controls this restore changed, in reverse order, and leave anything that was paused
 before it began. Skip the revision step and the coordinator reset: the database they correct hasn't changed.
 
-1. Resume each Workflow instance you paused that still reads `paused`. Its completed steps match the unchanged
+1. Wait until each Workflow instance you paused reads `paused` or has finished: one that reads `waitingForPause`
+   pauses once its current step ends. Then resume each that reads `paused`. Its completed steps match the unchanged
    database.
 2. Deploy the Worker revision already live with the cron expressions you recorded. Repeat the schedules read until it
    returns them.
@@ -458,8 +764,8 @@ before it began. Skip the revision step and the coordinator reset: the database 
 5. If the Deploy workflow was enabled before the restore, enable it again.
 6. Reopen application traffic.
 
-Delete the scratch databases `notes-restore-rehearsal` and `notes-pre-restore-check`. R2 is unchanged: keys are
-restored only after D1.
+Delete the scratch databases `notes-restore-rehearsal` and `notes-pre-restore-check`, and `pre-restore.sql` unless
+you keep it as a backup. R2 is unchanged: keys are restored only after D1.
 
 ### Restore one document to a prior version
 
@@ -546,7 +852,9 @@ take up to an hour if the first cleanup attempt fails.
 Rehearse a whole [restore](#restore-metadata-and-objects) in staging as well, with its names changed as
 [Stop background writers](#stop-background-writers) describes. Restore to a point in the middle of an import. Once
 the restore ends, its job must fail, or be requeued, and run again from the restored inputs. It must not resume
-where its Workflow instance left off.
+where its Workflow instance left off. After the recovery point and before the restore, also make a space private,
+remove a member, revoke a share link and restore a page from History. The reconcile step must keep each change, the
+page must open at its live epoch, and the removed member must be refused.
 
 ## AI writing history and connection keys
 
@@ -564,7 +872,7 @@ Back up platform intents, chunk manifests, publication generations, audit archiv
 
 ### Advance revisions after a D1 restore
 
-Run `scripts/realtime-after-d1-restore.sql` once for each restore, as step 6 of
+Run `scripts/realtime-after-d1-restore.sql` once for each restore, as step 7 of
 [Restore metadata and objects](#restore-metadata-and-objects): after migrations and before application traffic
 resumes. The restored database needs migration 0126 or later, which adds the `realtime_revocations` column the file
 writes. Each run reconnects every live connection, so don't repeat it for the same restore.
