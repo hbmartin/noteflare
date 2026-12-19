@@ -243,19 +243,20 @@ link or credential created after the recovery point stays lost, and its owner ad
 workspaces and users that the live database no longer has as the restore brought them back. Their rooms were deleted
 with them, so their content is the recovery point's too.
 
-1. Export the restored database, and load both exports into SQLite files on your machine. Keep the files as private
-   as the exports.
+1. Export the restored database, and load both exports into new SQLite files on your machine. Keep the files as
+   private as the exports. Start from new files on every attempt, and stop if any command reports an error.
 
    ```sh
+   rm -f restored.db live.db
    pnpm db:export --remote --output restored.sql
-   sqlite3 restored.db < restored.sql
-   sqlite3 live.db < pre-restore.sql
+   sqlite3 -bail restored.db < restored.sql
+   sqlite3 -bail live.db < pre-restore.sql
    ```
 
 2. Save the query below as `reconcile.sql` beside them, and generate the changes:
 
    ```sh
-   sqlite3 restored.db < reconcile.sql > reconcile-changes.sql
+   sqlite3 -bail restored.db < reconcile.sql > reconcile-changes.sql
    ```
 
    If it reports that the two sides of an `EXCEPT` have different numbers of columns, the two databases have
@@ -274,19 +275,22 @@ with them, so their content is the recovery point's too.
      FROM pages r JOIN live.pages l USING (id) WHERE l.content_epoch > r.content_epoch;
    SELECT format('-- review: page %s has epoch %d, above the live database''s %d', r.id, r.content_epoch, l.content_epoch)
      FROM pages r JOIN live.pages l USING (id) WHERE l.content_epoch < r.content_epoch;
-   SELECT format('-- review: page %s is in space %s; the live database had it in space %s%s', r.id, r.space_id,
-                 l.space_id, iif(l.space_id IN (SELECT id FROM spaces), '', ', which the restored database lacks'))
-     FROM pages r JOIN live.pages l USING (id) WHERE r.space_id IS NOT l.space_id;
+   SELECT format('-- review: page %s; the live database had it in space %s, under %s, %s', r.id, l.space_id,
+                 coalesce(l.parent_id, 'no parent'), iif(l.archived_at IS NULL, 'not archived', 'archived'))
+     FROM pages r JOIN live.pages l USING (id)
+    WHERE (r.space_id, r.parent_id, r.archived_at IS NULL) IS NOT (l.space_id, l.parent_id, l.archived_at IS NULL);
 
    -- Who can open a space and its pages.
    SELECT format('UPDATE spaces SET visibility = %Q WHERE id = %Q;', l.visibility, r.id)
      FROM spaces r JOIN live.spaces l USING (id) WHERE r.visibility <> l.visibility;
+   -- Promote owners first: a workspace must keep one at every step.
+   SELECT format('UPDATE workspace_members SET role = %Q WHERE workspace_id = %Q AND user_id = %Q;',
+                 l.role, r.workspace_id, r.user_id)
+     FROM workspace_members r JOIN live.workspace_members l USING (workspace_id, user_id)
+    WHERE r.role <> l.role ORDER BY l.role <> 'owner';
    SELECT format('DELETE FROM workspace_members WHERE workspace_id = %Q AND user_id = %Q;', r.workspace_id, r.user_id)
      FROM workspace_members r LEFT JOIN live.workspace_members l USING (workspace_id, user_id)
     WHERE l.user_id IS NULL AND r.workspace_id IN live_workspace;
-   SELECT format('UPDATE workspace_members SET role = %Q WHERE workspace_id = %Q AND user_id = %Q;',
-                 l.role, r.workspace_id, r.user_id)
-     FROM workspace_members r JOIN live.workspace_members l USING (workspace_id, user_id) WHERE r.role <> l.role;
    SELECT format('DELETE FROM space_members WHERE space_id = %Q AND user_id = %Q;', r.space_id, r.user_id)
      FROM space_members r LEFT JOIN live.space_members l USING (space_id, user_id)
     WHERE l.user_id IS NULL AND r.space_id IN (SELECT id FROM live.spaces);
@@ -300,7 +304,8 @@ with them, so their content is the recovery point's too.
     WHERE l.id IS NULL AND r.workspace_id IN live_workspace;
    SELECT format('UPDATE share_links SET (revoked_at, revoked_by, password_hash, expires_at, include_subpages, '
                  || 'allow_indexing, access_generation) = (%s, %s, %s, %s, %d, %d, %d) WHERE id = %Q;',
-                 quote(l.revoked_at), quote(l.revoked_by), quote(l.password_hash), quote(l.expires_at),
+                 quote(l.revoked_at), iif(l.revoked_by IN (SELECT id FROM user), quote(l.revoked_by), 'NULL'),
+                 quote(l.password_hash), quote(l.expires_at),
                  l.include_subpages, l.allow_indexing, l.access_generation, r.id)
      FROM share_links r JOIN live.share_links l USING (id)
     WHERE (r.revoked_at, r.password_hash, r.expires_at, r.include_subpages, r.allow_indexing, r.access_generation)
@@ -335,9 +340,15 @@ with them, so their content is the recovery point's too.
                  integration_id, root_page_id)
      FROM (SELECT * FROM integration_grants EXCEPT SELECT * FROM live.integration_grants)
     WHERE integration_id IN workspace_integration;
-   SELECT format('UPDATE webhook_subscriptions SET status = %Q WHERE id = %Q;', coalesce(l.status, 'deleted'), r.id)
-     FROM webhook_subscriptions r LEFT JOIN live.webhook_subscriptions l USING (id)
-    WHERE r.status IS NOT coalesce(l.status, 'deleted') AND r.integration_id IN workspace_integration;
+   -- A webhook is never turned on: one that differs from its live row is paused, or deleted.
+   SELECT format('UPDATE webhook_subscriptions SET status = %Q WHERE id = %Q;', target, id)
+     FROM (SELECT r.id, r.status,
+                  CASE WHEN coalesce(l.status, 'deleted') = 'deleted' THEN 'deleted'
+                       WHEN (r.url, r.events_json, r.status) IS (l.url, l.events_json, l.status) THEN r.status
+                       ELSE 'paused' END target
+             FROM webhook_subscriptions r LEFT JOIN live.webhook_subscriptions l USING (id)
+            WHERE r.status <> 'deleted' AND r.integration_id IN workspace_integration)
+    WHERE status <> target;
    SELECT format('DELETE FROM oauth_grants WHERE id = %Q;', id)
      FROM (SELECT * FROM oauth_grants EXCEPT SELECT * FROM live.oauth_grants) WHERE workspace_id IN live_workspace;
    SELECT format('DELETE FROM oauth_access_tokens WHERE token_hash = %Q;', token_hash)
@@ -402,7 +413,8 @@ with them, so their content is the recovery point's too.
    - A workspace or space member the live database lacks is removed. The others take their live role.
    - A share link the live database lacks is deleted. The others take its revocation, password, expiry and scope.
    - A publication or public form that the live database lacks, or has inactive, is deactivated.
-   - An integration takes its live revocation and permissions, and a webhook its live status, or `deleted`.
+   - An integration takes its live revocation and permissions. A webhook that differs from its live row is paused,
+     or deleted if the live database deleted it. None is turned back on.
    - Sessions, accounts, passkeys, two-factor settings, recovery codes, sign-in identities, Slack user links and
      Slack channel subscriptions that the live database lacks are deleted. An account takes its live password, a
      passkey its live counter, and a two-factor setting its live secret.
@@ -410,10 +422,11 @@ with them, so their content is the recovery point's too.
    - Invitations, integration tokens and page grants, publication pages, OAuth grants, tokens and codes, trusted
      browsers and verification tokens are deleted, unless the live database has the identical row.
 
-   Lines that start with `-- review` are what it can't change safely. Handle them in step 6 of
-   [Restart background writers](#restart-background-writers), before traffic reopens:
-   - A page that the live database had in another space: move it there through the application. If the restored
-     database lacks that space, move the page to a private space whose members are that space's live members.
+   Lines that start with `-- review` are what it can't change safely. Handle them in step 1 of
+   [Restart background writers](#restart-background-writers), before cron and the coordinator start again:
+   - A page moved or archived after the recovery point: a share of its old parent, or the old parent's space, would
+     reach it again. Through the application, move it, and archive or unarchive it, to match the live database. If
+     the restored database lacks the live space or parent page, archive the page and tell its owners.
    - A page whose restored epoch is above the live one: escalate. An epoch only grows, so one of the exports is
      wrong.
 
@@ -427,8 +440,11 @@ with them, so their content is the recovery point's too.
 
    The last command must print only the `-- review` lines. The database's triggers run as they do for the
    application: removing a member or changing a role reaches the rooms as a live-access change, and the database still
-   refuses to remove a workspace's last owner. If wrangler reports an error, resolve the row it names, and repeat
-   from step 1. A fresh export generates only what's still needed.
+   refuses to remove a workspace's last owner, with `final_owner`. If the owners the live database has all joined
+   after the recovery point, delete the statement that removes or demotes the restored owner, and transfer ownership
+   through the application in step 1 of [Restart background writers](#restart-background-writers). If wrangler
+   reports any other error, resolve the row it names, and repeat from step 1. A fresh export generates only what's
+   still needed.
 
 ### Put back and verify R2 objects
 
@@ -441,6 +457,9 @@ Never overwrite an object because a copy has the same key:
 
 - A room owns its `current.bin` and rewrites it (see [What a restore rolls back](#what-a-restore-rolls-back)).
 - Every other key is written once and never changes, so an existing object is replaced only when it's proven wrong.
+
+Pass `-M` to every copy, so objects keep their metadata: the integrity scan compares a `current.bin`'s `sequence`
+metadata with its projection.
 
 1. List every key the restored database references, from the local copy that step 5 reconciled. Save the query as
    `r2-manifest.sql`. It lists each key with the size and SHA-256 that D1 records, where it records them.
@@ -463,54 +482,48 @@ Never overwrite an object because a copy has the same key:
    Then compare it with the live bucket:
 
    ```sh
-   sqlite3 -tabs restored.db < r2-manifest.sql > manifest.tsv
-   rclone lsf -R --files-only --format ps --separator $'\t' "<live>" > bucket.tsv
-   awk -F '\t' 'FNR == NR { size[$1] = $2; next }
-     !($1 in size) { print "absent\t" $1; next }
-     $2 != "" && size[$1] != $2 { print "size\t" $1 }' bucket.tsv manifest.tsv > r2-problems.tsv
+   sqlite3 -bail -tabs restored.db < r2-manifest.sql > manifest.tsv
+   rclone lsf -R --files-only --format ps --separator $'\t' "<live>" > bucket.tsv &&
+     awk -F '\t' 'FILENAME == "bucket.tsv" { size[$1] = $2; next }
+       !($1 in size) { print "absent\t" $1; next }
+       $2 != "" && size[$1] != $2 { print "size\t" $1 }' bucket.tsv manifest.tsv > r2-problems.tsv
    ```
 
-2. Copy each `absent` key from the newest R2 copy taken before the deletions you're undoing:
+2. Copy each `absent` key from the newest R2 copy taken before the deletions you're undoing. Then compare again, and
+   copy the keys still absent from older copies, until none is left or no copy has them.
 
    ```sh
    awk -F '\t' '$1 == "absent" { print $2 }' r2-problems.tsv > absent.txt
-   rclone copy --ignore-existing --files-from absent.txt "<copy>" "<live>"
+   rclone copy -M --ignore-existing --files-from absent.txt "<copy>" "<live>"
    ```
-
-   Then list the bucket and compare again, into `r2-remaining.tsv` rather than `r2-problems.tsv`, which step 4 uses.
-   Copy the keys still absent from older copies, taking `absent.txt` from `r2-remaining.tsv`, until no copy has any.
 
 3. Replace each `size` key separately. The object under that key isn't the one D1 recorded. Find a copy whose object
    has the recorded size and, where `manifest.tsv` has a SHA-256, the same digest. Replace only that key:
-   `rclone copyto "<copy>/<key>" "<live>/<key>"`.
-4. Check the digest of each key you put back, where `manifest.tsv` has one:
+   `rclone copyto -M "<copy>/<key>" "<live>/<key>"`.
+4. Check the digest of every object D1 records one for: attachments that have one, projections and thumbnails.
 
    ```sh
-   awk -F '\t' 'FNR == NR { put[$2]; next } $3 != "" && ($1 in put)' r2-problems.tsv manifest.tsv |
-     while IFS=$'\t' read -r key size sha256; do
-       actual=$(rclone cat "<live>/${key}" | shasum -a 256 | cut -d ' ' -f 1)
-       [ "${actual}" = "${sha256}" ] || printf 'digest\t%s\n' "${key}"
-     done
+   awk -F '\t' '$3 != ""' manifest.tsv | while IFS=$'\t' read -r key size sha256; do
+     actual=$(rclone cat "<live>/${key}" | shasum -a 256 | cut -d ' ' -f 1)
+     [ "${actual}" = "${sha256}" ] || printf 'digest\t%s\n' "${key}"
+   done
    ```
 
-   Replace a key that prints `digest` as in step 3. A key that no copy had prints `digest` too. A version, and an
-   attachment without a digest such as a multipart upload, can only be checked by size, and a `current.bin` only by
-   being there. Record the keys you put back that way as unverified.
+   Replace a key that prints `digest` as in step 3. Versions, attachments without a digest, such as multipart
+   uploads, and `current.bin` can only be checked by size or by being there.
 
-5. List as unrecoverable each key that no copy has with the recorded size and digest. In step 6 of
-   [Restart background writers](#restart-background-writers):
-   - Delete an unrecoverable attachment's record through the application, as
+5. List as unrecoverable each key that no copy has with the recorded size and digest.
+   - Delete an unrecoverable attachment's record through the application in step 1 of
+     [Restart background writers](#restart-background-writers), as
      [Attachment object missing](#attachment-object-missing) says, and tell the page's owners.
    - For a missing `current.bin`, follow [R2 current snapshot missing](#r2-current-snapshot-missing).
-   - For a missing projection or thumbnail, make its room compact, as that step describes: compaction writes new
-     ones. Escalate a missing version.
-6. Copy the rest of `assets/`, `documents/` and `diagrams/` without overwriting, for the objects the manifest leaves
-   out, such as image derivatives:
+   - For a missing projection or thumbnail, make its room compact in step 7 of Restart: compaction writes new ones.
+     Escalate a missing version.
+6. Copy everything else the live bucket lacks, for the objects the manifest leaves out, such as image derivatives,
+   job artifacts and change checkpoints. Leave out `current.bin`: only rooms and step 2 write those.
 
    ```sh
-   for prefix in assets documents diagrams; do
-     rclone copy --ignore-existing "<copy>/${prefix}" "<live>/${prefix}"
-   done
+   rclone copy -M --ignore-existing --exclude '**/current.bin' "<copy>" "<live>"
    ```
 
 ### Stop background writers
@@ -536,9 +549,12 @@ release. The platform staging deployment, `cloudflare-realtime-notes-platform-st
 that Worker and no GitHub workflow releases it. Before using this procedure there, change every name, and replace the
 release steps with that deployment's own release.
 
-1. Block application traffic that can write to D1 at the edge, but keep `GET /api/health` reachable on the canonical
-   origin. It only reads D1, and the release's health check requests it: blocking the whole hostname makes the
-   restart's release fail.
+1. Block all traffic at the edge to both Workers: the application on its canonical origin, and the public Worker,
+   `cloudflare-realtime-notes-public`, which serves shares, publications and forms on its own hostnames. Reads
+   matter as well as writes: from the moment D1 is restored until access is reconciled, D1 grants the recovery
+   point's access to rooms that hold newer content. Keep only `GET /api/health` reachable on the canonical origin.
+   It only reads D1, and the release's health check requests it: blocking the whole hostname makes the restart's
+   release fail.
 2. Stop releases, and let the releases already started settle. First record whether the Deploy workflow is enabled.
 
    ```sh
@@ -625,20 +641,26 @@ release steps with that deployment's own release.
    - In the first listing, record the instances that are already `paused` or `waitingForPause` as not this
      restore's. Leave them as they are, now and when the restore ends.
    - Pause each instance whose status is `queued`, `running` or `waiting`, and record it as paused before D1 changed.
-   - List again and pause anything new. Stop once two listings in a row have nothing new to pause, and every
-     instance you paused reads `paused` or has finished. An instance pauses once its current step ends.
+   - List again and pause anything new. Stop once two listings in a row have nothing new to pause, and no instance
+     reads `waitingForPause`, whoever paused it. An instance in that state is still finishing its current step.
 
 Until the restart, every deployment keeps `triggers.crons` set to `[]`, including one that binds a replacement
-database. Traffic stays blocked, the queues and Workflow instances this restore paused stay paused, and the
-coordinator stays paused until the restart releases it.
+database. Traffic to both Workers stays blocked, the queues and Workflow instances this restore paused stay paused,
+and the coordinator stays paused until the restart releases it.
 
 ### Restart background writers
 
 Restart once the restore is complete: revisions are advanced, and the coordinator has applied its reset but is still
-paused. Until step 7, keep application traffic blocked, apart from operators in step 6, and keep the queues and
+paused. Until step 8, keep traffic to both Workers blocked, apart from operators from step 1, and keep the queues and
 Workflow instances this restore paused as they are.
 
-1. After a switch to a restored database, merge the pull request with the `wrangler.jsonc` change. Then note the
+1. Open access to operators only, for example by allowing their addresses through the edge block. While cron, the
+   queues, Workflows and the coordinator are still paused, resolve what the restore couldn't change in SQL, so
+   nothing they send goes out under access the live database didn't have:
+   - the `-- review` lines from step 3 of [Reconcile with the live database](#reconcile-with-the-live-database), and
+     any ownership transfer from its step 4;
+   - the unrecoverable attachments from step 5 of [Put back and verify R2 objects](#put-back-and-verify-r2-objects).
+2. After a switch to a restored database, merge the pull request with the `wrangler.jsonc` change. Then note the
    commit the release must deploy:
 
    ```sh
@@ -646,7 +668,7 @@ Workflow instances this restore paused as they are.
    git rev-parse origin/main
    ```
 
-2. Start releases again and release `main`. Take the run from the dispatch itself: when its output isn't a terminal,
+3. Start releases again and release `main`. Take the run from the dispatch itself: when its output isn't a terminal,
    `gh workflow run` prints only the URL of the run it created. Don't use `gh run list` here: it can return an
    earlier run, or someone else's.
 
@@ -658,30 +680,27 @@ Workflow instances this restore paused as they are.
    ```
 
    If the dispatch prints no URL, find the run in the repository's Actions tab by its `workflow_dispatch` event, its
-   start time and the commit from step 1, and use its ID in place of `${run_url##*/}`. If the `production`
+   start time and the commit from step 2, and use its ID in place of `${run_url##*/}`. If the `production`
    environment asks for approval, approve the run.
 
-3. Confirm that this run deployed that commit.
+4. Confirm that this run deployed that commit.
 
    ```sh
    gh run view "${run_url##*/}" --json headSha,conclusion,jobs \
      --jq '{headSha, conclusion, deploy: [.jobs[] | select(.name == "Deploy to production") | .conclusion]}'
    ```
 
-   `headSha` must be the commit from step 1, and the `Deploy to production` job must have concluded `success`. A
+   `headSha` must be the commit from step 2, and the `Deploy to production` job must have concluded `success`. A
    run whose gate skipped the deployment also concludes `success`, but without that job.
 
-4. Confirm that the release took effect. Repeat the schedules read from step 3 of
+5. Confirm that the release took effect. Repeat the schedules read from step 3 of
    [Stop background writers](#stop-background-writers): it must return the cron triggers in `wrangler.jsonc`, the
    schedule you settled on there. The live `DB` binding must match `d1 info` and `wrangler.jsonc`, checked with the
    commands in step 2 of [Restore metadata and objects](#restore-metadata-and-objects).
-5. Release the coordinator's pause with step 3 of
+6. Release the coordinator's pause with step 3 of
    [Pause and reset the platform coordinator](#pause-and-reset-the-platform-coordinator), and wait for
    `pause_ack=0`. It stays paused until here, so it can't run jobs while the release might still fail.
-6. Open access to operators only, for example by allowing their addresses through the edge block. Before enabling
-   edits, check the restored data:
-   - Handle the `-- review` lines from step 3 of [Reconcile with the live database](#reconcile-with-the-live-database),
-     and the unrecoverable keys from step 5 of [Put back and verify R2 objects](#put-back-and-verify-r2-objects).
+7. Before enabling edits, check the restored data:
    - Run the metadata check, then the content scan once for each workspace, signed in as one of its owners. The
      content scan only reads D1 and R2, and takes the canonical origin and the owner's session cookie, as
      `INTEGRITY_BASE_URL` and `INTEGRITY_SESSION_COOKIE`, from a private env file outside the checkout.
@@ -696,12 +715,13 @@ Workflow instances this restore paused as they are.
      beyond the keys listed as unrecoverable. If it does, go back to
      [Put back and verify R2 objects](#put-back-and-verify-r2-objects).
 
-   - Make each room that the scan reports as `canonical_revision_changed` compact. The page's projection in D1 doesn't
-     match its room's `current.bin`, and a room with nothing left to compact never rewrites its projection on its
-     own. Open the page as someone who can edit it, type a character and delete it, wait a minute, and scan again.
-     Escalate a page that the scan still reports after its room compacts. If no operator can edit a page, list it:
-     once traffic reopens, ask one of its editors to make any change, and scan until no page remains. Until then,
-     its search results and API reads show it as it was at the recovery point.
+   - Make a room compact for each page the scan reports as `canonical_revision_changed`, or as
+     `canonical_content_incomplete` when its `current.bin` isn't among the unrecoverable keys. The page's projection
+     in D1 is missing or doesn't match its room's `current.bin`, and a room with nothing left to compact never
+     rewrites its projection on its own. Open the page as someone who can edit it, type a character and delete it,
+     wait a minute, and scan again. Escalate a page that the scan still reports after its room compacts. If no
+     operator can edit a page, list it: once traffic reopens, ask one of its editors to make any change, and scan
+     until no page remains. Until then, its search results and API reads show it as it was at the recovery point.
    - Verify full-text search and fuzzy title search for an existing page, and again after creating or renaming a
      page.
    - Check attachment authorization, and current and historical snapshot reads.
@@ -710,7 +730,7 @@ Workflow instances this restore paused as they are.
 
    Then work through [Recovery validation](#recovery-validation).
 
-7. End the pauses this restore made, then reopen application traffic.
+8. End the pauses this restore made, then reopen traffic to both Workers.
 
    ```sh
    pnpm wrangler workflows instances terminate cloudflare-realtime-notes-jobs <instance id>
@@ -730,7 +750,7 @@ Workflow instances this restore paused as they are.
      read from step 3 of [Stop background writers](#stop-background-writers).
    - Leave alone the instances and queues that were paused before the restore began.
 
-8. If the Deploy workflow was disabled before the restore, disable it again.
+9. If the Deploy workflow was disabled before the restore, disable it again.
 
 If the release fails, cron may already be running. The release applies migrations, then uploads the application
 Worker, which brings back the checked-in cron. Only after that does it upload the public Worker, run the health check
@@ -744,7 +764,7 @@ coordinator is still paused. Before you retry:
 - Keep traffic blocked, the queues and instances this restore paused as they are, and fix the release. If the health
   check failed, confirm that the edge block lets `GET /api/health` through on the canonical origin.
 
-Then repeat steps 2 to 4 with a new dispatch. Don't restore cron by hand: the next release replaces it.
+Then repeat steps 3 to 5 with a new dispatch. Don't restore cron by hand: the next release replaces it.
 
 ### Cancel before D1 changes
 
@@ -762,7 +782,7 @@ before it began. Skip the revision step and the coordinator reset: the database 
    [Pause and reset the platform coordinator](#pause-and-reset-the-platform-coordinator), without requesting a reset.
 4. Resume delivery on each queue this restore paused, if it still reads as paused.
 5. If the Deploy workflow was enabled before the restore, enable it again.
-6. Reopen application traffic.
+6. Reopen traffic to both Workers.
 
 Delete the scratch databases `notes-restore-rehearsal` and `notes-pre-restore-check`, and `pre-restore.sql` unless
 you keep it as a backup. R2 is unchanged: keys are restored only after D1.
