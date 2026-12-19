@@ -1,15 +1,13 @@
 import type { usePageTitleDraft } from "./page-title-draft";
 import type { RefusedTitle } from "./title-state";
 
-type Title = ReturnType<typeof usePageTitleDraft>;
-
 export function PageTitleField({
   title,
   readOnly,
   canSave,
   diagram = false,
 }: {
-  title: Title;
+  title: ReturnType<typeof usePageTitleDraft>;
   readOnly: boolean;
   canSave: boolean;
   diagram?: boolean;
@@ -92,7 +90,7 @@ function UnsavedTitleNotice({
 }: {
   unsaved: RefusedTitle;
   /** What the title field shows. Saving the refused title is offered only over the saved title. */
-  shown: Title["unsavedShown"];
+  shown: ReturnType<typeof usePageTitleDraft>["unsavedShown"];
   canSave: boolean;
   onSave: () => void;
   onDiscard: () => void;
