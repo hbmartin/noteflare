@@ -8,6 +8,7 @@ import type { ClientMemberContext } from "../shared/types";
 import { ApiClientError } from "./api";
 import { createCollaboration, OfflineStorageTimeoutError } from "./collaboration";
 import { EditorPage } from "./EditorPage";
+import { EditorUploads } from "./editor-uploads";
 import type { WritingLaunchRequest } from "./writing-target";
 import * as Y from "yjs";
 import { UnsupportedCodeContentError } from "y-prosemirror";
@@ -377,6 +378,92 @@ describe("EditorPage close reconciliation", () => {
     await vi.waitFor(() => expect(onPageChanged).toHaveBeenCalledWith(unlocked, expect.any(Number)), {
       timeout: 3_000,
     });
+  });
+
+  it("preserves a pending upload across an inconclusive lock check until Retry confirms the unlock", async () => {
+    const locked = { ...page, lock: { at: 1, by: "user" } };
+    const unlocked = { ...page, revision: page.revision + 1 };
+    const ready = vi.spyOn(EditorUploads.prototype, "setReady");
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    let signal: AbortSignal | null | undefined;
+    let checks = 0;
+    mocks.api.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path === `/api/pages/${page.id}/attachments`) {
+        signal = init?.signal;
+        await pending;
+        return { attachment: { id: "attachment", mime: "text/plain" } };
+      }
+      if (path === `/api/pages/${page.id}` && ++checks === 1) throw new TypeError("Lost metadata reply");
+      return { page: unlocked };
+    });
+    const props = {
+      member,
+      onPageChanged: vi.fn(),
+      onPageUnavailable: vi.fn(),
+      onAccessDenied: vi.fn(),
+      onSelectPage: vi.fn(),
+      backlinksRevision: 0,
+    };
+    const view = render(<EditorPage {...props} page={locked} />);
+    await act(async () => Promise.resolve());
+    await advanceRetry(0);
+    await act(async () =>
+      mocks.handlers.get("custom-message")!(
+        JSON.stringify({ type: "page-lock", locked: false, revision: unlocked.revision }),
+      ),
+    );
+    const manager = ready.mock.contexts.at(-1) as EditorUploads;
+    const file = new File(["text"], "document.txt", { type: "text/plain" });
+    const settled = vi.fn();
+    const uploaded = manager.upload(file, "block");
+    void uploaded.then(settled);
+    await advanceRetry(1_000);
+    expect(screen.getByLabelText("Page title")).toHaveAttribute("readonly");
+    expect(signal?.aborted).toBe(false);
+    await act(async () => finish());
+    expect(settled).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await advanceRetry(1_000);
+    expect(props.onPageChanged).toHaveBeenCalledWith(unlocked, expect.any(Number));
+    view.rerender(<EditorPage {...props} page={unlocked} />);
+    expect(await uploaded).toBe("/api/attachments/attachment");
+    expect(checks).toBe(2);
+
+    // A confirmed lock still discards the local placeholder.
+    mocks.api.mockImplementationOnce(() => new Promise(() => {}));
+    const second = manager.upload(file, "second");
+    act(() => mocks.handlers.get("custom-message")!(JSON.stringify({ type: "page-lock", locked: true, revision: 3 })));
+    expect(await second).toBe("");
+  });
+
+  it("preserves pending document changes when a lock read reveals a new epoch", async () => {
+    const restored = { ...page, revision: 2, contentEpoch: 2 };
+    const onPageChanged = vi.fn();
+    mocks.api.mockResolvedValue({ page: restored });
+    render(
+      <EditorPage
+        page={page}
+        member={member}
+        onPageChanged={onPageChanged}
+        onPageUnavailable={vi.fn()}
+        onAccessDenied={vi.fn()}
+        onSelectPage={vi.fn()}
+        backlinksRevision={0}
+      />,
+    );
+    await act(async () => Promise.resolve());
+    await advanceRetry(0);
+    mocks.unsynced = true;
+    act(() => mocks.handlers.get("custom-message")!(JSON.stringify({ type: "page-lock", locked: true, revision: 2 })));
+    await advanceRetry(1_000);
+    expect(onPageChanged).toHaveBeenCalledWith(restored, expect.any(Number));
+    expect(mocks.provider.disconnect).toHaveBeenCalled();
+    expect(JSON.parse(localStorage.getItem("notes:recovery:user-1:workspace-1:page-1") ?? "null")).toMatchObject([
+      { reason: "epoch", epoch: 1 },
+    ]);
   });
 
   it("shows the saved title after a conflicting change and saves the refused title only when asked", async () => {
