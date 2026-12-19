@@ -1333,8 +1333,9 @@ export function EditorPage({
           {title.unsaved && (
             <UnsavedTitleNotice
               unsaved={title.unsaved}
-              ready={title.retryReady}
-              canSave={editable && !taskList}
+              shown={title.unsavedShown}
+              // A room can report an unlock before metadata reaches it, and saving would send the locked revision.
+              canSave={editable && !taskList && !page.lock}
               onSave={() => title.retry()}
               onDiscard={() => title.discard()}
             />

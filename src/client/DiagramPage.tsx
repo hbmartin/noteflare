@@ -1386,7 +1386,7 @@ export function DiagramPage({
           {title.unsaved ? (
             <UnsavedTitleNotice
               unsaved={title.unsaved}
-              ready={title.retryReady}
+              shown={title.unsavedShown}
               canSave={titleWritable}
               onSave={() => title.retry()}
               onDiscard={() => title.discard()}

@@ -423,6 +423,47 @@ describe("EditorPage close reconciliation", () => {
     expect(screen.queryByText(/The page changed before/)).not.toBeInTheDocument();
   });
 
+  it("offers to save a title the lock refused only once metadata reaches the room's unlock", async () => {
+    const locked = { ...page, revision: page.revision + 1, lock: { at: 1, by: "user" } };
+    const unlocked = { ...page, revision: page.revision + 2, lock: null };
+    const saves: Array<{ title: string; revision: number }> = [];
+    mocks.api.mockImplementation(async (_path: string, init?: RequestInit) => {
+      if (init?.method !== "PATCH") return { page: locked };
+      saves.push(JSON.parse(String(init.body)) as { title: string; revision: number });
+      throw new ApiClientError(409, "page_locked", "This page is locked. Unlock it to edit.");
+    });
+    const props = {
+      member,
+      onPageChanged: vi.fn(),
+      onPageUnavailable: vi.fn(),
+      onAccessDenied: vi.fn(),
+      onSelectPage: vi.fn(),
+      backlinksRevision: 0,
+    };
+    const view = render(<EditorPage {...props} page={page} />);
+    await act(async () => Promise.resolve());
+    const title = screen.getByRole("textbox", { name: "Page title" });
+    fireEvent.change(title, { target: { value: "Mine" } });
+    await act(async () => fireEvent.blur(title));
+    view.rerender(<EditorPage {...props} page={locked} />);
+    expect(screen.getByText(/The page was locked before your title “Mine” was saved/)).toBeVisible();
+    const saveMine = () => screen.getByRole("button", { name: "Save my title" });
+    expect(saveMine()).toBeDisabled();
+
+    // The room's unlock makes the page writable, but metadata still has the locked revision.
+    await act(async () =>
+      mocks.handlers.get("custom-message")!(
+        JSON.stringify({ type: "page-lock", locked: false, revision: unlocked.revision }),
+      ),
+    );
+    expect(title).not.toHaveAttribute("readonly");
+    expect(saveMine()).toBeDisabled();
+
+    view.rerender(<EditorPage {...props} page={unlocked} />);
+    expect(saveMine()).toBeEnabled();
+    expect(saves).toHaveLength(1);
+  });
+
   it("offers a personal reading mode only while the page is writable", async () => {
     mocks.api.mockResolvedValue({ page });
     const props = {

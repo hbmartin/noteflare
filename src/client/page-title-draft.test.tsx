@@ -118,16 +118,16 @@ it("offers to save a refused title only once the page shows the saved metadata",
   act(() => view.result.current.change("Mine"));
   await act(async () => view.result.current.save());
   expect(view.result.current.unsaved?.value).toBe("Mine");
-  expect(view.result.current.retryReady).toBe(false);
+  expect(view.result.current.unsavedShown).toBe("loading");
   act(() => view.result.current.retry());
   expect(sent()).toHaveLength(1);
 
   const latest = { ...page, revision: 4, title: "Elsewhere" };
   await act(async () => reload.resolve({ page: latest }));
   // The reload has answered, but the page has yet to show it.
-  expect(view.result.current.retryReady).toBe(false);
+  expect(view.result.current.unsavedShown).toBe("loading");
   view.rerender({ current: latest });
-  expect(view.result.current.retryReady).toBe(true);
+  expect(view.result.current.unsavedShown).toBe("saved");
 });
 
 it("falls back to any newer metadata when the saved metadata cannot be loaded", async () => {
@@ -138,7 +138,93 @@ it("falls back to any newer metadata when the saved metadata cannot be loaded", 
   const view = renderHook(({ current }) => usePageTitleDraft(current, vi.fn()), { initialProps: { current: page } });
   act(() => view.result.current.change("Mine"));
   await act(async () => view.result.current.save());
-  expect(view.result.current.retryReady).toBe(false);
+  expect(view.result.current.unsavedShown).toBe("loading");
   view.rerender({ current: { ...page, revision: 2, title: "Elsewhere" } });
-  expect(view.result.current.retryReady).toBe(true);
+  expect(view.result.current.unsavedShown).toBe("saved");
+});
+
+it("sends a queued title from the revision its predecessor committed, not a later one the answer carries", async () => {
+  const first = deferred<{ page: Page }>();
+  vi.mocked(api)
+    .mockImplementationOnce(() => first.promise)
+    .mockResolvedValueOnce({ page: { ...page, revision: 6, title: "Second" } });
+  const { result } = renderHook(() => usePageTitleDraft(page, vi.fn()));
+  act(() => result.current.change("First"));
+  act(() => result.current.save());
+  act(() => result.current.change("Second"));
+  act(() => result.current.save());
+
+  // Another editor saved right after this one, and the answer was read after that.
+  await act(async () => first.resolve({ page: { ...page, revision: 5, title: "Someone else's" } }));
+  expect(sent()).toEqual([
+    { title: "First", revision: 1 },
+    { title: "Second", revision: 2 },
+  ]);
+});
+
+it("sends the title saved during a save, and keeps text typed after it in the field", async () => {
+  const first = deferred<{ page: Page }>();
+  vi.mocked(api)
+    .mockImplementationOnce(() => first.promise)
+    .mockResolvedValueOnce({ page: { ...page, revision: 3, title: "Second" } });
+  const { result } = renderHook(() => usePageTitleDraft(page, vi.fn()));
+  act(() => result.current.change("First"));
+  act(() => result.current.save());
+  act(() => result.current.change("Second"));
+  act(() => result.current.save());
+  act(() => result.current.change("Thi"));
+
+  await act(async () => first.resolve({ page: { ...page, revision: 2, title: "First" } }));
+  expect(sent()).toEqual([
+    { title: "First", revision: 1 },
+    { title: "Second", revision: 2 },
+  ]);
+  expect(result.current.value).toBe("Thi");
+
+  // The text typed meanwhile continues from the queued save's revision.
+  vi.mocked(api).mockResolvedValueOnce({ page: { ...page, revision: 4, title: "Third" } });
+  act(() => result.current.change("Third"));
+  await act(async () => result.current.save());
+  expect(sent().at(-1)).toEqual({ title: "Third", revision: 3 });
+});
+
+it("sends a queued title that puts back the title from before the save in flight", async () => {
+  const first = deferred<{ page: Page }>();
+  vi.mocked(api)
+    .mockImplementationOnce(() => first.promise)
+    .mockResolvedValueOnce({ page: { ...page, revision: 3 } });
+  const { result } = renderHook(() => usePageTitleDraft(page, vi.fn()));
+  act(() => result.current.change("First"));
+  act(() => result.current.save());
+  act(() => result.current.change(page.title));
+  act(() => result.current.save());
+
+  // The page still shows its old title, which the save in flight has replaced.
+  await act(async () => first.resolve({ page: { ...page, revision: 2, title: "First" } }));
+  expect(sent()).toEqual([
+    { title: "First", revision: 1 },
+    { title: page.title, revision: 2 },
+  ]);
+});
+
+it("sends nothing queued after a refusal, and keeps the newer title in the field", async () => {
+  const first = deferred<{ page: Page }>();
+  vi.mocked(api).mockImplementation((_path, init) =>
+    init?.method === "PATCH" ? first.promise : Promise.resolve({ page: { ...page, revision: 2, title: "Elsewhere" } }),
+  );
+  const view = renderHook(({ current }) => usePageTitleDraft(current, vi.fn()), { initialProps: { current: page } });
+  act(() => view.result.current.change("First"));
+  act(() => view.result.current.save());
+  act(() => view.result.current.change("Second"));
+  act(() => view.result.current.save());
+
+  await act(async () => first.reject(stale()));
+  expect(sent()).toHaveLength(1);
+  expect(view.result.current.unsaved?.value).toBe("First");
+  expect(view.result.current.value).toBe("Second");
+  // The field shows newer text, not the saved title, so the refused title can't be saved over it.
+  view.rerender({ current: { ...page, revision: 2, title: "Elsewhere" } });
+  expect(view.result.current.unsavedShown).toBe("draft");
+  act(() => view.result.current.retry());
+  expect(sent()).toHaveLength(1);
 });
