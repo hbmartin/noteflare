@@ -1,202 +1,248 @@
-import { useEffect, useRef, useState } from "react";
+import { useImperativeHandle, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { retainPendingWork } from "../browser/pending-work";
+import type { RenameResult } from "../shared/page-rename";
 import type { Page } from "../shared/types";
-import { ApiClientError, api, apiErrorMessage, json } from "./api";
+import { isPage } from "../shared/validation";
+import { ApiClientError, api, apiErrorMessage, apiRequestEpoch, isPageNotFoundError, json } from "./api";
 import { type PageChanged, pageRequestOrder } from "./page-request-order";
+import {
+  cleanTitle,
+  hasUnsentTitle,
+  titleTransition,
+  type Submission,
+  type RefusedTitle,
+  type TitleEvent,
+} from "./title-state";
 
-/** A title being typed, and the page revision it started from. */
-type TitleDraft = { pageId: string; revision: number; value: string };
+export type TitleNavigation = RefObject<(() => boolean) | null>;
 
-/**
- * A title the server refused because the page changed or was locked first. The field shows the saved title again,
- * and this one waits until the member saves it explicitly or keeps the saved title. `shownAt` is the page revision
- * the field has to show before saving it again is offered, or null until the saved metadata has loaded.
- */
-export type UnsavedTitle = { pageId: string; value: string; reason: "changed" | "locked"; shownAt: number | null };
-
-/** What the title field shows while a refused title waits: the saved title, newer text typed since, or neither yet. */
-export type UnsavedTitleShown = "saved" | "draft" | "loading";
-
-/**
- * The editable title of an open page. A draft keeps its text, and the revision it started from, through any
- * metadata that arrives before it is saved, and saving sends that revision. Saves go one at a time: one asked for
- * while another is in flight waits for it, and drafts continue from the revision that save committed. If the page
- * changed or was locked first, the refused title is kept apart as `unsaved` and nothing waiting is sent. Leaving the
- * field never saves a refused title; only `retry` does, once the field shows the saved title.
- */
-export function usePageTitleDraft(page: Page, onPageChanged: PageChanged) {
-  const pageId = page.id;
-  const [draft, setDraft] = useState<TitleDraft | null>(null);
-  // The latest draft, for saves that finish or start after the render that asked for them.
-  const draftRef = useRef<TitleDraft | null>(null);
-  const [unsaved, setUnsaved] = useState<UnsavedTitle | null>(null);
-  const [error, setError] = useState<{ pageId: string; message: string } | null>(null);
-  const pageRef = useRef(page);
-  useEffect(() => {
-    pageRef.current = page;
-  }, [page]);
-  const inFlight = useRef<TitleDraft | null>(null);
-  // The draft the member saved while another save was in flight. Text typed after that waits for its own save.
-  const queued = useRef<TitleDraft | null>(null);
-  // The title the last save committed, which the page can show only after the render that follows it.
-  const confirmed = useRef<{ pageId: string; title: string; revision: number } | null>(null);
-  // A refused save reloads metadata to show the saved title. Leaving or closing the page ends that reload, so a
-  // late answer cannot publish metadata for a page archived meanwhile. Saves themselves are never aborted: a title
-  // saved as the member leaves still reaches the page tree.
-  const refreshes = useRef<{ pageId: string; controller: AbortController } | null>(null);
-  useEffect(() => {
+export function usePageTitleDraft(
+  page: Page,
+  onPageChanged: PageChanged,
+  owner?: {
+    userId: string;
+    navigation?: TitleNavigation | undefined;
+    onPageUnavailable: (pageId: string) => void;
+    onAccessDenied: (pageId: string, error: ApiClientError) => void;
+  },
+) {
+  const account = JSON.stringify([owner?.userId, page.workspaceId]);
+  const scope = JSON.stringify([account, page.id, page.contentEpoch]);
+  const [view, setView] = useState({ scope, state: cleanTitle });
+  if (view.scope !== scope) setView({ scope, state: cleanTitle });
+  const state = view.state;
+  // Read transitions synchronously for two blur events in the same turn.
+  const current = useRef(cleanTitle);
+  const lifetime = useRef<{ account: string; scope: string; signal: AbortSignal } | null>(null);
+  const path = "/api/pages/" + encodeURIComponent(page.id);
+  const navigation = owner?.navigation;
+  useLayoutEffect(() => {
     const controller = new AbortController();
-    refreshes.current = { pageId, controller };
+    lifetime.current = { account, scope, signal: controller.signal };
+    current.current = cleanTitle;
     return () => controller.abort();
-  }, [pageId]);
-
-  const current = draft?.pageId === pageId ? draft : null;
-  const pending = unsaved?.pageId === pageId ? unsaved : null;
-  const unsavedShown: UnsavedTitleShown =
-    current !== null
-      ? "draft"
-      : pending !== null && pending.shownAt !== null && page.revision >= pending.shownAt
-        ? "saved"
-        : "loading";
-
-  function putDraft(next: TitleDraft | null) {
-    draftRef.current = next;
-    setDraft(next);
+  }, [account, scope]);
+  function dispatch(event: TitleEvent) {
+    if (lifetime.current?.scope !== scope || lifetime.current.signal.aborted) return;
+    current.current = titleTransition(current.current, event);
+    setView({ scope, state: current.current });
   }
 
-  /** The newest title this page is known to have, from metadata or from the last save. */
-  function known(forPage: string) {
-    const shown = pageRef.current.id === forPage ? pageRef.current : null;
-    const saved = confirmed.current?.pageId === forPage ? confirmed.current : null;
-    if (saved !== null && (shown === null || saved.revision > shown.revision)) return saved;
-    return shown;
+  const dirty = hasUnsentTitle(state);
+  useImperativeHandle(
+    navigation ?? null,
+    () => () =>
+      !hasUnsentTitle(current.current) ||
+      window.confirm("Leave this page and discard the unsaved title? A submitted save can still finish."),
+    [],
+  );
+  const protect = dirty || !!state.pending;
+  useEffect(() => {
+    if (!protect) return undefined;
+    const release = retainPendingWork();
+    const warn = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = true;
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => {
+      release();
+      window.removeEventListener("beforeunload", warn);
+    };
+  }, [protect]);
+
+  function denied(cause: unknown) {
+    if (isPageNotFoundError(cause)) owner?.onPageUnavailable(page.id);
+    else if (
+      cause instanceof ApiClientError &&
+      (cause.status === 401 || (cause.status === 403 && cause.code !== "read_only"))
+    )
+      owner?.onAccessDenied(page.id, cause);
+    else return false;
+    return true;
   }
 
-  function drain() {
-    const next = queued.current;
-    queued.current = null;
-    if (next !== null) void submit(next);
-  }
-
-  async function submit(next: TitleDraft) {
-    const title = next.value.trim() || "Untitled";
-    const latest = known(next.pageId);
-    // Metadata at least as recent as the draft already has its title.
-    if (latest !== null && latest.revision >= next.revision && latest.title === title) {
-      if (draftRef.current === next) putDraft(null);
-      drain();
-      return;
-    }
-    const refresh = refreshes.current?.pageId === next.pageId ? refreshes.current.controller.signal : undefined;
-    inFlight.current = next;
-    const requestedAt = pageRequestOrder();
-    let result: { page: Page };
-    try {
-      result = await api<{ page: Page }>(`/api/pages/${encodeURIComponent(next.pageId)}`, {
-        method: "PATCH",
-        body: json({ title, revision: next.revision }),
-      });
-    } catch (cause) {
-      inFlight.current = null;
-      refused(next, cause, refresh);
-      return;
-    }
-    inFlight.current = null;
-    // The server commits a title only at the revision it was sent with, and moves it on by one. The response can
-    // already carry a later save by someone else, which drafts must not skip past.
-    const committed = next.revision + 1;
-    confirmed.current = { pageId: next.pageId, title, revision: committed };
-    const rebase = (later: TitleDraft | null) =>
-      later !== null && later.pageId === next.pageId && later.revision === next.revision
-        ? { ...later, revision: committed }
-        : later;
-    const typed = draftRef.current;
-    const waiting = queued.current;
-    if (typed === next) putDraft(null);
-    else putDraft(rebase(typed));
-    queued.current = waiting === typed ? draftRef.current : rebase(waiting);
-    setError(null);
-    onPageChanged(result.page, requestedAt);
-    drain();
-  }
-
-  function refused(next: TitleDraft, cause: unknown, refresh: AbortSignal | undefined) {
-    const reason =
-      cause instanceof ApiClientError && cause.status === 409
-        ? cause.code === "stale_revision"
-          ? "changed"
-          : cause.code === "page_locked"
-            ? "locked"
-            : null
-        : null;
-    if (reason === null) {
-      setError({ pageId: next.pageId, message: apiErrorMessage(cause, "The title could not be saved.") });
-      // Nothing was committed, so a title saved meanwhile still starts from a current revision.
-      drain();
-      return;
-    }
-    // A title saved or typed meanwhile started from metadata the server just refused. It stays in the field, unsent,
-    // until the member saves it again.
-    queued.current = null;
-    if (draftRef.current === next) putDraft(null);
-    const kept: UnsavedTitle = { pageId: next.pageId, value: next.value, reason, shownAt: null };
-    setUnsaved(kept);
-    setError(null);
-    if (!refresh || refresh.aborted) return;
-    const reloadedAt = pageRequestOrder();
-    api<{ page: Page }>(`/api/pages/${encodeURIComponent(next.pageId)}`, { signal: refresh }).then(
-      ({ page: latest }) => {
-        if (refresh.aborted) return;
-        setUnsaved((shownNow) => (shownNow === kept ? { ...kept, shownAt: latest.revision } : shownNow));
-        onPageChanged(latest, reloadedAt);
-      },
-      () => {
-        if (refresh.aborted) return;
-        // Without the saved metadata, the first metadata newer than the refused save's can be reviewed.
-        setUnsaved((shownNow) => (shownNow === kept ? { ...kept, shownAt: next.revision + 1 } : shownNow));
-      },
+  function validPage(result: RenameResult) {
+    const latest = result?.page;
+    return (
+      isPage(latest) &&
+      latest.id === page.id &&
+      latest.workspaceId === page.workspaceId &&
+      latest.archivedAt === null &&
+      Number.isSafeInteger(latest.revision)
     );
   }
 
-  /** Sends `next` now, or after the save in flight. */
-  function send(next: TitleDraft) {
-    if (inFlight.current === null) void submit(next);
-    else if (inFlight.current !== next) queued.current = next;
+  async function refreshRefusal(refused: RefusedTitle, signal: AbortSignal, epoch: number) {
+    const order = pageRequestOrder();
+    try {
+      const result = await api<RenameResult>(path, { signal });
+      if (signal.aborted || epoch !== apiRequestEpoch() || !validPage(result)) return;
+      dispatch({ type: "refreshed", refused, revision: result.page.revision });
+      onPageChanged(result.page, order);
+    } catch (cause) {
+      if (!signal.aborted && epoch === apiRequestEpoch()) denied(cause);
+    }
   }
 
+  function matches(result: RenameResult, submission: Submission) {
+    const receipt = result?.receipt;
+    return (
+      validPage(result) &&
+      receipt?.operationId === submission.operationId &&
+      receipt.pageId === page.id &&
+      Number.isSafeInteger(receipt.committedRevision) &&
+      receipt.committedRevision > submission.revision &&
+      receipt.committedRevision <= result.page.revision
+    );
+  }
+
+  // Recovery is read-only. Missing receipts (including an older Worker) never authorize a retry.
+  async function check(submission: Submission, signal: AbortSignal, epoch: number) {
+    const { operationId } = submission;
+    dispatch({ type: "checking", operationId });
+    const order = pageRequestOrder();
+    let result: RenameResult;
+    try {
+      result = await api<RenameResult>(path + "/renames/" + encodeURIComponent(operationId), { signal });
+    } catch (cause) {
+      if (signal.aborted || epoch !== apiRequestEpoch() || denied(cause)) return;
+      try {
+        result = await api<RenameResult>(path, { signal });
+      } catch (failure) {
+        if (!signal.aborted && epoch === apiRequestEpoch() && !denied(failure))
+          dispatch({ type: "unknown", operationId });
+        return;
+      }
+    }
+    if (signal.aborted || epoch !== apiRequestEpoch()) return;
+    if (!validPage(result)) {
+      dispatch({ type: "unknown", operationId });
+      return;
+    }
+    dispatch(
+      matches(result, submission)
+        ? { type: "saved", operationId, currentRevision: result.page.revision }
+        : { type: "unknown", operationId, comparedAt: result.page.revision },
+    );
+    onPageChanged(result.page, order);
+  }
+
+  async function submit(value: string, revision: number, retry = false) {
+    const signal = lifetime.current?.signal;
+    if (lifetime.current?.scope !== scope || !signal || signal.aborted || current.current.pending) return;
+    const title = value.trim() || "Untitled";
+    if (page.revision >= revision && page.title === title) {
+      dispatch({ type: retry ? "discardRefusal" : "discardDraft" });
+      return;
+    }
+    const submission = { operationId: crypto.randomUUID(), value, revision };
+    const { operationId } = submission;
+    const epoch = apiRequestEpoch();
+    dispatch({ type: "submit", submission, retry });
+    const order = pageRequestOrder();
+    let result: RenameResult;
+    try {
+      result = await api<RenameResult>(path, {
+        method: "PATCH",
+        headers: { "x-notes-operation-id": operationId },
+        body: json({ title, revision }),
+      });
+    } catch (cause) {
+      if (signal.aborted || epoch !== apiRequestEpoch() || denied(cause)) return;
+      if (cause instanceof ApiClientError && (cause.notSent || (cause.status >= 400 && cause.status < 500))) {
+        if (cause.status === 409 && (cause.code === "stale_revision" || cause.code === "page_locked")) {
+          dispatch({ type: "refused", operationId, reason: cause.code === "page_locked" ? "locked" : "changed" });
+          void refreshRefusal(current.current.refused!, signal, epoch);
+        } else {
+          dispatch({ type: "failed", operationId, message: apiErrorMessage(cause, "The title could not be saved.") });
+        }
+        return;
+      }
+      await check(submission, signal, epoch);
+      return;
+    }
+    if (epoch !== apiRequestEpoch() || lifetime.current?.account !== account) return;
+    // A successful legacy PATCH still supplies current metadata. Never infer its commit revision.
+    if (
+      !matches(result, submission) &&
+      !(validPage(result) && result.receipt === undefined && result.page.revision > revision)
+    ) {
+      if (!signal.aborted) await check(submission, signal, epoch);
+      return;
+    }
+    if (!signal.aborted) dispatch({ type: "saved", operationId, currentRevision: result.page.revision });
+    // A submitted save can finish after navigation. Its original order fences late tree updates.
+    onPageChanged(result.page, order);
+  }
+
+  const refused = state.refused;
+  const reviewed =
+    !refused || (refused.shownAt === null ? page.revision > refused.revision : page.revision >= refused.shownAt);
+  const explicit = !!state.draft?.explicit;
+  const canSubmit = reviewed && !state.pending && (state.reviewAt === null || page.revision >= state.reviewAt);
   return {
-    /** The text the title field shows. */
-    value: current?.value ?? page.title,
-    error: error?.pageId === pageId ? error.message : "",
-    unsaved: pending,
-    /** What the field shows while `unsaved` waits. */
-    unsavedShown,
-    /** Whether a typed or refused title would be lost by leaving. */
-    dirty: current !== null || pending !== null,
-    saving: () => inFlight.current !== null,
+    value: state.draft?.value ?? state.pending?.value ?? page.title,
+    savedTitle: page.title,
+    error: state.error,
+    unsaved: refused,
+    unsavedShown: state.draft ? ("draft" as const) : reviewed ? ("saved" as const) : ("loading" as const),
+    dirty,
+    explicit,
+    canSubmit,
+    pending: state.pending,
+    compared: state.pending?.comparedAt !== undefined && page.revision >= state.pending.comparedAt,
+    saving: () => !!current.current.pending && current.current.pending.phase !== "unknown",
     change(value: string) {
-      setError(null);
-      const latest = draftRef.current;
-      putDraft({ pageId, revision: latest?.pageId === pageId ? latest.revision : page.revision, value });
+      dispatch({ type: "edit", value, revision: page.revision });
     },
-    /** Saves the typed title, as the field loses focus. */
     save() {
-      const latest = draftRef.current;
-      if (latest !== null && latest.pageId === pageId) send(latest);
+      const draft = current.current.draft;
+      if (draft && !draft.explicit) void submit(draft.value, draft.revision);
     },
-    /** Saves the refused title over the saved one the field now shows. */
+    saveNewer() {
+      const draft = current.current.draft;
+      if (canSubmit && draft?.explicit) void submit(draft.value, page.revision);
+    },
     retry() {
-      if (pending === null || unsavedShown !== "saved") return;
-      const next = { pageId, revision: page.revision, value: pending.value };
-      setUnsaved(null);
-      putDraft(next);
-      send(next);
+      if (canSubmit && !state.draft && refused) void submit(refused.value, page.revision, true);
     },
-    /** Keeps the saved title and forgets the refused one. */
+    check() {
+      const pending = current.current.pending;
+      if (pending?.phase === "unknown" && lifetime.current)
+        void check(pending, lifetime.current.signal, apiRequestEpoch());
+    },
+    keepEditing() {
+      dispatch({ type: "keepEditing" });
+    },
     discard() {
-      setUnsaved(null);
+      dispatch({ type: "discardRefusal" });
+    },
+    discardDraft() {
+      dispatch({ type: "discardDraft" });
     },
     showError(message: string) {
-      setError({ pageId, message });
+      dispatch({ type: "error", message });
     },
   };
 }

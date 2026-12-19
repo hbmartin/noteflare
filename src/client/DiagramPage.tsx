@@ -57,8 +57,8 @@ import type {
 } from "../shared/types";
 import { ApiClientError, api, apiErrorMessage, json } from "./api";
 import { useContentMember, useRoomPageLock } from "./page-lock-state";
-import { usePageTitleDraft } from "./page-title-draft";
-import { UnsavedTitleNotice } from "./UnsavedTitleNotice";
+import { usePageTitleDraft, type TitleNavigation } from "./page-title-draft";
+import { PageTitleField } from "./PageTitleField";
 import { BacklinksPanel } from "./BacklinksPanel";
 import { createNetworkCollaboration, type NetworkCollaborationBundle, userColor } from "./collaboration";
 import { uploadAttachment } from "./uploads";
@@ -70,6 +70,7 @@ export type DiagramPageProps = {
   metadata?: ReactNode;
   member: ClientMemberContext;
   onPageChanged: PageChanged;
+  titleNavigation?: TitleNavigation;
   onPageUnavailable: (pageId: string) => void;
   onAccessDenied: (pageId: string, error: ApiClientError) => void;
   onSelectPage: (pageId: string) => void;
@@ -1198,6 +1199,7 @@ export function DiagramPage({
   metadata,
   member: accessMember,
   onPageChanged,
+  titleNavigation,
   onPageUnavailable,
   onAccessDenied,
   onSelectPage,
@@ -1205,7 +1207,12 @@ export function DiagramPage({
   commentsRevision = 0,
 }: DiagramPageProps) {
   const { locked, followRoomLock } = useRoomPageLock(page, onPageChanged);
-  const title = usePageTitleDraft(page, onPageChanged);
+  const title = usePageTitleDraft(page, onPageChanged, {
+    userId: accessMember.user.id,
+    navigation: titleNavigation,
+    onPageUnavailable,
+    onAccessDenied,
+  });
   const member = useContentMember(accessMember, locked);
   const [bundle, setBundle] = useState<NetworkCollaborationBundle | null>(null);
   const [ready, setReady] = useState(false);
@@ -1370,31 +1377,11 @@ export function DiagramPage({
       ) : null}
       <div className={`diagram-page-layout ${panel ? "with-panel" : ""}`}>
         <section className="diagram-page-main">
-          <input
-            className="page-title diagram-title"
-            aria-label="Page title"
-            value={title.value}
-            // The title saves through page metadata, so it is read-only while metadata shows the page locked. The
-            // canvas edits through the room and follows the room's lock notice at once.
-            readOnly={!titleWritable}
-            onChange={(event) => title.change(event.target.value)}
-            onBlur={() => title.save()}
-            onKeyDown={(event) => {
-              if (event.key === "Enter") event.currentTarget.blur();
-            }}
-          />
-          {title.unsaved ? (
-            <UnsavedTitleNotice
-              unsaved={title.unsaved}
-              shown={title.unsavedShown}
-              canSave={titleWritable}
-              onSave={() => title.retry()}
-              onDiscard={() => title.discard()}
-            />
-          ) : null}
-          {title.error ? <p className="form-error">{title.error}</p> : null}
-          {metadata}
-          {error ? <p className="form-error">{error}</p> : null}
+          <div className="diagram-heading">
+            <PageTitleField diagram title={title} readOnly={!titleWritable} canSave={titleWritable} />
+            {metadata}
+            {error ? <p className="form-error">{error}</p> : null}
+          </div>
           {bundle && ready ? (
             <ReactFlowProvider>
               <DiagramCanvas
