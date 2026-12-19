@@ -6299,6 +6299,16 @@ describe("App error handling", () => {
     });
     act(() => dispatchWorkspaceEvent({ type: "pages-upserted", pages: [{ ...page, title: "Confirmed rename" }] }));
 
+    // A rename after confirmed absence is ambiguous. Only an authoritative restore may admit it.
+    await waitFor(() => expect(treeLoads).toBe(4));
+    expect(queryArchive("Archive Confirmed rename")).not.toBeInTheDocument();
+    act(() =>
+      dispatchWorkspaceEvent({
+        type: "pages-upserted",
+        restored: true,
+        pages: [{ ...page, title: "Confirmed rename" }],
+      }),
+    );
     expect(await findArchive("Archive Confirmed rename")).toBeInTheDocument();
   });
 

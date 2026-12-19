@@ -56,7 +56,7 @@ import {
   json,
   onApiUnauthorized,
 } from "./api";
-import { pageRequestOrder } from "./page-request-order";
+import { observePage, pageRequestOrder, type PageChanged } from "./page-request-order";
 import { createWorkspaceEvents } from "./collaboration";
 import { clearLiveRecoveryCopies, EditorPage } from "./EditorPage";
 import { errorMessageKey } from "./error-messages";
@@ -68,13 +68,7 @@ import {
   pagePrefetchPaths,
   prefetchedOrFetch,
 } from "./page-prefetch";
-import {
-  authoritativePageSnapshot,
-  mergePages,
-  mergePageSnapshot,
-  PageLoadEventBuffer,
-  PageRemovalTombstones,
-} from "./page-state";
+import { observeMetadata, mergePages, mergePageSnapshot, PageTree } from "./page-state";
 import { observeUntilAborted, waitForReconciliationRetry, waitForWorkspaceInvalidationRetry } from "./retry";
 import { LoadingSplash } from "./Splash";
 import { TablePage } from "./TablePage";
@@ -571,6 +565,7 @@ type WorkspacePageAction =
   | { type: "select"; pageId: string }
   | { type: "clear-pending-selection"; pageId: string }
   | { type: "load"; pages: Page[]; preservePageIds?: ReadonlySet<string>; removedPageIds?: ReadonlySet<string> }
+  | { type: "observe"; page: Page }
   | { type: "merge"; pages: Page[] }
   | { type: "merge-restored"; pages: Page[]; rootPageId: string | null }
   | { type: "remove"; pageIds: ReadonlySet<string> }
@@ -624,6 +619,10 @@ function workspacePageReducer(state: WorkspacePageState, action: WorkspacePageAc
         : fallbackPageId(state.pages, state.pages, state.selectedId),
       pendingSelectionId: null,
     };
+  }
+  if (action.type === "observe") {
+    const pages = observeMetadata(state.pages, action.page);
+    return pages === state.pages ? state : { ...state, pages };
   }
   if (action.type === "load") {
     const snapshotPageIds = new Set(action.pages.map((page) => page.id));
@@ -1812,6 +1811,7 @@ function Workspace({
   );
   const dispatchPageAction = useCallback(
     (action: Parameters<typeof dispatchRawPageAction>[0]) => {
+      if (action.type === "observe") diagramRestoresRef.current.observe([action.page]);
       if ("pages" in action) diagramRestoresRef.current.observe(action.pages);
       if (action.type === "remove") diagramRestoresRef.current.remove(action.pageIds);
       dispatchRawPageAction(action);
@@ -1949,8 +1949,8 @@ function Workspace({
   const restoreSidebarTriggerFocus = useRef(false);
   const restoreActivityTriggerFocus = useRef(false);
   const restoreNotificationTriggerFocus = useRef(false);
-  const pendingPageEvents = useRef(new PageLoadEventBuffer());
-  const [archiveRemovalTombstones] = useState(() => new PageRemovalTombstones());
+  const [pageTree] = useState(() => new PageTree(member.workspace.id));
+  const archiveRemovalTombstones = pageTree.removals;
   // Archived-tree reads may lag a confirmed restore. Keep the newest restored
   // revision hidden from trash while allowing a later archived revision through.
   const [confirmedRestoredPageRevisions] = useState(() => new Map<string, number>());
@@ -2013,7 +2013,7 @@ function Workspace({
     const activePageLoad = pageLoadRequest.current;
     if (activePageLoad) {
       pageLoadRequest.current = null;
-      pendingPageEvents.current.cancel();
+      pageTree.events.cancel();
       activePageLoad.controller.abort();
     }
     const activeTrashLoad = trashLoadRequest.current;
@@ -2023,7 +2023,7 @@ function Workspace({
     }
     activePageTreeRetryRef.current?.controller.abort();
     activePageAccessRequestRef.current?.controller.abort();
-  }, []);
+  }, [pageTree]);
   useEffect(() => {
     if (workspaceAbortController.current.signal.aborted) {
       workspaceAbortController.current = new AbortController();
@@ -2164,6 +2164,7 @@ function Workspace({
       setPageAccessLoading(true);
       clearWorkspaceErrors(errorAttempt);
       try {
+        const started = pageRequestOrder();
         const requestSignal = AbortSignal.any([
           activeRequest.controller.signal,
           AbortSignal.timeout(PAGE_TREE_REQUEST_TIMEOUT_MS),
@@ -2173,6 +2174,10 @@ function Workspace({
           { signal: requestSignal },
         );
         if (activePageAccessRequestRef.current !== activeRequest) return;
+        if (page.id !== pageId || !pageTree.accepts(page, started)) {
+          dispatchPageAction({ type: "clear-pending-selection", pageId });
+          return;
+        }
         if (activeRequest.restoring && (page.archivedAt !== null || page.isTemplate)) {
           localStorage.removeItem(lastPageStorageKey);
           dispatchPageAction({ type: "clear-pending-selection", pageId });
@@ -2209,6 +2214,7 @@ function Workspace({
       }
     },
     [
+      pageTree,
       cancelPageAccessRequest,
       clearWorkspaceErrors,
       finishWorkspaceErrorAttempt,
@@ -2282,12 +2288,12 @@ function Workspace({
     return () => window.removeEventListener("popstate", navigate);
   }, [cancelPageAccessRequest, dispatchPageAction, navigateToPage, pendingSelectionIdRef, selectedIdRef]);
 
-  const recordPageUpserts = useCallback((incoming: Page[]) => {
-    pendingPageEvents.current.recordUpserts(incoming);
-  }, []);
-  const recordPageRemovals = useCallback((pageIds: string[]) => {
-    pendingPageEvents.current.recordRemovals(pageIds);
-  }, []);
+  const recordPageUpserts = useCallback(
+    (incoming: Page[]) => {
+      pageTree.events.recordUpserts(incoming);
+    },
+    [pageTree],
+  );
   const clearConfirmedRestores = useCallback(
     (pageIds: Iterable<string>) => {
       for (const pageId of pageIds) confirmedRestoredPageRevisions.delete(pageId);
@@ -2328,16 +2334,15 @@ function Workspace({
     const pageTreeErrorRevision = pageTreeErrorRevisionRef.current;
     const controller = new AbortController();
     const requestSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(PAGE_TREE_REQUEST_TIMEOUT_MS)]);
-    pendingPageEvents.current.start();
+    pageTree.events.start();
     const loading = api<{ pages: Page[] }>("/api/pages/tree", { signal: requestSignal })
       .then((data) => {
         requestSignal.throwIfAborted();
-        const { upserts, removals } = pendingPageEvents.current.consume();
-        const observed = authoritativePageSnapshot(data.pages, upserts, removals);
-        const serverPageIds = new Set(data.pages.map((page) => page.id));
+        const { observed, removals, serverPageIds, tombstones, authoritativePages } = pageTree.snapshot(
+          data.pages,
+          loadGeneration,
+        );
         latestTreeVisibilityRef.current = { generation: loadGeneration, pageIds: serverPageIds };
-        const tombstones = archiveRemovalTombstones.applyLoad(serverPageIds, loadGeneration);
-        const authoritativePages = observed.pages.filter((page) => !tombstones.has(page.id));
         clearResolvedPageAccessError(authoritativePages);
         // Order visibility observations by request start so a newer tree can supersede an overlapping direct GET.
         const hiddenPageIds = new Set(
@@ -2389,7 +2394,7 @@ function Workspace({
         };
       })
       .catch((error) => {
-        if (pageLoadRequest.current?.promise === loading) pendingPageEvents.current.cancel();
+        if (pageLoadRequest.current?.promise === loading) pageTree.events.cancel();
         throw error;
       })
       .finally(() => {
@@ -2398,7 +2403,7 @@ function Workspace({
     pageLoadRequest.current = { controller, promise: loading };
     return loading;
   }, [
-    archiveRemovalTombstones,
+    pageTree,
     clearResolvedPageAccessError,
     clearWorkspaceErrors,
     loadPageForNavigation,
@@ -2670,8 +2675,7 @@ function Workspace({
             }
           }
           if (rearchivedPageIds.length) {
-            archiveRemovalTombstones.pin(rearchivedPageIds, pageLoadGeneration.current);
-            recordPageRemovals(rearchivedPageIds);
+            pageTree.remove(rearchivedPageIds, pageLoadGeneration.current);
             for (const pageId of rearchivedPageIds) clearPagePreview(pageId);
             dispatchPageAction({ type: "remove", pageIds: new Set(rearchivedPageIds) });
             trashTreeRefreshOwed.current = true;
@@ -2702,11 +2706,10 @@ function Workspace({
       return loading;
     },
     [
-      archiveRemovalTombstones,
       clearWorkspaceErrors,
       confirmedRestoredPageRevisions,
       ensureTrashTreeRefresh,
-      recordPageRemovals,
+      pageTree,
       reportWorkspaceError,
       dispatchPageAction,
     ],
@@ -2941,12 +2944,12 @@ function Workspace({
   async function togglePageLock(page: Page) {
     setPendingOrganizationAction(`lock:${page.id}`);
     try {
-      const requestedAt = pageRequestOrder();
+      const publish = observePage(updatePage);
       const result = await api<{ page: Page }>(`/api/pages/${encodeURIComponent(page.id)}/lock`, {
         method: "POST",
         body: json({ locked: !page.lock, revision: page.revision }),
       });
-      updatePage(result.page, requestedAt);
+      publish(result.page);
       clearWorkspaceErrors({ source: "organization" });
     } catch (error) {
       reportWorkspaceError(
@@ -3069,9 +3072,11 @@ function Workspace({
 
   async function openJobResult(job: Job) {
     if (!job.result?.pageId) return;
+    const started = pageRequestOrder();
     setPendingJobId(job.id);
     try {
       const data = await api<{ page: Page }>(`/api/pages/${encodeURIComponent(job.result.pageId)}`);
+      if (data.page.id !== job.result.pageId || !pageTree.accepts(data.page, started)) return;
       recordPageUpserts([data.page]);
       dispatchPageAction({ type: "merge", pages: [data.page] });
       if (navigateToPage(data.page.id, data.page)) setActivitiesOpen(false);
@@ -3137,13 +3142,22 @@ function Workspace({
           : null;
         const restoredPagesNeedConfirmation =
           event.restored === true && event.pages.some((page) => archiveRemovalTombstones.has(page.id));
-        recordPageUpserts(event.pages);
+        const candidates = event.pages.filter(
+          (page) =>
+            page.workspaceId === pageTree.workspaceId &&
+            (event.restored ||
+              !pageTree.removals.removedSince(page.id, 0) ||
+              pages.some((current) => current.id === page.id)),
+        );
+        if (event.pages.some((page) => !candidates.includes(page) && !archiveRemovalTombstones.has(page.id)))
+          void refreshInvalidatedWorkspace();
+        recordPageUpserts(candidates);
         if (event.sidebarHiddenPageIds) {
           const hidden = new Set(event.sidebarHiddenPageIds);
-          for (const page of event.pages) setSidebarHiddenPage(page.id, hidden.has(page.id));
+          for (const page of candidates) setSidebarHiddenPage(page.id, hidden.has(page.id));
         }
         for (const page of event.pages) invalidatePagePreview(page.id);
-        const visiblePages = event.pages.filter((page) => !archiveRemovalTombstones.has(page.id));
+        const visiblePages = candidates.filter((page) => !archiveRemovalTombstones.has(page.id));
         if (visiblePages.length) {
           clearResolvedPageAccessError(visiblePages);
           if (event.restored) {
@@ -3172,11 +3186,10 @@ function Workspace({
         return;
       }
       if (event.type === "pages-removed") {
-        clearConfirmedRestores(event.pageIds);
-        archiveRemovalTombstones.pin(event.pageIds, pageLoadGeneration.current, event.operationId);
-        recordPageRemovals(event.pageIds);
-        for (const pageId of event.pageIds) clearPagePreview(pageId);
-        const removedIds = new Set(event.pageIds);
+        const removedIds = pageTree.remove(event.pageIds, pageLoadGeneration.current, event.operationId);
+        if (!removedIds.size) return;
+        clearConfirmedRestores(removedIds);
+        for (const pageId of removedIds) clearPagePreview(pageId);
         dispatchPageAction({ type: "remove", pageIds: removedIds });
         refreshTrash();
         if (event.permanently) {
@@ -3202,7 +3215,8 @@ function Workspace({
       member.user.id,
       selectedId,
       reconcileRestoredEvent,
-      recordPageRemovals,
+      pages,
+      pageTree,
       recordPageUpserts,
       refreshTrash,
       refreshInvalidatedWorkspace,
@@ -3528,6 +3542,7 @@ function Workspace({
     pageId: string,
     operationId: string,
     operationStartedAt: number,
+    publish: (page: Page) => void,
     mode: MoveReconciliationMode,
     expectation: PageMutationExpectation,
     unresolvedMessage: string,
@@ -3555,7 +3570,7 @@ function Workspace({
     );
     if (signal.aborted) return null;
     if (receipt.kind === "confirmed") {
-      mergePageMutationResult(receipt.page);
+      publish(receipt.page);
       clearWorkspaceErrors(attempt);
       return receipt.page;
     }
@@ -3781,9 +3796,9 @@ function Workspace({
         reportWorkspaceError(attempt, apiErrorMessage(result.error, "The page could not be archived."));
       }
       if (removedIds) {
-        clearConfirmedRestores(removedIds);
-        archiveRemovalTombstones.pin(removedIds, pageLoadGeneration.current, removalOperationId);
-        dispatchPageAction({ type: "remove", pageIds: removedIds });
+        const applied = pageTree.remove(removedIds, pageLoadGeneration.current, removalOperationId);
+        clearConfirmedRestores(applied);
+        if (applied.size) dispatchPageAction({ type: "remove", pageIds: applied });
       }
       if (removedIds || result.kind === "uncertain") refreshTrash();
       if (page.isTemplate && (removedIds || result.kind === "uncertain")) void loadOrganization();
@@ -3823,6 +3838,7 @@ function Workspace({
     let outcome: MutationOutcome = "not-started";
     let operationId = "";
     let operationStartedAt = 0;
+    const publish = observePage(updatePage);
     if (!movingPage) {
       closeSidebar(true);
       reportWorkspaceError(attempt, "The page could not be moved.");
@@ -3859,7 +3875,7 @@ function Workspace({
       if (signal.aborted) return;
       outcome = result.kind;
       if (result.kind === "committed" && result.value) {
-        mergePageMutationResult(result.value);
+        publish(result.value);
         return;
       }
       closeSidebar(true);
@@ -3891,6 +3907,7 @@ function Workspace({
         pageId,
         operationId,
         operationStartedAt,
+        publish,
         result.kind === "committed" ? "known-committed" : "uncertain",
         expectation,
         "The page-movement result could not be verified",
@@ -3916,6 +3933,7 @@ function Workspace({
           pageId,
           operationId,
           operationStartedAt,
+          publish,
           outcome === "committed" ? "known-committed" : "uncertain",
           expectation,
           outcome === "committed"
@@ -3987,22 +4005,21 @@ function Workspace({
     startupNavigation.current!.lookupPending = false;
     dispatchPageAction({ type: "clear-pending-selection", pageId: pendingSelectionId });
   }
-  const updatePage = useCallback(
-    (page: Page, requestedAt: number) => {
-      // Metadata a request started before the page was archived is from before the archive, which stands, also after
-      // the page tree has confirmed it and released its tombstone.
-      if (archiveRemovalTombstones.has(page.id)) return;
-      if (archiveRemovalTombstones.removedSince(page.id, requestedAt)) return;
-      recordPageUpserts([page]);
-      dispatchPageAction({ type: "merge", pages: [page] });
+  const updatePage = useCallback<PageChanged>(
+    (page, requestedAt, source) => {
+      if (workspaceAbortController.current.signal.aborted || !pageTree.accepts(page, requestedAt)) return;
+      if (source === "created") {
+        recordPageUpserts([page]);
+        dispatchPageAction({ type: "merge", pages: [page] });
+      } else dispatchPageAction({ type: "observe", page });
     },
-    [archiveRemovalTombstones, recordPageUpserts, dispatchPageAction],
+    [pageTree, recordPageUpserts, dispatchPageAction],
   );
   const pageUnavailable = useCallback(
     (pageId: string) => {
       setSidebarHiddenPage(pageId, false);
       clearConfirmedRestores([pageId]);
-      archiveRemovalTombstones.pin([pageId], pageLoadGeneration.current);
+      pageTree.remove([pageId], pageLoadGeneration.current);
       const signal = workspaceAbortController.current.signal;
       const reconciliation = loadFreshPages(signal);
       clearPagePreview(pageId);
@@ -4013,14 +4030,7 @@ function Workspace({
         reportWorkspaceError({ source: "page-tree" }, refreshError);
       });
     },
-    [
-      archiveRemovalTombstones,
-      clearConfirmedRestores,
-      loadFreshPages,
-      reportWorkspaceError,
-      setSidebarHiddenPage,
-      dispatchPageAction,
-    ],
+    [pageTree, clearConfirmedRestores, loadFreshPages, reportWorkspaceError, setSidebarHiddenPage, dispatchPageAction],
   );
   const documentAccessDenied = useCallback(
     (pageId: string, error: ApiClientError) => {
@@ -4788,12 +4798,12 @@ function Workspace({
                         <button
                           aria-pressed={Boolean(activeSelected.fullWidth)}
                           onClick={() => {
-                            const requestedAt = pageRequestOrder();
+                            const publish = observePage(updatePage);
                             void api<{ page: Page }>(`/api/pages/${activeSelected.id}`, {
                               method: "PATCH",
                               body: json({ fullWidth: !activeSelected.fullWidth, revision: activeSelected.revision }),
                             })
-                              .then(({ page }) => updatePage(page, requestedAt))
+                              .then(({ page }) => publish(page))
                               .catch((error) =>
                                 reportWorkspaceError(
                                   { source: "organization" },
