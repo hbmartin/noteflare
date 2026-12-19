@@ -4,6 +4,8 @@ User-visible and operator-relevant changes. The dated summaries below are retros
 
 ## Unreleased
 
+- Operators can rehearse recovery against two local SQLite exports and an R2 inventory. The verifier reports missing evidence, unresolved access changes and the next checkpoint. Live operations remain manual.
+
 - The sidebar offers Check previous save after dismissal, checks on return and recovers open reviews for the current grant after a host restart. Dismissed reviews no longer poll.
 
 - A combined lock and trash request through the Notion API now disconnects archived rooms immediately using the correct batch result.
