@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import type { Page } from "../shared/types";
 import {
   authoritativePageSnapshot,
+  PageTree,
+  observeMetadata,
   mergePages,
   mergePageSnapshot,
   PageLoadEventBuffer,
@@ -272,5 +274,36 @@ describe("page state reconciliation", () => {
 
     expect(result.pages).toEqual([page("snapshot", 1), page("created", 1)]);
     expect([...result.ids]).toEqual(["snapshot", "created"]);
+  });
+});
+
+describe("tree ownership", () => {
+  it("keeps late metadata out of the tree after a removal even if restored or confirmed absent", () => {
+    const tree = new PageTree("workspace");
+    const started = pageRequestOrder();
+    tree.events.start();
+    expect([...tree.remove(["a", "b"], 1, "archive")]).toEqual(["a", "b"]);
+    expect(tree.snapshot([page("a", 2)], 1).authoritativePages).toEqual([]);
+    tree.snapshot([], 2);
+    expect(tree.accepts(page("a", 5), started)).toBe(false);
+    tree.events.start();
+    tree.events.recordUpserts([page("a", 3)]);
+    expect([...tree.remove(["a"], 3, "archive")]).toEqual([]);
+    expect(tree.snapshot([], 3).authoritativePages).toEqual([page("a", 3)]);
+    expect(tree.accepts(page("a", 4), pageRequestOrder())).toBe(true);
+  });
+  it("edits existing entries only and preserves lifecycle boundaries", () => {
+    const existing = [{ ...page("a", 2), contentEpoch: 2 }];
+    for (const input of [
+      page("hidden", 3),
+      page("a", 3),
+      { ...existing[0], workspaceId: "other" },
+      { ...existing[0], revision: 1 },
+      { ...existing[0], archivedAt: 42 },
+    ])
+      expect(observeMetadata(existing, input)).toBe(existing);
+    const next = { ...existing[0], revision: 3, title: "updated" };
+    expect(observeMetadata(existing, next)).toEqual([next]);
+    expect(observeMetadata([], next)).toEqual([]);
   });
 });

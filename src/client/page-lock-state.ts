@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ClientMemberContext, Page } from "../shared/types";
 import { api } from "./api";
-import { type PageChanged, pageRequestOrder } from "./page-request-order";
+import { type PageChanged, observePage } from "./page-request-order";
 
 /** How long a room's lock notice waits for the page tree to agree before the page is reloaded. */
 const LOCK_RECONCILE_DELAY_MS = 1_000;
@@ -124,7 +124,7 @@ export function useRoomPageLock(page: Page, onPageChanged: PageChanged) {
       const controller = new AbortController();
       reloading.current = { pageId, controller };
       const startedAt = pageRevisionRef.current;
-      const requestedAt = pageRequestOrder();
+      const publish = observePage(onPageChangedRef.current);
       const spent = (succeeded: boolean, loaded?: Page) => {
         const chased = budget.current;
         if (!chase || chased?.pageId !== pageId) return;
@@ -146,7 +146,7 @@ export function useRoomPageLock(page: Page, onPageChanged: PageChanged) {
                 : previous,
             );
           }
-          if (loaded.revision >= pageRevisionRef.current) onPageChangedRef.current(loaded, requestedAt);
+          if (loaded.revision >= pageRevisionRef.current) publish(loaded);
           plan.current();
         },
         () => {

@@ -62,7 +62,7 @@ import { PageTitleField } from "./PageTitleField";
 import { BacklinksPanel } from "./BacklinksPanel";
 import { createNetworkCollaboration, type NetworkCollaborationBundle, userColor } from "./collaboration";
 import { uploadAttachment } from "./uploads";
-import { type PageChanged, pageRequestOrder } from "./page-request-order";
+import { type PageChanged, observePage } from "./page-request-order";
 
 export type DiagramPageProps = {
   restoreOwner?: DiagramRestoreOwner;
@@ -309,12 +309,12 @@ function DiagramHistory({
     if (!selected || !confirm(`Restore this diagram from ${new Date(selected.createdAt).toLocaleString()}?`)) return;
     setBusy(true);
     try {
-      const requestedAt = pageRequestOrder();
+      const publish = observePage(onRestored);
       const result = await api<{ contentEpoch: number }>(`/api/pages/${page.id}/restore-version`, {
         method: "POST",
         body: json({ versionId: selected.id }),
       });
-      onRestored(result.contentEpoch, requestedAt);
+      publish(result.contentEpoch);
       onError("");
     } catch (cause) {
       onError(apiErrorMessage(cause, "The diagram version could not be restored."));
