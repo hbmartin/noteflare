@@ -15,6 +15,7 @@ import {
   type ScrollDirection,
 } from "./keyboard-scroll";
 import { MarkdownPreview } from "./MarkdownPreview";
+import { LiveEditorLauncher } from "./LiveEditorLauncher";
 import { SourcePreview } from "./SourcePreview";
 import type { ContextStatus } from "./model-context";
 import { usePageListing, type ListingVersion, type RecentPage } from "./use-page-listing";
@@ -2290,6 +2291,14 @@ export function PluginApp({
                 <h1 ref={documentHeading} tabIndex={-1}>
                   {creating ? "New document" : page?.title}
                 </h1>
+                {page?.liveEditor && !editing && !creating && (
+                  <LiveEditorLauncher
+                    page={page}
+                    api={api}
+                    disabled={busy || saving}
+                    onClose={() => openPage(page.id)}
+                  />
+                )}
                 {page ? (
                   <button type="button" onClick={() => openLink(page.url)}>
                     Open in NoteFlare ↗

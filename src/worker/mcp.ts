@@ -31,6 +31,7 @@ import {
   type McpScope,
 } from "./oauth";
 import { requireMember } from "./auth";
+import { prepareLiveEditor } from "./live-editor";
 import { escapeHtml } from "./html";
 import {
   decideSidebarSave,
@@ -68,6 +69,7 @@ import {
   MENTION_SEARCH_TOOL,
   PLUGIN_DIAGRAM_UI_URI,
   PLUGIN_UI_URI,
+  PREPARE_LIVE_EDITOR,
   PREPARE_SIDEBAR_SAVE,
   SIDEBAR_SAVE_STATUS,
   TABLE_COLUMNS_TOOL,
@@ -98,6 +100,7 @@ const TOOL_SCOPES: Record<string, readonly McpScope[]> = {
   create_page: ["pages:write"],
   update_page: ["pages:write"],
   [PREPARE_SIDEBAR_SAVE]: MCP_SIDEBAR_SCOPES,
+  [PREPARE_LIVE_EDITOR]: MCP_SIDEBAR_SCOPES,
   [SIDEBAR_SAVE_STATUS]: MCP_SIDEBAR_SCOPES,
   create_comment: ["pages:read", "comments:write"],
   list_spaces: ["pages:read"],
@@ -1252,6 +1255,14 @@ async function fetchPageTool(request: Request, env: Env, appsUi: boolean, input:
         throw new HttpError(409, "source_changed", "The document was restored during retrieval. Start again.");
       const authorized = {
         ...value,
+        ...(appsUi &&
+        canPrepareSidebarSave(current.scopes) &&
+        latest.effective_role !== "viewer" &&
+        !latest.is_template &&
+        env.CHATGPT_LIVE_PAGE_HASH &&
+        (await sha256(latest.id)) === env.CHATGPT_LIVE_PAGE_HASH
+          ? { liveEditor: true }
+          : {}),
         canEdit:
           canEditDocuments(current.scopes, appsUi) &&
           latest.effective_role !== "viewer" &&
@@ -1364,7 +1375,14 @@ function registerPluginUi(
   server: McpServer,
   request: Request,
   env: Env,
-  resource: { name: string; uri: string; filename: string; description: string; displayModes: string[] },
+  resource: {
+    name: string;
+    uri: string;
+    filename: string;
+    description: string;
+    displayModes: string[];
+    live?: boolean;
+  },
 ) {
   const mimeType = RESOURCE_MIME_TYPE;
   server.registerResource(resource.name, resource.uri, { mimeType }, async () => {
@@ -1383,7 +1401,14 @@ function registerPluginUi(
           mimeType,
           text: html,
           _meta: {
-            ui: { prefersBorder: true, csp: { connectDomains: [], resourceDomains: [], frameDomains: [] } },
+            ui: {
+              prefersBorder: true,
+              csp: {
+                connectDomains: [],
+                resourceDomains: [],
+                frameDomains: resource.live ? [new URL(env.BETTER_AUTH_URL).origin] : [],
+              },
+            },
             "openai/ui": { availableDisplayModes: resource.displayModes },
             "openai/widgetDescription": resource.description,
           },
@@ -1544,6 +1569,7 @@ function serverFor(request: Request, env: Env, context: BackgroundContext, acces
       },
       (input) => wrap(() => listPagesTool(request, env, appsUi, input)),
     );
+    const editorUri = env.CHATGPT_LIVE_PAGE_HASH && sidebarOnly ? "ui://noteflare/v2/editor.html" : PLUGIN_UI_URI;
     const metadata = toolMetadata("open_noteflare", true, false, sidebarVisibility);
     server.registerTool(
       "open_noteflare",
@@ -1553,7 +1579,7 @@ function serverFor(request: Request, env: Env, context: BackgroundContext, acces
         ...metadata,
         _meta: {
           ...metadata["_meta"],
-          ui: { ...metadata["_meta"].ui, resourceUri: PLUGIN_UI_URI },
+          ui: { ...metadata["_meta"].ui, resourceUri: editorUri },
           "openai/ui": { entrypoints: sidebarOnly ? [{ type: "global" }] : [{ type: "global" }, { type: "thread" }] },
         },
       },
@@ -1604,13 +1630,18 @@ function serverFor(request: Request, env: Env, context: BackgroundContext, acces
         }
       },
     );
-    registerPluginUi(server, request, env, {
+    const editorResource = {
       name: "noteflare-editor",
-      uri: PLUGIN_UI_URI,
+      uri: editorUri,
       filename: "noteflare.html",
+      live: editorUri !== PLUGIN_UI_URI,
       description: "Browse NoteFlare documents, inspect tables and diagrams, and save Markdown drafts.",
       displayModes: ["inline", "fullscreen"],
-    });
+    };
+    registerPluginUi(server, request, env, editorResource);
+    // Installed clients may still have the original global entry point cached.
+    if (editorResource.live)
+      registerPluginUi(server, request, env, { ...editorResource, name: "noteflare-editor-v1", uri: PLUGIN_UI_URI });
     registerPluginUi(server, request, env, {
       name: "noteflare-diagram-viewer",
       uri: PLUGIN_DIAGRAM_UI_URI,
@@ -1650,6 +1681,18 @@ function serverFor(request: Request, env: Env, context: BackgroundContext, acces
       (input) => wrap(() => updateNotificationsTool(request, env, context, input)),
     );
   if (sidebarOnly && appsUi) {
+    if (env.CHATGPT_LIVE_PAGE_HASH) {
+      server.registerTool(
+        PREPARE_LIVE_EDITOR,
+        {
+          title: "Request live editing in NoteFlare",
+          ...pluginToolContracts[PREPARE_LIVE_EDITOR],
+          ...toolMetadata(PREPARE_LIVE_EDITOR, false),
+        },
+        ({ page_id, challenge }) =>
+          wrap(async () => prepareLiveEditor(env, await sidebarSaveAccess(request, env), page_id, challenge)),
+      );
+    }
     server.registerTool(
       PREPARE_SIDEBAR_SAVE,
       {
@@ -1750,7 +1793,7 @@ export async function mcpRequest(request: Request, env: Env, context: Background
   const name = message?.method === "tools/call" ? params?.name : null;
   const appsUi = supportsAppsUi(jsonObject(params?.["_meta"])?.["io.modelcontextprotocol/clientCapabilities"]);
   const writeTool = name === "create_page" || name === "update_page";
-  const sidebarTool = name === PREPARE_SIDEBAR_SAVE || name === SIDEBAR_SAVE_STATUS;
+  const sidebarTool = name === PREPARE_SIDEBAR_SAVE || name === SIDEBAR_SAVE_STATUS || name === PREPARE_LIVE_EDITOR;
   const required = typeof name === "string" && Object.hasOwn(TOOL_SCOPES, name) ? TOOL_SCOPES[name]! : [];
   const access = await mcpAccess(request, env);
   if (!access) {

@@ -9,6 +9,7 @@ import {
 } from "./model-context";
 import {
   MCP_MAX_REQUEST_BYTES,
+  PREPARE_LIVE_EDITOR,
   PREPARE_SIDEBAR_SAVE,
   SIDEBAR_SAVE_STATUS,
   TABLE_COLUMNS_TOOL,
@@ -47,6 +48,7 @@ export interface PluginApi {
   pages(space: string, parent?: string, cursor?: string): Promise<PluginPages>;
   search(query: string, cursor?: string): Promise<PluginSearch>;
   document(id: string): Promise<PluginDocument>;
+  prepareLiveEditor(pageId: string, challenge: string): Promise<{ id: string }>;
   resolve(id: string): Promise<z.infer<typeof openResultSchema>>;
   table(id: string, filter: string, cursor?: string, columnIds?: string[]): Promise<PluginTable>;
   tableColumns(
@@ -155,6 +157,8 @@ export function pluginApi(app: App): PluginApi {
       ),
     search: (query, cursor) => call("search_pages", { query, ...(cursor ? { cursor } : {}) }, searchResultSchema),
     document,
+    prepareLiveEditor: (page_id, challenge) =>
+      call(PREPARE_LIVE_EDITOR, { page_id, challenge }, pluginToolContracts[PREPARE_LIVE_EDITOR].outputSchema),
     resolve: (page_id) => call("open_noteflare", { page_id }, openResultSchema),
     table: (page_id, filter, cursor, column_ids) =>
       call(

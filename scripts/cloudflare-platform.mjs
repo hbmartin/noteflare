@@ -220,6 +220,11 @@ export function settingsFingerprint(settings) {
 function releaseVars(profile, sitekey, baseline, live, enable, publicWorker = false) {
   // Dashboard settings win over defaults. Deployment identity comes from the verified profile.
   const vars = { ...baseline, ...live };
+  // Pilot scope is controlled only by the reviewed application configuration.
+  // A prior deployment's live vars must not keep a removed pilot enabled.
+  delete vars.CHATGPT_LIVE_PAGE_HASH;
+  if (!publicWorker && profile.environment === "production" && baseline.CHATGPT_LIVE_PAGE_HASH)
+    vars.CHATGPT_LIVE_PAGE_HASH = baseline.CHATGPT_LIVE_PAGE_HASH;
   for (const flag of Object.values(features)) {
     if (publicWorker && !publicFlags.has(flag)) continue;
     const value = live[flag] ?? "false";

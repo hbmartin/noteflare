@@ -15,7 +15,7 @@ configureZod({ jitless: true });
 installClientTelemetry();
 installChunkRecovery();
 
-if (import.meta.env.PROD && "serviceWorker" in navigator) {
+if (import.meta.env.PROD && window.self === window.top && "serviceWorker" in navigator) {
   window.addEventListener("load", () => {
     void (async () => {
       try {

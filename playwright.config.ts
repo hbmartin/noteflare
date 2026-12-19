@@ -6,6 +6,7 @@ const useLocalServer = !process.env.NOTES_E2E_BASE_URL;
 export default defineConfig({
   testDir: "tests/e2e",
   testIgnore: [
+    "chatgpt-live-editor.spec.ts",
     "browser-performance.spec.ts",
     "diagnostics.spec.ts",
     "phase1-production.spec.ts",

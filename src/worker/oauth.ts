@@ -983,6 +983,9 @@ export async function pruneOAuthSecurityRecords(env: Env) {
   const timestamp = Date.now();
   await env.DB.batch([
     env.DB.prepare(
+      "DELETE FROM mcp_live_sessions WHERE id IN (SELECT id FROM mcp_live_sessions WHERE expires_at<=? ORDER BY expires_at LIMIT 100)",
+    ).bind(timestamp),
+    env.DB.prepare(
       "DELETE FROM oauth_authorization_codes WHERE code_hash IN (SELECT code_hash FROM oauth_authorization_codes WHERE expires_at<=? ORDER BY expires_at LIMIT 100)",
     ).bind(timestamp),
     env.DB.prepare(

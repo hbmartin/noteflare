@@ -75,6 +75,7 @@ import { generateJitteredKeyBetween, generateNJitteredKeysBetween } from "fracti
 import { Hono, type Context } from "hono";
 import { routePartykitRequest } from "partyserver";
 import { createAuth, requireEditor, requireMember, requireOwner } from "./auth";
+import { liveDocument, liveEditorShell, liveMember, redeemLiveEditor, reviewLiveEditor } from "./live-editor";
 import { pruneSecurityState, requireSecurity } from "./security";
 import { ARCHIVE_DISCONNECT_RUN_LIMIT, processArchiveDisconnectTargets, processDueArchiveDisconnects } from "./archive";
 import {
@@ -1210,6 +1211,11 @@ app.get("/oauth/authorize", (c) => oauthProtocolResponse(() => authorizeOAuthGet
 app.post("/oauth/authorize", (c) => oauthProtocolResponse(() => authorizeOAuthPost(c.req.raw, c.env)));
 app.get("/oauth/sidebar-saves/:id", (c) => sidebarSaveReview(c.req.raw, c.env, c.executionCtx, c.req.param("id")));
 app.post("/oauth/sidebar-saves/:id", (c) => sidebarSaveReview(c.req.raw, c.env, c.executionCtx, c.req.param("id")));
+app.get("/oauth/live-editor/:id", (c) => reviewLiveEditor(c.req.raw, c.env, c.req.param("id")));
+app.post("/oauth/live-editor/:id", (c) => reviewLiveEditor(c.req.raw, c.env, c.req.param("id")));
+app.get("/api/chatgpt/editor", (c) => liveEditorShell(c.req.raw, c.env));
+app.post("/api/chatgpt/live/:id", (c) => redeemLiveEditor(c.req.raw, c.env, c.req.param("id")));
+app.get("/api/chatgpt/live/:id", (c) => liveDocument(c.req.raw, c.env, c.req.param("id")));
 app.post("/oauth/token", (c) => oauthProtocolResponse(() => oauthToken(c.req.raw, c.env)));
 app.post("/oauth/revoke", (c) => oauthProtocolResponse(() => oauthRevoke(c.req.raw, c.env)));
 app.post("/oauth/register", (c) => oauthProtocolResponse(() => registerOAuthClient(c.req.raw, c.env)));
@@ -7499,9 +7505,16 @@ async function handlePartyRequest(request: Request, env: Env) {
   // The room applies the page lock itself, so an unlock restores editing in place.
   let pageLocked: boolean | null = null;
   let pageRevision = 0;
+  const liveId = url.searchParams.get("live");
+  const authorize = async () => {
+    if (liveId === null) return requireMember(request, env);
+    const live = await liveMember(request, env, liveId);
+    if (!isDocument || url.pathname !== documentPrefix + live.pageId + "~" + live.epoch) throw roomNotFound();
+    return live.member;
+  };
   try {
     assertSameOrigin(request, env.BETTER_AUTH_URL);
-    const member = await requireMember(request, env);
+    const member = await authorize();
     // The raw segment, deliberately not decoded: this is the exact text
     // PartyServer hashes into the Durable Object name, so authorizing anything
     // else lets one page fork into rooms that share an R2 key. Percent escapes
@@ -7529,7 +7542,7 @@ async function handlePartyRequest(request: Request, env: Env) {
     const authGeneration = await registerRealtimeRoom(env, member.workspace.id, isDocument ? room : null, expiresAt);
     // Registration precedes this reread. A concurrent change either denies here
     // or fences this registered generation before reporting completion.
-    const currentMember = await requireMember(request, env);
+    const currentMember = await authorize();
     if (currentMember.session.id !== member.session.id || currentMember.workspace.id !== member.workspace.id) {
       throw new HttpError(401, "unauthorized", "Sign in again to reconnect.");
     }

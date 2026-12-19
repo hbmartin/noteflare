@@ -7,6 +7,7 @@ import { z } from "zod";
 import type { Env } from "./env";
 import { HttpError, sha256 } from "./http";
 import { SIDEBAR_REVIEW_PATH } from "./mcp-sidebar-saves";
+import { LIVE_REVIEW_PATH } from "../shared/plugin-contracts";
 import { freshSecurityAuthorization } from "./security";
 import { trackRealtimeUser, deleteRejectedSession } from "./realtime-access";
 
@@ -188,6 +189,7 @@ export function accessProtectedRequest(request: Request) {
     path.startsWith("/api/") ||
     path === "/oauth/authorize" ||
     path.startsWith(SIDEBAR_REVIEW_PATH) ||
+    path.startsWith(LIVE_REVIEW_PATH) ||
     path.startsWith("/parties/")
   );
 }

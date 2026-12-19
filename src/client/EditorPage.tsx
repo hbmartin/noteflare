@@ -1515,8 +1515,9 @@ function AttachmentsPanel({ page, editable }: { page: Page; editable: boolean })
   );
 }
 
+type EditorConnection = Pick<CollaborationBundle, "doc" | "provider" | "hasUnsyncedChanges">;
 function editorOptions(
-  bundle: CollaborationBundle,
+  bundle: EditorConnection,
   member: ClientMemberContext,
   threadStore: ServerThreadStore,
   uploads: EditorUploads,
@@ -1576,7 +1577,7 @@ function editorOptions(
   });
 }
 
-function CollaborativeEditor(props: React.ComponentProps<typeof MountedCollaborativeEditor>) {
+export function CollaborativeEditor(props: React.ComponentProps<typeof MountedCollaborativeEditor>) {
   const { onError } = props;
   const doc = useMemo(() => {
     const nextDoc = props.bundle.doc;
@@ -1608,6 +1609,7 @@ function CollaborativeEditor(props: React.ComponentProps<typeof MountedCollabora
 }
 
 function MountedCollaborativeEditor({
+  embedded = false,
   bundle,
   member,
   editable,
@@ -1628,7 +1630,8 @@ function MountedCollaborativeEditor({
   onWritingClose,
   title,
 }: {
-  bundle: CollaborationBundle;
+  embedded?: boolean;
+  bundle: EditorConnection;
   member: ClientMemberContext;
   editable: boolean;
   commentsOpen: boolean;
@@ -1684,12 +1687,12 @@ function MountedCollaborativeEditor({
     [member.user.id, commentAccount, pageId, bundle, contentEpoch],
   );
   useEffect(() => {
-    void threadStore.refresh(commentsRevision);
-  }, [commentsRevision, threadStore]);
-  useEffect(() => threadStore.initialize(), [threadStore]);
+    if (!embedded) void threadStore.refresh(commentsRevision);
+  }, [commentsRevision, threadStore, embedded]);
+  useEffect(() => (embedded ? undefined : threadStore.initialize()), [threadStore, embedded]);
   useEffect(() => {
-    threadStore.connectionChanged(connected);
-  }, [connected, threadStore]);
+    if (!embedded) threadStore.connectionChanged(connected);
+  }, [connected, threadStore, embedded]);
   useEffect(() => {
     const panel = commentsPanel.current;
     if (!commentsOpen || !panelTarget || !panel) return undefined;
@@ -1712,9 +1715,9 @@ function MountedCollaborativeEditor({
   ).manager;
   useEffect(() => () => uploads.dispose(), [uploads]);
   useEffect(() => {
-    uploads.setReady(editable);
+    uploads.setReady(editable && !embedded);
     if (member.role === "viewer") uploads.dispose();
-  }, [editable, uploads, member.role]);
+  }, [editable, uploads, member.role, embedded]);
   const options = useMemo(
     () => editorOptions(bundle, member, threadStore, uploads),
     [bundle, member, threadStore, uploads],
@@ -2145,7 +2148,7 @@ function MountedCollaborativeEditor({
               ref={editorShellRef}
               data-block-link-document={member.features?.blockLinks ? pageId : undefined}
               onPasteCapture={(event) => {
-                if (!editable || event.clipboardData.files.length || event.isDefaultPrevented()) return;
+                if (embedded || !editable || event.clipboardData.files.length || event.isDefaultPrevented()) return;
                 if (
                   !(event.target instanceof Element) ||
                   !editorShellRef.current?.contains(event.target) ||
@@ -2205,59 +2208,61 @@ function MountedCollaborativeEditor({
                 theme={colorScheme}
                 slashMenu={false}
                 emojiPicker={false}
-                formattingToolbar={false}
+                formattingToolbar={embedded}
                 sideMenu={false}
                 comments={false}
               >
-                <CommentDraftContext.Provider
-                  value={{
-                    account: offlineAccountKey(member),
-                    pageId,
-                    epoch: contentEpoch,
-                    ready: online && bundle.provider.wsconnected && bundle.provider.synced,
-                  }}
-                >
-                  <QuickReactions>
-                    <DraftCommentsControllers />
-                  </QuickReactions>
-                  <SideMenuController sideMenu={member.features?.blockLinks ? BlockLinkSideMenu : NotesSideMenu} />
-                  <WritingLaunchContext.Provider value={launchWriting}>
-                    <FormattingToolbarController formattingToolbar={WritingFormattingToolbar} />
-                  </WritingLaunchContext.Provider>
-                  {editable && <SuggestionMenuController triggerCharacter="/" getItems={getSlashItems} />}
-                  {editable && <SuggestionMenuController triggerCharacter="@" getItems={getMentionItems} />}
-                  {editable && (
-                    <GridSuggestionMenuController
-                      triggerCharacter=":"
-                      columns={10}
-                      minQueryLength={2}
-                      getItems={getEmojiItems}
-                    />
-                  )}
-                  {commentsOpen &&
-                    panelTarget &&
-                    createPortal(
-                      <div
-                        ref={commentsPanel}
-                        className="comments-panel"
-                        inert={!online || !bundle.provider.wsconnected || !bundle.provider.synced}
-                      >
-                        <h2>Comments</h2>
-                        <p className="muted">
-                          {editable
-                            ? "Select text and use the formatting toolbar to start a thread."
-                            : bundle.provider.wsconnected && bundle.provider.synced
-                              ? "You can comment and reply even while the document is read-only."
-                              : "Connect to compose comments and reactions. Existing discussion remains readable."}
-                        </p>
-                        {commentError && <p className="form-error">{commentError}</p>}
-                        <QuickReactions>
-                          <DraftThreadsSidebar />
-                        </QuickReactions>
-                      </div>,
-                      panelTarget,
+                {!embedded && (
+                  <CommentDraftContext.Provider
+                    value={{
+                      account: offlineAccountKey(member),
+                      pageId,
+                      epoch: contentEpoch,
+                      ready: online && bundle.provider.wsconnected && bundle.provider.synced,
+                    }}
+                  >
+                    <QuickReactions>
+                      <DraftCommentsControllers />
+                    </QuickReactions>
+                    <SideMenuController sideMenu={member.features?.blockLinks ? BlockLinkSideMenu : NotesSideMenu} />
+                    <WritingLaunchContext.Provider value={launchWriting}>
+                      <FormattingToolbarController formattingToolbar={WritingFormattingToolbar} />
+                    </WritingLaunchContext.Provider>
+                    {editable && <SuggestionMenuController triggerCharacter="/" getItems={getSlashItems} />}
+                    {editable && <SuggestionMenuController triggerCharacter="@" getItems={getMentionItems} />}
+                    {editable && (
+                      <GridSuggestionMenuController
+                        triggerCharacter=":"
+                        columns={10}
+                        minQueryLength={2}
+                        getItems={getEmojiItems}
+                      />
                     )}
-                </CommentDraftContext.Provider>
+                    {commentsOpen &&
+                      panelTarget &&
+                      createPortal(
+                        <div
+                          ref={commentsPanel}
+                          className="comments-panel"
+                          inert={!online || !bundle.provider.wsconnected || !bundle.provider.synced}
+                        >
+                          <h2>Comments</h2>
+                          <p className="muted">
+                            {editable
+                              ? "Select text and use the formatting toolbar to start a thread."
+                              : bundle.provider.wsconnected && bundle.provider.synced
+                                ? "You can comment and reply even while the document is read-only."
+                                : "Connect to compose comments and reactions. Existing discussion remains readable."}
+                          </p>
+                          {commentError && <p className="form-error">{commentError}</p>}
+                          <QuickReactions>
+                            <DraftThreadsSidebar />
+                          </QuickReactions>
+                        </div>,
+                        panelTarget,
+                      )}
+                  </CommentDraftContext.Provider>
+                )}
               </BlockNoteView>
               {writingTarget &&
                 panelTarget &&

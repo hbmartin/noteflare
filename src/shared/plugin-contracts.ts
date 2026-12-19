@@ -11,10 +11,19 @@ export const MENTION_SEARCH_TOOL = "search_noteflare_mentions";
 export const TABLE_COLUMNS_TOOL = "list_noteflare_table_columns";
 export const PREPARE_SIDEBAR_SAVE = "prepare_noteflare_save";
 export const SIDEBAR_SAVE_STATUS = "get_noteflare_save_status";
+export const PREPARE_LIVE_EDITOR = "prepare_noteflare_live_editor";
+export const LIVE_EDITOR_PATH = "/api/chatgpt/editor";
+export const LIVE_REVIEW_PATH = "/oauth/live-editor/";
 export const PLUGIN_TABLE_MAX_COLUMN_SELECTION = 200;
 
 export function isModelTool(name: string) {
-  return ![MENTION_SEARCH_TOOL, TABLE_COLUMNS_TOOL, PREPARE_SIDEBAR_SAVE, SIDEBAR_SAVE_STATUS].includes(name);
+  return ![
+    MENTION_SEARCH_TOOL,
+    TABLE_COLUMNS_TOOL,
+    PREPARE_SIDEBAR_SAVE,
+    SIDEBAR_SAVE_STATUS,
+    PREPARE_LIVE_EDITOR,
+  ].includes(name);
 }
 
 const chatgptLinks = z.object({ web: z.url(), desktop: z.url(), ios: z.url() });
@@ -37,6 +46,7 @@ export const documentResultSchema = z.object({
   markdown: z.string(),
   truncated: z.boolean(),
   unknownBlockIds: z.array(z.string()),
+  liveEditor: z.literal(true).optional(),
   canEdit: z.boolean(),
   offset: z.number().int().nonnegative().optional(),
   nextOffset: z.number().int().nonnegative().nullable().optional(),
@@ -344,6 +354,11 @@ export const pluginToolContracts = {
       "Create a Markdown document in a writable space discovered with list_spaces. Reuse operation_id and identical arguments when retrying.",
     inputSchema: createPageInput,
     outputSchema: pageMutationResultSchema,
+  },
+  [PREPARE_LIVE_EDITOR]: {
+    description: "Request approval in NoteFlare for a temporary live session on the pilot document.",
+    inputSchema: z.object({ page_id: z.string().regex(ID_PATTERN), challenge: z.string().regex(/^[a-f0-9]{64}$/) }),
+    outputSchema: z.object({ id: z.uuid() }),
   },
   [PREPARE_SIDEBAR_SAVE]: {
     description: "Prepare a sidebar save for the member to review and approve in NoteFlare.",

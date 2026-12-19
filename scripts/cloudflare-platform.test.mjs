@@ -272,6 +272,12 @@ describe("Cloudflare platform provisioning", () => {
     expect(() => validatePlatformConfiguration(configs.application)).not.toThrow();
     expect(() => validatePlatformConfiguration(configs.publicWorker, { publicWorker: true })).not.toThrow();
     expect(configs.application.vars.AUTH_MODE).toBe("local");
+    expect(configs.application.vars.CHATGPT_LIVE_PAGE_HASH).toBe(base.vars.CHATGPT_LIVE_PAGE_HASH);
+    expect(configs.publicWorker.vars).not.toHaveProperty("CHATGPT_LIVE_PAGE_HASH");
+    const disabled = deploymentConfigs(platformProfile(), "database", "sitekey", { ...base, vars: {} }, publicBase, {
+      applicationVars: { CHATGPT_LIVE_PAGE_HASH: "old" },
+    });
+    expect(disabled.application.vars).not.toHaveProperty("CHATGPT_LIVE_PAGE_HASH");
     expect(configs.application.vars.SEMANTIC_DAILY_QUERY_LIMIT).toBe("2000");
     expect(configs.application.vars.CANONICAL_REDIRECTS_ENABLED).toBe("true");
     expect(configs.publicWorker.vars.CANONICAL_REDIRECTS_ENABLED).toBe("true");
@@ -302,6 +308,7 @@ describe("Cloudflare platform provisioning", () => {
       },
       enable: parseActivation("--enable= semantic, ,costs, semantic "),
     });
+    expect(stage.application.vars).not.toHaveProperty("CHATGPT_LIVE_PAGE_HASH");
     expect(stage.application.vars).toMatchObject({
       AUTH_MODE: "access_required",
       IMAGES_ENABLED: "false",

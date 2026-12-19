@@ -42,6 +42,7 @@ function fixture(overrides: Partial<PluginDocument> = {}, permissions = true) {
     tableColumns: vi.fn(),
     diagram: vi.fn(),
     prepareSidebarSave: vi.fn(),
+    prepareLiveEditor: vi.fn(),
     sidebarSaveStatus: vi.fn(),
     create: vi.fn().mockImplementation(async (input: CreateInput) => {
       stored = { ...page, title: input.title, markdown: input.markdown, revision: 1, contentEpoch: 1 };

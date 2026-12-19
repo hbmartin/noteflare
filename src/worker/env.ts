@@ -43,6 +43,8 @@ export interface AppBindings {
   /** Installed plugin identity used in wiki citation links. */
   CHATGPT_PLUGIN_ID?: string;
   CHATGPT_PLUGIN_MARKETPLACE?: string;
+  /** Opt in one document to the live editor pilot. */
+  CHATGPT_LIVE_PAGE_HASH?: string;
   ASSETS: Fetcher;
   BETTER_AUTH_SECRET: string;
   BETTER_AUTH_URL: string;
@@ -131,6 +133,7 @@ declare global {
       | "PUBLIC_CONTENT"
       | "CANONICAL_REDIRECTS_ENABLED"
       | "CHATGPT_CONNECTION_ENABLED"
+      | "CHATGPT_LIVE_PAGE_HASH"
       | "EXPANDED_EMBEDS_ENABLED"
       | "EDITOR_BLOCKS_V2_ENABLED"
       | "TABLE_AUTHORITY_ENABLED"

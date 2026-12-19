@@ -636,8 +636,18 @@ async function getMember(request: Request, env: Env): Promise<MemberContext | nu
       throw error;
     });
   if (!session) return null;
-  const accessExpiresAt = await requireAccessIdentity(env, request.headers, session.user.id);
-  const assuranceExpiresAt = await requireSecurity(env, session.user.id, session.session.id);
+  return authenticatedMember(env, request, session.user, session.session);
+}
+
+/** The caller must first authenticate the browser session or the page-bound live editor grant. */
+export async function authenticatedMember(
+  env: Env,
+  request: Request,
+  user: MemberContext["user"],
+  session: MemberContext["session"],
+): Promise<MemberContext> {
+  const accessExpiresAt = await requireAccessIdentity(env, request.headers, user.id);
+  const assuranceExpiresAt = await requireSecurity(env, user.id, session.id);
 
   const row = await env.DB.prepare(
     `SELECT w.id workspace_id, w.name workspace_name, w.location_hint, wm.role
@@ -646,7 +656,7 @@ async function getMember(request: Request, env: Env): Promise<MemberContext | nu
       WHERE wm.user_id = ?
       LIMIT 1`,
   )
-    .bind(session.user.id)
+    .bind(user.id)
     .first<{
       workspace_id: string;
       workspace_name: string;
@@ -661,12 +671,10 @@ async function getMember(request: Request, env: Env): Promise<MemberContext | nu
       "This account has no workspace access. Open an invite or contact the workspace owner.",
     );
   return {
-    user: { id: session.user.id, name: session.user.name, email: session.user.email },
+    user: { id: user.id, name: user.name, email: user.email },
     session: {
-      id: session.session.id,
-      expiresAt: new Date(
-        Math.min(session.session.expiresAt.getTime(), assuranceExpiresAt, accessExpiresAt ?? Infinity),
-      ),
+      id: session.id,
+      expiresAt: new Date(Math.min(session.expiresAt.getTime(), assuranceExpiresAt, accessExpiresAt ?? Infinity)),
     },
     workspace: {
       id: row.workspace_id,

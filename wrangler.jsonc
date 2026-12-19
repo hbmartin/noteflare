@@ -204,6 +204,7 @@
         "OBSERVABILITY_DATASET": "cloudflare_realtime_notes_production",
         "COST_REPORTING_ENABLED": "false",
         "BETTER_AUTH_URL": "https://notes.sparkedinnovations.training",
+        "CHATGPT_LIVE_PAGE_HASH": "3a8a9b6143b5569710d8a34f588322b8c4d4f28250f5b69946f7724b6c2947ec",
         "CHATGPT_CONNECTION_ENABLED": "false",
         "AUTH_MODE": "local",
         "SEMANTIC_SEARCH_ENABLED": "false",
@@ -300,6 +301,7 @@
       ],
       "vars": {
         "BETTER_AUTH_URL": "http://127.0.0.1:4173",
+        "CHATGPT_LIVE_PAGE_HASH": "d92cc3198219efec8ea8a3f4e2320df9141603c233f95ec4727de3fb70f568b7",
         "WORKFLOW_INLINE": "true",
         "CHATGPT_CONNECTION_ENABLED": "false",
         "AUTH_MODE": "local",

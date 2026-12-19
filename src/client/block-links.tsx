@@ -127,7 +127,7 @@ export function BlockLinkControls({
 }: {
   root: RefObject<HTMLDivElement | null>;
   pageId: string;
-  bundle: CollaborationBundle;
+  bundle: Pick<CollaborationBundle, "provider">;
   offline: boolean;
 }) {
   const [message, setMessage] = useState("");

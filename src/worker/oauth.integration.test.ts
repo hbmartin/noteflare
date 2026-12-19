@@ -20,6 +20,7 @@ import {
 } from "./oauth";
 import { mcpRequest, pruneStagedMcpPages, sidebarSaveReview } from "./mcp";
 import { sha256 } from "./http";
+import worker from "./index";
 import { seal, unseal } from "./ai-auth";
 import { sourceRateLimitKey } from "./source-rate-limit";
 import { withAuditRequest } from "./audit";
@@ -33,6 +34,7 @@ import {
   MENTION_SEARCH_TOOL,
   PLUGIN_DIAGRAM_UI_URI,
   PLUGIN_UI_URI,
+  PREPARE_LIVE_EDITOR,
   PREPARE_SIDEBAR_SAVE,
   SIDEBAR_SAVE_STATUS,
   TABLE_COLUMNS_TOOL,
@@ -3026,6 +3028,57 @@ describe("ChatGPT plugin contracts", () => {
       workspace: { id: connection.workspace.id },
       spaces: [{ id: connection.page.spaceId, canEdit: true }],
     });
+  });
+
+  it("binds a live editor to one approved page, browser session, grant and room", async () => {
+    const cookie = await bootstrap();
+    const { token, page, grantId } = await connect(cookie, "pages:read pages:write:sidebar");
+    const bindings = { ...env, CHATGPT_LIVE_PAGE_HASH: await sha256(page.id) };
+    const context = createExecutionContext();
+    const send = (path: string, headers: Record<string, string>, method = "GET") =>
+      worker.fetch(new Request(ORIGIN + path, { method, headers: { origin: ORIGIN, ...headers } }), bindings, context);
+    const verifier = crypto.randomUUID();
+    const hash = await sha256(verifier);
+    const prepare = (page_id: string) =>
+      toolCall(token, PREPARE_LIVE_EDITOR, { page_id, challenge: hash }, bindings, APPS_UI_CAPABILITIES);
+    expect((await prepare("another-document")).result.isError).toBe(true);
+    const { id } = pluginToolContracts[PREPARE_LIVE_EDITOR].outputSchema.parse(
+      (await prepare(page.id)).result.structuredContent,
+    );
+    expect((await prepare(page.id)).result.structuredContent).toEqual({ id });
+    const live = "/api/chatgpt/live/" + id;
+    const review = "/oauth/live-editor/" + id;
+    const proof = { "x-noteflare-verifier": verifier };
+    expect((await send(live, proof, "POST")).status).toBe(202);
+    expect((await send(live, { "x-noteflare-verifier": crypto.randomUUID() }, "POST")).status).toBe(404);
+    expect((await send(review, {})).status).toBe(302);
+    expect(await (await send(review, { cookie })).text()).toContain("Allow live session");
+    const approve = review + "?decision=approve";
+    expect((await send(approve, { cookie, origin: "https://elsewhere.test" }, "POST")).status).toBe(403);
+    expect((await send(approve, { cookie }, "POST")).status).toBe(200);
+    expect((await send(approve, { cookie }, "POST")).status).toBe(404);
+    const issued = await send(live, proof, "POST");
+    expect(issued.status).toBe(204);
+    const value = issued.headers.get("set-cookie")!;
+    expect(value).toContain("HttpOnly; Secure; SameSite=None; Partitioned");
+    expect((await send(live, proof, "POST")).status).toBe(404);
+    const auth = { cookie: value.split(";")[0]! };
+    expect((await send(live, { cookie })).status).toBe(404);
+    expect((await send("/api/me", auth)).status).toBe(401);
+    const doc = await (await send(live, auth)).json<{ page: { id: string; epoch: number } }>();
+    expect(doc.page.id).toBe(page.id);
+    const socket = (room: string) =>
+      send("/parties/document/" + room + "?live=" + id, { ...auth, upgrade: "websocket" });
+    expect((await socket("another-document~1")).status).toBe(404);
+    expect((await socket(page.id + "~" + (doc.page.epoch + 1))).status).toBe(404);
+    const response = await socket(page.id + "~" + doc.page.epoch);
+    expect(response.status).toBe(101);
+    response.webSocket!.accept();
+    response.webSocket!.close();
+    await env.DB.prepare("UPDATE oauth_grants SET revoked_at=? WHERE id=?").bind(Date.now(), grantId).run();
+    expect((await send(live, auth)).status).toBe(404);
+    expect((await socket(page.id + "~" + doc.page.epoch)).status).toBe(404);
+    await waitOnExecutionContext(context);
   });
 
   it("creates and replaces documents only after the member approves a sidebar save in NoteFlare", async () => {

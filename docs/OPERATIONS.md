@@ -492,6 +492,14 @@ Keep prompts, source content, results, and tokens out of diagnostic logs. Use [A
 
 ## ChatGPT plugin setup
 
+### Single-document live editor pilot
+
+The application Worker enables the live editor only for the document selected by `CHATGPT_LIVE_PAGE_HASH`. A sidebar grant and editor access are required. In the global NoteFlare sidebar, open that page, choose **Open live editor**, then **Approve in NoteFlare**. Verify the application, account, workspace and title before selecting **Allow live session**. Return to the sidebar and wait for **Live · synced**. Confirm that a test line appears in a regular editor tab before reloading, then edit it in the tab and check the sidebar. Remove the test line and wait for sync before leaving.
+
+Each session lasts at most 15 minutes. The iframe keeps no offline document copy. If approval expires or the client blocks the frame or partitioned cookie, use the regular tab. Confirm the client's exact widget and ancestor origins before changing the embed policy. The regular app remains unframeable. Remove the pilot variable, regenerate Worker types and run the gated deployment to disable new sessions and reconnects. Existing sockets reauthorize within five minutes.
+
+### Connector installation
+
 The wiki connector uses NoteFlare OAuth and `/mcp`; it is independent of ChatGPT plan funding. Enable MCP as an owner and choose a dedicated synthetic pilot space. Confirm discovery metadata and the unauthenticated Bearer challenge, register the actual remote app in the ChatGPT administrator environment, then use its actual `plugin_asdk_app_…` ID with `pnpm plugin:link`. The command creates the environment-specific dependency metadata and install archive; do not fabricate an app ID.
 
 Apply pending migrations through [Upgrading](UPGRADING.md) and build the Worker and embedded UI before installation. Complete installed-client consent, refresh/revocation, search/read/create/update/comment, private-space filtering, read-only access, stale revisions, duplicate retries, and save recovery before private publication. The source package and local browser tests do not certify installed ChatGPT acceptance. See [the plugin guide](CHATGPT_PLUGIN.md), [integrator setup](INTEGRATIONS.md), and [plugin contracts](specs/chatgpt-plugin.md).

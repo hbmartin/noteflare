@@ -325,12 +325,18 @@ export function createNetworkCollaboration(
   epoch: number,
   onStatus: (status: "offline" | "connecting" | "connected") => void,
   readOnly = false,
+  liveSession?: string,
 ): NetworkCollaborationBundle {
   const doc = new Y.Doc();
   const provider = new YProvider(window.location.host, `${pageId}~${epoch}`, doc, {
     party: "document",
     connect: false,
-    params: { ...(readOnly ? { mode: "read" } : {}), editorCapabilities: EDITOR_CAPABILITIES },
+    disableBc: Boolean(liveSession),
+    params: {
+      ...(readOnly ? { mode: "read" } : {}),
+      ...(liveSession ? { live: liveSession } : {}),
+      editorCapabilities: EDITOR_CAPABILITIES,
+    },
   });
   const durability = new CollaborationDurability();
   let destroyed = false;

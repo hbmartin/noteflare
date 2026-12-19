@@ -1103,14 +1103,18 @@ export function App() {
     const current = new URL(window.location.href);
     const authorize = current.searchParams.get("oauthAuthorize");
     const approval = current.searchParams.get("mcpSave");
+    const liveEditor = current.searchParams.get("liveEditor");
     const destination = authorize?.startsWith("/oauth/authorize?")
       ? authorize
       : approval && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(approval)
         ? `/oauth/sidebar-saves/${approval}`
-        : null;
+        : liveEditor && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(liveEditor)
+          ? `/oauth/live-editor/${liveEditor}`
+          : null;
     if (!destination) return;
     current.searchParams.delete("oauthAuthorize");
     current.searchParams.delete("mcpSave");
+    current.searchParams.delete("liveEditor");
     window.history.replaceState(window.history.state, "", current);
     window.location.assign(destination);
   }, [state.screen]);
