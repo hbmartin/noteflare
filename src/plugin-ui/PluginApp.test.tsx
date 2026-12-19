@@ -626,6 +626,172 @@ describe("NoteFlare embedded editor", () => {
     expect(api.document).not.toHaveBeenCalledWith("late");
   });
 
+  it("keeps the review controls usable during a shared focus check", async () => {
+    const { api, approval } = await sidebarFixture();
+    const status = deferred<{ state: "pending" }>();
+    api.sidebarSaveStatus.mockReturnValueOnce(status.promise);
+    await edit(api);
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    const review = await screen.findByRole("button", { name: "Review in NoteFlare" });
+    await act(async () => fireEvent.focus(window));
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeEnabled();
+    fireEvent.click(review);
+    expect(api.link).toHaveBeenCalledWith(approval.reviewUrl);
+    fireEvent.click(screen.getByRole("button", { name: "Check save status" }));
+    await act(async () => status.resolve({ state: "pending" }));
+    expect(api.sidebarSaveStatus).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("Waiting for your approval in NoteFlare.")).toBeVisible();
+  });
+
+  it("ignores a return check if the user has cancelled the navigation", async () => {
+    const { api, page } = await sidebarFixture();
+    const check = deferred<Awaited<ReturnType<PluginApi["sidebarSaveStatus"]>>>();
+    api.sidebarSaveStatus.mockReturnValueOnce(check.promise);
+    await edit(api);
+    fireEvent.click(screen.getByRole("button", { name: "Space roots" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save and continue" }));
+    await screen.findAllByRole("button", { name: "Review in NoteFlare" });
+    await act(async () => fireEvent.focus(window));
+    expect(api.sidebarSaveStatus).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
+    await act(async () =>
+      check.resolve({
+        state: "saved",
+        receipt: {
+          id: page.id,
+          title: page.title,
+          url: page.url,
+          revision: 5,
+          operationId: api.prepareSidebarSave.mock.calls[0]![0].input.operation_id,
+        },
+      }),
+    );
+    expect(screen.getByLabelText("Markdown draft")).toHaveValue("My unsaved draft");
+    expect(api.document).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it.each(["declined", "expired", "failed"] as const)(
+    "continues a dependent Save when a shared check returns %s",
+    async (state) => {
+      const { api, approval } = await sidebarFixture();
+      await edit(api);
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await screen.findByRole("button", { name: "Review in NoteFlare" });
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      fireEvent.click(screen.getByRole("button", { name: "Discard and continue" }));
+      fireEvent.click(screen.getByRole("button", { name: "Review previous save in NoteFlare" }));
+      expect(api.link).toHaveBeenCalledWith(approval.reviewUrl);
+      fireEvent.click(screen.getByRole("button", { name: "Edit Markdown" }));
+      fireEvent.change(screen.getByLabelText("Markdown draft"), { target: { value: "Next draft" } });
+      const status = deferred<{ state: typeof state }>();
+      api.sidebarSaveStatus.mockReturnValueOnce(status.promise);
+      fireEvent.click(screen.getByRole("button", { name: "Check previous save" }));
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      expect(api.prepareSidebarSave).toHaveBeenCalledTimes(1);
+      await act(async () => status.resolve({ state }));
+      expect(api.sidebarSaveStatus).toHaveBeenCalledTimes(1);
+      expect(api.prepareSidebarSave).toHaveBeenCalledTimes(2);
+      expect(api.prepareSidebarSave.mock.calls[1]![0].input.command.replace_content.new_str).toBe("Next draft");
+    },
+  );
+
+  it("never submits newer edits made while checking an earlier review", async () => {
+    const { api, approval, page } = await sidebarFixture();
+    api.spaces.mockResolvedValue({
+      ...(await api.spaces()),
+      openReviews: [
+        { id: approval.approvalId, pageId: page.id, epoch: page.contentEpoch, reviewUrl: approval.reviewUrl },
+      ],
+    });
+    await edit(api);
+    fireEvent.click(screen.getByRole("button", { name: "Review previous save in NoteFlare" }));
+    expect(api.link).toHaveBeenCalledWith(approval.reviewUrl);
+    const status = deferred<{ state: "declined" }>();
+    api.sidebarSaveStatus.mockReturnValueOnce(status.promise);
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    fireEvent.change(screen.getByLabelText("Markdown draft"), { target: { value: "Newer draft" } });
+    await act(async () => status.resolve({ state: "declined" }));
+    expect(screen.getByText(/Your draft changed during the check/)).toBeVisible();
+    expect(api.prepareSidebarSave).not.toHaveBeenCalled();
+  });
+
+  it("requires a fresh read after an inconclusive restored review with no baseline revision", async () => {
+    const { api, approval, page } = await sidebarFixture();
+    api.spaces.mockResolvedValue({
+      ...(await api.spaces()),
+      openReviews: [{ id: approval.approvalId, pageId: page.id, epoch: page.contentEpoch }],
+    });
+    api.sidebarSaveStatus.mockResolvedValue({ state: "failed", errorCode: "operation_receipt_unverifiable" });
+    render(<PluginApp api={api} initialPageId="doc" />);
+    const refresh = await screen.findByRole("button", { name: "Refresh" });
+    const check = screen.getByRole("button", { name: "Check previous save" });
+    const read = deferred<PluginDocument>();
+    api.document.mockReturnValueOnce(read.promise);
+    vi.useFakeTimers({ toFake: ["performance"] });
+    try {
+      await act(async () => fireEvent.click(check));
+      fireEvent.click(refresh);
+      vi.advanceTimersByTime(125_000);
+      await act(async () => fireEvent.click(check));
+      await act(async () => read.resolve(page));
+      expect(screen.getByText(/The submitted save may still complete/)).toBeVisible();
+      expect(screen.getByRole("button", { name: "Edit Markdown" })).toBeDisabled();
+      await act(async () => fireEvent.click(refresh));
+      expect(screen.queryByText(/The submitted save may still complete/)).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Edit Markdown" })).toBeEnabled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("checks a duplicate creation but allows another title, then lists the approved page without navigation", async () => {
+    const { api, page } = await sidebarFixture();
+    render(<PluginApp api={api} initialPageId="doc" />);
+    await screen.findByRole("button", { name: "Edit Markdown" });
+    await createDraft("Earlier");
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await screen.findByRole("button", { name: "Review in NoteFlare" });
+    const operationId = api.prepareSidebarSave.mock.calls[0]![0].input.operation_id;
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(screen.getByRole("button", { name: "Discard and continue" }));
+    await createDraft("Earlier");
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Save" })));
+    expect(api.sidebarSaveStatus).toHaveBeenCalledTimes(1);
+    expect(api.prepareSidebarSave).toHaveBeenCalledTimes(1);
+    fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Later" } });
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Save" })));
+    expect(api.prepareSidebarSave).toHaveBeenCalledTimes(2);
+    expect(api.sidebarSaveStatus).toHaveBeenCalledTimes(1);
+    const listings = api.pages.mock.calls.length;
+    api.sidebarSaveStatus.mockResolvedValueOnce({
+      state: "saved",
+      receipt: { id: "late", title: "Earlier", url: page.url, revision: 1, operationId },
+    });
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Check previous save" })));
+    expect(api.pages).toHaveBeenCalledTimes(listings + 1);
+    expect(screen.getByRole("navigation", { name: "Recently created" })).toHaveTextContent("Earlier");
+    expect(screen.getByLabelText("Title")).toHaveValue("Later");
+    expect(api.document).not.toHaveBeenCalledWith("late");
+  });
+
+  it("requires a separate creation choice when a restored request has no destination", async () => {
+    const { api, approval } = await sidebarFixture();
+    api.spaces.mockResolvedValue({
+      ...(await api.spaces()),
+      openReviews: [{ id: approval.approvalId, pageId: null, epoch: null }],
+    });
+    render(<PluginApp api={api} initialPageId="doc" />);
+    await screen.findByRole("button", { name: "Edit Markdown" });
+    await createDraft("Separate");
+    const save = screen.getByRole("button", { name: "Save" });
+    expect(save).toBeDisabled();
+    fireEvent.click(screen.getByRole("checkbox", { name: /different document/ }));
+    await act(async () => fireEvent.click(save));
+    expect(api.prepareSidebarSave).toHaveBeenCalledTimes(1);
+    expect(api.sidebarSaveStatus).not.toHaveBeenCalled();
+  });
+
   it("checks on return and never polls a dismissed request", async () => {
     const { api, approval } = await sidebarFixture();
     await edit(api);
