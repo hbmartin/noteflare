@@ -6,7 +6,7 @@ import {
 } from "../shared/plugin-contracts";
 import type { Env } from "./env";
 import { HttpError } from "./http";
-import type { SidebarSave } from "./mcp-sidebar-saves";
+import { SIDEBAR_REVIEW_PATH, type SidebarSave } from "./mcp-sidebar-saves";
 import type { McpAccess } from "./oauth";
 import { pageForMember, type PageRow } from "./page-access";
 
@@ -106,7 +106,12 @@ export async function openSidebarReviews(env: Env, access: McpAccess) {
         throw error;
       }
     }
-    reviews.push({ id: row.id, pageId: row.page_id, epoch: row.content_epoch });
+    reviews.push({
+      id: row.id,
+      pageId: row.page_id,
+      epoch: row.content_epoch,
+      reviewUrl: new URL(SIDEBAR_REVIEW_PATH + row.id, env.BETTER_AUTH_URL).href,
+    });
   }
   return reviews;
 }

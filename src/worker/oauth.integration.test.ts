@@ -3477,7 +3477,7 @@ describe("ChatGPT plugin contracts", () => {
     expect(spaceList.result).toMatchObject({
       _meta: {
         "noteflare/openReviews": expect.arrayContaining([
-          { id: first.approvalId, pageId: connection.page.id, epoch: before.contentEpoch },
+          { id: first.approvalId, pageId: connection.page.id, epoch: before.contentEpoch, reviewUrl: first.reviewUrl },
         ]),
       },
     });

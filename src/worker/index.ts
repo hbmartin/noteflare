@@ -4370,7 +4370,9 @@ app.patch("/api/pages/:id", async (c) => {
   const body = await jsonBody(c.req.raw);
   const operationId = c.req.header("x-notes-operation-id");
   if (operationId !== undefined) {
-    const { changed, ...result } = await renamePage(c.env, member, page.id, operationId, body);
+    const { changed, ...result } = await renamePage(c.env, member, page.id, operationId, body, () =>
+      sendMutationEvent(c, member.workspace.id, { type: "workspace-invalidated" }),
+    );
     if (changed) sendMutationEvent(c, member.workspace.id, { type: "pages-upserted", pages: [result.page] });
     return c.json(result);
   }

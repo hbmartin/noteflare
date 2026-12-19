@@ -44,7 +44,9 @@ export type SaveInput = {
 };
 export interface PluginApi {
   spaces(): Promise<
-    PluginSpaces & { openReviews?: Array<{ id: string; pageId: string | null; epoch: number | null }> }
+    PluginSpaces & {
+      openReviews?: Array<{ id: string; pageId: string | null; epoch: number | null; reviewUrl?: string | undefined }>;
+    }
   >;
   pages(space: string, parent?: string, cursor?: string): Promise<PluginPages>;
   search(query: string, cursor?: string): Promise<PluginSearch>;
@@ -158,7 +160,14 @@ export function pluginApi(app: App): PluginApi {
     spaces: async () => {
       const schema = z.object({
         "noteflare/openReviews": z
-          .array(z.object({ id: z.uuid(), pageId: z.string().nullable(), epoch: z.number().int().nullable() }))
+          .array(
+            z.object({
+              id: z.uuid(),
+              pageId: z.string().nullable(),
+              epoch: z.number().int().nullable(),
+              reviewUrl: z.httpUrl().optional(),
+            }),
+          )
           .max(10),
       });
       let openReviews: z.infer<typeof schema>["noteflare/openReviews"] = [];

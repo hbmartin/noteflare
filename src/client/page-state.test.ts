@@ -31,6 +31,21 @@ function page(id: string, revision: number, title = id): Page {
 }
 
 describe("page state reconciliation", () => {
+  it("keeps a restored epoch across equal-revision snapshots and late upserts, but honors removal", () => {
+    const base = page("a", 3);
+    const restored = { ...base, revision: 4, contentEpoch: 2 };
+    const delayed = page("a", 4, "Overlapping rename");
+    const current = observeMetadata([base], restored);
+    expect(mergePageSnapshot(current, [delayed])).toBe(current);
+    expect(mergePages(current, [delayed])).toBe(current);
+    expect(mergePageSnapshot([delayed], current)).toEqual(current);
+    expect(mergePageSnapshot(current, [])).toEqual([]);
+    const buffer = new PageLoadEventBuffer();
+    buffer.start();
+    buffer.recordUpserts([restored, delayed]);
+    expect(buffer.consume().upserts).toEqual(current);
+  });
+
   it("ignores delayed page upserts with an older revision", () => {
     const current = [page("a", 3, "new")];
 

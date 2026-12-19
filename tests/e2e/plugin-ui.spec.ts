@@ -11,7 +11,7 @@ import {
   type PlaywrightWorkerOptions,
 } from "@playwright/test";
 
-test("the sidebar resumes Save and continue after a NoteFlare approval", async ({ page, request }) => {
+async function mountApprovedNavigation(page: Page, request: APIRequestContext) {
   const resource = await request.get("/plugin-ui/noteflare.html");
   expect(resource.ok()).toBe(true);
   await page.goto("/api/health");
@@ -117,9 +117,27 @@ test("the sidebar resumes Save and continue after a NoteFlare approval", async (
   await page.locator("#review").evaluate((output) => {
     output.dataset.approved = "true";
   });
-  await check.click();
+  return { ui, dialog, check };
+}
+
+for (const action of ["Check save status", "focus return"] as const) {
+  test(`the sidebar resumes Save and continue after a NoteFlare approval via ${action}`, async ({ page, request }) => {
+    const { ui, dialog, check } = await mountApprovedNavigation(page, request);
+    if (action === "focus return") await ui.locator("body").evaluate(() => window.dispatchEvent(new Event("focus")));
+    else await check.click();
+    await expect(ui.getByRole("heading", { name: "Next document" })).toBeVisible();
+    await expect(dialog).not.toBeVisible();
+  });
+}
+
+test("settling the last previous review preserves keyboard focus", async ({ page, request }) => {
+  const { ui, dialog } = await mountApprovedNavigation(page, request);
+  await dialog.getByRole("button", { name: "Discard and continue" }).click();
   await expect(ui.getByRole("heading", { name: "Next document" })).toBeVisible();
-  await expect(dialog).not.toBeVisible();
+  const previous = ui.getByRole("button", { name: "Check previous save" });
+  await previous.press("Enter");
+  await expect(previous).toHaveCount(0);
+  await expect(ui.getByRole("searchbox", { name: "Search wiki" })).toBeFocused();
 });
 
 test("bundled MCP App connects through the host bridge and preserves a conflicted draft", async ({ page, request }) => {
@@ -1184,7 +1202,53 @@ test("a key with nothing focused scrolls a held nested scroller without taking p
     await expect(body).toBeFocused();
   }));
 
-for (const refreshOutcome of ["target retained", "target removed", "different folder"] as const) {
+test("keyboard scrolling under a held pointer stays distinct from a drag when a notice opens", async ({
+  browserName,
+  isMobile,
+  page,
+  request,
+}) => {
+  test.skip(browserName !== "chromium" || !!isMobile, "Uses desktop Chromium keyboard scrolling");
+  const ui = await mountCreateBridge(page, request, "filled");
+  const button = (name: string) => ui.getByRole("button", { name, exact: true });
+  await button("New document").click();
+  await ui.getByLabel("Title").fill("Created notes");
+  await button("Save").click();
+  await button("Cancel").click();
+  await button("Discard and continue").press("Enter");
+  await completeHostAction(page, "Complete submitted create");
+  await page.locator("#hold-next-load").evaluate((control: HTMLInputElement) => {
+    control.checked = true;
+  });
+  await button("Open document Created notes").click();
+  await ui.getByText("NoteFlare", { exact: true }).click();
+  const scroller = await mountScrollFixture(ui);
+  await scroller.evaluate((element) => {
+    (element.firstElementChild as HTMLElement).style.pointerEvents = "none";
+    element.addEventListener("mousedown", (event) => event.preventDefault(), { once: true });
+    window.addEventListener("click", (event) => event.stopImmediatePropagation(), { capture: true, once: true });
+  });
+  await settlePluginFocus(scroller);
+  const bounds = (await scroller.boundingBox())!;
+  await page.mouse.move(bounds.x + 25, bounds.y + 25);
+  await page.mouse.down();
+  const heading = ui.getByRole("heading", { name: "Created notes" });
+  try {
+    await page.keyboard.press("PageDown");
+    await expect.poll(() => scroller.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+    await completeHostAction(page, "Complete page load");
+    await expect(heading).toBeVisible();
+    await page.keyboard.press("ArrowDown");
+    await expect(ui.locator("body")).toBeFocused();
+  } finally {
+    await page.mouse.up();
+  }
+  await settlePluginFocus(heading);
+  await page.keyboard.press("ArrowDown");
+  await expect(heading).toBeFocused();
+});
+
+for (const refreshOutcome of ["target retained", "target removed", "different folder", "jump focused"] as const) {
   test(`paging clears the jump after a listing refresh with ${refreshOutcome}`, async ({ page, request }) => {
     const ui = await mountCreateBridge(page, request, "filled");
     const more = ui.getByRole("button", { name: "More pages" });
@@ -1208,6 +1272,7 @@ for (const refreshOutcome of ["target retained", "target removed", "different fo
 
     const jump = ui.getByRole("button", { name: "Jump to new pages" });
     await expect(jump).toBeVisible();
+    if (refreshOutcome === "jump focused") await jump.focus();
     if (refreshOutcome === "different folder") {
       await openFromHost(page, "other");
       await expect(ui.getByRole("heading", { name: "Other folder document" })).toBeVisible();
@@ -1231,8 +1296,8 @@ for (const refreshOutcome of ["target retained", "target removed", "different fo
       await expect(ui.getByRole("navigation", { name: "Recently created" })).toHaveCount(0);
     }
     await expect(jump).toHaveCount(0);
-    await expect(host).toBeFocused();
     const done = ui.getByRole("button", { name: "All pages loaded" });
+    await expect(refreshOutcome === "jump focused" ? done : host).toBeFocused();
     await expect(done).toHaveCount(refreshOutcome === "different folder" ? 0 : 1);
   });
 }
