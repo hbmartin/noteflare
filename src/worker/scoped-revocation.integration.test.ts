@@ -14,7 +14,7 @@ import type { Page } from "../shared/types";
 import type { ConnectionAuth } from "./document";
 import { parseRoomRevocation } from "./realtime-fences";
 import worker from "./index";
-import restoreSql from "../../scripts/realtime-after-d1-restore.sql?raw";
+import { pageRevisionHighWater, runRestoreStep } from "../../tests/helpers/d1-restore";
 import { flushRealtimeRevocations, realtimeAccessStatus } from "./realtime-access";
 
 type Member = { cookie: string; userId: string; workspaceId: string; sessionId: string };
@@ -138,18 +138,6 @@ async function until(predicate: () => boolean, timeout = 3_000) {
 async function outcome(live: Live) {
   await Promise.race([live.closed, until(() => live.messages.length > 0 || live.code() !== null)]);
   return live.code();
-}
-
-/** Runs the runbook's post-restore file as written, one statement at a time. */
-async function runRestoreStep() {
-  const statements = restoreSql
-    .split("\n")
-    .filter((line) => !line.startsWith("--"))
-    .join("\n")
-    .split(/;[ \t]*$/m)
-    .map((statement) => statement.trim())
-    .filter(Boolean);
-  for (const statement of statements) await env.DB.prepare(statement).run();
 }
 
 const lockMessages = (live: Live) =>
@@ -333,8 +321,10 @@ describe("scoped realtime revocation", () => {
     await outcome(before);
     expect(notices(before)).toEqual([{ locked: true, revision: discarded.revision }]);
 
-    // D1 is restored to before the lock, live-access revisions included. The room keeps the lock and revision it
-    // read, and the workspace coordinator the live-access revision the lock reached.
+    // The operator records D1's highest page revision. D1 is then restored to before the lock, live-access revisions
+    // included. The room keeps the lock and revision it read, and the workspace coordinator the live-access revision
+    // the lock reached.
+    const floor = await pageRevisionHighWater();
     await env.DB.batch([
       env.DB.prepare("UPDATE pages SET locked_at=NULL,locked_by=NULL,revision=? WHERE id=?").bind(
         restorePoint.revision,
@@ -363,7 +353,7 @@ describe("scoped realtime revocation", () => {
     expect((await refused.json<{ error: { code: string } }>()).error.code).toBe("realtime_revocation_pending");
 
     // The runbook's file, then delivered by maintenance.
-    await runRestoreStep();
+    await runRestoreStep(floor);
     expect(await flushRealtimeRevocations(env, owner.workspaceId)).toBe(true);
     expect(await before.closed).toBe(4403);
 
@@ -383,10 +373,10 @@ describe("scoped realtime revocation", () => {
     const read = async () =>
       (await (await SELF.fetch(request(owner.cookie, `/api/pages/${owner.pageId}`))).json<{ page: Page }>()).page;
     const original = await read();
-    const restoreStep = async () => {
+    const restoreStep = async (floor: number | "current" = "current") => {
       // Real restores are minutes apart; this keeps each run at least a few milliseconds after the last change.
       await new Promise((resolve) => setTimeout(resolve, 5));
-      await runRestoreStep();
+      await runRestoreStep(floor);
       return (await read()).revision;
     };
     // Two restores, each followed by a change that open tabs see.
@@ -405,10 +395,86 @@ describe("scoped realtime revocation", () => {
       expect(await flushRealtimeRevocations(env, owner.workspaceId)).toBe(true);
     }
     // A restore from the original backup brings back its revision, from before either run.
+    const floor = await pageRevisionHighWater();
     await env.DB.prepare("UPDATE pages SET locked_at=NULL,locked_by=NULL,revision=? WHERE id=?")
       .bind(original.revision, owner.pageId)
       .run();
-    expect(await restoreStep()).toBeGreaterThan(Math.max(...seen));
+    expect(await restoreStep(floor)).toBeGreaterThan(Math.max(...seen));
+  });
+
+  it("the post-restore step lifts page revisions above history from runs that added the clock", async () => {
+    const owner = await bootstrap();
+    // Earlier runs added the clock to revisions. The backup is from after one such run, and history discarded by
+    // the restore from after another.
+    const backup = Date.now() * 2 + 5;
+    const discarded = Date.now() * 3 + 9;
+    await env.DB.prepare("UPDATE pages SET revision=? WHERE id=?").bind(discarded, owner.pageId).run();
+    const floor = await pageRevisionHighWater();
+    expect(floor).toBe(discarded);
+    await env.DB.prepare("UPDATE pages SET revision=? WHERE id=?").bind(backup, owner.pageId).run();
+
+    await runRestoreStep(floor);
+    const restored = await env.DB.prepare("SELECT revision FROM pages WHERE id=?")
+      .bind(owner.pageId)
+      .first<{ revision: number }>();
+    expect(restored!.revision).toBeGreaterThan(discarded);
+  });
+
+  it("the post-restore step changes nothing unless the high-water mark was recorded", async () => {
+    await bootstrap();
+    const state = async () => ({
+      pages: (await env.DB.prepare("SELECT id,revision FROM pages ORDER BY id").all()).results,
+      access: (await env.DB.prepare("SELECT * FROM realtime_revocations ORDER BY workspace_id").all()).results,
+    });
+    const before = await state();
+    await expect(runRestoreStep(null)).rejects.toThrow(/restore_revision_floor/);
+    await env.DB.prepare("CREATE TABLE restore_revision_floor(revision INTEGER NOT NULL)").run();
+    await expect(runRestoreStep(null)).rejects.toThrow(/NOT NULL/);
+    expect(await state()).toEqual(before);
+  });
+
+  it("the post-restore step moves a current document index with its page, and leaves tables and stale indexes", async () => {
+    const owner = await bootstrap();
+    const create = async () => {
+      const response = await SELF.fetch(
+        request(owner.cookie, "/api/pages", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ kind: "document" }),
+        }),
+      );
+      expect(response.status).toBe(201);
+      return (await response.json<{ page: Page }>()).page.id;
+    };
+    const stale = await create();
+    const table = await create();
+    await env.DB.prepare("UPDATE pages SET kind='table' WHERE id=?").bind(table).run();
+    // The document's index is current, the other document's was built before a later change, and the table's is at
+    // the table's own revision.
+    await env.DB.prepare(
+      `INSERT INTO semantic_documents(page_id,workspace_id,space_id,generation,content_epoch,revision,sequence,
+         table_generation,model_version,content_hash,indexed_at)
+       SELECT id,workspace_id,space_id,1,content_epoch,
+         CASE id WHEN ? THEN revision WHEN ? THEN revision-1 ELSE 7 END,0,0,'model','hash',0
+       FROM pages WHERE id IN (?,?,?)`,
+    )
+      .bind(owner.pageId, stale, owner.pageId, stale, table)
+      .run();
+    const indexes = async () =>
+      Object.fromEntries(
+        (
+          await env.DB.prepare("SELECT page_id,revision FROM semantic_documents WHERE page_id IN (?,?,?)")
+            .bind(owner.pageId, stale, table)
+            .all<{ page_id: string; revision: number }>()
+        ).results.map((row) => [row.page_id, row.revision]),
+      );
+    const before = await indexes();
+
+    await runRestoreStep();
+    const page = await env.DB.prepare("SELECT revision FROM pages WHERE id=?")
+      .bind(owner.pageId)
+      .first<{ revision: number }>();
+    expect(await indexes()).toEqual({ [owner.pageId]: page!.revision, [stale]: before[stale], [table]: 7 });
   });
 
   it("the post-restore step leaves semantic search state as it found it", async () => {
