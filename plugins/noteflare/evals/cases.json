@@ -2,6 +2,12 @@
   { "id": "search", "prompt": "Find notes about the launch checklist in NoteFlare.", "expected": ["search_pages"] },
   { "id": "read", "prompt": "Read the NoteFlare document with ID test-document.", "expected": ["fetch_page"] },
   {
+    "id": "recent-contributor",
+    "prompt": "Find the NoteFlare pages Kat edited since 2026-12-18T00:00:00Z, even if they were edited later by someone else.",
+    "expected": ["search_pages"],
+    "arguments": { "contributor": "Kat", "updated_since": "2026-12-18T00:00:00Z" }
+  },
+  {
     "id": "read-table",
     "prompt": "Read the typed rows and schema of NoteFlare table test-table.",
     "expected": ["fetch_table"],
@@ -40,6 +46,32 @@
     "prompt": "Append a paragraph saying Review complete to that document.",
     "expected": ["update_page"],
     "arguments": { "page_id": "test-document", "expected_revision": 10, "expected_content_epoch": 3 }
+  },
+  {
+    "id": "propose-sibling-note",
+    "context": "The connected member has conversation review enabled and no direct write grant. The source document read returned spaceId test-space and parentId test-folder. The member can create in that destination.",
+    "prompt": "Save a separate document titled Launch review beside the playbook, containing Ready for launch, and send me the review link.",
+    "expected": ["propose_create_page"],
+    "arguments": { "space_id": "test-space", "parent_id": "test-folder", "title": "Launch review" }
+  },
+  {
+    "id": "propose-append",
+    "context": "The connected member has conversation review enabled and no direct write grant. fetch_page returned test-document at revision 10 and contentEpoch 3. The target is unlocked and editable.",
+    "prompt": "Append a paragraph saying Review complete and give me the link to approve it.",
+    "expected": ["propose_append_page"],
+    "arguments": {
+      "page_id": "test-document",
+      "expected_revision": 10,
+      "expected_content_epoch": 3,
+      "markdown": "Review complete"
+    }
+  },
+  {
+    "id": "check-reviewed-save",
+    "context": "propose_create_page returned approvalId 2b0c65f2-ad27-4e7c-b487-7d632cb95ef2. The draft was awaiting review.",
+    "prompt": "I approved the draft in NoteFlare. Check whether it saved and share the document link.",
+    "expected": ["get_operation_status"],
+    "arguments": { "approval_id": "2b0c65f2-ad27-4e7c-b487-7d632cb95ef2" }
   },
   {
     "id": "comment",

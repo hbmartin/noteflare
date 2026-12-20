@@ -28,11 +28,12 @@ import type { Env } from "./env";
 import { HttpError, sha256 } from "./http";
 import {
   MCP_DISCOVERY_SCOPES,
+  MCP_PROPOSAL_SCOPES,
   MCP_SIDEBAR_SCOPES,
   mcpAccess,
   mcpBearerChallenge,
   mcpTokenGrantScopes,
-  sidebarGrantForMember,
+  reviewGrantForMember,
   type McpAccess,
   type McpScope,
 } from "./oauth";
@@ -45,6 +46,8 @@ import {
   readSidebarSave,
   SIDEBAR_REVIEW_PATH,
   storeSidebarSave,
+  type ReviewChannel,
+  type ReviewedSaveInput,
   type SidebarSave,
 } from "./mcp-sidebar-saves";
 import { correlationHeaders, logger } from "./observability";
@@ -60,8 +63,10 @@ import {
   type PageRow,
 } from "./page-access";
 import { pageStateSql } from "./page-visibility";
+import { permitsContentChange } from "./page-lock";
 import { pageJson } from "./page-row";
-import { parseSearchRequest, searchPages, searchTitles } from "./search";
+import { searchTitles } from "./search";
+import { searchMcpPages, type McpSearchInput } from "./mcp-search";
 import { broadcastWorkspaceEvent } from "./workspace-events";
 import { sweepOutbox } from "./jobs";
 import { deleteR2Prefix } from "./r2";
@@ -81,7 +86,6 @@ import {
   notificationsResultSchema,
   pluginFileInputSchema,
   pluginToolContracts,
-  type SidebarSaveInput,
 } from "../shared/plugin-contracts";
 import { listNotifications, markNotifications } from "./notifications";
 import { DIAGRAM_PREVIEW_EXTENSION } from "../shared/export-format";
@@ -104,6 +108,9 @@ const TOOL_SCOPES: Record<string, readonly McpScope[]> = {
   update_page: ["pages:write"],
   [PREPARE_SIDEBAR_SAVE]: MCP_SIDEBAR_SCOPES,
   [SIDEBAR_SAVE_STATUS]: MCP_SIDEBAR_SCOPES,
+  propose_create_page: MCP_PROPOSAL_SCOPES,
+  propose_append_page: MCP_PROPOSAL_SCOPES,
+  get_operation_status: MCP_PROPOSAL_SCOPES,
   create_comment: ["pages:read", "comments:write"],
   list_spaces: ["pages:read"],
   list_pages: ["pages:read"],
@@ -118,6 +125,25 @@ function canPrepareSidebarSave(scopes: ReadonlySet<McpScope>) {
 
 function canEditDocuments(scopes: ReadonlySet<McpScope>, appsUi: boolean) {
   return scopes.has("pages:write") || (appsUi && canPrepareSidebarSave(scopes));
+}
+
+function writeAccessDetails(env: Env, access: McpAccess, appsUi: boolean) {
+  return {
+    markdownWritesEnabled: env.NOTION_MARKDOWN_WRITES_ENABLED === "true",
+    connector: {
+      direct: access.scopes.has("pages:write"),
+      sidebarReview: appsUi && canPrepareSidebarSave(access.scopes),
+      conversationReview: MCP_PROPOSAL_SCOPES.every((scope) => access.scopes.has(scope)),
+    },
+  };
+}
+
+function documentWriteAccess(env: Env, access: McpAccess, appsUi: boolean, page: PageRow) {
+  return {
+    ...writeAccessDetails(env, access, appsUi),
+    memberCanEdit: page.effective_role !== "viewer",
+    locked: !permitsContentChange(page),
+  };
 }
 
 function jsonObject(value: unknown): Record<string, unknown> | null {
@@ -666,17 +692,21 @@ async function currentAccess(request: Request, env: Env, scopes: readonly McpSco
   return access;
 }
 
-async function sidebarSaveAccess(request: Request, env: Env) {
-  const access = await currentAccess(request, env, MCP_SIDEBAR_SCOPES);
-  if (!canPrepareSidebarSave(access.scopes))
+function reviewScopes(channel: ReviewChannel) {
+  return channel === "conversation" ? MCP_PROPOSAL_SCOPES : MCP_SIDEBAR_SCOPES;
+}
+
+async function saveReviewAccess(request: Request, env: Env, channel: ReviewChannel) {
+  const access = await currentAccess(request, env, reviewScopes(channel));
+  if (channel === "sidebar" && !canPrepareSidebarSave(access.scopes))
     throw new HttpError(403, "mcp_access_denied", "This connection cannot request sidebar saves.");
   return access;
 }
 
-async function sidebarUpdateTarget(
+async function reviewedUpdateTarget(
   env: Env,
   access: McpAccess,
-  input: Extract<SidebarSaveInput, { kind: "update" }>["input"],
+  input: Extract<ReviewedSaveInput, { kind: "update" | "append" }>["input"],
 ) {
   const page = await pageForMember(env, access.member, input.page_id);
   requirePageEditor(page);
@@ -699,21 +729,32 @@ async function sidebarUpdateTarget(
   return { page, envelope };
 }
 
-async function prepareSidebarSave(request: Request, env: Env, change: SidebarSaveInput) {
-  const access = await sidebarSaveAccess(request, env);
-  return storeSidebarSave(env, access.grantId, change, async () => {
+async function prepareReviewedSave(request: Request, env: Env, channel: ReviewChannel, change: ReviewedSaveInput) {
+  const access = await saveReviewAccess(request, env, channel);
+  return storeSidebarSave(env, access.grantId, channel, change, async () => {
     requireMarkdownWrites(env);
     if (change.kind === "create") {
       await writableDestination(env, access, change.input.space_id, change.input.parent_id ?? null);
     } else {
-      await sidebarUpdateTarget(env, access, change.input);
+      await reviewedUpdateTarget(env, access, change.input);
+      if (change.kind === "append" && !parseWritableMarkdown(change.input.command.insert_content.content).length)
+        throw new HttpError(422, "empty_append", "Add Markdown that produces at least one block.");
     }
-    await sidebarSaveAccess(request, env);
+    await saveReviewAccess(request, env, channel);
   });
 }
 
 function sidebarSaveStatus(env: Env, access: McpAccess, save: SidebarSave) {
   return resolveSidebarSaveStatus(env, access, save, roomMutationReceipt);
+}
+
+async function reviewedSaveStatusTool(request: Request, env: Env, channel: ReviewChannel, id: string) {
+  const access = await saveReviewAccess(request, env, channel);
+  const save = await readSidebarSave(env, id);
+  if (save.channel !== channel) throw new HttpError(404, "save_unavailable", "This save request is unavailable.");
+  const status = await sidebarSaveStatus(env, access, save);
+  await saveReviewAccess(request, env, channel);
+  return status;
 }
 
 function approvalPage(content: string, status = 200) {
@@ -762,7 +803,8 @@ export async function sidebarSaveReview(request: Request, env: Env, context: Bac
   try {
     const member = await requireMember(request, env);
     let save = await readSidebarSave(env, id);
-    const access = await sidebarGrantForMember(env, save.grant_id, member);
+    const required = reviewScopes(save.channel);
+    const access = await reviewGrantForMember(env, save.grant_id, member, required);
     const currentStatus = async () => sidebarSaveStatus(env, access, await readSidebarSave(env, id));
     const failPending = async (errorCode: string) => {
       await finishSidebarSave(env, id, errorCode, "pending");
@@ -783,18 +825,25 @@ export async function sidebarSaveReview(request: Request, env: Env, context: Bac
       return approvalStatusPage(await sidebarSaveStatus(env, access, save));
     }
     if (status.state === "pending" && status.errorCode === "page_unavailable") return failPending(status.errorCode);
-    let change: SidebarSaveInput;
+    let change: ReviewedSaveInput;
     try {
       change = await openSidebarDraft(env, save);
     } catch (error) {
       if (error instanceof HttpError && error.code === "save_expired") return approvalStatusPage(await currentStatus());
       throw error;
     }
+    if (
+      (save.channel === "conversation" && change.kind === "update") ||
+      (save.channel === "sidebar" && change.kind === "append")
+    ) {
+      throw new HttpError(404, "save_unavailable", "This save request is unavailable.");
+    }
     if (decision === "approve") {
       save = await decideSidebarSave(env, id, true);
       if (save.state !== "approved") return approvalStatusPage(await sidebarSaveStatus(env, access, save));
       // The window closes on the approval decision above. A write that began in time runs to completion.
-      const authorized = async () => sidebarGrantForMember(env, save.grant_id, await requireMember(request, env));
+      const authorized = async () =>
+        reviewGrantForMember(env, save.grant_id, await requireMember(request, env), required);
       try {
         if (change.kind === "create") await createPageTool(authorized, env, context, change.input);
         else await updatePageTool(authorized, env, change.input);
@@ -823,9 +872,9 @@ export async function sidebarSaveReview(request: Request, env: Env, context: Bac
       destination = `Create “${change.input.title}” in ${space.name}${parent ? ` under “${parent.title}”` : ""}`;
       proposed = change.input.markdown;
     } else {
-      let target: Awaited<ReturnType<typeof sidebarUpdateTarget>>;
+      let target: Awaited<ReturnType<typeof reviewedUpdateTarget>>;
       try {
-        target = await sidebarUpdateTarget(env, access, change.input);
+        target = await reviewedUpdateTarget(env, access, change.input);
       } catch (error) {
         if (status.state === "pending" && error instanceof HttpError) {
           if (error.code === "page_changed") return failPending(error.code);
@@ -835,12 +884,17 @@ export async function sidebarSaveReview(request: Request, env: Env, context: Bac
       }
       const { page, envelope } = target;
       const space = await spaceForMember(env, access.member, page.space_id ?? `${access.member.workspace.id}-general`);
-      destination = `Edit “${page.title}” in ${space.name}`;
-      const markdown = projectNotionMarkdown(envelope.document, new Map(), {}, [], { complete: true }).markdown;
-      original = `<div><h2>Current Markdown</h2><pre>${escapeHtml(markdown)}</pre></div>`;
-      proposed = change.input.command.replace_content.new_str;
+      if (change.kind === "append") {
+        destination = `Append to “${page.title}” in ${space.name}`;
+        proposed = change.input.command.insert_content.content;
+      } else {
+        destination = `Edit “${page.title}” in ${space.name}`;
+        const markdown = projectNotionMarkdown(envelope.document, new Map(), {}, [], { complete: true }).markdown;
+        original = `<div><h2>Current Markdown</h2><pre>${escapeHtml(markdown)}</pre></div>`;
+        proposed = change.input.command.replace_content.new_str;
+      }
     }
-    await sidebarGrantForMember(env, save.grant_id, await requireMember(request, env));
+    await reviewGrantForMember(env, save.grant_id, await requireMember(request, env), required);
     const action = SIDEBAR_REVIEW_PATH + id;
     return approvalPage(`<p>${escapeHtml(access.clientName)} requested this change in <strong>${escapeHtml(member.workspace.name)}</strong>.</p>
 <p>${escapeHtml(destination)}</p><section>${original}<div><h2>Proposed Markdown</h2><pre>${escapeHtml(proposed)}</pre></div></section>
@@ -1030,47 +1084,13 @@ async function commentTool(
   return value;
 }
 
-function cursorOffset(cursor: string | undefined, query: string) {
-  if (!cursor) return 0;
-  try {
-    const decoded = JSON.parse(atob(cursor.replaceAll("-", "+").replaceAll("_", "/"))) as unknown;
-    if (
-      !decoded ||
-      typeof decoded !== "object" ||
-      (decoded as { query?: unknown }).query !== query ||
-      !Number.isInteger((decoded as { offset?: unknown }).offset) ||
-      Number((decoded as { offset: number }).offset) < 0 ||
-      Number((decoded as { offset: number }).offset) > 1000
-    )
-      throw new Error("Invalid cursor");
-    return Number((decoded as { offset: number }).offset);
-  } catch {
-    throw new HttpError(400, "invalid_cursor", "The search cursor is invalid.");
-  }
-}
-
-function nextCursor(query: string, offset: number) {
-  return btoa(JSON.stringify({ query, offset })).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
-}
-
-async function searchPageTool(request: Request, env: Env, query: string, cursor?: string) {
+async function searchPageTool(request: Request, env: Env, input: McpSearchInput) {
   const access = await currentAccess(request, env, ["pages:read"]);
-  const offset = cursorOffset(cursor, query);
-  const url = new URL("/api/search", env.BETTER_AUTH_URL);
-  url.searchParams.set("q", query);
-  url.searchParams.set("limit", "20");
-  url.searchParams.set("offset", String(offset));
-  const searched = await searchPages(env.DB, access.member, parseSearchRequest(url.href));
+  const searched = await searchMcpPages(env, access, input);
+  await currentAccess(request, env, ["pages:read"]);
   return {
-    pages: searched.results.map(({ page, snippet }) => ({
-      id: page.id,
-      title: page.title,
-      kind: page.kind,
-      spaceId: page.spaceId,
-      ...citation(env, page.id),
-      snippet: snippet.text,
-    })),
-    nextCursor: searched.hasMore ? nextCursor(query, offset + searched.results.length) : null,
+    ...searched,
+    pages: searched.pages.map((page) => ({ ...page, ...citation(env, page.id) })),
   };
 }
 
@@ -1156,6 +1176,7 @@ async function fetchPageTool(request: Request, env: Env, appsUi: boolean, input:
       canEditDocuments(access.scopes, appsUi) &&
       page.effective_role !== "viewer" &&
       env.NOTION_MARKDOWN_WRITES_ENABLED === "true",
+    writeAccess: documentWriteAccess(env, access, appsUi, page),
     unknownBlockIds: projected.unknownBlockIds,
     offset,
     sequence: envelope.sequence,
@@ -1191,6 +1212,7 @@ async function fetchPageTool(request: Request, env: Env, appsUi: boolean, input:
           canEditDocuments(current.scopes, appsUi) &&
           latest.effective_role !== "viewer" &&
           env.NOTION_MARKDOWN_WRITES_ENABLED === "true",
+        writeAccess: documentWriteAccess(env, current, appsUi, latest),
       };
       if (new TextEncoder().encode(JSON.stringify(result(authorized))).byteLength <= 48_000) return authorized;
     }
@@ -1207,9 +1229,11 @@ async function listSpacesTool(request: Request, env: Env, appsUi: boolean) {
   const value = {
     workspace: { id: access.member.workspace.id, name: access.member.workspace.name },
     scopes: [...access.scopes],
+    writeAccess: writeAccessDetails(env, access, appsUi),
     spaces: spaces.map((space) => ({
       id: space.id,
       name: space.name,
+      memberCanCreate: effectiveSpaceRole(access.member.role, space.visibility, space.space_role) !== "viewer",
       canEdit:
         canEditDocuments(access.scopes, appsUi) &&
         env.NOTION_MARKDOWN_WRITES_ENABLED === "true" &&
@@ -1453,7 +1477,7 @@ function serverFor(request: Request, env: Env, context: BackgroundContext, acces
         ...pluginToolContracts.search_pages,
         ...toolMetadata("search_pages", true),
       },
-      ({ query, cursor }) => wrap(() => searchPageTool(request, env, query, cursor)),
+      (input) => wrap(() => searchPageTool(request, env, input)),
     );
     server.registerTool(
       "fetch_page",
@@ -1601,7 +1625,7 @@ function serverFor(request: Request, env: Env, context: BackgroundContext, acces
         ...pluginToolContracts[PREPARE_SIDEBAR_SAVE],
         ...toolMetadata(PREPARE_SIDEBAR_SAVE, false),
       },
-      ({ change }) => wrap(() => prepareSidebarSave(request, env, change)),
+      ({ change }) => wrap(() => prepareReviewedSave(request, env, "sidebar", change)),
     );
     server.registerTool(
       SIDEBAR_SAVE_STATUS,
@@ -1610,13 +1634,45 @@ function serverFor(request: Request, env: Env, context: BackgroundContext, acces
         ...pluginToolContracts[SIDEBAR_SAVE_STATUS],
         ...toolMetadata(SIDEBAR_SAVE_STATUS, true),
       },
-      ({ approval_id }) =>
-        wrap(async () => {
-          const current = await sidebarSaveAccess(request, env);
-          const status = await sidebarSaveStatus(env, current, await readSidebarSave(env, approval_id));
-          await sidebarSaveAccess(request, env);
-          return status;
-        }),
+      ({ approval_id }) => wrap(() => reviewedSaveStatusTool(request, env, "sidebar", approval_id)),
+    );
+  }
+  if (MCP_PROPOSAL_SCOPES.every((scope) => access.scopes.has(scope))) {
+    server.registerTool(
+      "propose_create_page",
+      {
+        title: "Propose a new document",
+        ...pluginToolContracts.propose_create_page,
+        ...toolMetadata("propose_create_page", false),
+      },
+      (input) => wrap(() => prepareReviewedSave(request, env, "conversation", { kind: "create", input })),
+    );
+    server.registerTool(
+      "propose_append_page",
+      {
+        title: "Propose a document append",
+        ...pluginToolContracts.propose_append_page,
+        ...toolMetadata("propose_append_page", false),
+      },
+      ({ markdown, ...input }) =>
+        wrap(() =>
+          prepareReviewedSave(request, env, "conversation", {
+            kind: "append",
+            input: {
+              ...input,
+              command: { type: "insert_content", insert_content: { content: markdown, position: { type: "end" } } },
+            },
+          }),
+        ),
+    );
+    server.registerTool(
+      "get_operation_status",
+      {
+        title: "Check a save proposal",
+        ...pluginToolContracts.get_operation_status,
+        ...toolMetadata("get_operation_status", true),
+      },
+      ({ approval_id }) => wrap(() => reviewedSaveStatusTool(request, env, "conversation", approval_id)),
     );
   }
   if (access.scopes.has("pages:write")) {
@@ -1695,13 +1751,19 @@ export async function mcpRequest(request: Request, env: Env, context: Background
   const appsUi = supportsAppsUi(jsonObject(params?.["_meta"])?.["io.modelcontextprotocol/clientCapabilities"]);
   const writeTool = name === "create_page" || name === "update_page";
   const sidebarTool = name === PREPARE_SIDEBAR_SAVE || name === SIDEBAR_SAVE_STATUS;
+  const proposalTool =
+    name === "propose_create_page" || name === "propose_append_page" || name === "get_operation_status";
   const required = typeof name === "string" && Object.hasOwn(TOOL_SCOPES, name) ? TOOL_SCOPES[name]! : [];
   const access = await mcpAccess(request, env);
   if (!access) {
     const bearer = /^Bearer(?:\s|$)/i.test(request.headers.get("authorization") ?? "");
     const granted = bearer ? await mcpTokenGrantScopes(request, env) : null;
     // Known rejected credentials reconnect at the original scope. Additional permissions require a live credential.
-    const scope = granted?.length ? granted : writeTool || !required.length ? MCP_DISCOVERY_SCOPES : required;
+    const scope = granted?.length
+      ? granted
+      : writeTool || proposalTool || !required.length
+        ? MCP_DISCOVERY_SCOPES
+        : required;
     return new Response("Unauthorized", {
       status: 401,
       headers: {
@@ -1716,7 +1778,11 @@ export async function mcpRequest(request: Request, env: Env, context: Background
       status: 429,
       headers: { "retry-after": String(rate.retryAfter ?? 60) },
     });
-  if (writeTool && access.scopes.has("pages:write:sidebar") && !access.scopes.has("pages:write"))
+  if (
+    writeTool &&
+    !access.scopes.has("pages:write") &&
+    (access.scopes.has("pages:write:sidebar") || access.scopes.has("pages:propose"))
+  )
     return new Response("This connection saves through NoteFlare approval.", {
       status: 403,
       headers: { "cache-control": "no-store" },
