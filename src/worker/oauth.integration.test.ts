@@ -3473,6 +3473,16 @@ describe("ChatGPT plugin contracts", () => {
 
     const first = await approval(update("first"));
     const overtaken = await approval(update("overtaken"));
+    const spaceList = await call("list_spaces", {});
+    expect(spaceList.result).toMatchObject({
+      _meta: {
+        "noteflare/openReviews": expect.arrayContaining([
+          { id: first.approvalId, pageId: connection.page.id, epoch: before.contentEpoch, reviewUrl: first.reviewUrl },
+        ]),
+      },
+    });
+    expect(JSON.stringify(spaceList.result.structuredContent)).not.toContain(first.approvalId);
+    expect(JSON.stringify(spaceList.result)).not.toContain("Draft first");
     expect((await approve(first.reviewUrl)).status).toBe(200);
     expect(await prepare(update("first"))).toEqual(first);
     expect(await prepare(update("first", { expected_revision: before.revision + 1 }))).toMatchObject({

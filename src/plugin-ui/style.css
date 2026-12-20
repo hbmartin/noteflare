@@ -201,6 +201,7 @@ nav {
   text-align: start;
   vertical-align: top;
 }
+.message input[type="checkbox"],
 .source-table input[type="checkbox"],
 .diagram-source-edges input[type="checkbox"] {
   width: auto;

@@ -126,6 +126,21 @@ describe("MCP Apps data bridge", () => {
       });
     await expect(api.document("doc")).rejects.toMatchObject({ code: "source_changed" });
   });
+  it("retains review links from grant-scoped app metadata and accepts earlier entries without a link", async () => {
+    const { host, api } = bridge();
+    const id = "5c654a17-8513-4aa9-bdd9-665b2662ca47";
+    const reviews = [
+      { id, pageId: "doc", epoch: 1, reviewUrl: "https://notes.example/oauth/sidebar-saves/" + id },
+      { id: "aa266cc6-4a93-4dba-b90b-9cc5c913b424", pageId: null, epoch: null },
+    ];
+    host.callServerTool.mockResolvedValueOnce({
+      content: [],
+      structuredContent: { workspace: { id: "wiki", name: "Wiki" }, scopes: ["pages:read"], spaces: [] },
+      _meta: { "noteflare/openReviews": reviews },
+    });
+    expect((await api.spaces()).openReviews).toEqual(reviews);
+  });
+
   it("validates structured results and exposes tool errors", async () => {
     const { host, api } = bridge();
     expect((await api.spaces()).workspace.name).toBe("Wiki");

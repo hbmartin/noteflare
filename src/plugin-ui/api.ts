@@ -43,7 +43,11 @@ export type SaveInput = {
   command: { type: "replace_content"; replace_content: { new_str: string } };
 };
 export interface PluginApi {
-  spaces(): Promise<PluginSpaces>;
+  spaces(): Promise<
+    PluginSpaces & {
+      openReviews?: Array<{ id: string; pageId: string | null; epoch: number | null; reviewUrl?: string | undefined }>;
+    }
+  >;
   pages(space: string, parent?: string, cursor?: string): Promise<PluginPages>;
   search(query: string, cursor?: string): Promise<PluginSearch>;
   document(id: string): Promise<PluginDocument>;
@@ -95,7 +99,12 @@ export function pluginApi(app: App): PluginApi {
     if (Object.hasOwn(context, "openai/modelContext")) modelContext.changed(context["openai/modelContext"]);
   });
   modelContext.restore(app.getHostContext()?.["openai/modelContext"]);
-  async function call<T>(name: string, args: Record<string, unknown>, schema: z.ZodType<T>): Promise<T> {
+  async function call<T>(
+    name: string,
+    args: Record<string, unknown>,
+    schema: z.ZodType<T>,
+    metadata?: (meta: unknown) => void,
+  ): Promise<T> {
     if (!requestFits(name, args))
       throw new PluginToolError(
         "This document is too large to save here. Open it in NoteFlare.",
@@ -114,6 +123,8 @@ export function pluginApi(app: App): PluginApi {
         error.success && error.data.error.retryable,
       );
     }
+    const { _meta: toolMetadata } = response;
+    metadata?.(toolMetadata);
     return schema.parse(response.structuredContent);
   }
   async function document(page_id: string): Promise<PluginDocument> {
@@ -146,7 +157,25 @@ export function pluginApi(app: App): PluginApi {
     return { ...first, canEdit: false, complete: false, truncated: true };
   }
   return {
-    spaces: () => call("list_spaces", {}, spacesResultSchema),
+    spaces: async () => {
+      const schema = z.object({
+        "noteflare/openReviews": z
+          .array(
+            z.object({
+              id: z.uuid(),
+              pageId: z.string().nullable(),
+              epoch: z.number().int().nullable(),
+              reviewUrl: z.httpUrl().optional(),
+            }),
+          )
+          .max(10),
+      });
+      let openReviews: z.infer<typeof schema>["noteflare/openReviews"] = [];
+      const spaces = await call("list_spaces", {}, spacesResultSchema, (meta) => {
+        openReviews = schema.safeParse(meta).data?.["noteflare/openReviews"] ?? [];
+      });
+      return openReviews.length ? { ...spaces, openReviews } : spaces;
+    },
     pages: (space_id, parent_id, cursor) =>
       call(
         "list_pages",
