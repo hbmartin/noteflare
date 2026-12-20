@@ -56,6 +56,7 @@ import type {
   Page,
 } from "../shared/types";
 import { ApiClientError, api, apiErrorMessage, json } from "./api";
+import { pagePermissions } from "./page-session";
 import { useContentMember, useRoomPageLock } from "./page-lock-state";
 import { usePageTitleDraft, type TitleNavigation } from "./page-title-draft";
 import { PageTitleField } from "./PageTitleField";
@@ -1206,7 +1207,7 @@ export function DiagramPage({
   backlinksRevision,
   commentsRevision = 0,
 }: DiagramPageProps) {
-  const { locked, followRoomLock } = useRoomPageLock(page, onPageChanged);
+  const { locked, followRoomLock, retryNeeded, retry } = useRoomPageLock(page, onPageChanged, accessMember.user.id);
   const title = usePageTitleDraft(page, onPageChanged, {
     userId: accessMember.user.id,
     navigation: titleNavigation,
@@ -1217,6 +1218,13 @@ export function DiagramPage({
   const [bundle, setBundle] = useState<NetworkCollaborationBundle | null>(null);
   const [ready, setReady] = useState(false);
   const [status, setStatus] = useState<"offline" | "connecting" | "connected">("connecting");
+  useEffect(() => {
+    if (status === "connected") {
+      const timer = window.setTimeout(retry, 0);
+      return () => window.clearTimeout(timer);
+    }
+    return undefined;
+  }, [status, retry]);
   const [error, setError] = useState("");
   const [panel, setPanel] = useState<"comments" | "history" | "backlinks" | null>(null);
   const [anchor, setAnchor] = useState<CommentAnchor | null>(null);
@@ -1309,9 +1317,13 @@ export function DiagramPage({
 
   const connected = status === "connected" && Boolean(bundle?.synced) && ready;
   const online = useOnlineStatus();
-  const titleWritable = member.role !== "viewer" && !page.lock && connected;
-  const editable =
-    online && member.role !== "viewer" && connected && !sizeWarning?.readOnly && !schemaUpgrade && !restoreQuarantine;
+  const { content: editable, title: titleWritable } = pagePermissions({
+    editor: accessMember.role !== "viewer",
+    synced: online && connected,
+    locked,
+    metadataLocked: Boolean(page.lock),
+    restricted: Boolean(sizeWarning?.readOnly || schemaUpgrade || restoreQuarantine),
+  });
 
   return (
     <main className="page-canvas diagram-page">
@@ -1378,6 +1390,14 @@ export function DiagramPage({
       <div className={`diagram-page-layout ${panel ? "with-panel" : ""}`}>
         <section className="diagram-page-main">
           <div className="diagram-heading">
+            {retryNeeded && (
+              <output>
+                Unable to confirm this page’s lock. Editing is paused.{" "}
+                <button type="button" onClick={retry}>
+                  Retry
+                </button>
+              </output>
+            )}
             <PageTitleField diagram title={title} readOnly={!titleWritable} canSave={titleWritable} />
             {metadata}
             {error ? <p className="form-error">{error}</p> : null}
