@@ -12,8 +12,15 @@ export function pageRequestOrder() {
   return latest;
 }
 
-/**
- * Publishes page metadata an open page received. `requestedAt` is the {@link pageRequestOrder} position taken when
- * the request was sent, if the metadata came from one.
- */
-export type PageChanged = (page: Page, requestedAt: number) => void;
+/** Only a confirmed creation can admit a new page through a screen callback. */
+export type PageChanged = (page: Page, requestedAt: number, source?: "created") => void;
+
+/** Capture the removal fence once, before I/O. Callers only publish their result. */
+export function observePage<T = Page>(receive: ((value: T, requestedAt: number) => void) | undefined) {
+  const fence = pageRequestOrder();
+  return (value: T) => receive?.(value, fence);
+}
+
+export function admitCreatedPage(receive: PageChanged) {
+  return observePage<Page>((page, fence) => receive(page, fence, "created"));
+}

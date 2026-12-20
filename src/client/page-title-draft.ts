@@ -4,7 +4,7 @@ import type { RenameResult } from "../shared/page-rename";
 import type { Page } from "../shared/types";
 import { isPage } from "../shared/validation";
 import { ApiClientError, api, apiErrorMessage, apiRequestEpoch, isPageNotFoundError, json } from "./api";
-import { type PageChanged, pageRequestOrder } from "./page-request-order";
+import { type PageChanged, observePage } from "./page-request-order";
 import {
   cleanTitle,
   hasUnsentTitle,
@@ -102,12 +102,12 @@ export function usePageTitleDraft(
   }
 
   async function refreshRefusal(refused: RefusedTitle, signal: AbortSignal, epoch: number) {
-    const order = pageRequestOrder();
+    const publish = observePage(onPageChanged);
     try {
       const result = await api<RenameResult>(path, { signal });
       if (signal.aborted || epoch !== apiRequestEpoch() || !validPage(result)) return;
       dispatch({ type: "refreshed", refused, revision: result.page.revision });
-      onPageChanged(result.page, order);
+      publish(result.page);
     } catch (cause) {
       if (!signal.aborted && epoch === apiRequestEpoch()) denied(cause);
     }
@@ -129,7 +129,7 @@ export function usePageTitleDraft(
   async function check(submission: Submission, signal: AbortSignal, epoch: number) {
     const { operationId } = submission;
     dispatch({ type: "checking", operationId });
-    const order = pageRequestOrder();
+    const publish = observePage(onPageChanged);
     let result: RenameResult;
     try {
       result = await api<RenameResult>(path + "/renames/" + encodeURIComponent(operationId), { signal });
@@ -152,7 +152,7 @@ export function usePageTitleDraft(
         ? { type: "saved", operationId, currentRevision: result.page.revision }
         : { type: "unknown", operationId, comparedAt: result.page.revision },
     );
-    onPageChanged(result.page, order);
+    publish(result.page);
   }
 
   async function submit(value: string, revision: number, retry = false) {
@@ -167,7 +167,7 @@ export function usePageTitleDraft(
     const { operationId } = submission;
     const epoch = apiRequestEpoch();
     dispatch({ type: "submit", submission, retry });
-    const order = pageRequestOrder();
+    const publish = observePage(onPageChanged);
     let result: RenameResult;
     try {
       result = await api<RenameResult>(path, {
@@ -200,7 +200,7 @@ export function usePageTitleDraft(
     }
     if (!signal.aborted) dispatch({ type: "saved", operationId, currentRevision: result.page.revision });
     // A submitted save can finish after navigation. Its original order fences late tree updates.
-    onPageChanged(result.page, order);
+    publish(result.page);
   }
 
   const refused = state.refused;

@@ -4,6 +4,8 @@ User-visible and operator-relevant changes. The dated summaries below are retros
 
 ## Unreleased
 
+- Late page edits no longer add missing entries to the sidebar. Repeated archive notifications preserve later restores.
+
 - Documents and diagrams save a first title on blur or Enter. Text typed during that save waits for **Save title**. A lost response starts a read-only check, and leaving with unsaved text asks for confirmation.
 
 - Apply D1 migration 0128 before deploying the Worker. A title-only page PATCH with an operation ID now returns a seven-day receipt. The browser can check its result even after another edit. Older clients keep their existing response.

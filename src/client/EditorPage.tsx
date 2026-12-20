@@ -106,7 +106,7 @@ import {
   rememberOfflineAccount,
   storageEpoch,
 } from "./offline-catalog";
-import { type PageChanged, pageRequestOrder } from "./page-request-order";
+import { type PageChanged, admitCreatedPage, observePage } from "./page-request-order";
 
 const ACCOUNT_CATALOG_WARNING = "The offline page list could not be updated yet.";
 const PENDING_CATALOG_WARNING = "Local changes are saved, but the offline page list could not be updated yet.";
@@ -597,7 +597,7 @@ export function EditorPage({
         if (!active) return false;
         // A clean copy can rely on the document room's page access check.
         if (!hasLocalDraft && !olderDrafts.length) return true;
-        const requestedAt = pageRequestOrder();
+        const publish = observePage(onPageChanged);
         const [{ page: currentPage }, { spaces }] = await Promise.all([
           api<{ page: Page }>(`/api/pages/${encodeURIComponent(page.id)}`, { signal: controller.signal }),
           api<{ spaces: Space[] }>("/api/spaces", { signal: controller.signal }),
@@ -605,7 +605,7 @@ export function EditorPage({
         if (!active) return false;
         if (currentPage.contentEpoch !== page.contentEpoch) {
           if (hasLocalDraft) quarantine(currentStorageKey);
-          onPageChanged(currentPage, requestedAt);
+          publish(currentPage);
           return false;
         }
         const space = spaces.find((item) => item.id === currentPage.spaceId);
@@ -1012,12 +1012,12 @@ export function EditorPage({
                 const icon = prompt("Page icon (one emoji, or leave blank to remove)", page.icon ?? "")?.trim();
                 if (icon === undefined) return;
                 try {
-                  const requestedAt = pageRequestOrder();
+                  const publish = observePage(onPageChanged);
                   const result = await api<{ page: Page }>(`/api/pages/${page.id}`, {
                     method: "PATCH",
                     body: json({ icon: icon || null, revision: page.revision }),
                   });
-                  onPageChanged(result.page, requestedAt);
+                  publish(result.page);
                   setIconError("");
                 } catch (error) {
                   setIconError(apiErrorMessage(error, "The page icon could not be saved."));
@@ -1978,7 +1978,7 @@ function MountedCollaborativeEditor({
           icon: <span>⊞</span>,
           onItemClick: () => {
             void (async () => {
-              const createdAt = pageRequestOrder();
+              const admit = admitCreatedPage(onPageCreated);
               let createdPage: Page;
               try {
                 const result = await api<{ page: Page }>("/api/pages", {
@@ -2009,7 +2009,7 @@ function MountedCollaborativeEditor({
                 return;
               }
               onError("");
-              onPageCreated(createdPage, createdAt);
+              admit(createdPage);
             })();
           },
         })),
@@ -2429,12 +2429,12 @@ function HistoryPanel({
       return;
     setBusy(true);
     try {
-      const requestedAt = pageRequestOrder();
+      const publish = observePage(onRestored);
       const result = await api<{ contentEpoch: number }>(`/api/pages/${page.id}/restore-version`, {
         method: "POST",
         body: json({ versionId: selected.id }),
       });
-      onRestored(result.contentEpoch, requestedAt);
+      publish(result.contentEpoch);
     } finally {
       setBusy(false);
     }
