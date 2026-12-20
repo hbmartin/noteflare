@@ -176,7 +176,7 @@ function resultSnippet(row: SearchRow): { source: SearchSnippetSource; text: str
 export async function searchPages(
   database: ReadDatabase,
   member: MemberContext,
-  request: ReturnType<typeof parseSearchRequest>,
+  request: ReturnType<typeof parseSearchRequest> & { sort?: "relevance" | "recent" },
   titlesNormalized = false,
 ): Promise<SearchResponse> {
   const match = searchMatch(request.query);
@@ -231,6 +231,7 @@ export async function searchPages(
   if (filters.archive === "archived") conditions.push("p.archived_at IS NOT NULL");
 
   const normalized = request.query.normalize("NFKC").replace(/\s+/g, " ").toLocaleLowerCase();
+  const recent = request.sort === "recent";
   const rows = await database
     .prepare(
       `SELECT p.*, s.name space_name, s.icon space_icon,
@@ -247,7 +248,7 @@ export async function searchPages(
          JOIN spaces s ON s.id = p.space_id
          LEFT JOIN space_members sm ON sm.space_id = s.id AND sm.user_id = ?
         WHERE ${conditions.join(" AND ")}
-        ORDER BY rank_tier, score, p.updated_at DESC, p.id
+        ORDER BY ${recent ? "" : "rank_tier, score, "}p.updated_at DESC, p.id
         LIMIT ? OFFSET ?`,
     )
     .bind(normalized, normalized, member.user.id, ...whereBindings, request.limit + 1, request.offset)
@@ -282,7 +283,10 @@ export async function searchPages(
       const ranked = candidates.results
         .map((row) => ({ row, score: titleSimilarity(request.query, row.title) }))
         .filter((candidate) => candidate.score >= 0.2)
-        .sort((a, b) => b.score - a.score || b.row.updated_at - a.row.updated_at || a.row.id.localeCompare(b.row.id));
+        .sort(
+          (a, b) =>
+            (recent ? 0 : b.score - a.score) || b.row.updated_at - a.row.updated_at || a.row.id.localeCompare(b.row.id),
+        );
       return {
         results: ranked.slice(request.offset, request.offset + request.limit).map(({ row }) => ({
           page: pageJson(row),

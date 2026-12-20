@@ -7,6 +7,16 @@ const APPROVAL_TTL = 10 * 60_000;
 const MAX_OUTSTANDING_SAVES = 10;
 export const SIDEBAR_REVIEW_PATH = "/oauth/sidebar-saves/";
 
+export type ReviewChannel = "sidebar" | "conversation";
+export type ReviewedSaveInput =
+  | SidebarSaveInput
+  | {
+      kind: "append";
+      input: Omit<Extract<SidebarSaveInput, { kind: "update" }>["input"], "command"> & {
+        command: { type: "insert_content"; insert_content: { content: string; position: { type: "end" } } };
+      };
+    };
+
 export type SidebarSave = {
   id: string;
   grant_id: string;
@@ -19,6 +29,7 @@ export type SidebarSave = {
   state: "pending" | "approved" | "declined" | "failed" | "saved";
   error_code: string | null;
   expires_at: number;
+  channel: ReviewChannel;
 };
 
 function draftContext(row: Pick<SidebarSave, "id" | "grant_id" | "input_hash">) {
@@ -34,7 +45,8 @@ export async function readSidebarSave(env: Env, id: string) {
 export async function storeSidebarSave(
   env: Env,
   grantId: string,
-  change: SidebarSaveInput,
+  channel: ReviewChannel,
+  change: ReviewedSaveInput,
   validateNew: () => Promise<void>,
 ) {
   const operation = change.input.operation_id;
@@ -43,15 +55,15 @@ export async function storeSidebarSave(
   const input =
     change.kind === "create" ? { ...change.input, parent_id: change.input.parent_id ?? null } : change.input;
   const hash = await sha256(JSON.stringify(input));
-  type ApprovalRow = Pick<SidebarSave, "id" | "tool_name" | "input_hash" | "expires_at">;
+  type ApprovalRow = Pick<SidebarSave, "id" | "tool_name" | "input_hash" | "expires_at" | "channel">;
   const existing = () =>
     env.DB.prepare(
-      "SELECT id,tool_name,input_hash,expires_at FROM mcp_sidebar_saves WHERE grant_id=? AND operation_id=?",
+      "SELECT id,tool_name,input_hash,expires_at,channel FROM mcp_sidebar_saves WHERE grant_id=? AND operation_id=?",
     )
       .bind(grantId, operation)
       .first<ApprovalRow>();
   const result = (approval: ApprovalRow) => {
-    if (approval.tool_name !== tool || approval.input_hash !== hash)
+    if (approval.tool_name !== tool || approval.input_hash !== hash || approval.channel !== channel)
       throw new HttpError(409, "operation_id_reused", "This operation ID was used with different input.");
     return {
       approvalId: approval.id,
@@ -79,10 +91,10 @@ export async function storeSidebarSave(
     change,
   );
   const inserted = await env.DB.prepare(
-    `INSERT INTO mcp_sidebar_saves (id,grant_id,operation_id,tool_name,input_hash,page_id,content_epoch,draft_sealed,expires_at)
-     SELECT ?,?,?,?,?,?,?,?,? WHERE
+    `INSERT INTO mcp_sidebar_saves (id,grant_id,operation_id,tool_name,input_hash,page_id,content_epoch,draft_sealed,expires_at,channel)
+     SELECT ?,?,?,?,?,?,?,?,?,? WHERE
        (SELECT COUNT(*) FROM mcp_sidebar_saves WHERE grant_id=? AND expires_at>? AND state IN ('pending','approved')) < ?
-     ON CONFLICT(grant_id,operation_id) DO NOTHING RETURNING id,tool_name,input_hash,expires_at`,
+     ON CONFLICT(grant_id,operation_id) DO NOTHING RETURNING id,tool_name,input_hash,expires_at,channel`,
   )
     .bind(
       id,
@@ -90,24 +102,25 @@ export async function storeSidebarSave(
       operation,
       tool,
       hash,
-      change.kind === "update" ? change.input.page_id : null,
-      change.kind === "update" ? change.input.expected_content_epoch : null,
+      change.kind === "create" ? null : change.input.page_id,
+      change.kind === "create" ? null : change.input.expected_content_epoch,
       encrypted,
       now + APPROVAL_TTL,
+      channel,
       grantId,
       now,
       MAX_OUTSTANDING_SAVES,
     )
     .first<ApprovalRow>();
   const approval = inserted ?? (await existing());
-  if (!approval) throw new HttpError(429, "too_many_pending_saves", "Review or decline a pending sidebar save first.");
+  if (!approval) throw new HttpError(429, "too_many_pending_saves", "Review or decline a pending save first.");
   return result(approval);
 }
 
 export function openSidebarDraft(env: Env, save: SidebarSave) {
   if (!save.draft_sealed || save.expires_at <= Date.now())
     throw new HttpError(410, "save_expired", "This save request expired.");
-  return unseal<SidebarSaveInput>(env.BETTER_AUTH_SECRET, draftContext(save), save.draft_sealed);
+  return unseal<ReviewedSaveInput>(env.BETTER_AUTH_SECRET, draftContext(save), save.draft_sealed);
 }
 
 export async function decideSidebarSave(env: Env, id: string, approve: boolean) {

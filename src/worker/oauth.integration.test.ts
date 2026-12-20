@@ -1672,6 +1672,7 @@ describe("OAuth MCP foundation", () => {
         "pages:read",
         "pages:write",
         "pages:write:sidebar",
+        "pages:propose",
         "comments:write",
         "notifications:read",
         "notifications:write",
@@ -3026,6 +3027,279 @@ describe("ChatGPT plugin contracts", () => {
       workspace: { id: connection.workspace.id },
       spaces: [{ id: connection.page.spaceId, canEdit: true }],
     });
+  });
+
+  it("finds filtered wiki pages and recorded contributions across later edits", async () => {
+    const connection = await connect(await bootstrap(), "pages:read");
+    const kat = crypto.randomUUID();
+    const otherKat = crypto.randomUUID();
+    const replacementOwner = crypto.randomUUID();
+    const privateSpace = crypto.randomUUID();
+    const playbook = crypto.randomUUID();
+    const decoy = crypto.randomUUID();
+    const privatePage = crypto.randomUUID();
+    const privateFirst = crypto.randomUUID();
+    const { workspace, user, page } = connection;
+    const insertMember = (id: string, email: string, name = "Kat", role = "editor") => [
+      env.DB.prepare("INSERT INTO user(id,name,email,createdAt,updatedAt) VALUES (?,?,?,1,1)").bind(id, name, email),
+      env.DB.prepare("INSERT INTO workspace_members(workspace_id,user_id,role,created_at) VALUES (?,?,?,1)").bind(
+        workspace.id,
+        id,
+        role,
+      ),
+    ];
+    const insertPage = (id: string, spaceId: string, parentId: string | null, title: string, updatedAt: number) =>
+      env.DB.prepare(
+        `INSERT INTO pages(id,workspace_id,space_id,parent_id,kind,position,title,created_by,updated_by,created_at,updated_at)
+         VALUES (?,?,?,?,'document','a0',?,?,?,1,?)`,
+      ).bind(id, workspace.id, spaceId, parentId, title, user.id, user.id, updatedAt);
+    const indexPage = (id: string, spaceId: string, title: string, body: string) =>
+      env.DB.prepare(
+        `INSERT INTO page_search_v2(page_id,workspace_id,space_id,title,tags,body,comments,attachments,headings)
+         VALUES (?,?,?,?,'',?,'','','')`,
+      ).bind(id, workspace.id, spaceId, title, body);
+    await env.DB.batch([
+      ...insertMember(kat, "kat@example.test"),
+      ...insertMember(replacementOwner, "other-owner@example.test", "Other owner", "owner"),
+      env.DB.prepare("UPDATE workspace_members SET role='editor' WHERE workspace_id=? AND user_id=?").bind(
+        workspace.id,
+        user.id,
+      ),
+      env.DB.prepare(
+        "INSERT INTO spaces(id,workspace_id,name,slug,visibility,position,created_at,updated_at) VALUES (?,?,'Private','private','private','b0',1,1)",
+      ).bind(privateSpace, workspace.id),
+      insertPage(playbook, page.spaceId, page.id, "Sales Playbook", 200),
+      insertPage(decoy, page.spaceId, null, "Sales notes", 240),
+      insertPage(privatePage, privateSpace, null, "Private playbook", 180),
+      indexPage(playbook, page.spaceId, "Sales Playbook", "Quarterly renewal walkthrough"),
+      indexPage(decoy, page.spaceId, "Sales notes", "Sales preparation"),
+      indexPage(privatePage, privateSpace, "Private playbook", "Quarterly renewal walkthrough"),
+      env.DB.prepare(
+        "INSERT INTO page_contributors(page_id,user_id,first_edit_at,last_edit_at) VALUES (?,?,70,110)",
+      ).bind(playbook, kat),
+      env.DB.prepare(
+        "INSERT INTO page_contributors(page_id,user_id,first_edit_at,last_edit_at) VALUES (?,?,70,95)",
+      ).bind(decoy, kat),
+      env.DB.prepare(
+        "INSERT INTO page_contributors(page_id,user_id,first_edit_at,last_edit_at) VALUES (?,?,70,120)",
+      ).bind(privatePage, kat),
+    ]);
+    const find = async (args: Record<string, unknown>) =>
+      pluginToolContracts.search_pages.outputSchema.parse(
+        (await toolCall(connection.token, "search_pages", args)).result.structuredContent,
+      );
+    const title = await find({ query: "Sales Playbook" });
+    expect(title.pages[0]).toMatchObject({ id: playbook, title: "Sales Playbook", url: `${ORIGIN}/?page=${playbook}` });
+    const concept = await find({
+      query: "renewal walkthrough",
+      kind: "document",
+      space_id: page.spaceId,
+      updated_since: 150,
+    });
+    expect(concept.pages).toEqual([
+      expect.objectContaining({
+        id: playbook,
+        spaceId: page.spaceId,
+        spaceName: expect.any(String),
+        updatedAt: 200,
+        snippet: expect.stringContaining("renewal"),
+        breadcrumbs: [expect.objectContaining({ id: page.id })],
+      }),
+    ]);
+    expect((await find({ query: "Sales", sort: "recent", updated_since: 100 })).pages.map((row) => row.id)).toEqual([
+      decoy,
+      playbook,
+    ]);
+    const recent = await find({ contributor: "Kat", updated_since: 100 });
+    expect(recent.contributor).toEqual({ id: kat, name: "Kat", historySince: expect.any(Number) });
+    expect(recent.pages).toEqual([
+      expect.objectContaining({ id: playbook, updatedAt: 200, contributorLastEditedAt: 110 }),
+    ]);
+    await env.DB.batch(insertMember(otherKat, "other-kat@example.test"));
+    expect(
+      (await toolCall(connection.token, "search_pages", { contributor: "Kat" })).result.structuredContent,
+    ).toMatchObject({ error: { code: "ambiguous_contributor" } });
+    expect((await find({ contributor: kat, updated_since: 100 })).pages.map((row) => row.id)).toEqual([playbook]);
+
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO space_members(space_id,user_id,role,created_at) VALUES (?,?,'viewer',1)").bind(
+        privateSpace,
+        user.id,
+      ),
+      insertPage(privateFirst, privateSpace, null, "Recent private fixture", 500),
+      ...Array.from({ length: 21 }, (_, i) =>
+        insertPage(crypto.randomUUID(), page.spaceId, null, `Recent fixture ${i}`, 400 + i),
+      ),
+    ]);
+    const first = await find({ updated_since: 100 });
+    expect(first.pages).toHaveLength(20);
+    expect(first.pages.map((row) => row.id)).toContain(privateFirst);
+    expect(first.nextCursor).toEqual(expect.any(String));
+    const visibleBefore = (await find({ updated_since: 100, cursor: first.nextCursor })).pages.map((row) => row.id);
+    expect(visibleBefore).toContain(privatePage);
+    await env.DB.prepare("DELETE FROM space_members WHERE space_id=? AND user_id=?").bind(privateSpace, user.id).run();
+    const next = await find({ updated_since: 100, cursor: first.nextCursor });
+    expect(next.pages.map((row) => row.id)).toEqual(visibleBefore.filter((id) => id !== privatePage));
+    expect(
+      (await toolCall(connection.token, "search_pages", { updated_since: 200, cursor: first.nextCursor })).result
+        .structuredContent,
+    ).toMatchObject({ error: { code: "invalid_cursor" } });
+    const legacy = btoa(JSON.stringify({ query: "Sales", offset: 1 }));
+    expect((await find({ query: "Sales", cursor: legacy })).pages).toHaveLength(1);
+  });
+
+  it("creates and appends from chat only after review and recovers the original receipt", async () => {
+    const cookie = await bootstrap();
+    const direct = await connect(cookie);
+    const issued = await issueCode(cookie, "pages:read pages:propose");
+    const exchange = await exchangeTokens(issued.tokenRequest);
+    expect(exchange.status).toBe(200);
+    const tokens = await exchange.json<{ access_token: string; refresh_token: string; scope: string }>();
+    expect(tokens.scope).toBe("pages:read pages:propose");
+    let token = tokens.access_token;
+    const { result } = await discoveryCall(token, "tools/list");
+    const tools = Object.fromEntries(result.tools!.map((tool) => [tool.name, tool]));
+    for (const name of ["propose_create_page", "propose_append_page", "get_operation_status"]) {
+      expect(tools[name]).toMatchObject({
+        _meta: {
+          securitySchemes: [{ type: "oauth2", scopes: ["pages:read", "pages:propose"] }],
+          ui: { visibility: ["model", "app"] },
+        },
+      });
+    }
+    for (const name of ["create_page", "update_page", PREPARE_SIDEBAR_SAVE]) expect(tools[name]).toBeUndefined();
+    const spaces = spacesResultSchema.parse((await toolCall(token, "list_spaces", {})).result.structuredContent);
+    expect(spaces).toMatchObject({
+      writeAccess: { markdownWritesEnabled: true, connector: { direct: false, conversationReview: true } },
+      spaces: [{ id: direct.page.spaceId, canEdit: false, memberCanCreate: true }],
+    });
+
+    const create = {
+      space_id: direct.page.spaceId,
+      parent_id: direct.page.id,
+      title: "Reviewed follow-up",
+      markdown: "A note from chat.",
+      operation_id: "chat-create",
+    };
+    const readOnly = await connect(cookie, "pages:read");
+    const denied = await rawToolCall(readOnly.token, "propose_create_page", create);
+    expect(denied.status).toBe(403);
+    expect(denied.headers.get("www-authenticate")).toContain('scope="pages:read pages:propose"');
+    expect((await rawToolCall(token, "create_page", create)).headers.has("www-authenticate")).toBe(false);
+    const proposeCreate = async (input: typeof create) =>
+      pluginToolContracts.propose_create_page.outputSchema.parse(
+        (await toolCall(token, "propose_create_page", input)).result.structuredContent,
+      );
+    const status = async (approvalId: string) =>
+      pluginToolContracts.get_operation_status.outputSchema.parse(
+        (await toolCall(token, "get_operation_status", { approval_id: approvalId })).result.structuredContent,
+      );
+    const decision = (reviewUrl: string, approve = true) =>
+      SELF.fetch(`${reviewUrl}?decision=${approve ? "approve" : "decline"}`, {
+        method: "POST",
+        headers: { cookie, origin: ORIGIN },
+      });
+    const pending = await proposeCreate(create);
+    expect(await proposeCreate(create)).toEqual(pending);
+    expect(await status(pending.approvalId)).toEqual({ state: "pending" });
+    const pageCount = () => env.DB.prepare("SELECT COUNT(*) count FROM pages WHERE title=?").bind(create.title).first();
+    expect(await pageCount()).toEqual({ count: 0 });
+    expect(await (await SELF.fetch(pending.reviewUrl, { headers: { cookie } })).text()).toContain(create.markdown);
+    expect((await decision(pending.reviewUrl)).status).toBe(200);
+    expect((await decision(pending.reviewUrl)).status).toBe(200);
+    expect(await pageCount()).toEqual({ count: 1 });
+    const rotated = await exchangeTokens({
+      grant_type: "refresh_token",
+      client_id: issued.clientId,
+      resource: RESOURCE,
+      refresh_token: tokens.refresh_token,
+    });
+    expect(rotated.status).toBe(200);
+    token = (await rotated.json<{ access_token: string }>()).access_token;
+    const saved = await status(pending.approvalId);
+    expect(saved).toMatchObject({ state: "saved", receipt: { title: create.title, operationId: create.operation_id } });
+    const child = saved.receipt!;
+    expect(child.url).toBe(`${ORIGIN}/?page=${child.id}`);
+    const read = async (id = direct.page.id) =>
+      documentResultSchema.parse((await toolCall(token, "fetch_page", { page_id: id })).result.structuredContent);
+    expect(await read(child.id)).toMatchObject({
+      parentId: direct.page.id,
+      markdown: expect.stringContaining(create.markdown),
+    });
+
+    const { nativeId } = await seedCommentBlocks(direct);
+    expect(
+      (
+        await toolCall(direct.token, "create_comment", {
+          page_id: direct.page.id,
+          block_id: nativeId,
+          body: "Keep this anchor",
+          operation_id: "append-anchor",
+        })
+      ).result.isError,
+    ).not.toBe(true);
+    const before = await read();
+    expect(before.writeAccess).toMatchObject({ memberCanEdit: true, locked: false });
+    const append = {
+      page_id: before.id,
+      expected_revision: before.revision,
+      expected_content_epoch: before.contentEpoch,
+      markdown: "An appended paragraph.",
+      operation_id: "chat-append",
+    };
+    const appendCall = async (input: typeof append) => (await toolCall(token, "propose_append_page", input)).result;
+    const proposeAppend = async (input: typeof append) =>
+      pluginToolContracts.propose_append_page.outputSchema.parse((await appendCall(input)).structuredContent);
+    expect((await appendCall({ ...append, markdown: "  " })).structuredContent).toMatchObject({
+      error: { code: "empty_append" },
+    });
+    const stale = await proposeAppend({ ...append, operation_id: "chat-stale" });
+    const decline = await proposeAppend({ ...append, operation_id: "chat-decline" });
+    expect((await decision(decline.reviewUrl, false)).status).toBe(200);
+    expect(await status(decline.approvalId)).toEqual({ state: "declined" });
+    const expires = await proposeAppend({ ...append, operation_id: "chat-expired" });
+    await env.DB.prepare("UPDATE mcp_sidebar_saves SET expires_at=1 WHERE id=?").bind(expires.approvalId).run();
+    expect(await status(expires.approvalId)).toEqual({ state: "expired" });
+    expect((await decision(expires.reviewUrl)).status).toBe(410);
+    const locked = await proposeAppend({ ...append, operation_id: "chat-locked" });
+    await env.DB.prepare("UPDATE pages SET locked_at=1 WHERE id=?").bind(before.id).run();
+    expect((await decision(locked.reviewUrl)).status).toBe(409);
+    expect(await status(locked.approvalId)).toEqual({ state: "failed", errorCode: "page_locked" });
+    await env.DB.prepare("UPDATE pages SET locked_at=NULL WHERE id=?").bind(before.id).run();
+    const proposal = await proposeAppend(append);
+    expect((await read()).markdown).toBe(before.markdown);
+    const preview = await (await SELF.fetch(proposal.reviewUrl, { headers: { cookie } })).text();
+    expect(preview).toContain("Append to");
+    expect(preview).toContain(append.markdown);
+    expect(preview).not.toContain("Current Markdown");
+    expect(
+      (await Promise.all([decision(proposal.reviewUrl), decision(proposal.reviewUrl)])).map((r) => r.status),
+    ).toEqual([200, 200]);
+    const appended = await status(proposal.approvalId);
+    expect(appended).toMatchObject({ state: "saved", receipt: { id: before.id, operationId: append.operation_id } });
+    expect(await proposeAppend(append)).toEqual(proposal);
+    expect((await appendCall({ ...append, markdown: "Changed input" })).structuredContent).toMatchObject({
+      error: { code: "operation_id_reused" },
+    });
+    await env.DB.prepare("DELETE FROM oauth_operation_receipts WHERE operation_id=?").bind(append.operation_id).run();
+    expect(await status(proposal.approvalId)).toEqual(appended);
+    expect((await decision(stale.reviewUrl)).status).toBe(409);
+    expect(await status(stale.approvalId)).toEqual({ state: "failed", errorCode: "page_changed" });
+    const after = await read();
+    expect(after.markdown.startsWith(before.markdown.trimEnd())).toBe(true);
+    expect(after.markdown.split(append.markdown)).toHaveLength(2);
+    expect(
+      await env.DB.prepare("SELECT block_id FROM comment_threads WHERE page_id=?").bind(before.id).first(),
+    ).toEqual({ block_id: nativeId });
+    const otherGrant = await connect(cookie, "pages:read pages:propose");
+    expect(
+      (await toolCall(otherGrant.token, "get_operation_status", { approval_id: proposal.approvalId })).result
+        .structuredContent,
+    ).toMatchObject({ error: { code: "save_unavailable" } });
+    const revoked = await proposeCreate({ ...create, title: "Revoked chat draft", operation_id: "chat-revoked" });
+    expect((await toggleMcp(cookie, false)).status).toBe(200);
+    expect((await decision(revoked.reviewUrl)).status).toBe(404);
+    expect(await env.DB.prepare("SELECT id FROM pages WHERE title='Revoked chat draft'").first()).toBeNull();
   });
 
   it("creates and replaces documents only after the member approves a sidebar save in NoteFlare", async () => {

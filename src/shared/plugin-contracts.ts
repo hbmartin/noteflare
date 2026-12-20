@@ -24,6 +24,14 @@ const pluginSourceSchema = z.object({
   kind: z.enum(["diagram", "table"]),
   spaceId: z.string().optional(),
 });
+const writeAccessSchema = z.object({
+  markdownWritesEnabled: z.boolean(),
+  connector: z.object({
+    direct: z.boolean(),
+    sidebarReview: z.boolean(),
+    conversationReview: z.boolean(),
+  }),
+});
 export const pluginFileInputSchema = z.object({
   file: z.object({ name: z.string().min(1).max(255), resourceUri: z.string().min(1).max(4096) }),
 });
@@ -38,6 +46,7 @@ export const documentResultSchema = z.object({
   truncated: z.boolean(),
   unknownBlockIds: z.array(z.string()),
   canEdit: z.boolean(),
+  writeAccess: writeAccessSchema.extend({ memberCanEdit: z.boolean(), locked: z.boolean() }).optional(),
   offset: z.number().int().nonnegative().optional(),
   nextOffset: z.number().int().nonnegative().nullable().optional(),
   textLength: z.number().int().nonnegative().optional(),
@@ -65,16 +74,25 @@ export const searchResultSchema = z.object({
       kind: z.enum(["document", "diagram", "table"]),
       spaceId: z.string().optional(),
       snippet: z.string(),
+      spaceName: z.string().optional(),
+      updatedAt: z.number().optional(),
+      breadcrumbs: z.array(z.object({ id: z.string(), title: z.string() })).optional(),
+      breadcrumbsTruncated: z.boolean().optional(),
+      contributorLastEditedAt: z.number().optional(),
     }),
   ),
   nextCursor: z.string().nullable(),
+  contributor: z.object({ id: z.string(), name: z.string(), historySince: z.number().nullable() }).optional(),
 });
 export type PluginSearch = z.infer<typeof searchResultSchema>;
 
 export const spacesResultSchema = z.object({
   workspace: z.object({ id: z.string(), name: z.string() }),
   scopes: z.array(z.string()),
-  spaces: z.array(z.object({ id: z.string(), name: z.string(), canEdit: z.boolean() })),
+  writeAccess: writeAccessSchema.optional(),
+  spaces: z.array(
+    z.object({ id: z.string(), name: z.string(), canEdit: z.boolean(), memberCanCreate: z.boolean().optional() }),
+  ),
 });
 export type PluginSpaces = z.infer<typeof spacesResultSchema>;
 export const pagesResultSchema = z.object({
@@ -142,15 +160,18 @@ const createPageInput = z.object({
   markdown: z.string().max(64_000),
   operation_id: z.string().regex(OPERATION_ID),
 });
+const guardedUpdateFields = {
+  page_id: z.string().regex(ID_PATTERN),
+  operation_id: z.string().regex(OPERATION_ID),
+  expected_revision: z.number().int().nonnegative(),
+  expected_content_epoch: z.number().int().nonnegative(),
+};
 const sidebarSaveInput = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("create"), input: createPageInput }),
   z.object({
     kind: z.literal("update"),
     input: z.object({
-      page_id: z.string().regex(ID_PATTERN),
-      operation_id: z.string().regex(OPERATION_ID),
-      expected_revision: z.number().int().nonnegative(),
-      expected_content_epoch: z.number().int().nonnegative(),
+      ...guardedUpdateFields,
       command: z.object({
         type: z.literal("replace_content"),
         replace_content: z.object({ new_str: z.string().max(64_000) }),
@@ -159,6 +180,19 @@ const sidebarSaveInput = z.discriminatedUnion("kind", [
   }),
 ]);
 export type SidebarSaveInput = z.infer<typeof sidebarSaveInput>;
+const reviewedSaveResult = z.object({
+  approvalId: z.uuid(),
+  reviewUrl: z.url(),
+  expiresAt: z.number().int(),
+});
+const reviewedSaveStatus = {
+  inputSchema: z.object({ approval_id: z.uuid() }),
+  outputSchema: z.object({
+    state: z.enum(["pending", "approved", "declined", "expired", "failed", "saved"]),
+    receipt: pageMutationResultSchema.optional(),
+    errorCode: z.string().optional(),
+  }),
+};
 const typedCells = z.record(
   z.string(),
   z.union([
@@ -290,8 +324,17 @@ export const pluginToolContracts = {
     }),
   },
   search_pages: {
-    description: "Find pages the connected member can read. Use the returned IDs to fetch documents or open NoteFlare.",
-    inputSchema: z.object({ query: z.string().trim().min(1).max(200), cursor: z.string().max(512).optional() }),
+    description:
+      "Find readable pages by title or content. Omit query to list recent pages. In recent mode, contributor can be a workspace member ID or exact name and updated_since then filters that person's recorded edit time. Use identical filters and sort with nextCursor.",
+    inputSchema: z.object({
+      query: z.string().trim().max(200).optional(),
+      space_id: z.string().regex(ID_PATTERN).optional(),
+      kind: z.enum(["document", "diagram", "table"]).optional(),
+      updated_since: z.union([z.iso.datetime({ offset: true }), z.number().int().nonnegative()]).optional(),
+      sort: z.enum(["relevance", "recent"]).optional(),
+      contributor: z.string().trim().min(1).max(255).optional(),
+      cursor: z.string().max(2048).optional(),
+    }),
     outputSchema: searchResultSchema,
   },
   fetch_page: {
@@ -309,7 +352,8 @@ export const pluginToolContracts = {
     outputSchema: documentResultSchema,
   },
   list_spaces: {
-    description: "Find accessible spaces and writable destinations before browsing pages or creating a document.",
+    description:
+      "Find accessible spaces and destinations. Use memberCanCreate and writeAccess to distinguish member permissions, connector review options, and the installation's write setting.",
     inputSchema: z.object({}),
     outputSchema: spacesResultSchema,
   },
@@ -348,20 +392,28 @@ export const pluginToolContracts = {
   [PREPARE_SIDEBAR_SAVE]: {
     description: "Prepare a sidebar save for the member to review and approve in NoteFlare.",
     inputSchema: z.object({ change: sidebarSaveInput }),
-    outputSchema: z.object({
-      approvalId: z.uuid(),
-      reviewUrl: z.url(),
-      expiresAt: z.number().int(),
-    }),
+    outputSchema: reviewedSaveResult,
   },
   [SIDEBAR_SAVE_STATUS]: {
     description: "Check the outcome of a sidebar save after the member reviews it in NoteFlare.",
-    inputSchema: z.object({ approval_id: z.uuid() }),
-    outputSchema: z.object({
-      state: z.enum(["pending", "approved", "declined", "expired", "failed", "saved"]),
-      receipt: pageMutationResultSchema.optional(),
-      errorCode: z.string().optional(),
-    }),
+    ...reviewedSaveStatus,
+  },
+  propose_create_page: {
+    description:
+      "Propose a new Markdown document for signed-in review in NoteFlare. Use an explicit space and parent (null for the space root). Share reviewUrl and reuse the same operation_id and arguments if preparation is uncertain.",
+    inputSchema: createPageInput,
+    outputSchema: reviewedSaveResult,
+  },
+  propose_append_page: {
+    description:
+      "Propose Markdown to append to a document for signed-in review in NoteFlare. Pass revision and contentEpoch from fetch_page. Share reviewUrl and reuse the same operation_id and arguments if preparation is uncertain.",
+    inputSchema: z.object({ ...guardedUpdateFields, markdown: z.string().min(1).max(64_000) }),
+    outputSchema: reviewedSaveResult,
+  },
+  get_operation_status: {
+    description:
+      "Check a conversation save proposal by approval ID. After the user approves the review, return the URL in the saved receipt. Checking status never submits a write.",
+    ...reviewedSaveStatus,
   },
   list_notifications: {
     description:
