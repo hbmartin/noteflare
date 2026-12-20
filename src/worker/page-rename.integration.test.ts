@@ -129,13 +129,32 @@ it("checks live visibility even for a retained receipt", async () => {
   expect((await rename()).status).toBe(404);
 });
 
-it("treats expired results as unknown and prunes them", async () => {
+it("accepts an expired operation ID at the current revision before and after pruning", async () => {
   expect((await rename()).status).toBe(200);
-  await env.DB.prepare("UPDATE page_rename_receipts SET expires_at=1").run();
+  const expire = env.DB.prepare("UPDATE page_rename_receipts SET expires_at=1");
+  await expire.run();
   expect(await (await lookup()).json()).toMatchObject({ receipt: null, page: { title: "Planning" } });
+
+  async function reuse(title: string, revision: number) {
+    const response = await rename(title, revision);
+    expect(response.status).toBe(200);
+    const result = await response.json<RenameResult>();
+    expect(result).toMatchObject({
+      page: { title, revision: revision + 1 },
+      receipt: { operationId: operation, pageId: page.id, committedRevision: revision + 1 },
+    });
+    expect(await (await lookup()).json()).toEqual(result);
+    expect(await (await rename(title, revision)).json()).toEqual(result);
+  }
+
+  await reuse("Before cleanup", page.revision + 1);
+  await expire.run();
   await pruneExpiredRenames(env.DB);
   expect(await env.DB.prepare("SELECT 1 FROM page_rename_receipts").first()).toBeNull();
-  expect((await rename()).status).toBe(409);
+  const stale = await rename();
+  expect(stale.status).toBe(409);
+  expect(await stale.json()).toMatchObject({ error: { code: "stale_revision" } });
+  await reuse("After cleanup", page.revision + 2);
 });
 
 it("isolates actors and checks current membership even after the editor opened the page", async () => {
