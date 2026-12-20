@@ -380,3 +380,21 @@ describe("MCP Apps data bridge", () => {
     ]);
   });
 });
+
+it("reads spaces before, during and after an approval metadata rollout", async () => {
+  const { api, host } = bridge();
+  const previous = await api.spaces();
+  const review = { id: "5c654a17-8513-4aa9-bdd9-665b2662ca47", pageId: "p", epoch: 1 };
+  host.callServerTool.mockResolvedValueOnce({
+    content: [],
+    structuredContent: previous,
+    _meta: { "noteflare/openReviews": [review] },
+  });
+  expect(await api.spaces()).toEqual({ ...previous, openReviews: [review] });
+  expect(await api.spaces()).toEqual(previous);
+  expect(host.callServerTool.mock.calls.map(([request]) => request.name)).toEqual([
+    "list_spaces",
+    "list_spaces",
+    "list_spaces",
+  ]);
+});

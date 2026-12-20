@@ -1,6 +1,6 @@
 # NoteFlare phased roadmap
 
-The [refactoring plan](refactoring-plan.md) describes ownership of writes and recovery. The [first milestone](refactoring-plan.md#first-milestone) covers sidebar pagination and page titles. The remaining steps are proposals.
+The [refactoring plan](refactoring-plan.md) describes ownership of writes and recovery. The [first milestone](refactoring-plan.md#first-milestone) covers sidebar pagination and page titles. The [stack and compatibility record](refactoring-plan.md#stack-and-compatibility-record) covers the later stages and the evidence still needed before release.
 
 The [small team wiki improvement program](12-small-team-wiki-improvements.md), proposed on 20 October 2026 against `a80e215`, covers current release closeout, reliability, editor and search improvements, Slack, and relational tables. Its confirmed online-only editing and minimal public-sharing scope supersedes the older offline activation and sharing expansion recommendations below. Its [upstream assessment](../research/upstream-change-assessment-2026-10-20.md) maps the selected Outline, Docmost, and AFFiNE changes. The dated release statuses below retain their original audit baseline.
 

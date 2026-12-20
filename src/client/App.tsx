@@ -56,7 +56,7 @@ import {
   json,
   onApiUnauthorized,
 } from "./api";
-import { observePage, pageRequestOrder, type PageChanged } from "./page-request-order";
+import { observePage, type PageChanged } from "./page-request-order";
 import { createWorkspaceEvents } from "./collaboration";
 import { clearLiveRecoveryCopies, EditorPage } from "./EditorPage";
 import { errorMessageKey } from "./error-messages";
@@ -2167,7 +2167,7 @@ function Workspace({
       setPageAccessLoading(true);
       clearWorkspaceErrors(errorAttempt);
       try {
-        const started = pageRequestOrder();
+        const accepts = pageTree.beginLookup(pageId);
         const requestSignal = AbortSignal.any([
           activeRequest.controller.signal,
           AbortSignal.timeout(PAGE_TREE_REQUEST_TIMEOUT_MS),
@@ -2177,7 +2177,7 @@ function Workspace({
           { signal: requestSignal },
         );
         if (activePageAccessRequestRef.current !== activeRequest) return;
-        if (page.id !== pageId || !pageTree.accepts(page, started)) {
+        if (!accepts(page)) {
           if (activeRequest.restoring) {
             localStorage.removeItem(lastPageStorageKey);
             setView("home");
@@ -3081,11 +3081,11 @@ function Workspace({
 
   async function openJobResult(job: Job) {
     if (!job.result?.pageId) return;
-    const started = pageRequestOrder();
+    const accepts = pageTree.beginLookup(job.result.pageId);
     setPendingJobId(job.id);
     try {
       const data = await api<{ page: Page }>(`/api/pages/${encodeURIComponent(job.result.pageId)}`);
-      if (data.page.id !== job.result.pageId || !pageTree.accepts(data.page, started)) {
+      if (!accepts(data.page)) {
         setJobsError(unavailablePageMessage);
         return;
       }

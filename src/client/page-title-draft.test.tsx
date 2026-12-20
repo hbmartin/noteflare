@@ -367,3 +367,33 @@ it("never publishes a previous account's successful submission into the next acc
   expect(changed).not.toHaveBeenCalled();
   expect(view.result.current.dirty).toBe(false);
 });
+
+it("keeps one pending operation through a Worker rollback and subsequent upgrade", async () => {
+  const committed = { ...page, title: "First", revision: 2 };
+  const changed = vi.fn();
+  vi.mocked(api)
+    .mockRejectedValueOnce(new TypeError("Reply lost"))
+    .mockRejectedValueOnce(new ApiClientError(404, "not_found", "API route not found."))
+    .mockResolvedValueOnce({ page: committed });
+  const view = renderHook(({ current }) => usePageTitleDraft(current, changed), { initialProps: { current: page } });
+  act(() => view.result.current.change("First"));
+  await act(async () => view.result.current.save());
+  expect(view.result.current.pending?.phase).toBe("unknown");
+  view.rerender({ current: committed });
+  act(() => view.result.current.change("Second"));
+  vi.mocked(api).mockResolvedValueOnce({
+    page: committed,
+    receipt: { pageId: page.id, operationId: operationId(), committedRevision: 2 },
+  });
+  await act(async () => view.result.current.check());
+  expect(view.result.current.pending).toBeNull();
+  expect(view.result.current.value).toBe("Second");
+  expect(view.result.current.explicit).toBe(true);
+  expect(sent()).toEqual([{ title: "First", revision: 1 }]);
+  expect(vi.mocked(api).mock.calls.map(([url]) => url)).toEqual([
+    "/api/pages/page",
+    "/api/pages/page/renames/" + operationId(),
+    "/api/pages/page",
+    "/api/pages/page/renames/" + operationId(),
+  ]);
+});

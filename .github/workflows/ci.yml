@@ -95,8 +95,14 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm test:unit src/client/page-title-draft.test.tsx src/client/EditorPage.test.tsx src/client/DiagramPage.test.tsx src/plugin-ui/PluginApp.test.tsx
-      - run: pnpm test:property tests/property/title-state.test.ts
+      - run: pnpm test:unit src/client/page-state.test.ts src/client/page-lock-state.test.tsx src/plugin-ui/api.test.ts scripts/restore-rehearsal.test.mjs
+      - run: pnpm test:property tests/property/title-state.test.ts tests/property/page-lifecycle.test.ts
       - run: pnpm test:worker src/worker/page-rename.integration.test.ts
+      - name: Verify mixed room releases and approval recovery
+        run: |
+          pnpm exec vitest run --config vitest.worker.config.ts src/worker/page-lock.integration.test.ts
+          pnpm exec vitest run --config vitest.worker.config.ts src/worker/oauth.integration.test.ts -t 'sidebar|approval|receipt'
+          pnpm exec vitest run --config vitest.worker.config.ts src/worker/notion.integration.test.ts -t 'disconnects every collaborative|is_locked'
 
   unit:
     name: Unit and component tests
