@@ -58,9 +58,10 @@ import type { MentionSuggestion, Page } from "../shared/types";
 import { projectDocument, type ProseMirrorJson } from "../shared/document-projection";
 import { diffDocuments } from "../shared/block-diff";
 import { ApiClientError, api, apiErrorMessage, json } from "./api";
+import { pagePermissions } from "./page-session";
 import { useContentMember, useRoomPageLock } from "./page-lock-state";
-import { usePageTitleDraft } from "./page-title-draft";
-import { UnsavedTitleNotice } from "./UnsavedTitleNotice";
+import { usePageTitleDraft, type TitleNavigation } from "./page-title-draft";
+import { PageTitleField } from "./PageTitleField";
 import { BacklinksPanel } from "./BacklinksPanel";
 import { ReadingInsights } from "./ReadingInsights";
 import {
@@ -106,7 +107,7 @@ import {
   rememberOfflineAccount,
   storageEpoch,
 } from "./offline-catalog";
-import { type PageChanged, pageRequestOrder } from "./page-request-order";
+import { type PageChanged, admitCreatedPage, observePage } from "./page-request-order";
 
 const ACCOUNT_CATALOG_WARNING = "The offline page list could not be updated yet.";
 const PENDING_CATALOG_WARNING = "Local changes are saved, but the offline page list could not be updated yet.";
@@ -201,6 +202,7 @@ export type EditorPageProps = {
   member: ClientMemberContext;
   spaceName?: string;
   onPageChanged: PageChanged;
+  titleNavigation?: TitleNavigation;
   onPageUnavailable: (pageId: string) => void;
   onAccessDenied: (pageId: string, error: ApiClientError) => void;
   onSelectPage: (pageId: string) => void;
@@ -217,6 +219,7 @@ export function EditorPage({
   member: accessMember,
   spaceName = "Space",
   onPageChanged,
+  titleNavigation,
   onPageUnavailable,
   onAccessDenied,
   onSelectPage,
@@ -225,11 +228,35 @@ export function EditorPage({
   writingLaunchRequest,
   onWritingLaunchConsumed,
 }: EditorPageProps) {
-  const { locked, followRoomLock } = useRoomPageLock(page, onPageChanged);
-  const title = usePageTitleDraft(page, onPageChanged);
+  const preserveDraftForRecovery = useRef<((reason: "access" | "epoch") => boolean) | null>(null);
+  const { locked, effectiveLock, followRoomLock, retryNeeded, retry } = useRoomPageLock(
+    page,
+    (updated, requestedAt) => {
+      if (updated.contentEpoch > page.contentEpoch) preserveDraftForRecovery.current?.("epoch");
+      onPageChanged(updated, requestedAt);
+    },
+    accessMember.user.id,
+  );
+  const title = usePageTitleDraft(page, onPageChanged, {
+    userId: accessMember.user.id,
+    navigation: titleNavigation,
+    onPageUnavailable(id) {
+      if (!preserveDraftForRecovery.current?.("access")) onPageUnavailable(id);
+    },
+    onAccessDenied(id, error) {
+      if (!preserveDraftForRecovery.current?.("access")) onAccessDenied(id, error);
+    },
+  });
   const member = useContentMember(accessMember, locked);
   const [bundle, setBundle] = useState<CollaborationBundle | null>(null);
   const [status, setStatus] = useState<"offline" | "connecting" | "connected">("connecting");
+  useEffect(() => {
+    if (status === "connected") {
+      const timer = window.setTimeout(retry, 0);
+      return () => window.clearTimeout(timer);
+    }
+    return undefined;
+  }, [status, retry]);
   const online = useOnlineStatus();
   const [connectionSynced, setConnectionSynced] = useState(false);
   const [authorizationPaused, setAuthorizationPaused] = useState(false);
@@ -427,19 +454,27 @@ export function EditorPage({
   );
   // Reading mode is a personal, per-visit view: it resets when the page is reopened.
   const [readingMode, setReadingMode] = useState(false);
-  const writable =
-    online &&
-    status === "connected" &&
-    connectionSynced &&
-    member.role !== "viewer" &&
-    !sizeWarning?.readOnly &&
-    !schemaUpgrade &&
-    !storageError &&
-    !recoveryPersistenceFailed &&
-    !writeRecovery &&
-    !storageWriteFailed &&
-    !accessQuarantine;
-  const editable = writable && !readingMode;
+  const {
+    writable,
+    content: editable,
+    title: titleWritable,
+  } = pagePermissions({
+    editor: accessMember.role !== "viewer",
+    synced: online && status === "connected" && connectionSynced,
+    locked,
+    metadataLocked: Boolean(page.lock),
+    reading: readingMode,
+    task: Boolean(taskList),
+    restricted: Boolean(
+      sizeWarning?.readOnly ||
+      schemaUpgrade ||
+      storageError ||
+      recoveryPersistenceFailed ||
+      writeRecovery ||
+      storageWriteFailed ||
+      accessQuarantine,
+    ),
+  });
   const commentsVisible = commentsOpen;
   const [panelTarget, setPanelTarget] = useState<HTMLDivElement | null>(null);
   const [writingOpen, setWritingOpen] = useState(false);
@@ -585,7 +620,7 @@ export function EditorPage({
         if (!active) return false;
         // A clean copy can rely on the document room's page access check.
         if (!hasLocalDraft && !olderDrafts.length) return true;
-        const requestedAt = pageRequestOrder();
+        const publish = observePage(onPageChanged);
         const [{ page: currentPage }, { spaces }] = await Promise.all([
           api<{ page: Page }>(`/api/pages/${encodeURIComponent(page.id)}`, { signal: controller.signal }),
           api<{ spaces: Space[] }>("/api/spaces", { signal: controller.signal }),
@@ -593,7 +628,7 @@ export function EditorPage({
         if (!active) return false;
         if (currentPage.contentEpoch !== page.contentEpoch) {
           if (hasLocalDraft) quarantine(currentStorageKey);
-          onPageChanged(currentPage, requestedAt);
+          publish(currentPage);
           return false;
         }
         const space = spaces.find((item) => item.id === currentPage.spaceId);
@@ -820,6 +855,19 @@ export function EditorPage({
       }
     };
     next.provider.on("custom-message", customMessage);
+    // A title request can discover access loss before the room does. Check
+    // pending work at response time, including edits made after submission.
+    const preserveDraft = (reason: "access" | "epoch" = "access") => {
+      if (!active || (!pendingActive && !next?.hasUnsyncedChanges)) return false;
+      quarantine(currentStorageKey, reason);
+      if (reason === "access") setAccessQuarantine(true);
+      return true;
+    };
+    preserveDraftForRecovery.current = (reason) => {
+      if (!preserveDraft(reason)) return false;
+      next?.suspend();
+      return true;
+    };
     const closeReconciler = createDocumentCloseReconciler({
       page: { id: page.id, contentEpoch: page.contentEpoch },
       provider: { connect: () => next?.resume(), disconnect: () => next?.suspend() },
@@ -829,18 +877,14 @@ export function EditorPage({
       hasUnsyncedChanges: () => next?.hasUnsyncedChanges ?? false,
       quarantine,
       onPageChanged,
-      onPageUnavailable,
+      onPageUnavailable: (id) => {
+        if (!preserveDraft()) onPageUnavailable(id);
+      },
       onAccessDenied: (id, error) => {
-        if (next?.hasUnsyncedChanges) {
-          quarantine(currentStorageKey, "access");
-          setAccessQuarantine(true);
-        } else onAccessDenied(id, error);
+        if (!preserveDraft()) onAccessDenied(id, error);
       },
       onUnauthorized: () => {
-        if (next?.hasUnsyncedChanges) {
-          quarantine(currentStorageKey, "access");
-          setAccessQuarantine(true);
-        } else {
+        if (!preserveDraft()) {
           onAccessDenied(page.id, new ApiClientError(401, "unauthorized", "Sign in again to edit this page."));
         }
       },
@@ -904,6 +948,7 @@ export function EditorPage({
     })();
     return () => {
       active = false;
+      preserveDraftForRecovery.current = null;
       stopPreserving();
       closeReconciler.destroy();
       next?.provider.off("custom-message", customMessage);
@@ -990,12 +1035,12 @@ export function EditorPage({
                 const icon = prompt("Page icon (one emoji, or leave blank to remove)", page.icon ?? "")?.trim();
                 if (icon === undefined) return;
                 try {
-                  const requestedAt = pageRequestOrder();
+                  const publish = observePage(onPageChanged);
                   const result = await api<{ page: Page }>(`/api/pages/${page.id}`, {
                     method: "PATCH",
                     body: json({ icon: icon || null, revision: page.revision }),
                   });
-                  onPageChanged(result.page, requestedAt);
+                  publish(result.page);
                   setIconError("");
                 } catch (error) {
                   setIconError(apiErrorMessage(error, "The page icon could not be saved."));
@@ -1318,29 +1363,16 @@ export function EditorPage({
       >
         <article className="document-paper">
           {page.icon && <div className="page-heading-icon">{page.icon}</div>}
-          <input
-            className="page-title"
-            value={title.value}
-            onChange={(event) => title.change(event.target.value)}
-            onBlur={() => title.save()}
-            onKeyDown={(event) => {
-              if (event.key === "Enter") event.currentTarget.blur();
-            }}
-            readOnly={!editable || Boolean(taskList)}
-            aria-label="Page title"
-          />
-          {metadata}
-          {title.unsaved && (
-            <UnsavedTitleNotice
-              unsaved={title.unsaved}
-              shown={title.unsavedShown}
-              // A room can report an unlock before metadata reaches it, and saving would send the locked revision.
-              canSave={editable && !taskList && !page.lock}
-              onSave={() => title.retry()}
-              onDiscard={() => title.discard()}
-            />
+          {retryNeeded && (
+            <output>
+              Unable to confirm this page’s lock. Editing is paused.{" "}
+              <button type="button" onClick={retry}>
+                Retry
+              </button>
+            </output>
           )}
-          {title.error && <p className="form-error">{title.error}</p>}
+          <PageTitleField title={title} readOnly={!editable || !!taskList} canSave={titleWritable} />
+          {metadata}
           {editorError && (
             <p className="form-error" role="alert">
               {editorError}
@@ -1363,6 +1395,7 @@ export function EditorPage({
                 bundle={bundle}
                 member={member}
                 editable={editable}
+                retainUploads={accessMember.role !== "viewer" && !effectiveLock}
                 offline={status === "offline"}
                 connected={online && status === "connected" && connectionSynced}
                 panelTarget={panelTarget}
@@ -1613,6 +1646,7 @@ function MountedCollaborativeEditor({
   bundle,
   member,
   editable,
+  retainUploads,
   offline,
   connected,
   commentsOpen,
@@ -1634,6 +1668,7 @@ function MountedCollaborativeEditor({
   bundle: EditorConnection;
   member: ClientMemberContext;
   editable: boolean;
+  retainUploads: boolean;
   commentsOpen: boolean;
   offline: boolean;
   /** Whether the room is online, connected and synchronized, which comment actions require. */
@@ -1716,8 +1751,9 @@ function MountedCollaborativeEditor({
   useEffect(() => () => uploads.dispose(), [uploads]);
   useEffect(() => {
     uploads.setReady(editable && !embedded);
-    if (member.role === "viewer") uploads.dispose();
-  }, [editable, uploads, member.role, embedded]);
+    // A temporary lock check gates insertion but must not discard local files.
+    if (!retainUploads) uploads.dispose();
+  }, [editable, uploads, retainUploads, embedded]);
   const options = useMemo(
     () => editorOptions(bundle, member, threadStore, uploads),
     [bundle, member, threadStore, uploads],
@@ -1976,7 +2012,7 @@ function MountedCollaborativeEditor({
           icon: <span>⊞</span>,
           onItemClick: () => {
             void (async () => {
-              const createdAt = pageRequestOrder();
+              const admit = admitCreatedPage(onPageCreated);
               let createdPage: Page;
               try {
                 const result = await api<{ page: Page }>("/api/pages", {
@@ -2007,7 +2043,7 @@ function MountedCollaborativeEditor({
                 return;
               }
               onError("");
-              onPageCreated(createdPage, createdAt);
+              admit(createdPage);
             })();
           },
         })),
@@ -2429,12 +2465,12 @@ function HistoryPanel({
       return;
     setBusy(true);
     try {
-      const requestedAt = pageRequestOrder();
+      const publish = observePage(onRestored);
       const result = await api<{ contentEpoch: number }>(`/api/pages/${page.id}/restore-version`, {
         method: "POST",
         body: json({ versionId: selected.id }),
       });
-      onRestored(result.contentEpoch, requestedAt);
+      publish(result.contentEpoch);
     } finally {
       setBusy(false);
     }

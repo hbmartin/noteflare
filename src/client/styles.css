@@ -1469,7 +1469,9 @@ span.date-mention-chip {
   gap: 7px;
   flex-wrap: wrap;
 }
-.unsaved-title span {
+.unsaved-title span,
+.unsaved-title output {
+  overflow-wrap: anywhere;
   flex: 1 1 260px;
 }
 .recovery-notice {
@@ -3040,7 +3042,11 @@ span.date-mention-chip {
   min-width: 0;
   min-height: 0;
 }
+.diagram-heading {
+  min-width: 0;
+}
 .diagram-title {
+  width: calc(100% - 24px);
   margin: 6px 12px 14px;
 }
 .diagram-workspace {

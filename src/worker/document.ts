@@ -124,7 +124,7 @@ function syncStep1Message(doc: Y.Doc) {
  * lives in realtime_page_lock_revision with the lock it describes. A lock written by a release that doesn't know
  * about revisions no longer matches that row, and its revision reads as 0.
  */
-export function ensurePageLockSchema(sql: SqlStorage) {
+function ensurePageLockSchema(sql: SqlStorage) {
   sql.exec(
     "CREATE TABLE IF NOT EXISTS realtime_page_lock(id INTEGER PRIMARY KEY CHECK(id=1),locked INTEGER NOT NULL,generation INTEGER NOT NULL)",
   );

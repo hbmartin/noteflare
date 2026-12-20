@@ -1,3 +1,4 @@
+import { preparePageLock } from "./page-lock";
 import { MAX_ATTACHMENT_BYTES } from "../shared/attachment-limits";
 import {
   canonicalOrigin,
@@ -218,6 +219,7 @@ import { CLIENT_ERROR_EVENTS, isClientErrorName, isTelemetryIdentifier } from ".
 import { projectDocument, serializeDocument, type ProseMirrorJson } from "../shared/document-projection";
 import { normalizeSearchValue } from "../shared/search-normalization";
 import { conditionalGetStatus, normalizeR2Range } from "./r2";
+import { lookupRename, pruneExpiredRenames, renamePage, requireOrdinaryTitle } from "./page-rename";
 import { pageJson, type PageJsonRow } from "./page-row";
 import { readPageInfo, versionContributors } from "./page-info";
 import { readRoomContent, readTableChunk } from "./ai-sources";
@@ -4360,27 +4362,28 @@ async function requireStandalonePage(env: Env, pageId: string) {
     throw new HttpError(422, "row_document_move", "Move the containing table to keep task and row details together.");
 }
 
+app.get("/api/pages/:id/renames/:operationId", async (c) => {
+  const member = await requireMember(c.req.raw, c.env);
+  c.header("Cache-Control", "private, no-store");
+  return c.json(await lookupRename(c.env, member, c.req.param("id"), c.req.param("operationId")));
+});
+
 app.patch("/api/pages/:id", async (c) => {
   const member = await requireMember(c.req.raw, c.env);
   requireEditor(member);
   const page = await pageForMember(c.env, member, c.req.param("id"));
   requirePageEditor(page);
   const body = await jsonBody(c.req.raw);
-  const revision = Number(body.revision);
-  if (
-    body.title !== undefined &&
-    body.title !== page.title &&
-    (await c.env.DB.prepare(
-      "SELECT 1 FROM table_row_pages link JOIN table_rows r ON r.id=link.row_id JOIN pages p ON p.id=r.page_id WHERE link.page_id=? AND p.is_task_list=1",
-    )
-      .bind(page.id)
-      .first())
-  )
-    throw new HttpError(
-      422,
-      "task_title_required",
-      "Rename this task from its task list so its title stays consistent.",
+  const operationId = c.req.header("x-notes-operation-id");
+  if (operationId !== undefined) {
+    const { changed, ...result } = await renamePage(c.env, member, page.id, operationId, body, () =>
+      sendMutationEvent(c, member.workspace.id, { type: "workspace-invalidated" }),
     );
+    if (changed) sendMutationEvent(c, member.workspace.id, { type: "pages-upserted", pages: [result.page] });
+    return c.json(result);
+  }
+  const revision = Number(body.revision);
+  if (body.title !== undefined && body.title !== page.title) await requireOrdinaryTitle(c.env.DB, page.id);
   const titleValue = body.title === undefined ? page.title : text(body.title, "title", PAGE_TITLE_MAX);
   const iconValue = body.icon === undefined ? page.icon : body.icon === null ? null : text(body.icon, "icon", 20);
   if (titleValue !== page.title || iconValue !== page.icon) requirePageUnlocked(page);
@@ -4390,9 +4393,6 @@ app.patch("/api/pages/:id", async (c) => {
   // The search row is rebuilt from `pages` in the same batch, so a title change
   // is searchable even when no later compaction rewrites the row. When the
   // revision is stale the refresh only re-derives the unchanged row.
-  // A success commits exactly `revision + 1`. The page returned below is read
-  // afterwards and can include a later change, so title drafts queued behind
-  // this save continue from `revision + 1` (src/client/page-title-draft.ts).
   const [result] = await c.env.DB.batch([
     c.env.DB.prepare(
       `UPDATE pages SET title = ?, icon = ?, full_width = ?, revision = revision + 1, updated_by = ?, updated_at = ?
@@ -4419,12 +4419,15 @@ app.post("/api/pages/:id/lock", async (c) => {
   if (Boolean(page.locked_at) !== body.locked) {
     const revision = Number(body.revision);
     if (!Number.isSafeInteger(revision)) throw new HttpError(422, "invalid_input", "revision is required.");
-    const result = await c.env.DB.prepare(
-      `UPDATE pages SET locked_at = ?, locked_by = ?, revision = revision + 1
-        WHERE id = ? AND workspace_id = ? AND revision = ? AND archived_at IS NULL`,
-    )
-      .bind(body.locked ? now() : null, body.locked ? member.user.id : null, page.id, member.workspace.id, revision)
-      .run();
+    const result = await preparePageLock(c.env.DB, {
+      kind: "standalone",
+      pageId: page.id,
+      workspaceId: member.workspace.id,
+      actor: member.user.id,
+      locked: body.locked,
+      timestamp: now(),
+      revision,
+    }).run();
     if (!result.meta.changes) throw new HttpError(409, "stale_revision", "The page changed. Reload and try again.");
   }
   const updated = pageJson(await pageForMember(c.env, member, page.id));
@@ -7958,6 +7961,7 @@ export default {
           deletion_jobs: () => processDueDeletionJobs(scheduledEnv),
           upload_reaps: () => processDueUploadReaps(scheduledEnv),
           page_move_receipts: () => pruneExpiredPageMoveReceipts(scheduledEnv.DB),
+          page_rename_receipts: () => pruneExpiredRenames(scheduledEnv.DB),
           queued_jobs: () => recoverQueuedJobs(scheduledEnv),
           notion_markdown_tasks: () => recoverNotionMarkdownTasks(scheduledEnv),
           outbox: async () => {

@@ -1,3 +1,4 @@
+import { ApprovalObserver, onReviewReturn } from "./approval-observer";
 import { useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState } from "react";
 import { PREPARE_SIDEBAR_SAVE } from "../shared/plugin-contracts";
 import type { PluginDocument, PluginSearch, PluginSource, PluginSpaces } from "../shared/plugin-contracts";
@@ -18,7 +19,7 @@ import { MarkdownPreview } from "./MarkdownPreview";
 import { LiveEditorLauncher } from "./LiveEditorLauncher";
 import { SourcePreview } from "./SourcePreview";
 import type { ContextStatus } from "./model-context";
-import { usePageListing, type ListingVersion, type RecentPage } from "./use-page-listing";
+import { usePageListing } from "./use-page-listing";
 
 type Destination = { id: string; title: string };
 type Message = { text: string; clearOnPaging?: boolean };
@@ -41,7 +42,6 @@ type NoticeFocus = { token: number; trigger: HTMLElement } & (
 );
 type SidebarFocus = { trigger: HTMLElement; waitForReturn: boolean; ownedFocusWhenQueued: boolean };
 type FocusAttempt = "layout" | "return" | "keyboard";
-type PagerOrigin = { trigger: HTMLButtonElement; folderId: symbol; searchGeneration: number };
 type ScrollPosition = { left: number; top: number; horizontalRange: number; verticalRange: number };
 type ScrollAxisEvidence = {
   pressCoordinate: number;
@@ -79,7 +79,14 @@ type SidebarApproval = Awaited<ReturnType<PluginApi["prepareSidebarSave"]>> & {
 };
 type SidebarSaveStatus = Awaited<ReturnType<PluginApi["sidebarSaveStatus"]>>;
 type DocumentVersion = Pick<PluginDocument, "revision" | "contentEpoch">;
-type UpdateRecovery = DocumentVersion & { kind: "unconfirmed" | "saved" | "saved_without_receipt" };
+type UpdateRecovery = {
+  contentEpoch: number;
+  revision: number | null;
+  kind: "unconfirmed" | "saved" | "saved_without_receipt";
+};
+function needsFreshRead(update: UpdateRecovery) {
+  return update.kind === "saved_without_receipt" || update.revision === null;
+}
 type DocumentRead = { document: PluginDocument; confirmations: ReadonlySet<UpdateRecovery> };
 type DiscardedSaveResult = { kind: "rejected" } | { kind: "unconfirmed"; baseline: DocumentVersion };
 type ReadStatus = { refreshRequired: boolean; uncertain: boolean; savedWithoutReceipt: boolean } | null;
@@ -88,15 +95,26 @@ type PendingMutation = {
   markdown: string;
   expectedEpoch: number;
   approvalRequired: boolean;
+  navigationToken?: number;
   acknowledgement?: MutationReceipt;
   approval?: SidebarApproval;
 } & ({ kind: "create"; input: CreateInput } | { kind: "update"; input: SaveInput });
+type UpdateIdentity = Pick<SaveInput, "operation_id" | "page_id" | "expected_content_epoch"> & {
+  expected_revision: number | null;
+};
+type PreviousReview = { id: string; reviewUrl: string | undefined; restoredCreate: boolean };
 type DiscardedApproval = {
-  checking?: boolean;
+  reviewUrl?: string | undefined;
+  checking?: Promise<boolean>;
   recoveryDeadline?: number;
-  recoveryTimer?: ReturnType<typeof setTimeout>;
-} & ({ kind: "create"; input: CreateInput } | { kind: "update"; input: SaveInput });
-const APPROVAL_POLL_MS = 30_000;
+  reconciled?: boolean;
+} & (
+  | {
+      kind: "create";
+      input: Pick<CreateInput, "operation_id" | "title"> & Partial<Pick<CreateInput, "space_id" | "parent_id">>;
+    }
+  | { kind: "update"; input: UpdateIdentity }
+);
 const APPROVAL_RECOVERY_MS = 120_000;
 const UNVERIFIABLE_APPROVAL = { state: "failed", errorCode: "operation_receipt_unverifiable" } as const;
 const SAVED_UNAVAILABLE = "Saved in NoteFlare. This connection can no longer open the saved document.";
@@ -113,8 +131,8 @@ function discardBlocked(mode: SaveMode | null | undefined, staysOnPage: boolean)
   return mode === "navigation" || (mode === "standalone" && staysOnPage);
 }
 
-function compareVersion(page: DocumentVersion, version: DocumentVersion) {
-  return page.contentEpoch - version.contentEpoch || page.revision - version.revision;
+function compareVersion(page: DocumentVersion, version: DocumentVersion | UpdateRecovery) {
+  return page.contentEpoch - version.contentEpoch || (version.revision === null ? 0 : page.revision - version.revision);
 }
 
 function creationMessage(creation: CreationOutcome) {
@@ -254,10 +272,15 @@ export function PluginApp({
   target?: PluginTarget;
   navigationRequest?: number;
 }) {
-  const morePagesButton = useRef<HTMLButtonElement>(null);
   const pageList = useRef<HTMLUListElement>(null);
-  const pagerOrigin = useRef<PagerOrigin | null>(null);
-  const paginationFocus = useRef<(SidebarFocus & ListingVersion & { pageId?: string | undefined }) | null>(null);
+  const pager = useRef<HTMLButtonElement>(null);
+  const keepPagerFocus = useCallback((jump: HTMLButtonElement | null) => {
+    if (!jump) return undefined;
+    // React detaches this ref before removing the focused jump button on refresh.
+    return () => {
+      if (document.hasFocus() && document.activeElement === jump) moveFocus(pager.current);
+    };
+  }, []);
   const {
     listingSnapshot,
     listingNotice,
@@ -271,23 +294,7 @@ export function PluginApp({
     loadMore,
     resetListing,
     invalidateListing,
-  } = usePageListing(api, (version, pageId) => {
-    const trigger = morePagesButton.current;
-    const origin = pagerOrigin.current;
-    const fromPaging =
-      origin?.trigger === trigger &&
-      origin.folderId === version.folderId &&
-      origin.searchGeneration === searchGeneration.current;
-    if (trigger && (focusedSidebarTrigger() === trigger || fromPaging)) {
-      paginationFocus.current = {
-        trigger,
-        ...version,
-        pageId,
-        waitForReturn: sidebarFocusIsDeferred(),
-        ownedFocusWhenQueued: document.hasFocus() && document.activeElement === trigger,
-      };
-    }
-  });
+  } = usePageListing(api);
   const recentHeading = useId();
   const creationNoticeId = useId();
   const pagingPauseId = useId();
@@ -323,6 +330,7 @@ export function PluginApp({
   const [navigation, setNavigation] = useState<Navigation | null>(null);
   const preview = useRef<HTMLElement>(null);
   const dialog = useRef<HTMLDialogElement>(null);
+  const keepEditingButton = useRef<HTMLButtonElement>(null);
   const documentHeading = useRef<HTMLHeadingElement>(null);
   const searchField = useRef<HTMLInputElement>(null);
   const creationNotices = useRef<HTMLDivElement>(null);
@@ -340,9 +348,20 @@ export function PluginApp({
   const discardedSaveResults = useRef(new Map<string, DiscardedSaveResult>());
   // Approval links stay valid after their draft is discarded, so their outcome is followed until it settles.
   const discardedApprovals = useRef(new Map<string, DiscardedApproval>());
-  const approvalChecks = useRef(new Map<string, Promise<SidebarSaveStatus>>());
-  const approvalPoll = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const settleApprovals = useRef<() => void>(() => {});
+  const approvalChecks = useRef(new ApprovalObserver());
+  const [previousReviews, setPreviousReviews] = useState<PreviousReview[]>([]);
+  const [distinctCreation, setDistinctCreation] = useState(false);
+  const draftEdits = useRef(0);
+  const syncPreviousReviews = useCallback(() => {
+    setPreviousReviews(
+      Array.from(discardedApprovals.current, ([id, entry]) => ({
+        id,
+        reviewUrl: entry.reviewUrl,
+        restoredCreate: entry.kind === "create" && !entry.input.space_id,
+      })),
+    );
+  }, []);
+  const [previousMessage, setPreviousMessage] = useState("");
   const connection = useRef(Symbol());
   const draftSession = useRef(0);
   const contextRequest = useRef<symbol | null>(null);
@@ -366,13 +385,19 @@ export function PluginApp({
   const needsReconciliation = conflict || (!creating && editing && refreshRequired);
   const versionBlocksSave = (conflict || refreshRequired) && !waitingForApproval && recovery !== "acknowledged";
   const parentId = parents.at(-1)?.id;
+  const hasRestoredCreate = creating && previousReviews.some((review) => review.restoredCreate);
+  const needsCreateConfirmation = hasRestoredCreate && !distinctCreation;
   const recentInFolder = recent.filter((item) => item.spaceId === spaceId && item.parentId === (parentId ?? null));
   const refreshingListing = refreshStatus === "rebuild" || (loadingMore && refreshStatus === "tail");
   const listingProgress = refreshingListing ? "Refreshing navigation…" : loadingMore ? "Loading more pages…" : "";
-  const listingStatus = !search && listing ? listingProgress || listingNotice : "";
+  const listingCount =
+    listingSnapshot?.showPager && listing
+      ? `${listing.pages.length} ${listing.pages.length === 1 ? "page" : "pages"} loaded.`
+      : "";
+  const listingStatus = !search && listing ? listingProgress || listingNotice || listingCount : "";
   const pagingStatus = !search && listing ? paginationError : "";
   const refreshDisabled = busy || loadingMore || refreshStatus === "rebuild";
-  const morePagesDisabled = busy || loadingMore || refreshStatus !== null;
+  const morePagesDisabled = !listing?.nextCursor || busy || loadingMore || refreshStatus !== null;
   const pagingPausedForCheck = refreshStatus === "tail" && !loadingMore;
 
   function report(
@@ -393,16 +418,17 @@ export function PluginApp({
   const nextToken = useCallback(() => ++navigationToken.current, []);
   const nextSession = useCallback(() => ++draftSession.current, []);
   function changeDraft(value: string) {
+    draftEdits.current++;
     draftValue.current = value;
     setDraft(value);
   }
   const abandonDraft = useCallback(() => {
     nextSession();
+    setDistinctCreation(false);
     pending.current = null;
     inFlight.current = null;
     setSaveMode(null);
     setRecovery(null);
-    // oxlint-disable-next-line react/preserve-manual-memoization -- Host context reporting must keep its lifetime guard across renders.
   }, [nextSession]);
   const share = useCallback(
     async (
@@ -451,11 +477,9 @@ export function PluginApp({
     }
   }
   async function fetchDocument(id: string): Promise<DocumentRead> {
-    // A read can resolve a receiptless save only if it starts after we learned the save committed.
+    // A read started before a receiptless result or unknown baseline cannot resolve it.
     const operations = unconfirmedUpdates.current.get(id);
-    const confirmations = new Set(
-      [...(operations?.values() ?? [])].filter((update) => update.kind === "saved_without_receipt"),
-    );
+    const confirmations = new Set([...(operations?.values() ?? [])].filter(needsFreshRead));
     return { document: await api.document(id), confirmations };
   }
 
@@ -478,8 +502,7 @@ export function PluginApp({
     if (document.id !== shownPage.current?.id || hasNewerUpdate(document)) return false;
     const operations = unconfirmedUpdates.current.get(document.id);
     return (
-      !operations ||
-      [...operations.values()].every((update) => update.kind !== "saved_without_receipt" || confirmations.has(update))
+      !operations || [...operations.values()].every((update) => !needsFreshRead(update) || confirmations.has(update))
     );
   }
   function reconcileUpdates(document: PluginDocument, confirmations?: DocumentRead["confirmations"]): ReadStatus {
@@ -487,10 +510,9 @@ export function PluginApp({
     if (!operations) return null;
     for (const [id, update] of operations) {
       const order = compareVersion(document, update);
-      const resolved =
-        update.kind === "saved_without_receipt"
-          ? order >= 0 && confirmations?.has(update)
-          : order > 0 || (order === 0 && update.kind === "saved");
+      const resolved = needsFreshRead(update)
+        ? order >= 0 && confirmations?.has(update)
+        : order > 0 || (order === 0 && update.kind === "saved");
       if (resolved) operations.delete(id);
     }
     if (operations.size === 0) {
@@ -500,7 +522,7 @@ export function PluginApp({
     const remaining = [...operations.values()];
     const savedWithoutReceipt = remaining.some((update) => update.kind === "saved_without_receipt");
     return {
-      refreshRequired: savedWithoutReceipt || remaining.some((update) => compareVersion(document, update) < 0),
+      refreshRequired: remaining.some((update) => needsFreshRead(update) || compareVersion(document, update) < 0),
       uncertain: remaining.some((update) => update.kind === "unconfirmed"),
       savedWithoutReceipt,
     };
@@ -528,7 +550,7 @@ export function PluginApp({
     }
   }
 
-  function followApproval(mutation: PendingMutation) {
+  function followApproval(mutation: PendingMutation, reconciled = false) {
     const approval = mutation.approval;
     const tracked = discardedApprovals.current;
     if (
@@ -540,11 +562,30 @@ export function PluginApp({
       return;
     const entry: DiscardedApproval =
       mutation.kind === "create"
-        ? { kind: "create", input: mutation.input }
-        : { kind: "update", input: mutation.input };
+        ? {
+            kind: "create",
+            input: {
+              operation_id: mutation.input.operation_id,
+              title: mutation.input.title,
+              space_id: mutation.input.space_id,
+              ...(mutation.input.parent_id ? { parent_id: mutation.input.parent_id } : {}),
+            },
+          }
+        : {
+            kind: "update",
+            input: {
+              operation_id: mutation.input.operation_id,
+              page_id: mutation.input.page_id,
+              expected_revision: mutation.input.expected_revision,
+              expected_content_epoch: mutation.input.expected_content_epoch,
+            },
+          };
+    entry.reviewUrl = approval.reviewUrl;
+    entry.reconciled = reconciled;
     tracked.set(approval.approvalId, entry);
-    if (approval.kind === "unverifiable") startApprovalRecovery(approval.approvalId, entry);
-    scheduleApprovalPoll();
+    if (approval.kind === "unverifiable") entry.recoveryDeadline = performance.now() + APPROVAL_RECOVERY_MS;
+    syncPreviousReviews();
+    setPreviousMessage("");
   }
 
   function navigate(
@@ -783,6 +824,29 @@ export function PluginApp({
       try {
         const nextSpaces = await api.spaces();
         if (!current(token)) return;
+        for (const review of nextSpaces.openReviews ?? []) {
+          if (review.pageId === null) {
+            discardedCreates.current.add(review.id);
+            discardedApprovals.current.set(review.id, {
+              kind: "create",
+              reviewUrl: review.reviewUrl,
+              input: { operation_id: review.id, title: "Previous document" },
+            });
+          } else if (review.epoch !== null) {
+            discardedApprovals.current.set(review.id, {
+              kind: "update",
+              reviewUrl: review.reviewUrl,
+              input: {
+                operation_id: review.id,
+                page_id: review.pageId,
+                expected_content_epoch: review.epoch,
+                expected_revision: null,
+              },
+            });
+          }
+        }
+        syncPreviousReviews();
+        setCreationWarnings(new Set(discardedCreates.current));
         loadedApi.current = api;
         setSpaces(nextSpaces);
       } catch (cause) {
@@ -803,27 +867,54 @@ export function PluginApp({
       unconfirmedUpdates.current = new Map();
       discardedCreates.current = new Set();
       discardedSaveResults.current = new Map();
-      for (const entry of discardedApprovals.current.values()) {
-        if (entry.recoveryTimer) clearTimeout(entry.recoveryTimer);
-      }
       discardedApprovals.current = new Map();
-      approvalChecks.current = new Map();
-      if (approvalPoll.current) clearTimeout(approvalPoll.current);
-      approvalPoll.current = null;
+      approvalChecks.current = new ApprovalObserver();
+      setPreviousReviews([]);
+      setPreviousMessage("");
       noticeFocus.current = null;
       lastSidebarFocus.current = null;
-      paginationFocus.current = null;
       deferredCreationOutcomes.current = [];
       connection.current = Symbol();
       invalidateListing();
     };
     // Load spaces once; the navigation effect uses the latest host page after bootstrap.
     // oxlint-disable-next-line react/exhaustive-effect-dependencies -- Reset helpers are scoped to the host connection lifetime.
-  }, [api, current, nextToken, nextSession, abandonDraft, resetListing, invalidateListing, setPage]);
+  }, [
+    api,
+    current,
+    nextToken,
+    nextSession,
+    abandonDraft,
+    resetListing,
+    invalidateListing,
+    setPage,
+    syncPreviousReviews,
+  ]);
 
-  useEffect(() => {
-    settleApprovals.current = settleDiscardedApprovals;
+  const checkOnReturn = useEffectEvent(async () => {
+    settleDiscardedApprovals();
+    const mutation = pending.current;
+    if (
+      waitingForApproval?.kind !== "waiting" ||
+      mutation?.approval?.approvalId !== waitingForApproval.approvalId ||
+      inFlight.current ||
+      (navigation && mutation.navigationToken !== navigation.token)
+    )
+      return;
+    // Focus can precede the click that brought the user back. Keep controls available during the shared read.
+    const token = navigationToken.current;
+    let status: SidebarSaveStatus;
+    try {
+      status = await readApprovalStatus(waitingForApproval.approvalId);
+    } catch (cause) {
+      if (current(token) && ownsMutation(mutation) && !inFlight.current) report(cause);
+      return;
+    }
+    if (!current(token) || !ownsMutation(mutation) || inFlight.current) return;
+    if (navigation) await runNavigation(false, status);
+    else await save(token, "standalone", status);
   });
+  useEffect(() => onReviewReturn(() => void checkOnReturn()), []);
 
   useEffect(() => {
     if (!spaces || loadedApi.current !== api) return;
@@ -928,44 +1019,18 @@ export function PluginApp({
     return moveFocus(destination);
   }
 
-  function applyPaginationFocus(attempt: FocusAttempt = "layout") {
-    const focus = paginationFocus.current;
-    if (!focus) return false;
-    if (focus.folderId !== listingSnapshot?.folderId || search || navigation) {
-      paginationFocus.current = null;
-      return false;
-    }
-    const canRestore = canRestoreSidebarFocus(focus, attempt);
-    // The iframe can settle before React commits the listing that removed the pager.
-    if (listingSnapshot.revision < focus.revision) return false;
-    if (focus.pageId !== undefined && !listingSnapshot.listing.pages.some((entry) => entry.id === focus.pageId)) {
-      focus.pageId = undefined;
-    }
-    if (!canRestore) return false;
-    if (document.activeElement !== document.body) {
-      paginationFocus.current = null;
-      return false;
-    }
-    const firstNewPage = Array.from(pageList.current?.querySelectorAll<HTMLButtonElement>("[data-page-id]") ?? []).find(
-      (button) => button.dataset.pageId === focus.pageId,
-    );
-    const destination = firstNewPage ?? searchField.current;
-    if (destination?.matches(":disabled")) return false;
-    paginationFocus.current = null;
-    return moveFocus(destination);
+  function jumpToNewPages() {
+    if (busy || loadingMore) return;
+    const buttons = pageList.current?.querySelectorAll<HTMLButtonElement>("[data-page-id]");
+    moveFocus(Array.from(buttons ?? []).find((button) => button.dataset.pageId === listingSnapshot?.firstNewPageId));
   }
 
   useLayoutEffect(() => {
-    const origin = pagerOrigin.current;
-    if (origin && (origin.folderId !== listingSnapshot?.folderId || search || navigation)) pagerOrigin.current = null;
     applyNoticeFocus();
-    applyPaginationFocus();
   });
 
   const restoreSidebarFocus = useEffectEvent((attempt: "return" | "keyboard") => {
-    const movedToNotice = applyNoticeFocus(attempt);
-    const movedToPage = applyPaginationFocus(attempt);
-    return movedToNotice || movedToPage;
+    return applyNoticeFocus(attempt);
   });
 
   useEffect(() => {
@@ -981,23 +1046,18 @@ export function PluginApp({
     let renderedFrames = 0;
 
     function hasHandoff() {
-      return !!(noticeFocus.current || paginationFocus.current || pagerOrigin.current);
+      return noticeFocus.current !== null;
     }
 
     function rememberSidebarFocus(element: EventTarget | null) {
       lastSidebarFocus.current =
-        element instanceof HTMLElement &&
-        (element === morePagesButton.current || creationNotices.current?.contains(element))
-          ? element
-          : null;
+        element instanceof HTMLElement && creationNotices.current?.contains(element) ? element : null;
     }
     function onFocusIn(event: FocusEvent) {
       const element = event.target;
       if (element === document.body) return;
       rememberSidebarFocus(element);
       if (noticeFocus.current && element !== noticeFocus.current.trigger) noticeFocus.current = null;
-      if (paginationFocus.current && element !== paginationFocus.current.trigger) paginationFocus.current = null;
-      if (pagerOrigin.current && element !== pagerOrigin.current.trigger) pagerOrigin.current = null;
       if (pointerFocus.current === "keyboard") clearPointer();
     }
     function forgetOnBlur(event: FocusEvent) {
@@ -1072,8 +1132,6 @@ export function PluginApp({
 
     function discardHandoffs() {
       noticeFocus.current = null;
-      paginationFocus.current = null;
-      pagerOrigin.current = null;
       rememberSidebarFocus(document.hasFocus() ? document.activeElement : null);
     }
 
@@ -1263,13 +1321,11 @@ export function PluginApp({
         const focused = document.hasFocus();
         const onBody = document.activeElement === document.body;
         if (focused && onBody) lastSidebarFocus.current = null;
-        const pageFocus = paginationFocus.current;
         const noticeHandoff = noticeFocus.current;
         const keptFocus =
-          (pageFocus?.trigger === released.trigger && pageFocus.ownedFocusWhenQueued) ||
-          (noticeHandoff?.target === "next" &&
-            noticeHandoff.trigger === released.trigger &&
-            noticeHandoff.ownedFocusWhenQueued);
+          noticeHandoff?.target === "next" &&
+          noticeHandoff.trigger === released.trigger &&
+          noticeHandoff.ownedFocusWhenQueued;
         const draggedScrollbar = released.scrolled && dragsScrollbar(released);
         // An unresolved scroll may have been scroll anchoring under a still thumb. Wait for a key even if the
         // frame is unfocused, as when the release is never seen.
@@ -1385,7 +1441,7 @@ export function PluginApp({
       else if (waitForKey) pointerFocus.current = "keyboard";
     }
 
-    // A native key scroll can begin before contact and continue while the thumb is held.
+    // The key scroll can start before both pointer contact and the notice handoff.
     function noteKeyboardScroll(event: KeyboardEvent) {
       if (!event.isTrusted || event.defaultPrevented || event.isComposing) return;
       const keyTarget = event.target;
@@ -1472,7 +1528,7 @@ export function PluginApp({
       leaveFrame();
       clearPointer();
     };
-  }, []);
+  }, [creationNotices, returningToFrame]);
 
   useLayoutEffect(() => {
     if (navigation) return;
@@ -1643,30 +1699,12 @@ export function PluginApp({
     return true;
   }
 
-  function scheduleApprovalPoll() {
-    if (approvalPoll.current || discardedApprovals.current.size === 0) return;
-    approvalPoll.current = setTimeout(() => {
-      approvalPoll.current = null;
-      settleApprovals.current();
-      scheduleApprovalPoll();
-    }, APPROVAL_POLL_MS);
-  }
-
-  async function readApprovalStatus(approvalId: string) {
-    const checks = approvalChecks.current;
-    const inProgress = checks.get(approvalId);
-    if (inProgress) return inProgress;
-    const check = api.sidebarSaveStatus(approvalId);
-    checks.set(approvalId, check);
-    try {
-      return await check;
-    } finally {
-      checks.delete(approvalId);
-    }
+  function readApprovalStatus(approvalId: string) {
+    return approvalChecks.current.read(api, approvalId);
   }
 
   function recordSidebarUpdate(
-    input: SaveInput,
+    input: UpdateIdentity,
     outcome: { kind: "saved"; receipt: MutationReceipt } | { kind: "saved_without_receipt" | "unconfirmed" },
   ) {
     const update = {
@@ -1680,8 +1718,7 @@ export function PluginApp({
     const displayed = shownPage.current;
     if (displayed?.id !== input.page_id) return;
     setLatest((read) =>
-      read?.document.id === input.page_id &&
-      (update.kind === "saved_without_receipt" || compareVersion(read.document, update) < 0)
+      read?.document.id === input.page_id && (needsFreshRead(update) || compareVersion(read.document, update) < 0)
         ? null
         : read,
     );
@@ -1690,27 +1727,21 @@ export function PluginApp({
 
   function settleDiscardedApprovals() {
     for (const [id, entry] of discardedApprovals.current) {
-      if (!entry.checking) void settleDiscardedApproval(id, entry);
+      void settleDiscardedApproval(id, entry);
     }
   }
 
-  function startApprovalRecovery(approvalId: string, entry: DiscardedApproval) {
-    if (entry.recoveryDeadline !== undefined) return;
-    entry.recoveryDeadline = performance.now() + APPROVAL_RECOVERY_MS;
-    entry.recoveryTimer = setTimeout(() => {
-      // A check that started inside the window settles the outcome when it returns.
-      if (discardedApprovals.current.get(approvalId) !== entry || entry.checking) return;
-      finishDiscardedApproval(approvalId, entry, UNVERIFIABLE_APPROVAL);
-    }, APPROVAL_RECOVERY_MS);
+  function settleDiscardedApproval(approvalId: string, entry: DiscardedApproval) {
+    // Save and status buttons must share settlement too, including its decision about a dependent write.
+    entry.checking ??= checkDiscardedApproval(approvalId, entry).finally(() => {
+      delete entry.checking;
+    });
+    return entry.checking;
   }
 
-  async function settleDiscardedApproval(approvalId: string, entry: DiscardedApproval) {
-    if (approvalRecoveryExpired(entry)) {
-      finishDiscardedApproval(approvalId, entry, UNVERIFIABLE_APPROVAL);
-      return;
-    }
+  async function checkDiscardedApproval(approvalId: string, entry: DiscardedApproval) {
+    setPreviousMessage("Checking previous save…");
     const checkedOn = connection.current;
-    entry.checking = true;
     // Retryable and transport errors leave the status open.
     let status: SidebarSaveStatus | undefined;
     let recoverable = true;
@@ -1721,36 +1752,53 @@ export function PluginApp({
         recoverable = isUnverifiableApproval(cause.code);
         status = UNVERIFIABLE_APPROVAL;
       }
-    } finally {
-      entry.checking = false;
     }
     const tracked = discardedApprovals.current;
-    if (connection.current !== checkedOn || tracked.get(approvalId) !== entry) return;
+    if (connection.current !== checkedOn || tracked.get(approvalId) !== entry) return false;
     const unverifiable = recoverable && status?.state === "failed" && isUnverifiableApproval(status.errorCode);
     if (status && status.state !== "pending" && status.state !== "approved" && !unverifiable) {
       finishDiscardedApproval(approvalId, entry, status);
+      return (
+        status.state === "declined" ||
+        status.state === "expired" ||
+        (status.state === "failed" && !isUnverifiableApproval(status.errorCode))
+      );
     } else if (approvalRecoveryExpired(entry)) {
       // The window ended during this check, and its result is still inconclusive.
       finishDiscardedApproval(approvalId, entry, UNVERIFIABLE_APPROVAL);
-    } else if (unverifiable) {
-      startApprovalRecovery(approvalId, entry);
+    } else {
+      if (unverifiable) entry.recoveryDeadline ??= performance.now() + APPROVAL_RECOVERY_MS;
+      setPreviousMessage(
+        status?.state === "pending"
+          ? "Still waiting for approval in NoteFlare."
+          : "Previous save unconfirmed. Check again before saving.",
+      );
+      return Boolean(entry.reconciled && unverifiable);
     }
+    return false;
   }
 
   function finishDiscardedApproval(approvalId: string, entry: DiscardedApproval, status: SidebarSaveStatus) {
     const tracked = discardedApprovals.current;
     tracked.delete(approvalId);
-    if (entry.recoveryTimer) clearTimeout(entry.recoveryTimer);
-    if (tracked.size === 0 && approvalPoll.current) {
-      clearTimeout(approvalPoll.current);
-      approvalPoll.current = null;
+    const active = focusedSidebarTrigger();
+    if (
+      active instanceof HTMLElement &&
+      (active.dataset.previousReview === approvalId ||
+        (tracked.size === 0 && active.hasAttribute("data-check-previous")))
+    ) {
+      // The background notice region is inert until the draft dialog closes.
+      if (dialog.current?.contains(active)) moveFocus(keepEditingButton.current);
+      else restoreFocusAfterDismiss(active, entry.input.operation_id);
     }
+    syncPreviousReviews();
+    setPreviousMessage("");
     const receipt = status.state === "saved" ? status.receipt : undefined;
     const unconfirmed = isUnverifiableApproval(status.errorCode);
     if (entry.kind === "create") {
       const { operation_id: operation, title: discardedTitle } = entry.input;
       if (receipt) {
-        void submitCreate(entry.input, receipt).catch(() => {});
+        recordCreation(entry.input, receipt);
       } else if (settleCreationWarning(operation)) {
         const kind = status.state === "saved" ? "saved_unavailable" : unconfirmed ? "unconfirmed" : "rejected";
         announceCreation({ kind, title: discardedTitle, operationId: operation });
@@ -1762,31 +1810,30 @@ export function PluginApp({
     else if (unconfirmed) recordSidebarUpdate(entry.input, { kind: "unconfirmed" });
   }
 
+  function recordCreation(input: Extract<DiscardedApproval, { kind: "create" }>["input"], receipt: MutationReceipt) {
+    if (settleCreationWarning(input.operation_id)) {
+      announceCreation({ kind: "created", pageId: receipt.id, title: receipt.title, operationId: input.operation_id });
+    }
+    if (input.space_id) {
+      showCreated({ id: receipt.id, title: receipt.title, spaceId: input.space_id, parentId: input.parent_id ?? null });
+    } else {
+      // A restored approval carries no destination. Rebuild the current listing without opening the old page.
+      refreshNavigation();
+    }
+  }
+
   async function submitCreate(input: CreateInput, approvedReceipt?: MutationReceipt) {
     const submittedOn = connection.current;
-    const settleWarning = () => settleCreationWarning(input.operation_id);
     try {
       const receipt = approvedReceipt ?? (await api.create(input));
-      if (connection.current === submittedOn) {
-        if (settleWarning()) {
-          announceCreation({
-            kind: "created",
-            pageId: receipt.id,
-            title: receipt.title,
-            operationId: input.operation_id,
-          });
-        }
-        const createdPage: RecentPage = {
-          id: receipt.id,
-          title: receipt.title,
-          spaceId: input.space_id,
-          parentId: input.parent_id ?? null,
-        };
-        showCreated(createdPage);
-      }
+      if (connection.current === submittedOn) recordCreation(input, receipt);
       return receipt;
     } catch (cause) {
-      if (connection.current === submittedOn && rejectedMutation(cause, "create") && settleWarning()) {
+      if (
+        connection.current === submittedOn &&
+        rejectedMutation(cause, "create") &&
+        settleCreationWarning(input.operation_id)
+      ) {
         announceCreation({ kind: "rejected", title: input.title, operationId: input.operation_id });
       }
       throw cause;
@@ -1797,7 +1844,7 @@ export function PluginApp({
     return currentSession(mutation.session) && pending.current === mutation;
   }
 
-  async function checkSidebarSave(mutation: PendingMutation) {
+  async function checkSidebarSave(mutation: PendingMutation, observed?: SidebarSaveStatus) {
     const approval = mutation.approval;
     if (!approval) {
       let prepared: Awaited<ReturnType<PluginApi["prepareSidebarSave"]>>;
@@ -1826,7 +1873,7 @@ export function PluginApp({
     }
     let status: SidebarSaveStatus;
     try {
-      status = await readApprovalStatus(approval.approvalId);
+      status = observed ?? (await readApprovalStatus(approval.approvalId));
     } catch (cause) {
       if (!ownsMutation(mutation)) return null;
       throw cause;
@@ -1882,10 +1929,40 @@ export function PluginApp({
     );
   }
 
-  async function save(token = navigationToken.current, mode: SaveMode = "standalone"): Promise<SaveResult | null> {
+  async function save(
+    token = navigationToken.current,
+    mode: SaveMode = "standalone",
+    observed?: SidebarSaveStatus,
+  ): Promise<SaveResult | null> {
     if (!current(token) || inFlight.current || versionBlocksSave || (!pending.current && !fits)) return null;
     if (waitingForApproval && waitingForApproval.approvalId !== pending.current?.approval?.approvalId) return null;
     if (!pending.current && !dirty) return { page };
+    if (!pending.current) {
+      if (needsCreateConfirmation || observed) return null;
+      const related = [...discardedApprovals.current].filter(([, entry]) =>
+        creating
+          ? entry.kind === "create" &&
+            entry.input.space_id === spaceId &&
+            entry.input.parent_id === parentId &&
+            entry.input.title === title.trim()
+          : entry.kind === "update" && entry.input.page_id === page?.id,
+      );
+      if (related.length) {
+        const original = draftSession.current;
+        const edits = draftEdits.current;
+        const results = await Promise.all(related.map(([id, entry]) => settleDiscardedApproval(id, entry)));
+        if (!current(token) || draftSession.current !== original || pending.current || inFlight.current) return null;
+        if (!results.every(Boolean) || draftEdits.current !== edits) {
+          setNotice({
+            text:
+              draftEdits.current !== edits
+                ? "Your draft changed during the check. Save again when ready."
+                : "Review the previous save before saving this draft again.",
+          });
+          return null;
+        }
+      }
+    }
     const session = pending.current?.session ?? draftSession.current;
     let mutation = pending.current;
     if (!mutation) {
@@ -1914,16 +1991,17 @@ export function PluginApp({
       pending.current = mutation;
       setRecovery("uncertain");
     }
+    if (mode === "navigation" && pending.current) pending.current.navigationToken = token;
     const activeSave = { mode };
     inFlight.current = activeSave;
-    setSaveMode(mode);
+    if (!observed || observed.receipt) setSaveMode(mode);
     setError(null);
     setNotice(null);
     setDiscardedSaveNotice(null);
     try {
       if (!mutation.acknowledgement) {
         const approvedReceipt = mutation.approvalRequired
-          ? ((await checkSidebarSave(mutation)) ?? undefined)
+          ? ((await checkSidebarSave(mutation, observed)) ?? undefined)
           : undefined;
         if (mutation.approvalRequired && (!approvedReceipt || !ownsMutation(mutation))) return null;
         // oxlint-disable-next-line react/immutability -- This pending mutation belongs to a ref; store its receipt to prevent repeating the write on refresh retries.
@@ -1990,17 +2068,16 @@ export function PluginApp({
       }
     }
   }
-  async function runNavigation(discard: boolean) {
+  async function runNavigation(discard: boolean, observed?: SidebarSaveStatus) {
     const next = navigation;
     if (!next || !current(next.token)) return;
     if (discard && discardBlocked(inFlight.current?.mode, !!page && next.pageId === page.id)) return;
-    const saved = discard ? { page } : await save(next.token, "navigation");
+    const saved = discard ? { page } : await save(next.token, "navigation", observed);
     if (!saved || !current(next.token)) return;
     setNavigation(null);
     await next.run({ ...saved, source }, discard && editing && !!page);
   }
   async function find(more = false) {
-    // oxlint-disable-next-line react/immutability -- A new search retires pagination focus from the previous generation.
     if (!more) searchGeneration.current++;
     await task(
       async (token) => {
@@ -2017,19 +2094,37 @@ export function PluginApp({
     const generation = searchGeneration.current;
     setError((message) => (message?.clearOnPaging ? null : message));
     setNotice((message) => (message?.clearOnPaging ? null : message));
-    const trigger = morePagesButton.current;
-    const origin =
-      trigger && document.activeElement === trigger && listingSnapshot
-        ? { trigger, folderId: listingSnapshot.folderId, searchGeneration: generation }
-        : null;
-    pagerOrigin.current = origin;
-    void loadMore(() => searchGeneration.current === generation).finally(() => {
-      if (pagerOrigin.current === origin) pagerOrigin.current = null;
-    });
+    void loadMore(() => searchGeneration.current === generation);
   }
   const shareSelection = (selection: string) => {
     if (page) void share(page, selection);
   };
+  const previousActions = previousReviews.length > 0 && (
+    <div className="message">
+      <button data-check-previous="" type="button" onClick={settleDiscardedApprovals}>
+        Check previous save
+      </button>
+      {previousReviews.map(
+        ({ id, reviewUrl }, index) =>
+          reviewUrl && (
+            <button key={id} type="button" data-previous-review={id} onClick={() => openLink(reviewUrl)}>
+              Review previous save{previousReviews.length > 1 ? " " + (index + 1) : ""} in NoteFlare
+            </button>
+          ),
+      )}
+      <output>{previousMessage}</output>
+      {hasRestoredCreate && (
+        <label>
+          <input
+            type="checkbox"
+            checked={distinctCreation}
+            onChange={(event) => setDistinctCreation(event.target.checked)}
+          />
+          This is a different document from my previous creation request.
+        </label>
+      )}
+    </div>
+  );
 
   return (
     <div className="plugin-shell">
@@ -2043,12 +2138,12 @@ export function PluginApp({
           New document
         </button>
       </header>
-      {error?.text ? (
+      {error?.text && !navigation ? (
         <div role="alert" className="message error">
           {error.text}
         </div>
       ) : null}
-      {shownNotice ? <output className="message">{shownNotice}</output> : null}
+      {shownNotice && !navigation ? <output className="message">{shownNotice}</output> : null}
       <div ref={creationNotices}>
         <div className={creationWarnings.size ? "message creation-notice" : undefined}>
           <output>
@@ -2113,6 +2208,7 @@ export function PluginApp({
             </button>
           </fieldset>
         ))}
+        {!navigation && previousActions}
       </div>
       <output className={!leavingDocument && discardedSaveNotice ? "message" : undefined}>
         {!leavingDocument && discardedSaveNotice === "rejected"
@@ -2264,17 +2360,22 @@ export function PluginApp({
               More search results
             </button>
           ) : null}
-          {!search && listing?.nextCursor ? (
+          {!search && listingSnapshot?.showPager && listing ? (
             <>
               <button
-                ref={morePagesButton}
                 type="button"
+                ref={pager}
                 aria-disabled={morePagesDisabled}
                 aria-describedby={pagingPausedForCheck ? pagingPauseId : undefined}
                 onClick={morePages}
               >
-                More pages
+                {listing.nextCursor ? "More pages" : "All pages loaded"}
               </button>
+              {listingSnapshot.firstNewPageId ? (
+                <button type="button" ref={keepPagerFocus} aria-disabled={busy || loadingMore} onClick={jumpToNewPages}>
+                  Jump to new pages
+                </button>
+              ) : null}
               {pagingPausedForCheck ? (
                 <p id={pagingPauseId} className="listing-status">
                   Checking for new pages…
@@ -2324,7 +2425,10 @@ export function PluginApp({
                     maxLength={PAGE_TITLE_MAX}
                     value={title}
                     disabled={busy || recovery !== null}
-                    onChange={(event) => setTitle(event.target.value)}
+                    onChange={(event) => {
+                      draftEdits.current++;
+                      setTitle(event.target.value);
+                    }}
                   />
                   <p>
                     Saving in {spaces?.spaces.find((space) => space.id === spaceId)?.name}
@@ -2360,6 +2464,7 @@ export function PluginApp({
                         versionBlocksSave ||
                         (!recovery &&
                           (!fits ||
+                            needsCreateConfirmation ||
                             (creating ? !title.trim() || !writable : !page?.canEdit || page.truncated || !dirty)))
                       }
                       onClick={() => void save()}
@@ -2439,7 +2544,7 @@ export function PluginApp({
                               setError(null);
                               const waiting = pending.current;
                               if (waiting?.approval?.kind !== "waiting") {
-                                if (waiting) followApproval(waiting);
+                                if (waiting) followApproval(waiting, true);
                                 pending.current = null;
                                 setRecovery(null);
                               }
@@ -2503,11 +2608,8 @@ export function PluginApp({
               <p>Discarding this draft cannot undo a save that has already been submitted.</p>
             ) : null}
             {needsReconciliation ? <p>Keep editing to review the current document and reconcile your draft.</p> : null}
-            {waitingForApproval || needsReconciliation ? (
-              error || shownNotice ? (
-                <output>{error?.text ?? shownNotice}</output>
-              ) : null
-            ) : null}
+            {previousActions}
+            {error || shownNotice ? <output>{error?.text ?? shownNotice}</output> : null}
             <div className="actions">
               {canOpenApproval ? (
                 <button type="button" disabled={saving} onClick={() => openLink(waitingForApproval.reviewUrl)}>
@@ -2516,7 +2618,12 @@ export function PluginApp({
               ) : null}
               <button
                 type="button"
-                disabled={busy || saving || versionBlocksSave || (!recovery && (!fits || (creating && !title.trim())))}
+                disabled={
+                  busy ||
+                  saving ||
+                  versionBlocksSave ||
+                  (!recovery && (!fits || needsCreateConfirmation || (creating && !title.trim())))
+                }
                 onClick={() => void runNavigation(false)}
               >
                 {waitingForApproval ? "Check save status" : "Save and continue"}
@@ -2528,7 +2635,7 @@ export function PluginApp({
               >
                 Discard and continue
               </button>
-              <button type="button" disabled={busy} onClick={keepEditing}>
+              <button ref={keepEditingButton} type="button" disabled={busy} onClick={keepEditing}>
                 Keep editing
               </button>
             </div>

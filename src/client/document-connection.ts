@@ -1,6 +1,6 @@
 import type { Page } from "../shared/types";
 import { ApiClientError, api, unauthorizedResolution, unauthorizedAttempt } from "./api";
-import { type PageChanged, pageRequestOrder } from "./page-request-order";
+import { type PageChanged, observePage } from "./page-request-order";
 import { currentAuthorizationAttempt } from "./authorization-lifecycle";
 import { realtimeAccessAccount, subscribeRealtimeAccess } from "./realtime-access-status";
 import { connectionRetryDelay } from "./retry";
@@ -92,7 +92,7 @@ export function createDocumentCloseReconciler({
   const reconcile = async (generation: number): Promise<void> => {
     if (!alive() || generation !== check) return;
     try {
-      const requestedAt = pageRequestOrder();
+      const publish = observePage(onPageChanged);
       const result = await api<{ page: Page }>(`/api/pages/${page.id}`);
       if (!alive() || generation !== check) return;
       contradictions = 0;
@@ -102,7 +102,7 @@ export function createDocumentCloseReconciler({
         onPageUnavailable(page.id);
       } else if (result.page.contentEpoch !== page.contentEpoch) {
         terminal();
-        onPageChanged(result.page, requestedAt);
+        publish(result.page);
       } else schedule(() => void connect(generation), connectionRetryDelay(attempt++));
     } catch (error) {
       if (!alive() || generation !== check) return;

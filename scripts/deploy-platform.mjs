@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { unstable_readConfig } from "wrangler";
-import { validatePlatformConfiguration } from "./platform-config.mjs";
+import { reviewedDatabase, validatePlatformConfiguration } from "./platform-config.mjs";
 import {
   assertSharedReleaseFlags,
   assertWorkersDevDisabled,
@@ -94,10 +94,7 @@ export async function deployPlatform(
       config.routes[0].custom_domain !== true
     )
       throw new Error("Prepared deployment identity changed; repeat platform preflight.");
-    const id = config.d1_databases?.find((binding) => binding.binding === "DB")?.database_id;
-    if (!id || (index && id !== databaseId))
-      throw new Error("Prepared Workers must share the reviewed database; repeat platform preflight.");
-    databaseId = id;
+    databaseId = reviewedDatabase(config, index ? databaseId : undefined);
     const workerSitekey = config.vars.TURNSTILE_SITE_KEY;
     if (!workerSitekey || (index && workerSitekey !== sitekey))
       throw new Error("Prepared Workers must use the same Turnstile sitekey; repeat platform preflight.");

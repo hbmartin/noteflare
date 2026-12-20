@@ -159,6 +159,7 @@ function LiveRoom({ session, host }: { session: Session & { id: string }; host: 
               bundle={bundle}
               member={member}
               editable={editable}
+              retainUploads={false}
               connected={connected}
               offline={!connected}
               pageId={page.id}

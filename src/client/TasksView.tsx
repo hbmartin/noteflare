@@ -11,7 +11,7 @@ import {
 } from "../shared/tasks";
 import { PAGE_TITLE_MAX } from "../shared/validation";
 import { api, ApiClientError, apiErrorMessage, json } from "./api";
-import { type PageChanged, pageRequestOrder } from "./page-request-order";
+import { type PageChanged, observePage } from "./page-request-order";
 import { ActionMenu, Icon, PageTools, readPreference, savePreference } from "./WorkspaceUI";
 
 type Person = { id: string; name: string };
@@ -597,12 +597,12 @@ function LegacyTasksView({
           onBlur={(event) => {
             const title = event.target.value.trim() || "Untitled tasks";
             if (title !== page.title) {
-              const requestedAt = pageRequestOrder();
+              const publish = observePage(onPageChanged);
               void taskApi<{ page: Page }>(`/api/pages/${page.id}`, {
                 method: "PATCH",
                 body: json({ title, revision: page.revision }),
               })
-                .then((result) => onPageChanged?.(result.page, requestedAt))
+                .then((result) => publish(result.page))
                 .catch((cause) => {
                   retryRef.current = null;
                   setError({ owner: "title", message: apiErrorMessage(cause, "Title could not be saved.") });

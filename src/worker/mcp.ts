@@ -1,3 +1,9 @@
+import {
+  openSidebarReviews,
+  receiptFor,
+  resolveSidebarSaveStatus,
+  type SidebarSaveStatus,
+} from "./sidebar-save-status";
 import { backgroundUsage } from "./usage";
 import {
   createMcpHandler,
@@ -75,7 +81,6 @@ import {
   TABLE_COLUMNS_TOOL,
   isModelTool,
   notificationsResultSchema,
-  pageMutationResultSchema,
   pluginFileInputSchema,
   pluginToolContracts,
   type SidebarSaveInput,
@@ -710,66 +715,8 @@ async function prepareSidebarSave(request: Request, env: Env, change: SidebarSav
   });
 }
 
-type SidebarSaveStatus = z.infer<(typeof pluginToolContracts)[typeof SIDEBAR_SAVE_STATUS]["outputSchema"]>;
-
-async function sidebarSaveStatus(env: Env, access: McpAccess, save: SidebarSave): Promise<SidebarSaveStatus> {
-  if (save.grant_id !== access.grantId)
-    throw new HttpError(404, "save_unavailable", "This save request is unavailable.");
-  const readable = async (pageId: string) => {
-    try {
-      return await pageForMember(env, access.member, pageId);
-    } catch (error) {
-      if (error instanceof HttpError && (error.status === 403 || error.status === 404)) return null;
-      throw error;
-    }
-  };
-  if (save.state === "pending") {
-    if (save.expires_at <= Date.now()) return { state: "expired" };
-    if (save.page_id && !(await readable(save.page_id))) return { state: "pending", errorCode: "page_unavailable" };
-    return { state: "pending" };
-  }
-  if (save.state === "declined") return { state: "declined" };
-  let receipt: unknown;
-  try {
-    receipt = await receiptFor(env, access.grantId, save.operation_id, save.tool_name, save.input_hash);
-  } catch (error) {
-    if (error instanceof HttpError && error.code === "operation_id_reused")
-      return { state: "failed", errorCode: error.code };
-    throw error;
-  }
-  const savedReceipt = pageMutationResultSchema.safeParse(receipt);
-  if (savedReceipt.success)
-    return (await readable(savedReceipt.data.id))
-      ? { state: "saved", receipt: savedReceipt.data }
-      : { state: "saved", errorCode: "page_unavailable" };
-  if (save.page_id && save.content_epoch !== null) {
-    const page = await readable(save.page_id);
-    // Only the current epoch has a live room. A retired or invented epoch is never addressed.
-    if (page?.content_epoch === save.content_epoch) {
-      const prior = await roomMutationReceipt(
-        env,
-        page,
-        `mcp:v2:${access.grantId}:${save.operation_id}`,
-        save.input_hash,
-      );
-      if (prior)
-        return {
-          state: "saved",
-          receipt: {
-            id: page.id,
-            title: page.title,
-            url: new URL(`/?page=${page.id}`, env.BETTER_AUTH_URL).href,
-            revision: prior.sequence,
-            operationId: save.operation_id,
-          },
-        };
-    }
-  }
-  if (save.state === "failed" && save.error_code !== "save_expired")
-    return { state: "failed", errorCode: save.error_code ?? "save_rejected" };
-  if (save.state === "saved" || save.error_code === "save_expired" || save.expires_at <= Date.now())
-    return { state: "failed", errorCode: "operation_receipt_unverifiable" };
-  return { state: "approved" };
+function sidebarSaveStatus(env: Env, access: McpAccess, save: SidebarSave) {
+  return resolveSidebarSaveStatus(env, access, save, roomMutationReceipt);
 }
 
 function approvalPage(content: string, status = 200) {
@@ -916,18 +863,6 @@ export async function sidebarSaveReview(request: Request, env: Env, context: Bac
     }
     throw error;
   }
-}
-
-async function receiptFor(env: Env, grantId: string, operationId: string, toolName: string, inputHash: string) {
-  const row = await env.DB.prepare(
-    "SELECT tool_name,input_hash,result_json FROM oauth_operation_receipts WHERE grant_id=? AND operation_id=?",
-  )
-    .bind(grantId, operationId)
-    .first<{ tool_name: string; input_hash: string; result_json: string }>();
-  if (!row) return null;
-  if (row.tool_name !== toolName || row.input_hash !== inputHash)
-    throw new HttpError(409, "operation_id_reused", "This operation ID was used with different input.");
-  return JSON.parse(row.result_json) as unknown;
 }
 
 function receiptStatement(
@@ -1280,7 +1215,7 @@ async function fetchPageTool(request: Request, env: Env, appsUi: boolean, input:
 async function listSpacesTool(request: Request, env: Env, appsUi: boolean) {
   const access = await currentAccess(request, env, ["pages:read"]);
   const spaces = await spacesForMember(env, access.member);
-  return {
+  const value = {
     workspace: { id: access.member.workspace.id, name: access.member.workspace.name },
     scopes: [...access.scopes],
     spaces: spaces.map((space) => ({
@@ -1292,6 +1227,9 @@ async function listSpacesTool(request: Request, env: Env, appsUi: boolean) {
         effectiveSpaceRole(access.member.role, space.visibility, space.space_role) !== "viewer",
     })),
   };
+  const reply = result(value);
+  if (!appsUi || !canPrepareSidebarSave(access.scopes)) return reply;
+  return { ...reply, _meta: { "noteflare/openReviews": await openSidebarReviews(env, access) } };
 }
 
 async function listPagesTool(
@@ -1558,7 +1496,13 @@ function serverFor(request: Request, env: Env, context: BackgroundContext, acces
         ...pluginToolContracts.list_spaces,
         ...toolMetadata("list_spaces", true),
       },
-      () => wrap(() => listSpacesTool(request, env, appsUi)),
+      async () => {
+        try {
+          return await listSpacesTool(request, env, appsUi);
+        } catch (error) {
+          return toolError(error, env, access.scopes);
+        }
+      },
     );
     server.registerTool(
       "list_pages",

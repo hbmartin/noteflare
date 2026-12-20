@@ -1,7 +1,7 @@
 import { useState } from "react";
 import type { Page } from "../shared/types";
 import { api, apiErrorMessage, json } from "./api";
-import { type PageChanged, pageRequestOrder } from "./page-request-order";
+import { type PageChanged, observePage } from "./page-request-order";
 import { uploadAttachment } from "./uploads";
 export function PageCover({
   page,
@@ -20,12 +20,12 @@ export function PageCover({
     setBusy(true);
     setError("");
     try {
-      const requestedAt = pageRequestOrder();
+      const publish = observePage(onChanged);
       const result = await api<{ page: Page }>(`/api/pages/${page.id}/cover`, {
         method: "PATCH",
         body: json({ attachmentId, x, y, revision: page.revision }),
       });
-      onChanged(result.page, requestedAt);
+      publish(result.page);
     } catch (cause) {
       setError(apiErrorMessage(cause, "The cover could not be changed."));
     } finally {

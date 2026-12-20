@@ -15,7 +15,7 @@ export class PageLoadEventBuffer {
     if (!this.recording) return;
     for (const page of incoming) {
       const previous = this.upserts.get(page.id);
-      if (!previous || page.revision >= previous.revision) this.upserts.set(page.id, page);
+      if (!previous || supersedes(previous, page)) this.upserts.set(page.id, page);
       this.removals.delete(page.id);
     }
   }
@@ -68,7 +68,8 @@ export class PageRemovalTombstones {
 
   pin(pageIds: Iterable<string>, currentLoadGeneration: number, operationId?: string) {
     const ids = [...new Set(pageIds)];
-    if (!ids.length) return;
+    const applied = new Set<string>();
+    if (!ids.length) return applied;
     const removedAt = pageRequestOrder();
     let operation = operationId ? this.seenOperations.get(operationId) : undefined;
     if (operationId) {
@@ -94,6 +95,7 @@ export class PageRemovalTombstones {
         continue;
       }
       // A duplicate or older report of a removal leaves the time of the removal it repeats.
+      applied.add(pageId);
       this.removedAt.set(pageId, removedAt);
       pinGeneration ??= ++this.latestPinGeneration;
       if (operation) operation.pinGeneration = pinGeneration;
@@ -103,6 +105,7 @@ export class PageRemovalTombstones {
         firstFreshPresenceGeneration: null,
       });
     }
+    return applied;
   }
 
   /** Captures which removals existed before an operation started. */
@@ -172,6 +175,12 @@ export class PageRemovalTombstones {
   }
 }
 
+// A delayed snapshot can tie a local restore's provisional revision.
+// Membership comes from the snapshot, but a retained page cannot go back to a retired room.
+function supersedes(previous: Page, next: Page) {
+  return next.revision >= previous.revision && next.contentEpoch >= previous.contentEpoch;
+}
+
 function samePage(left: Page, right: Page) {
   return PAGE_FIELDS.every((field) => left[field] === right[field]);
 }
@@ -181,7 +190,7 @@ export function mergePages(current: Page[], incoming: Page[]) {
   let changed = false;
   for (const page of incoming) {
     const previous = pages.get(page.id);
-    if (!previous || (page.revision >= previous.revision && !samePage(previous, page))) {
+    if (!previous || (supersedes(previous, page) && !samePage(previous, page))) {
       pages.set(page.id, page);
       changed = true;
     }
@@ -194,7 +203,7 @@ export function mergePageSnapshot(current: Page[], snapshot: Page[]) {
   let changed = current.length !== snapshot.length;
   const next = snapshot.map((page, index) => {
     const previous = existing.get(page.id);
-    const merged = previous && (previous.revision > page.revision || samePage(previous, page)) ? previous : page;
+    const merged = previous && (!supersedes(previous, page) || samePage(previous, page)) ? previous : page;
     if (current[index] !== merged) changed = true;
     return merged;
   });
@@ -211,4 +220,57 @@ export function authoritativePageSnapshot(
     pages,
     ids: new Set(pages.map((page) => page.id)),
   };
+}
+
+/** Observations never add a row, switch workspaces, or rewind content to an earlier epoch.
+ * An authoritative snapshot can still remove the row during this request. */
+export function observeMetadata(current: Page[], page: Page) {
+  const existing = current.find((entry) => entry.id === page.id);
+  if (
+    !existing ||
+    existing.workspaceId !== page.workspaceId ||
+    page.archivedAt !== null ||
+    existing.archivedAt !== null ||
+    !supersedes(existing, page) ||
+    samePage(existing, page)
+  )
+    return current;
+  return current.map((entry) => (entry === existing ? page : entry));
+}
+
+/** The load buffer contains lifecycle changes only. Metadata is retained by
+ * mergePageSnapshot when the authoritative read still includes that page. */
+export class PageTree {
+  readonly removals = new PageRemovalTombstones();
+  readonly events = new PageLoadEventBuffer();
+  constructor(readonly workspaceId: string) {}
+  beginLookup(pageId: string) {
+    const started = pageRequestOrder();
+    return (page: Page) => page.id === pageId && this.accepts(page, started);
+  }
+  accepts(page: Page, requestedAt: number) {
+    return (
+      page.workspaceId === this.workspaceId &&
+      !this.removals.has(page.id) &&
+      !this.removals.removedSince(page.id, requestedAt)
+    );
+  }
+  remove(ids: Iterable<string>, generation: number, operationId?: string) {
+    const applied = this.removals.pin(ids, generation, operationId);
+    this.events.recordRemovals([...applied]);
+    return applied;
+  }
+  snapshot(pages: Page[], generation: number) {
+    const { upserts, removals } = this.events.consume();
+    const serverPageIds = new Set(pages.map((page) => page.id));
+    const observed = authoritativePageSnapshot(pages, upserts, removals);
+    const tombstones = this.removals.applyLoad(serverPageIds, generation);
+    return {
+      observed,
+      removals,
+      serverPageIds,
+      tombstones,
+      authoritativePages: observed.pages.filter((page) => !tombstones.has(page.id)),
+    };
+  }
 }

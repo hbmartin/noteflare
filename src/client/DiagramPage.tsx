@@ -56,13 +56,14 @@ import type {
   Page,
 } from "../shared/types";
 import { ApiClientError, api, apiErrorMessage, json } from "./api";
+import { pagePermissions } from "./page-session";
 import { useContentMember, useRoomPageLock } from "./page-lock-state";
-import { usePageTitleDraft } from "./page-title-draft";
-import { UnsavedTitleNotice } from "./UnsavedTitleNotice";
+import { usePageTitleDraft, type TitleNavigation } from "./page-title-draft";
+import { PageTitleField } from "./PageTitleField";
 import { BacklinksPanel } from "./BacklinksPanel";
 import { createNetworkCollaboration, type NetworkCollaborationBundle, userColor } from "./collaboration";
 import { uploadAttachment } from "./uploads";
-import { type PageChanged, pageRequestOrder } from "./page-request-order";
+import { type PageChanged, observePage } from "./page-request-order";
 
 export type DiagramPageProps = {
   restoreOwner?: DiagramRestoreOwner;
@@ -70,6 +71,7 @@ export type DiagramPageProps = {
   metadata?: ReactNode;
   member: ClientMemberContext;
   onPageChanged: PageChanged;
+  titleNavigation?: TitleNavigation;
   onPageUnavailable: (pageId: string) => void;
   onAccessDenied: (pageId: string, error: ApiClientError) => void;
   onSelectPage: (pageId: string) => void;
@@ -308,12 +310,12 @@ function DiagramHistory({
     if (!selected || !confirm(`Restore this diagram from ${new Date(selected.createdAt).toLocaleString()}?`)) return;
     setBusy(true);
     try {
-      const requestedAt = pageRequestOrder();
+      const publish = observePage(onRestored);
       const result = await api<{ contentEpoch: number }>(`/api/pages/${page.id}/restore-version`, {
         method: "POST",
         body: json({ versionId: selected.id }),
       });
-      onRestored(result.contentEpoch, requestedAt);
+      publish(result.contentEpoch);
       onError("");
     } catch (cause) {
       onError(apiErrorMessage(cause, "The diagram version could not be restored."));
@@ -1198,18 +1200,31 @@ export function DiagramPage({
   metadata,
   member: accessMember,
   onPageChanged,
+  titleNavigation,
   onPageUnavailable,
   onAccessDenied,
   onSelectPage,
   backlinksRevision,
   commentsRevision = 0,
 }: DiagramPageProps) {
-  const { locked, followRoomLock } = useRoomPageLock(page, onPageChanged);
-  const title = usePageTitleDraft(page, onPageChanged);
+  const { locked, followRoomLock, retryNeeded, retry } = useRoomPageLock(page, onPageChanged, accessMember.user.id);
+  const title = usePageTitleDraft(page, onPageChanged, {
+    userId: accessMember.user.id,
+    navigation: titleNavigation,
+    onPageUnavailable,
+    onAccessDenied,
+  });
   const member = useContentMember(accessMember, locked);
   const [bundle, setBundle] = useState<NetworkCollaborationBundle | null>(null);
   const [ready, setReady] = useState(false);
   const [status, setStatus] = useState<"offline" | "connecting" | "connected">("connecting");
+  useEffect(() => {
+    if (status === "connected") {
+      const timer = window.setTimeout(retry, 0);
+      return () => window.clearTimeout(timer);
+    }
+    return undefined;
+  }, [status, retry]);
   const [error, setError] = useState("");
   const [panel, setPanel] = useState<"comments" | "history" | "backlinks" | null>(null);
   const [anchor, setAnchor] = useState<CommentAnchor | null>(null);
@@ -1302,9 +1317,13 @@ export function DiagramPage({
 
   const connected = status === "connected" && Boolean(bundle?.synced) && ready;
   const online = useOnlineStatus();
-  const titleWritable = member.role !== "viewer" && !page.lock && connected;
-  const editable =
-    online && member.role !== "viewer" && connected && !sizeWarning?.readOnly && !schemaUpgrade && !restoreQuarantine;
+  const { content: editable, title: titleWritable } = pagePermissions({
+    editor: accessMember.role !== "viewer",
+    synced: online && connected,
+    locked,
+    metadataLocked: Boolean(page.lock),
+    restricted: Boolean(sizeWarning?.readOnly || schemaUpgrade || restoreQuarantine),
+  });
 
   return (
     <main className="page-canvas diagram-page">
@@ -1370,31 +1389,19 @@ export function DiagramPage({
       ) : null}
       <div className={`diagram-page-layout ${panel ? "with-panel" : ""}`}>
         <section className="diagram-page-main">
-          <input
-            className="page-title diagram-title"
-            aria-label="Page title"
-            value={title.value}
-            // The title saves through page metadata, so it is read-only while metadata shows the page locked. The
-            // canvas edits through the room and follows the room's lock notice at once.
-            readOnly={!titleWritable}
-            onChange={(event) => title.change(event.target.value)}
-            onBlur={() => title.save()}
-            onKeyDown={(event) => {
-              if (event.key === "Enter") event.currentTarget.blur();
-            }}
-          />
-          {title.unsaved ? (
-            <UnsavedTitleNotice
-              unsaved={title.unsaved}
-              shown={title.unsavedShown}
-              canSave={titleWritable}
-              onSave={() => title.retry()}
-              onDiscard={() => title.discard()}
-            />
-          ) : null}
-          {title.error ? <p className="form-error">{title.error}</p> : null}
-          {metadata}
-          {error ? <p className="form-error">{error}</p> : null}
+          <div className="diagram-heading">
+            {retryNeeded && (
+              <output>
+                Unable to confirm this page’s lock. Editing is paused.{" "}
+                <button type="button" onClick={retry}>
+                  Retry
+                </button>
+              </output>
+            )}
+            <PageTitleField diagram title={title} readOnly={!titleWritable} canSave={titleWritable} />
+            {metadata}
+            {error ? <p className="form-error">{error}</p> : null}
+          </div>
           {bundle && ready ? (
             <ReactFlowProvider>
               <DiagramCanvas

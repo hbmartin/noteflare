@@ -5555,6 +5555,68 @@ describe("App error handling", () => {
     expect(new URLSearchParams(location.search).get("page")).toBe(page.id);
   });
 
+  it("explains why a successful search lookup cannot reopen a removed page", async () => {
+    const linked = { ...page, id: "recently-removed", title: "Removed result" };
+    mockShellApi();
+    const shellApi = vi.mocked(api).getMockImplementation()!;
+    vi.mocked(api).mockImplementation(async (path, init) => {
+      if (path === "/api/members") return { members: [] };
+      if (path.startsWith("/api/search?"))
+        return {
+          results: [{ page: linked, space: shellGeneralSpace, snippet: { source: "title", text: linked.title } }],
+          hasMore: false,
+        };
+      if (path === `/api/pages/${linked.id}`) return { page: linked, sidebarHidden: false };
+      return shellApi(path, init);
+    });
+    render(<App />);
+    await findArchive("Archive Roadmap");
+    act(() => dispatchWorkspaceEvent({ type: "pages-removed", pageIds: [linked.id], permanently: false }));
+    fireEvent.click(await screen.findByRole("button", { name: /Search/ }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Search workspace" }), { target: { value: "Removed" } });
+    fireEvent.click(await screen.findByRole("button", { name: /Removed result/ }));
+    expect(await screen.findByText(/unavailable while its access is being confirmed/)).toBeInTheDocument();
+    expect(queryArchive("Archive Removed result")).not.toBeInTheDocument();
+  });
+
+  it("applies a restored page's next edit before React renders without reloading excluded pages", async () => {
+    const restored = { ...page, id: "restored", title: "Restored" };
+    const template = { ...page, id: "template", isTemplate: true };
+    const hidden = { ...page, id: "row" };
+    const removed = [restored, template, hidden];
+    const treeReads = () => vi.mocked(api).mock.calls.filter(([path]) => path === "/api/pages/tree").length;
+    mockShellApi();
+    render(<App />);
+    await findArchive("Archive Roadmap");
+    act(() =>
+      dispatchWorkspaceEvent({ type: "pages-removed", pageIds: removed.map((entry) => entry.id), permanently: false }),
+    );
+    await act(async () => dispatchWorkspaceEvent({ type: "workspace-invalidated" }));
+    const before = treeReads();
+    act(() => {
+      dispatchWorkspaceEvent({
+        type: "pages-upserted",
+        restored: true,
+        pages: removed,
+        sidebarHiddenPageIds: [hidden.id],
+      });
+      dispatchWorkspaceEvent({
+        type: "pages-upserted",
+        pages: [{ ...restored, revision: restored.revision + 1, title: "Immediate rename" }],
+      });
+    });
+    expect(await findArchive("Archive Immediate rename")).toBeInTheDocument();
+    expect(treeReads()).toBe(before);
+    await act(async () => dispatchWorkspaceEvent({ type: "workspace-invalidated" }));
+    const after = treeReads();
+    expect(after).toBeGreaterThan(before);
+    await act(async () => {
+      dispatchWorkspaceEvent({ type: "pages-upserted", pages: [hidden, template] });
+      dispatchWorkspaceEvent({ type: "pages-upserted", pages: [hidden, template] });
+    });
+    expect(treeReads()).toBe(after);
+  });
+
   it("opens an archived Search result", async () => {
     const archived = { ...page, id: "archived-result", title: "Archived result", archivedAt: 123 };
     mockShellApi();
@@ -6299,6 +6361,16 @@ describe("App error handling", () => {
     });
     act(() => dispatchWorkspaceEvent({ type: "pages-upserted", pages: [{ ...page, title: "Confirmed rename" }] }));
 
+    // A rename after confirmed absence is ambiguous. Only an authoritative restore may admit it.
+    await waitFor(() => expect(treeLoads).toBe(4));
+    expect(queryArchive("Archive Confirmed rename")).not.toBeInTheDocument();
+    act(() =>
+      dispatchWorkspaceEvent({
+        type: "pages-upserted",
+        restored: true,
+        pages: [{ ...page, title: "Confirmed rename" }],
+      }),
+    );
     expect(await findArchive("Archive Confirmed rename")).toBeInTheDocument();
   });
 
