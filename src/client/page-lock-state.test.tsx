@@ -79,6 +79,36 @@ it("pauses on deadline until explicit Retry and never repeats a write", async ()
   expect(view.result.current.retryNeeded).toBe(false);
 });
 
+it("keeps editing paused while a newer conflicting unlock awaits confirmation", async () => {
+  const read = deferredPage();
+  vi.mocked(api).mockRejectedValueOnce(new TypeError("Failed to fetch")).mockReturnValueOnce(read.promise);
+  const { notice, wait, view } = follow(lockedAt(1));
+  await notice(false, 2);
+  await wait(1_000);
+  expect(view.result.current).toMatchObject({ locked: true, retryNeeded: true });
+
+  await notice(false, 3);
+  expect(view.result.current).toMatchObject({ locked: true, retryNeeded: false });
+  await wait(1_000);
+  expect(api).toHaveBeenCalledTimes(2);
+  expect(view.result.current.locked).toBe(true);
+  await act(async () => read.resolve({ page: unlockedAt(3) }));
+  expect(view.result.current).toMatchObject({ locked: false, retryNeeded: false });
+});
+
+it("ends a pause when metadata catches up before the next check", async () => {
+  vi.mocked(api).mockRejectedValueOnce(new TypeError("Failed to fetch"));
+  const { notice, wait, view } = follow(lockedAt(1));
+  await notice(false, 2);
+  await wait(1_000);
+  await notice(false, 3);
+  expect(view.result.current.locked).toBe(true);
+  view.rerender({ current: unlockedAt(3) });
+  expect(view.result.current).toMatchObject({ locked: false, retryNeeded: false });
+  await wait(1_000);
+  expect(api).toHaveBeenCalledTimes(1);
+});
+
 it("coalesces newer targets arriving in flight and follows only the last one", async () => {
   const read = deferredPage();
   vi.mocked(api)

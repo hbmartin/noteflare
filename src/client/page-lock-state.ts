@@ -62,12 +62,14 @@ export function useRoomPageLock(page: Page, onPageChanged: PageChanged, accountI
 
   const [attempt, setAttempt] = useState(0);
   const retry = useCallback(() => setAttempt((value) => value + 1), []);
-  const evidence = target === null && legacyCheck === null ? null : JSON.stringify([pageId, target, legacyCheck]);
-  const key = evidence && evidence + "#" + attempt;
-  const [spent, setSpent] = useState<string | null>(null);
+  const key = target === null && legacyCheck === null ? null : JSON.stringify([target, legacyCheck, attempt]);
+  const [spent, setSpent] = useState<{ pageId: string; key: string } | null>(null);
+  // New evidence gets its own check, but it cannot lift a pause while the mismatch persists.
+  const paused = key !== null && spent?.pageId === pageId;
+  const retryNeeded = paused && spent.key === key;
   const [running, setRunning] = useState<string | null>(null);
   if (running && running !== pageId) setRunning(null);
-  if (spent && !key) setSpent(null);
+  if (spent && !paused) setSpent(null);
   const active = useRef<{ pageId: string; controller: AbortController } | null>(null);
   const latest = useRef({ page, onPageChanged });
   useEffect(() => {
@@ -81,7 +83,7 @@ export function useRoomPageLock(page: Page, onPageChanged: PageChanged, accountI
     };
   }, [pageId]);
   useEffect(() => {
-    if (key === null || running || key === spent) return undefined;
+    if (key === null || running || retryNeeded) return undefined;
     const timer = window.setTimeout(() => {
       const controller = new AbortController();
       active.current = { pageId, controller };
@@ -117,12 +119,12 @@ export function useRoomPageLock(page: Page, onPageChanged: PageChanged, accountI
         .finally(() => {
           if (controller.signal.aborted) return;
           active.current = null;
-          setSpent(key);
+          setSpent({ pageId, key });
           setRunning(null);
         });
     }, 1000);
     return () => window.clearTimeout(timer);
-  }, [key, legacyCheck, pageId, running, spent]);
+  }, [key, legacyCheck, pageId, running, retryNeeded]);
 
   /** Follows a room's `page-lock` message; one without a boolean `locked` is ignored. */
   const followRoomLock = useCallback(
@@ -151,11 +153,9 @@ export function useRoomPageLock(page: Page, onPageChanged: PageChanged, accountI
     },
     [pageId, setNotice, setLegacy],
   );
-  const retryNeeded = key !== null && spent === key;
   return {
     effectiveLock,
-    locked:
-      effectiveLock || Boolean(evidence && spent?.startsWith(evidence + "#")) || (legacyCheck !== null && !current),
+    locked: effectiveLock || paused || (legacyCheck !== null && !current),
     followRoomLock,
     retryNeeded,
     retry,

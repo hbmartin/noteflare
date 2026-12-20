@@ -23,12 +23,12 @@ export async function requireOrdinaryTitle(database: D1Database, pageId: string)
 
 type Stored = { page_id: string; request_hash: string; committed_revision: number; attempt_id: string };
 
-function receiptQuery(db: D1Database, member: MemberContext, operationId: string) {
+function receiptQuery(db: D1Database, member: MemberContext, operationId: string, timestamp = now()) {
   if (!ID_PATTERN.test(operationId)) throw new HttpError(422, "invalid_input", "Invalid operation ID.");
   return db
     .prepare(`SELECT page_id, request_hash, committed_revision, attempt_id FROM page_rename_receipts
     WHERE workspace_id=? AND actor_id=? AND operation_id=? AND expires_at>?`)
-    .bind(member.workspace.id, member.user.id, operationId, now());
+    .bind(member.workspace.id, member.user.id, operationId, timestamp);
 }
 
 function receipt(row: Stored, operationId: string): RenameReceipt {
@@ -59,17 +59,21 @@ export async function renamePage(
     throw new HttpError(422, "invalid_input", "A rename requires only a title and its starting revision.");
   const title = text(body.title, "title", PAGE_TITLE_MAX);
   const db = env.DB;
-  const lookup = receiptQuery(db, member, operationId);
+  const timestamp = now();
+  const lookup = receiptQuery(db, member, operationId, timestamp);
   const hash = await sha256Hex(canonicalJson({ pageId, title, revision }));
   const workspace = member.workspace.id;
   const actor = member.user.id;
   const attempt = crypto.randomUUID();
-  const timestamp = now();
 
-  // A matching key excludes *every* retry from the write, including concurrent
-  // retries. Read its result before diagnosing any failed precondition below.
+  // Reuse an expired key even if scheduled cleanup hasn't reached it yet.
+  // A live receipt still excludes every retry, including concurrent retries.
   // Keep INSERT immediately after UPDATE so changes() describes only that CAS.
   const results = await db.batch([
+    db
+      .prepare(`DELETE FROM page_rename_receipts
+        WHERE workspace_id=? AND actor_id=? AND operation_id=? AND expires_at<=?`)
+      .bind(workspace, actor, operationId, timestamp),
     db
       .prepare(`UPDATE pages AS p SET title=?,revision=revision+1,updated_by=?,updated_at=?
       WHERE p.id=? AND p.workspace_id=? AND p.revision=? AND p.locked_at IS NULL AND ${pageStateSql()}

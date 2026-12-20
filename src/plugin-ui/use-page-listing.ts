@@ -9,7 +9,7 @@ type ListingWindow = {
   lastBatchCursor?: string;
   batchCount: number;
 };
-type RefreshRequest = { rebuild: boolean };
+type RefreshRequest = { rebuild: boolean; rebuildAgain?: boolean };
 type RefreshStatus = "tail" | "rebuild" | null;
 type ListingSnapshot = { listing: PluginPages; showPager: boolean; firstNewPageId?: string | undefined };
 type Folder = {
@@ -94,7 +94,8 @@ export function usePageListing(api: PluginApi) {
 
   async function refreshListing(location: Folder, request: RefreshRequest) {
     const { spaceId, parentId, window } = location;
-    const current = () => folder.current === location && location.refresh === request;
+    const active = () => folder.current === location && location.refresh === request;
+    const current = () => active() && !request.rebuildAgain;
     try {
       let next = window;
       if (!request.rebuild) {
@@ -124,9 +125,10 @@ export function usePageListing(api: PluginApi) {
         setListingNotice("Refresh navigation to see the updated list.");
       }
     } finally {
-      if (current()) {
+      if (active()) {
         location.refresh = undefined;
-        setRefreshStatus(null);
+        if (request.rebuildAgain) requestRefresh(location, true);
+        else setRefreshStatus(null);
       }
     }
   }
@@ -142,9 +144,14 @@ export function usePageListing(api: PluginApi) {
 
   function refreshNavigation() {
     const location = folder.current;
-    if (location && !location.loadingMore && !location.refresh?.rebuild) {
-      requestRefresh(location, true);
+    if (!location) return;
+    // A restored creation can settle during a rebuild. Coalesce those updates
+    // and restart after the pending read. Pagination already queues refreshes.
+    if (!location.loadingMore && location.refresh?.rebuild) {
+      location.refresh.rebuildAgain = true;
+      return;
     }
+    requestRefresh(location, true);
   }
 
   function showCreated(page: RecentPage) {

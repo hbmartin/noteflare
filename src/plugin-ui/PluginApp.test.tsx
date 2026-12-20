@@ -626,6 +626,29 @@ describe("NoteFlare embedded editor", () => {
     expect(api.document).not.toHaveBeenCalledWith("late");
   });
 
+  it.each([
+    ["Review previous save in NoteFlare", "Keep editing"],
+    ["Discard and continue", "Discard and continue"],
+  ])("preserves dialog focus when a previous review settles while focused on %s", async (focused, expected) => {
+    const { api, page, approval } = await sidebarFixture();
+    api.spaces.mockResolvedValue({
+      ...(await api.spaces()),
+      openReviews: [
+        { id: approval.approvalId, pageId: page.id, epoch: page.contentEpoch, reviewUrl: approval.reviewUrl },
+      ],
+    });
+    const status = deferred<{ state: "declined" }>();
+    api.sidebarSaveStatus.mockReturnValueOnce(status.promise);
+    await edit(api);
+    fireEvent.click(screen.getByRole("button", { name: "Space roots" }));
+    const previous = screen.getByRole("button", { name: "Check previous save" });
+    fireEvent.click(previous);
+    screen.getByRole("button", { name: focused }).focus();
+    await act(async () => status.resolve({ state: "declined" }));
+    expect(previous).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: expected })).toHaveFocus();
+  });
+
   it("keeps the review controls usable during a shared focus check", async () => {
     const { api, approval } = await sidebarFixture();
     const status = deferred<{ state: "pending" }>();
@@ -774,6 +797,38 @@ describe("NoteFlare embedded editor", () => {
     expect(screen.getByLabelText("Title")).toHaveValue("Later");
     expect(api.document).not.toHaveBeenCalledWith("late");
   });
+
+  it.each(["More pages", "Refresh navigation"])(
+    "refreshes the listing when a restored creation settles during %s",
+    async (action) => {
+      const { api, approval, page } = await sidebarFixture();
+      api.spaces.mockResolvedValue({
+        ...(await api.spaces()),
+        openReviews: [{ id: approval.approvalId, pageId: null, epoch: null }],
+      });
+      const original = { ...page, kind: "document" as const };
+      const created = { ...original, id: "created", title: "Earlier creation" };
+      const pending = deferred<Awaited<ReturnType<PluginApi["pages"]>>>();
+      api.pages
+        .mockResolvedValueOnce({ pages: [original], nextCursor: "old" })
+        .mockReturnValueOnce(pending.promise)
+        .mockResolvedValueOnce({ pages: [original, created], nextCursor: null });
+      api.sidebarSaveStatus.mockResolvedValueOnce({
+        state: "saved",
+        receipt: { id: created.id, title: created.title, url: created.url, revision: 1, operationId: "earlier" },
+      });
+      render(<PluginApp api={api} />);
+      fireEvent.click(await screen.findByRole("button", { name: action }));
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: "Check previous save" })));
+      expect(api.pages).toHaveBeenCalledTimes(2);
+      await act(async () => pending.resolve({ pages: [original], nextCursor: null }));
+      expect(screen.getByRole("button", { name: created.title })).toBeVisible();
+      expect(api.pages).toHaveBeenCalledTimes(3);
+      expect(api.pages).toHaveBeenLastCalledWith(page.spaceId, undefined);
+      expect(screen.queryByRole("navigation", { name: "Recently created" })).not.toBeInTheDocument();
+      expect(api.document).not.toHaveBeenCalled();
+    },
+  );
 
   it("requires a separate creation choice when a restored request has no destination", async () => {
     const { api, approval } = await sidebarFixture();

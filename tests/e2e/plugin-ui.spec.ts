@@ -130,14 +130,34 @@ for (const action of ["Check save status", "focus return"] as const) {
   });
 }
 
-test("settling the last previous review preserves keyboard focus", async ({ page, request }) => {
+async function openNextDocumentWithPreviousReview(page: Page, request: APIRequestContext) {
   const { ui, dialog } = await mountApprovedNavigation(page, request);
   await dialog.getByRole("button", { name: "Discard and continue" }).click();
   await expect(ui.getByRole("heading", { name: "Next document" })).toBeVisible();
+  return { ui, dialog };
+}
+
+test("settling the last previous review preserves keyboard focus", async ({ page, request }) => {
+  const { ui } = await openNextDocumentWithPreviousReview(page, request);
   const previous = ui.getByRole("button", { name: "Check previous save" });
   await previous.press("Enter");
   await expect(previous).toHaveCount(0);
   await expect(ui.getByRole("searchbox", { name: "Search wiki" })).toBeFocused();
+});
+
+test("settling the last previous review keeps focus inside the draft dialog", async ({ page, request }) => {
+  const { ui, dialog } = await openNextDocumentWithPreviousReview(page, request);
+  await ui.getByRole("button", { name: "Edit Markdown" }).click();
+  const draft = ui.getByLabel("Markdown draft");
+  await draft.fill("Keep this newer draft");
+  await ui.getByRole("button", { name: "Cancel", exact: true }).click();
+  const previous = dialog.getByRole("button", { name: "Check previous save" });
+  await previous.press("Enter");
+  await expect(previous).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: "Keep editing" })).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(dialog).not.toBeVisible();
+  await expect(draft).toHaveValue("Keep this newer draft");
 });
 
 test("bundled MCP App connects through the host bridge and preserves a conflicted draft", async ({ page, request }) => {
@@ -981,10 +1001,13 @@ async function settlePluginFocus(insideFrame: Locator) {
   );
 }
 
-async function completeHostAction(page: Page, name: string) {
+async function completeHostAction(page: Page, name: string, value?: string) {
   const button = page.getByRole("button", { name, exact: true });
   await expect(button).toBeEnabled();
-  await button.evaluate((control: HTMLButtonElement) => control.click());
+  await button.evaluate((control: HTMLButtonElement, response) => {
+    if (response !== undefined) control.value = response;
+    control.click();
+  }, value);
 }
 
 async function mountFilledPager(page: Page, request: APIRequestContext) {
@@ -1202,13 +1225,7 @@ test("a key with nothing focused scrolls a held nested scroller without taking p
     await expect(body).toBeFocused();
   }));
 
-test("keyboard scrolling under a held pointer stays distinct from a drag when a notice opens", async ({
-  browserName,
-  isMobile,
-  page,
-  request,
-}) => {
-  test.skip(browserName !== "chromium" || !!isMobile, "Uses desktop Chromium keyboard scrolling");
+async function mountLoadingCreation(page: Page, request: APIRequestContext) {
   const ui = await mountCreateBridge(page, request, "filled");
   const button = (name: string) => ui.getByRole("button", { name, exact: true });
   await button("New document").click();
@@ -1223,16 +1240,58 @@ test("keyboard scrolling under a held pointer stays distinct from a drag when a 
   await button("Open document Created notes").click();
   await ui.getByText("NoteFlare", { exact: true }).click();
   const scroller = await mountScrollFixture(ui);
+  await settlePluginFocus(scroller);
+  return { ui, scroller, heading: ui.getByRole("heading", { name: "Created notes" }) };
+}
+
+test("keyboard scrolling started before pointer contact cannot take focus during the press", async ({
+  browserName,
+  isMobile,
+  page,
+  request,
+}) => {
+  test.skip(browserName !== "chromium" || !!isMobile, "Uses desktop Chromium keyboard scrolling");
+  const { ui, scroller, heading } = await mountLoadingCreation(page, request);
+  await scroller.evaluate((element: HTMLElement) => {
+    element.tabIndex = -1;
+    element.focus();
+    // Press after the app receives the trusted key, before Chromium delivers the first scroll frame.
+    window.addEventListener(
+      "keydown",
+      () =>
+        element.dispatchEvent(new PointerEvent("pointerdown", { pointerType: "mouse", isPrimary: true, buttons: 1 })),
+      { once: true },
+    );
+  });
+  await page.keyboard.press("PageDown");
+  await expect.poll(() => scroller.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+  await scroller.blur();
+  await completeHostAction(page, "Complete page load");
+  await expect(heading).toBeVisible();
+  await page.keyboard.press("ArrowDown");
+  await expect(ui.locator("body")).toBeFocused();
+  await scroller.evaluate((element) => element.dispatchEvent(new PointerEvent("pointerup", { pointerType: "mouse" })));
+  await settlePluginFocus(heading);
+  await page.keyboard.press("ArrowDown");
+  await expect(heading).toBeFocused();
+});
+
+test("keyboard scrolling under a held pointer stays distinct from a drag when a notice opens", async ({
+  browserName,
+  isMobile,
+  page,
+  request,
+}) => {
+  test.skip(browserName !== "chromium" || !!isMobile, "Uses desktop Chromium keyboard scrolling");
+  const { ui, scroller, heading } = await mountLoadingCreation(page, request);
   await scroller.evaluate((element) => {
     (element.firstElementChild as HTMLElement).style.pointerEvents = "none";
     element.addEventListener("mousedown", (event) => event.preventDefault(), { once: true });
     window.addEventListener("click", (event) => event.stopImmediatePropagation(), { capture: true, once: true });
   });
-  await settlePluginFocus(scroller);
   const bounds = (await scroller.boundingBox())!;
   await page.mouse.move(bounds.x + 25, bounds.y + 25);
   await page.mouse.down();
-  const heading = ui.getByRole("heading", { name: "Created notes" });
   try {
     await page.keyboard.press("PageDown");
     await expect.poll(() => scroller.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
@@ -1305,19 +1364,12 @@ for (const refreshOutcome of ["target retained", "target removed", "different fo
 test("a failed continuation keeps the pager available for a deliberate retry", async ({ page, request }) => {
   const { ui, more, loadMore, last } = await mountFilledPager(page, request);
   await loadMore();
-  const complete = page.getByRole("button", { name: "Complete listing" });
-  await complete.evaluate((button: HTMLButtonElement) => {
-    button.value = "fail";
-    button.click();
-  });
+  await completeHostAction(page, "Complete listing", "fail");
   await expect(ui.getByText("Could not load the next batch.")).toBeVisible();
   await expect(more).toBeFocused();
   await expect(more).toBeEnabled();
   await loadMore();
-  await complete.evaluate((button: HTMLButtonElement) => {
-    button.value = "";
-    button.click();
-  });
+  await completeHostAction(page, "Complete listing", "");
   await expect(last).toBeVisible();
   await expect(ui.getByRole("button", { name: "All pages loaded" })).toBeFocused();
 });

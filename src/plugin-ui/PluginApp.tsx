@@ -329,6 +329,7 @@ export function PluginApp({
   const [navigation, setNavigation] = useState<Navigation | null>(null);
   const preview = useRef<HTMLElement>(null);
   const dialog = useRef<HTMLDialogElement>(null);
+  const keepEditingButton = useRef<HTMLButtonElement>(null);
   const documentHeading = useRef<HTMLHeadingElement>(null);
   const searchField = useRef<HTMLInputElement>(null);
   const creationNotices = useRef<HTMLDivElement>(null);
@@ -1439,10 +1440,8 @@ export function PluginApp({
       else if (waitForKey) pointerFocus.current = "keyboard";
     }
 
-    // A native key scroll can begin before contact and continue while the thumb is held.
+    // The key scroll can start before both pointer contact and the notice handoff.
     function noteKeyboardScroll(event: KeyboardEvent) {
-      // A notice can arrive after the key press, while the pointer is still down.
-      if (!pointer && !hasHandoff() && !lastSidebarFocus.current) return;
       if (!event.isTrusted || event.defaultPrevented || event.isComposing) return;
       const keyTarget = event.target;
       if (!(keyTarget instanceof Element) || keyTarget.closest("input, textarea, select")) return;
@@ -1786,8 +1785,11 @@ export function PluginApp({
       active instanceof HTMLElement &&
       (active.dataset.previousReview === approvalId ||
         (tracked.size === 0 && active.hasAttribute("data-check-previous")))
-    )
-      restoreFocusAfterDismiss(active, entry.input.operation_id);
+    ) {
+      // The background notice region is inert until the draft dialog closes.
+      if (dialog.current?.contains(active)) moveFocus(keepEditingButton.current);
+      else restoreFocusAfterDismiss(active, entry.input.operation_id);
+    }
     syncPreviousReviews();
     setPreviousMessage("");
     const receipt = status.state === "saved" ? status.receipt : undefined;
@@ -2624,7 +2626,7 @@ export function PluginApp({
               >
                 Discard and continue
               </button>
-              <button type="button" disabled={busy} onClick={keepEditing}>
+              <button ref={keepEditingButton} type="button" disabled={busy} onClick={keepEditing}>
                 Keep editing
               </button>
             </div>
