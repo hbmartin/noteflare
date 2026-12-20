@@ -3199,6 +3199,19 @@ describe("ChatGPT plugin contracts", () => {
         method: "POST",
         headers: { cookie, origin: ORIGIN },
       });
+    const oversized = {
+      ...create,
+      markdown: Array.from({ length: 101 }, (_, index) => `Paragraph ${index}`).join("\n\n"),
+      operation_id: "chat-create-oversized",
+    };
+    expect((await toolCall(token, "propose_create_page", oversized)).result.structuredContent).toMatchObject({
+      error: { code: "too_many_blocks" },
+    });
+    expect(
+      await env.DB.prepare("SELECT COUNT(*) count FROM mcp_sidebar_saves WHERE operation_id=?")
+        .bind(oversized.operation_id)
+        .first(),
+    ).toEqual({ count: 0 });
     const pending = await proposeCreate(create);
     expect(await proposeCreate(create)).toEqual(pending);
     expect(await status(pending.approvalId)).toEqual({ state: "pending" });
