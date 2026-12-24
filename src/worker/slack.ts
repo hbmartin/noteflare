@@ -932,6 +932,7 @@ export async function listSlackChannelSubscriptions(
             subscription.digest_time,subscription.digest_timezone,subscription.digest_open_work,subscription.digest_not_before,
             subscription.channel_type, subscription.validation_state, subscription.validated_at,
             subscription.validation_error, subscription.bot_is_member, subscription.mirror_enabled,
+            subscription.discussions_enabled,
             subscription.muted_at, subscription.snoozed_until,
             subscription.notification_blocked_at, subscription.notification_error, subscription.controls_error,
             (SELECT COUNT(*) FROM slack_thread_deliveries d JOIN slack_thread_links l ON l.id=d.link_id
@@ -977,6 +978,7 @@ export async function listSlackChannelSubscriptions(
       validation_error: string | null;
       bot_is_member: number | null;
       mirror_enabled: number;
+      discussions_enabled: number;
       blocked_deliveries: number;
       waiting_deliveries: number;
       failed_deliveries: number;
@@ -1014,6 +1016,7 @@ export async function listSlackChannelSubscriptions(
     validationError: row.validation_error,
     botIsMember: row.bot_is_member === null ? null : Boolean(row.bot_is_member),
     mirrorEnabled: Boolean(row.mirror_enabled),
+    discussionsEnabled: Boolean(row.discussions_enabled),
     blockedDeliveries: row.blocked_deliveries,
     waitingDeliveries: row.waiting_deliveries,
     failedDeliveries: row.failed_deliveries,

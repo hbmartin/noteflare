@@ -425,7 +425,12 @@ describe("D1 migrations", () => {
       const after = (await env.DB.prepare(`SELECT * FROM ${table}`).all()).results;
       expect(after).toEqual(
         before[index]!.results.map((row) =>
-          table === "slack_channel_events" ? { ...row, contributor_ids_json: '["owner"]' } : row,
+          table === "slack_channel_events"
+            ? { ...row, contributor_ids_json: '["owner"]' }
+            : // Added by migration 0131, off for every existing channel.
+              table === "slack_channel_subscriptions"
+              ? { ...row, discussions_enabled: 0 }
+              : row,
         ),
       );
     }

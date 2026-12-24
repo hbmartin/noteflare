@@ -398,10 +398,12 @@ export async function createCommentThread(
   source?: {
     threadId: string;
     commentId: string;
-    receipt: D1PreparedStatement;
+    receipt?: D1PreparedStatement;
     before?: D1PreparedStatement[];
     after?: D1PreparedStatement[];
     anchorJson?: string;
+    /** The Slack reply that this comment came from. Slack already shows it, so it is not mirrored back. */
+    slack?: { receiptId: string; orderUs: number; link: D1PreparedStatement };
   },
 ) {
   if (blockId !== null && !ID_PATTERN.test(blockId)) {
@@ -411,6 +413,7 @@ export async function createCommentThread(
   const threadId = source?.threadId ?? crypto.randomUUID();
   const commentId = source?.commentId ?? crypto.randomUUID();
   const timestamp = Date.now();
+  const writtenAt = source?.slack ? Math.floor(source.slack.orderUs / 1000) : timestamp;
   const mentionedUserIds = commentMentionUserIds(body.body);
   await env.DB.batch([
     ...(source?.before ?? []),
@@ -431,10 +434,22 @@ export async function createCommentThread(
     ),
     env.DB.prepare(
       `INSERT INTO comments
-        (id, thread_id, parent_id, user_id, body_json, plain_text, created_at, updated_at)
-       VALUES (?, ?, NULL, ?, ?, ?, ?, ?)`,
-    ).bind(commentId, threadId, member.user.id, body.json, body.plainText, timestamp, timestamp),
+        (id, thread_id, parent_id, user_id, body_json, plain_text, created_at, updated_at, slack_source_receipt_id, slack_order_us)
+       VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)`,
+    ).bind(
+      commentId,
+      threadId,
+      member.user.id,
+      body.json,
+      body.plainText,
+      writtenAt,
+      writtenAt,
+      source?.slack?.receiptId ?? null,
+      source?.slack?.orderUs ?? null,
+    ),
     watchPageStatement(env.DB, page, member.user.id, timestamp),
+    // The fan-out below skips channels that already show this thread, so the link has to exist first.
+    ...(source?.slack ? [source.slack.link] : []),
     ...slackThreadFanoutStatements(env.DB, {
       workspaceId: page.workspace_id,
       pageId: page.id,
@@ -468,7 +483,7 @@ export async function createCommentThread(
       createdAt: timestamp,
     }),
     ...refreshPageSearchV2Statements(env.DB, page.id),
-    ...(source ? [source.receipt] : []),
+    ...(source?.receipt ? [source.receipt] : []),
     ...(source?.after ?? []),
   ]);
   return commentThread(env, member, page, threadId);

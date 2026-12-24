@@ -2,7 +2,7 @@ import { withSlackPrimaryError } from "./slack-delivery";
 import { verifyHistoryPage, type HistoryVerificationOptions } from "./slack-history";
 import { recordSecondarySlackError } from "./slack-delivery";
 import type { CommentBody } from "../shared/types";
-import { addCommentReply, setThreadResolved, type CommentPage } from "./comments";
+import { addCommentReply, createCommentThread, setThreadResolved, type CommentPage } from "./comments";
 import type { Env, MemberContext } from "./env";
 import { HttpError } from "./http";
 import { pageForIntegrationBot } from "./integrations";
@@ -34,7 +34,8 @@ import {
   type SlackInstallation,
 } from "./slack";
 import { escapeSlackText, slackCommentText, slackReplyBody } from "./slack-thread-text";
-import { threadRootBlocks } from "./slack-blocks";
+import { discussionNotice, threadRootBlocks } from "./slack-blocks";
+import { discussedPage, discussionLinkStatement } from "./slack-discussions";
 
 const ID = /^[A-Za-z0-9_-]{1,100}$/;
 const TS = /^\d{1,16}\.\d{1,16}$/;
@@ -56,12 +57,16 @@ type Link = {
   channel_id: string;
   root_message_ts: string | null;
   state: "pending" | "active" | "retired";
+  /** Set when the thread hangs off a message that NoteFlare did not write and must not edit. */
+  slack_root: number;
 };
 export type Identity = { userId: string; accountId: string; verifiedAt: number; slackUserId: string };
 export type Input = {
   installationId: string;
   generation: number;
   linkId: string;
+  /** Set when this reply may start a discussion. Then linkId is the link to create. */
+  pageId?: string;
   channelId: string;
   threadTs: string;
   slackUserId: string;
@@ -373,6 +378,29 @@ export async function setSlackMirror(env: Env, member: MemberContext, subscripti
   }
 }
 
+async function activeLink(env: Env, installationId: string, channelId: string, rootTs: string) {
+  return await env.DB.prepare(
+    `SELECT * FROM slack_thread_links WHERE installation_id = ? AND channel_id = ? AND root_message_ts = ? AND state = 'active'`,
+  )
+    .bind(installationId, channelId, rootTs)
+    .first<Link>();
+}
+
+/** Lets replies under a page link in this channel start comment threads. Running discussions are not affected. */
+export async function setSlackDiscussions(env: Env, member: MemberContext, subscriptionId: string, enabled: boolean) {
+  const changed = await env.DB.prepare(
+    `UPDATE slack_channel_subscriptions SET discussions_enabled = ?, updated_at = ?
+      WHERE id = ? AND (? = 0 OR (mirror_enabled = 1 AND validation_state = 'valid'))
+        AND EXISTS (SELECT 1 FROM slack_installations i JOIN workspace_members wm ON wm.workspace_id = i.workspace_id
+          WHERE i.id = slack_channel_subscriptions.installation_id AND i.workspace_id = ? AND i.disconnected_at IS NULL
+            AND wm.user_id = ? AND wm.role = 'owner')`,
+  )
+    .bind(enabled ? 1 : 0, Date.now(), subscriptionId, enabled ? 1 : 0, member.workspace.id, member.user.id)
+    .run();
+  if (!changed.meta.changes)
+    throw new HttpError(409, "slack_mirror_required", "Turn on thread mirroring for this channel first.");
+}
+
 async function linkFor(env: Env, id: string) {
   const link = await env.DB.prepare(`SELECT l.* FROM slack_thread_links l
     JOIN slack_installations i ON i.id = l.installation_id AND i.generation = l.installation_generation AND i.disconnected_at IS NULL
@@ -480,22 +508,23 @@ export async function acceptSlackReply(env: Env, payload: SlackEventPayload) {
     .bind(payload.team_id)
     .first<SlackInstallation>();
   if (!installation || installation.bot_user_id === event.user) return true;
-  const link = await env.DB.prepare(
-    `SELECT * FROM slack_thread_links WHERE installation_id = ? AND channel_id = ? AND root_message_ts = ? AND state = 'active'`,
-  )
-    .bind(installation.id, event.channel, event.thread_ts)
-    .first<Link>();
-  if (!link) return true;
+  const link = await activeLink(env, installation.id, event.channel, event.thread_ts);
+  const pageId = link ? null : await discussedPage(env, installation.id, event.channel, event.thread_ts);
+  if (!link && !pageId) return true;
+  const identity = await identityFor(env, installation, event.user);
+  // People can chat under a link without NoteFlare. Only a connected member's reply starts a discussion.
+  if (!link && !identity) return true;
   const broadcast = event.subtype === "thread_broadcast";
   const textTooLarge = !broadcast && new TextEncoder().encode(event.text).length > 16 * 1024;
   const input: Input = {
     installationId: installation.id,
     generation: installation.generation,
-    linkId: link.id,
+    linkId: link?.id ?? crypto.randomUUID(),
+    ...(pageId ? { pageId } : {}),
     channelId: event.channel,
     threadTs: event.thread_ts,
     slackUserId: event.user,
-    identity: await identityFor(env, installation, event.user),
+    identity,
     ...(broadcast ? { broadcast: true } : textTooLarge ? { textTooLarge: true } : { text: event.text }),
   };
   const id = crypto.randomUUID();
@@ -507,7 +536,7 @@ export async function acceptSlackReply(env: Env, payload: SlackEventPayload) {
       payload.event_id,
       event.channel,
       event.ts,
-      link.thread_id,
+      link?.thread_id ?? null,
       event.thread_ts,
       JSON.stringify(input),
       Date.now(),
@@ -559,7 +588,11 @@ export async function acceptSlackThreadAction(env: Env, payload: SlackInteractio
     generation: installation.generation,
     linkId: action.value,
     channelId: payload.channel.id,
-    threadTs: payload.message.ts,
+    // The controls of a discussion are on a reply. Elsewhere they are on the first message.
+    threadTs:
+      typeof payload.message.thread_ts === "string" && TS.test(payload.message.thread_ts)
+        ? payload.message.thread_ts
+        : payload.message.ts,
     slackUserId: payload.user.id,
     identity: await identityFor(env, installation, payload.user.id),
     resolved: action.action_id === "noteflare_thread_resolve",
@@ -638,6 +671,68 @@ async function broadcastReplyText(env: Env, installation: SlackInstallation, inp
   throw new HttpError(422, "slack_broadcast_unavailable", BROADCAST_MISSING);
 }
 
+async function replyContent(
+  env: Env,
+  installation: SlackInstallation,
+  input: Input,
+  messageTs: string | null,
+  pageId: string,
+) {
+  if (!messageTs || !TS.test(messageTs)) throw new HttpError(422, "invalid_slack_timestamp", CONTENT_ERROR);
+  const text = input.broadcast ? await broadcastReplyText(env, installation, input, messageTs) : (input.text ?? "");
+  if (input.textTooLarge || new TextEncoder().encode(text).length > 16 * 1024)
+    throw new HttpError(413, "slack_comment_too_large", CONTENT_ERROR);
+  const body = await slackReplyBody(text, (id) => mentionMember(env, installation, id, pageId));
+  const [seconds, fraction] = messageTs.split(".");
+  const order = BigInt(seconds!) * 1_000_000n + BigInt(fraction!.padEnd(6, "0").slice(0, 6));
+  if (order > BigInt(Number.MAX_SAFE_INTEGER)) throw new HttpError(422, "invalid_slack_timestamp", CONTENT_ERROR);
+  return { body, orderUs: Number(order) };
+}
+
+/** Saves the first reply under a page link as a new comment thread that continues in both places. */
+async function startDiscussion(env: Env, receiptId: string, input: Input, messageTs: string | null) {
+  const installation = requireMirrorScopes(await installationFor(env, input.installationId, input.generation));
+  const { member } = await verifiedMember(env, installation, input.slackUserId, input.identity);
+  await validateChannel(env, installation, input.channelId);
+  await requireChannelMember(env, installation, input.channelId, input.slackUserId);
+  const page = asCommentPage(await pageForMember(env, member, input.pageId!));
+  const { body, orderUs } = await replyContent(env, installation, input, messageTs, page.id);
+  const threadId = crypto.randomUUID();
+  const noticeId = `${input.linkId}:root`;
+  const now = Date.now();
+  await createCommentThread(env, member, page, body, null, null, {
+    threadId,
+    commentId: receiptId,
+    slack: {
+      receiptId,
+      orderUs,
+      link: discussionLinkStatement(env, {
+        linkId: input.linkId,
+        installationId: installation.id,
+        channelId: input.channelId,
+        rootTs: input.threadTs,
+        pageId: page.id,
+        threadId,
+        createdAt: now,
+      }),
+    },
+    after: [
+      // The guard reads the new link, so it also fails when the owner has just turned discussions off.
+      mutationGuard(env, receiptId, input, threadId),
+      env.DB.prepare(
+        `INSERT INTO slack_thread_deliveries (id, link_id, operation, source_id, actor_id, created_at, updated_at)
+          VALUES (?, ?, 'root', ?, ?, ?, ?)`,
+      ).bind(noticeId, input.linkId, threadId, member.user.id, now, now),
+      outboxStatement(env, `outbox:${noticeId}`, page.workspace_id, "slack_thread_reply", { deliveryId: noticeId }),
+      env.DB.prepare(
+        `UPDATE slack_inbound_receipts SET comment_id = ?, thread_id = ?, processed_at = ?, outcome = 'accepted',
+            payload_json = NULL WHERE id = ?`,
+      ).bind(receiptId, threadId, now, receiptId),
+    ],
+  });
+  return page;
+}
+
 export async function deliverSlackMutation(env: Env, receiptId: string, action: boolean) {
   const table = action ? "slack_interaction_receipts" : "slack_inbound_receipts";
   const receipt = await env.DB.prepare(
@@ -656,6 +751,18 @@ export async function deliverSlackMutation(env: Env, receiptId: string, action: 
   try {
     if (action && receipt.received_at <= Date.now() - 10 * 60_000)
       throw new HttpError(403, "slack_action_expired", DENIED);
+    if (input.pageId) {
+      const started = await activeLink(env, input.installationId, input.channelId, input.threadTs);
+      if (!started) {
+        const page = await startDiscussion(env, receiptId, input, receipt.message_ts);
+        await broadcastWorkspaceEvent(env, page.workspace_id, { type: "comments-invalidated", pageId: page.id });
+        await broadcastWorkspaceEvent(env, page.workspace_id, { type: "notifications-invalidated" });
+        return;
+      }
+      // Another reply started this discussion first, so this one joins it.
+      input.linkId = started.id;
+      delete input.pageId;
+    }
     const { installation, link, member, page } = await currentInput(env, input);
     if (action) {
       if (typeof input.resolved !== "boolean") unavailable();
@@ -664,20 +771,12 @@ export async function deliverSlackMutation(env: Env, receiptId: string, action: 
         guard: mutationGuard(env, receiptId, input, link.thread_id),
       });
     } else {
-      const messageTs = receipt.message_ts;
-      if (!messageTs || !TS.test(messageTs)) throw new HttpError(422, "invalid_slack_timestamp", CONTENT_ERROR);
-      const text = input.broadcast ? await broadcastReplyText(env, installation, input, messageTs) : (input.text ?? "");
-      if (input.textTooLarge || new TextEncoder().encode(text).length > 16 * 1024)
-        throw new HttpError(413, "slack_comment_too_large", CONTENT_ERROR);
-      const body = await slackReplyBody(text, (id) => mentionMember(env, installation, id, link.page_id));
-      const [seconds, fraction] = messageTs.split(".");
-      const order = BigInt(seconds!) * 1_000_000n + BigInt(fraction!.padEnd(6, "0").slice(0, 6));
-      if (order > BigInt(Number.MAX_SAFE_INTEGER)) throw new HttpError(422, "invalid_slack_timestamp", CONTENT_ERROR);
+      const { body, orderUs } = await replyContent(env, installation, input, receipt.message_ts, link.page_id);
       await addCommentReply(env, member, page, link.thread_id, body, undefined, {
         receiptId,
         commentId: receiptId,
         guard: mutationGuard(env, receiptId, input, link.thread_id),
-        slackOrderUs: Number(order),
+        slackOrderUs: orderUs,
       });
     }
     await broadcastWorkspaceEvent(env, link.workspace_id, { type: "comments-invalidated", pageId: link.page_id });
@@ -741,9 +840,13 @@ export async function deliverSlackMutation(env: Env, receiptId: string, action: 
         : error instanceof HttpError && error.code === "slack_action_expired"
           ? EXPIRED_ACTION
           : DENIED;
-    const installation = await env.DB.prepare(`SELECT workspace_id FROM slack_installations WHERE id = ?`)
-      .bind(input.installationId)
-      .first<{ workspace_id: string }>();
+    // A reply that only might have started a discussion is dropped quietly, unless its text was the problem.
+    const silent = input.pageId !== undefined && !contentError;
+    const installation = silent
+      ? null
+      : await env.DB.prepare(`SELECT workspace_id FROM slack_installations WHERE id = ?`)
+          .bind(input.installationId)
+          .first<{ workspace_id: string }>();
     await env.DB.batch([
       env.DB.prepare(
         `UPDATE ${table} SET processed_at = ?, outcome = ?, payload_json = NULL WHERE id = ? AND processed_at IS NULL`,
@@ -1073,7 +1176,7 @@ async function reconcileDelivery(
     link.channel_id,
     delivery.id,
     delivery.attempted_at ?? delivery.created_at,
-    delivery.operation === "root" ? undefined : link.root_message_ts!,
+    delivery.operation === "root" && !link.slack_root ? undefined : link.root_message_ts!,
     { ...options, eventType: "noteflare_thread_delivery" },
   );
 }
@@ -1252,6 +1355,7 @@ export async function deliverSlackThread(
     .bind(token, Date.now(), delivery.link_id, Date.now() - 60_000)
     .run();
   if (!claim.meta.changes) throw new DeliveryInProgressError();
+  let notice = false;
   try {
     // Re-read after claiming: a previous consumer may have just completed this delivery.
     const currentDelivery = await env.DB.prepare(`SELECT * FROM slack_thread_deliveries WHERE id = ?`)
@@ -1266,6 +1370,8 @@ export async function deliverSlackThread(
     Object.assign(delivery, currentDelivery);
     let link = await env.DB.prepare(`SELECT * FROM slack_thread_links WHERE id=?`).bind(delivery.link_id).first<Link>();
     if (!link) unavailable();
+    // In a discussion, the root and its refreshes are one reply that explains where the replies go.
+    notice = Boolean(link.slack_root) && delivery.operation !== "reply";
     const installed = requireMirrorScopes(
       await installationFor(env, link.installation_id, link.installation_generation),
     );
@@ -1347,7 +1453,7 @@ export async function deliverSlackThread(
         return;
       }
     }
-    if (delivery.operation === "root") {
+    if (delivery.operation === "root" && !notice) {
       const mapping = await env.DB.prepare(
         `SELECT muted_at, snoozed_until FROM slack_channel_subscriptions WHERE id = ?`,
       )
@@ -1371,17 +1477,21 @@ export async function deliverSlackThread(
     const rootDelivery =
       delivery.operation === "refresh"
         ? await env.DB.prepare(
-            `SELECT comment_id FROM slack_thread_deliveries WHERE link_id = ? AND operation = 'root'`,
+            `SELECT comment_id, message_ts FROM slack_thread_deliveries WHERE link_id = ? AND operation = 'root'`,
           )
             .bind(link.id)
-            .first<{ comment_id: string | null }>()
-        : delivery;
-    const comment = await env.DB.prepare(
-      `SELECT c.body_json, c.user_id, u.name FROM comments c JOIN user u ON u.id = c.user_id WHERE c.id = ? AND c.thread_id = ? AND c.deleted_at IS NULL`,
-    )
-      .bind(rootDelivery?.comment_id ?? null, link.thread_id)
-      .first<{ body_json: string; user_id: string; name: string }>();
-    if (!comment && delivery.operation !== "refresh") unavailable();
+            .first<{ comment_id: string | null; message_ts: string | null }>()
+        : { comment_id: delivery.comment_id, message_ts: null };
+    const editableTs = notice ? rootDelivery?.message_ts : link.root_message_ts;
+    if (delivery.operation === "refresh" && !editableTs) unavailable();
+    const comment = notice
+      ? null
+      : await env.DB.prepare(
+          `SELECT c.body_json, c.user_id, u.name FROM comments c JOIN user u ON u.id = c.user_id WHERE c.id = ? AND c.thread_id = ? AND c.deleted_at IS NULL`,
+        )
+          .bind(rootDelivery?.comment_id ?? null, link.thread_id)
+          .first<{ body_json: string; user_id: string; name: string }>();
+    if (!comment && delivery.operation !== "refresh" && !notice) unavailable();
     let body = "Comment unavailable.";
     if (comment) {
       const authorCanRead = await currentAuthorCanRead(env, link, comment.user_id);
@@ -1424,10 +1534,19 @@ export async function deliverSlackThread(
         shareActive: Boolean(shareActive),
         shareEligible: page.kind !== "diagram",
       });
+    const noticeMessage = discussionNotice({
+      title: page.title,
+      url,
+      linkId: link.id,
+      resolved: Boolean(thread.resolved_at),
+    });
+    if (notice) text = noticeMessage.text;
     let blocks: unknown[] =
       delivery.operation === "reply"
         ? [{ type: "section", text: { type: "mrkdwn", verbatim: true, text: body } }]
-        : rootBlocks(body);
+        : notice
+          ? noticeMessage.blocks
+          : rootBlocks(body);
     // Revalidate local authority after Slack lookups, then fence the irreversible send.
     await outboundAuthority(env, link, delivery.actor_id);
     if (comment && !(await currentAuthorCanRead(env, link, comment.user_id))) {
@@ -1458,7 +1577,7 @@ export async function deliverSlackThread(
               "chat.update",
               {
                 channel: link.channel_id,
-                ts: link.root_message_ts!,
+                ts: editableTs!,
                 text,
                 blocks,
               },
@@ -1472,7 +1591,7 @@ export async function deliverSlackThread(
                 channel: link.channel_id,
                 text,
                 blocks,
-                ...(delivery.operation === "reply" ? { thread_ts: link.root_message_ts! } : {}),
+                ...(delivery.operation === "reply" || notice ? { thread_ts: link.root_message_ts! } : {}),
                 metadata: { event_type: "noteflare_thread_delivery", event_payload: { delivery_id: delivery.id } },
                 parse: "none",
                 unfurl_links: false,
@@ -1562,6 +1681,18 @@ export async function deliverSlackThread(
         await withSlackPrimaryError(error, "handle_error", { deliveryId }, () =>
           retireMirrorChannel(env, delivery, error.code),
         );
+        return;
+      }
+      if (error.code === "message_not_found" && delivery.operation === "refresh" && notice) {
+        // Someone deleted the notice. The discussion itself still works.
+        await withSlackPrimaryError(error, "handle_error", { deliveryId }, () =>
+          env.DB.prepare(
+            `UPDATE slack_thread_deliveries SET state='retired',failure_reason='notice_deleted',updated_at=? WHERE id=?`,
+          )
+            .bind(Date.now(), delivery.id)
+            .run(),
+        );
+        await wakeNextSlackDelivery(env, delivery.link_id);
         return;
       }
       if (error.code === "message_not_found" && delivery.operation === "refresh") {
