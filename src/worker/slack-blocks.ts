@@ -335,6 +335,79 @@ export function shareStatusModal(text: string) {
   };
 }
 
+export const SNOOZE_OPTIONS = [
+  ["hour", "1 hour"],
+  ["tomorrow", "Tomorrow at 9:00"],
+  ["monday", "Next Monday at 9:00"],
+] as const;
+
+/** The block ID carries the notification, so every control in the message identifies the same one. */
+export function personalActionBlocks(
+  notificationId: string,
+  actions: { reply: boolean; resolve: boolean; done: boolean; snooze: boolean },
+) {
+  const elements = [
+    ...(actions.reply ? [button("noteflare_dm_reply", "Reply", "reply")] : []),
+    ...(actions.resolve ? [button("noteflare_dm_resolve", "Resolve", "resolve")] : []),
+    ...(actions.done ? [button("noteflare_dm_done", "Mark done", "done")] : []),
+    ...(actions.snooze
+      ? [
+          {
+            type: "static_select",
+            action_id: "noteflare_dm_snooze",
+            placeholder: plain("Snooze"),
+            options: SNOOZE_OPTIONS.map(([value, label]) => ({ text: plain(label), value })),
+          },
+        ]
+      : []),
+  ];
+  return elements.length ? [{ type: "actions", block_id: notificationId, elements }] : [];
+}
+
+export const REPLY_MODAL_CALLBACK = "noteflare_dm_reply";
+
+export function replyModal(input: { metadata: string; context: string; excerpt: string; maxLength: number }) {
+  const quote = digestText(input.excerpt.trim(), 1500)
+    .split("\n")
+    .map((line) => `> ${line}`)
+    .join("\n");
+  return {
+    type: "modal",
+    callback_id: REPLY_MODAL_CALLBACK,
+    private_metadata: input.metadata,
+    title: plain("Reply"),
+    submit: plain("Send reply"),
+    close: plain("Cancel"),
+    blocks: [
+      {
+        type: "section",
+        text: {
+          type: "mrkdwn",
+          verbatim: true,
+          text: `${digestText(input.context, 500)}${input.excerpt.trim() ? `\n${quote}` : ""}`,
+        },
+      },
+      {
+        type: "input",
+        block_id: "reply",
+        label: plain("Your reply"),
+        hint: plain("Posts as you in the NoteFlare comment thread."),
+        element: { type: "plain_text_input", action_id: "value", multiline: true, max_length: input.maxLength },
+      },
+    ],
+  };
+}
+
+export function replyStatusModal(text: string) {
+  return {
+    type: "modal",
+    callback_id: "noteflare_dm_status",
+    title: plain("Reply"),
+    close: plain("Close"),
+    blocks: [{ type: "section", text: { type: "plain_text", text: text.slice(0, 3000) } }],
+  };
+}
+
 export type SearchModalFilters = {
   query: string;
   spaceId?: string;

@@ -57,6 +57,7 @@ import { acceptSlackProductInteraction, openSlackProduct } from "./slack-product
 import { authorizeSlackCaptureJobRetry } from "./slack-capture";
 import { taskListStatements, listTasks, mutateTask, requireTaskProjectionReady, taskAssignees } from "./tasks";
 import { acceptSlackReply, acceptSlackThreadAction, setSlackMirror } from "./slack-threads";
+import { acceptSlackDmInteraction } from "./slack-dm-actions";
 import { acceptSlackPostInteraction } from "./slack-posts";
 import { acceptSlackWorkspaceInteraction, openSlackSearch, purgeExpiredSlackSearchSessions } from "./slack-workspace";
 import {
@@ -3192,6 +3193,11 @@ app.post("/api/slack/interactions", async (c) => {
   if (post.handled) {
     backgroundUsage(c.executionCtx, c.env, "outbox.sweep", {}, sweepOutbox);
     return c.json(post.response ?? {});
+  }
+  const personal = await beforeAck(() => acceptSlackDmInteraction(c.env, payload, deadlineAt));
+  if (personal.handled) {
+    backgroundUsage(c.executionCtx, c.env, "outbox.sweep", {}, sweepOutbox);
+    return c.json(personal.response ?? {});
   }
   if (await beforeAck(() => acceptSlackThreadAction(c.env, payload))) {
     backgroundUsage(c.executionCtx, c.env, "outbox.sweep", {}, sweepOutbox);

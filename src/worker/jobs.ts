@@ -25,6 +25,7 @@ import { deliverRound2ChannelEvent } from "./slack-channel-events";
 import { enqueueRound2Outbox, redriveRound2Outbox, round2DeliveryStatus, round2Receipts } from "./slack-recovery";
 import { deliverDigest } from "./slack-digests";
 import { deliverShareRefresh } from "./slack-shares";
+import { deliverSlackDmAction } from "./slack-dm-actions";
 import { deliverSlackPost } from "./slack-posts";
 import { deliverThumbnail } from "./slack-files";
 import { StaleSlackValidationError } from "./slack-channels";
@@ -58,7 +59,7 @@ import type { ImportPreview, Job, JobStatus, JobType } from "../shared/types";
 import type { Env, MemberContext } from "./env";
 import { migrateLegacyComments, type CommentPage } from "./comments";
 import { HttpError, safeHttpError } from "./http";
-import { DeliveryInProgressError, deliverNotification } from "./notifications";
+import { DeliveryInProgressError, deliverNotification, deliverSnoozedNotification } from "./notifications";
 import { pageJson, type PageJsonRow } from "./page-row";
 import { deleteR2AttemptArtifactKeys, deleteR2AttemptArtifacts, deleteR2Keys, deleteR2Prefix } from "./r2";
 import { refreshPageSearchV2Statements } from "./search-index";
@@ -1981,7 +1982,7 @@ async function enqueueOutbox(env: Env, row: SweepOutboxRow) {
     await env.DB.prepare(`UPDATE outbox SET enqueued_at = ?, attempts = attempts + 1,slack_enqueue_failure_count=0,
       last_error = NULL,
       slack_redrive_due_at = CASE WHEN topic IN
-        ('slack_bulk','slack_thread_reply','slack_inbound_reply','slack_thread_action','slack_workspace_action','slack_share_response','slack_unfurl','slack_post','slack_digest','slack_share_refresh','slack_file_upload')
+        ('slack_bulk','slack_thread_reply','slack_inbound_reply','slack_thread_action','slack_workspace_action','slack_share_response','slack_unfurl','slack_post','slack_dm_action','slack_digest','slack_share_refresh','slack_file_upload')
         THEN ? WHEN topic='slack_channel' THEN ? ELSE NULL END WHERE ${enqueueFence}`)
       .bind(now, now + SLACK_REDRIVE_STALE_MS, now + SLACK_REDRIVE_STALE_MS, ...enqueueBinds)
       .run();
@@ -3053,6 +3054,12 @@ export async function consumeDeliveryMessage(
     if (typeof payload.postId !== "string") return await rejectPayload("Slack post is invalid.");
     const outcome = await deliverSlackPost(env, payload.postId);
     if (outcome !== "done") return await deferSlackWork(outcome.retryAfter);
+  } else if (row.topic === "slack_dm_action") {
+    await deliverSlackDmAction(env, payload);
+    // A reply or resolution queues its own notifications.
+    await sweepOutbox(env);
+  } else if (row.topic === "slack_notification_snooze") {
+    await deliverSnoozedNotification(env, outboxId, payload);
   } else if (row.topic === "slack_connect_prompt") {
     await deliverSlackConnectPrompt(env, payload);
   } else if (row.topic === "slack_share_response") {

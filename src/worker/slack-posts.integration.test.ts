@@ -1,7 +1,7 @@
 import { applyD1Migrations, env, reset } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { afterD1 } from "../../tests/helpers/d1-races";
-import { protectSlackFixtureUsers } from "../../tests/helpers/security";
+import { mockSlack, seedSlackWorkspace, sent, slack } from "../../tests/helpers/slack";
 import type { Env, MemberContext } from "./env";
 import { consumeDeliveryMessage, redriveStaleSlackOutbox, sweepOutbox } from "./jobs";
 import {
@@ -23,8 +23,8 @@ import {
   openSlackSearch,
 } from "./slack-workspace";
 
-const scopes =
-  "commands,chat:write,links:read,links:write,channels:read,channels:history,groups:read,groups:history,users:read,reactions:read,files:write";
+const POST_ID = "11111111-1111-4111-8111-111111111111";
+
 const runtime = (overrides: Partial<Env> = {}) =>
   ({
     ...env,
@@ -34,84 +34,18 @@ const runtime = (overrides: Partial<Env> = {}) =>
     SLACK_TOKEN_ENCRYPTION_KEY: "test-token-key-long-enough-for-encryption",
     ...overrides,
   }) as unknown as Env;
+
 const owner: MemberContext = {
   user: { id: "owner", name: "Owner", email: "owner@example.test" },
   role: "owner",
   workspace: { id: "workspace", name: "Notes", locationHint: null },
   session: { id: "session", expiresAt: new Date(Date.now() + 60_000) },
 };
-const POST_ID = "11111111-1111-4111-8111-111111111111";
-
-type Call = { method: string; payload: Record<string, unknown> };
-let calls: Call[] = [];
-let replies: Record<string, Record<string, unknown> | "lost" | "busy"> = {};
-let history: Array<Record<string, unknown>> = [];
-const sent = (method: string) => calls.filter((call) => call.method === method);
-
-async function mockSlack(input: RequestInfo | URL, init?: RequestInit) {
-  const url = new URL(String(input));
-  const method = url.pathname.split("/").at(-1)!;
-  const payload =
-    init?.method === "GET"
-      ? Object.fromEntries(url.searchParams)
-      : (JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
-  calls.push({ method, payload });
-  const reply = replies[method];
-  if (method === "chat.postMessage" && reply !== "busy" && (!reply || reply === "lost" || reply.ok))
-    history.push({ ts: ((Date.now() - 1) / 1000).toFixed(6), user: "UBOT", metadata: payload.metadata });
-  if (reply === "lost") throw new TypeError("connection lost");
-  if (reply === "busy") return new Response(null, { status: 429, headers: { "retry-after": "1" } });
-  if (reply) return Response.json(reply);
-  if (method === "users.info")
-    return Response.json({ ok: true, user: { id: payload.user, team_id: "T123", name: "someone" } });
-  if (method === "conversations.info")
-    return Response.json({
-      ok: true,
-      channel: { id: payload.channel, name: "launch", is_channel: true, is_member: true },
-    });
-  if (method === "conversations.members") return Response.json({ ok: true, members: ["UOWNER", "UVIEWER"] });
-  if (method === "conversations.history") return Response.json({ ok: true, messages: history });
-  if (method === "chat.postMessage")
-    return Response.json({ ok: true, channel: payload.channel, ts: history.at(-1)!.ts });
-  if (method.startsWith("views."))
-    return Response.json({ ok: true, view: { id: "VSEARCH", hash: `h${calls.length}` } });
-  return Response.json({ ok: true });
-}
 
 beforeEach(async () => {
   await reset();
   await applyD1Migrations(env.DB, env.TEST_MIGRATIONS!);
-  calls = [];
-  replies = {};
-  history = [];
-  await env.DB.batch([
-    env.DB.prepare(
-      `INSERT INTO user (id,name,email,createdAt,updatedAt) VALUES ('owner','Owner','owner@example.test',1,1), ('viewer','Viewer','viewer@example.test',1,1)`,
-    ),
-    env.DB.prepare(`INSERT INTO workspaces (id,name,created_at) VALUES ('workspace','Notes',1)`),
-    env.DB.prepare(
-      `INSERT INTO workspace_members (workspace_id,user_id,role,created_at) VALUES ('workspace','owner','owner',1), ('workspace','viewer','viewer',1)`,
-    ),
-    env.DB.prepare(
-      `INSERT INTO spaces (id,workspace_id,name,slug,visibility,position,created_at,updated_at) VALUES ('private','workspace','Private plans','private','private','a1',1,1)`,
-    ),
-    env.DB.prepare(
-      `INSERT INTO pages (id,workspace_id,space_id,kind,position,title,plain_text,created_by,updated_by,created_at,updated_at) VALUES
-        ('page','workspace','workspace-general','document','a0','Launch *plan*','Ship on Friday','owner','viewer',1,1700000000000),
-        ('secret','workspace','private','document','a0','Secret plan','','owner','owner',1,1)`,
-    ),
-    env.DB.prepare(
-      `INSERT INTO slack_installations (id,workspace_id,team_id,team_name,bot_user_id,bot_token_ciphertext,scopes,installed_by,created_at,updated_at) VALUES ('installation','workspace','T123','Slack','UBOT',?,?,'owner',1,1)`,
-    ).bind(await encryptSlackToken(runtime(), "xoxb-test"), scopes),
-    env.DB.prepare(
-      `INSERT INTO account (id,accountId,providerId,userId,createdAt,updatedAt) VALUES ('owner-account','T123:UOWNER','slack','owner',1,1), ('viewer-account','T123:UVIEWER','slack','viewer',1,1)`,
-    ),
-    env.DB.prepare(
-      `INSERT INTO slack_user_links (installation_id,user_id,slack_user_id,linked_at,better_auth_account_id,verification_method,verified_at,migration_state,security_generation,authorization_started_at) VALUES ('installation','owner','UOWNER',1,'owner-account','slack_openid',1,'verified',0,1), ('installation','viewer','UVIEWER',1,'viewer-account','slack_openid',1,'verified',0,1)`,
-    ),
-  ]);
-  await protectSlackFixtureUsers(["owner", "viewer"]);
-  vi.stubGlobal("fetch", vi.fn(mockSlack));
+  await seedSlackWorkspace(await encryptSlackToken(runtime(), "xoxb-test"));
 });
 afterEach(() => {
   vi.useRealTimers();
@@ -201,7 +135,7 @@ describe("Share to channel", () => {
   });
 
   it("explains a channel the bot cannot use while the form is open", async () => {
-    replies["conversations.info"] = {
+    slack.replies["conversations.info"] = {
       ok: true,
       channel: { id: "CLAUNCH", name: "launch", is_channel: true, is_member: false },
     };
@@ -209,7 +143,7 @@ describe("Share to channel", () => {
       response_action: "errors",
       errors: { channel: "Add NoteFlare to #launch first. Type /invite @NoteFlare in that channel." },
     });
-    replies["conversations.info"] = {
+    slack.replies["conversations.info"] = {
       ok: true,
       channel: { id: "CLAUNCH", name: "launch", is_channel: true, is_member: true, is_ext_shared: true },
     };
@@ -257,7 +191,7 @@ describe("Share to channel", () => {
     await env.DB.prepare(`DELETE FROM slack_posts`).run();
     await env.DB.prepare(`UPDATE pages SET space_id = 'workspace-general' WHERE id = 'page'`).run();
     await submit();
-    replies["conversations.members"] = { ok: true, members: ["UVIEWER"] };
+    slack.replies["conversations.members"] = { ok: true, members: ["UVIEWER"] };
     await deliverSlackPost(runtime(), POST_ID);
     expect(sent("chat.postMessage")).toHaveLength(0);
     expect(JSON.stringify(sent("views.update").at(-1)!.payload)).toContain("must both be members of #launch");
@@ -265,7 +199,7 @@ describe("Share to channel", () => {
 
   it("finds a post whose response was lost instead of sending it again", async () => {
     await submit();
-    replies["chat.postMessage"] = "lost";
+    slack.replies["chat.postMessage"] = "lost";
     expect(await deliverSlackPost(runtime(), POST_ID)).toEqual({ retryAfter: 60 });
     expect(await post()).toMatchObject({ state: "sending" });
     // History is not conclusive until Slack has had time to show the message.
@@ -273,27 +207,27 @@ describe("Share to channel", () => {
     await settleAttempt();
     expect(await deliverSlackPost(runtime(), POST_ID)).toBe("done");
     expect(sent("chat.postMessage")).toHaveLength(1);
-    expect(await post()).toMatchObject({ state: "sent", message_ts: history[0]!.ts });
+    expect(await post()).toMatchObject({ state: "sent", message_ts: slack.history[0]!.ts });
   });
 
   it("sends again only after a complete search proves the first attempt never arrived", async () => {
     await submit();
-    replies["chat.postMessage"] = "lost";
+    slack.replies["chat.postMessage"] = "lost";
     await deliverSlackPost(runtime(), POST_ID);
-    history = [];
-    delete replies["chat.postMessage"];
+    slack.history = [];
+    delete slack.replies["chat.postMessage"];
     await settleAttempt();
     expect(await deliverSlackPost(runtime(), POST_ID)).toBe("done");
     expect(sent("chat.postMessage")).toHaveLength(2);
-    expect(history).toHaveLength(1);
+    expect(slack.history).toHaveLength(1);
     expect(await post()).toMatchObject({ state: "sent" });
   });
 
   it("stops looking for an unconfirmed post after a day, even when history cannot be read", async () => {
     await submit();
-    replies["chat.postMessage"] = "lost";
+    slack.replies["chat.postMessage"] = "lost";
     await deliverSlackPost(runtime(), POST_ID);
-    replies["conversations.history"] = "lost";
+    slack.replies["conversations.history"] = "lost";
     await settleAttempt();
     expect(await deliverSlackPost(runtime(), POST_ID)).toEqual({ retryAfter: 60 });
     await env.DB.prepare(`UPDATE slack_posts SET created_at = ?`)
@@ -377,7 +311,7 @@ describe("connection invitation", () => {
     for (const page of ["page", "secret", "missing"]) {
       await env.DB.prepare(`DELETE FROM slack_connect_prompts`).run();
       await env.DB.prepare(`DELETE FROM outbox`).run();
-      calls = [];
+      slack.calls = [];
       await handleSlackEvent(runtime(), link(page, `Ev-${page}`));
       await deliver();
       expect(sent("chat.unfurl")).toHaveLength(1);
@@ -423,14 +357,14 @@ describe("connection invitation", () => {
   it("tries again after a brief failure, but never repeats an invitation Slack may be showing", async () => {
     const waiting = () => env.DB.prepare(`SELECT 1 FROM slack_connect_prompts`).first();
     await handleSlackEvent(runtime(), link("page", "Ev-brief"));
-    replies["users.info"] = "lost";
+    slack.replies["users.info"] = "lost";
     await expect(deliver()).rejects.toMatchObject({ method: "users.info" });
-    delete replies["users.info"];
-    replies["chat.unfurl"] = "lost";
+    delete slack.replies["users.info"];
+    slack.replies["chat.unfurl"] = "lost";
     await deliver();
     expect(sent("chat.unfurl")).toHaveLength(1);
     // The queue can deliver the same request again.
-    delete replies["chat.unfurl"];
+    delete slack.replies["chat.unfurl"];
     await deliver();
     expect(sent("chat.unfurl")).toHaveLength(1);
     expect(await waiting()).not.toBeNull();
@@ -445,7 +379,7 @@ describe("connection invitation", () => {
 
   it("frees the week when Slack definitely refuses an invitation", async () => {
     await handleSlackEvent(runtime(), link("page", "Ev-refused"));
-    replies["chat.unfurl"] = { ok: false, error: "cannot_unfurl_url" };
+    slack.replies["chat.unfurl"] = { ok: false, error: "cannot_unfurl_url" };
     await deliver();
     expect(await env.DB.prepare(`SELECT 1 FROM slack_connect_prompts`).first()).toBeNull();
   });
@@ -474,7 +408,7 @@ describe("connection invitation", () => {
       env.DB.prepare(`DELETE FROM outbox WHERE topic = 'slack_connect_prompt'`),
     ]);
     await handleSlackEvent(runtime(), link("page", "Ev-busy"));
-    replies["chat.unfurl"] = "busy";
+    slack.replies["chat.unfurl"] = "busy";
     await expect(deliver()).rejects.toMatchObject({ name: "SlackRateLimitError" });
     await expire();
     expect(await reservation()).toBeNull();
@@ -484,7 +418,7 @@ describe("connection invitation", () => {
   it.each([{ is_restricted: true }, { is_bot: true }, { team_id: "T999" }, { deleted: true }])(
     "does not invite accounts that cannot connect: %o",
     async (extra) => {
-      replies["users.info"] = { ok: true, user: { id: "USTRANGER", team_id: "T123", ...extra } };
+      slack.replies["users.info"] = { ok: true, user: { id: "USTRANGER", team_id: "T123", ...extra } };
       await handleSlackEvent(runtime(), link("page", "Ev-guest"));
       await deliver();
       expect(sent("chat.unfurl")).toHaveLength(0);
@@ -572,7 +506,7 @@ describe("page previews", () => {
 
 describe("personal message health", () => {
   it("shows a rejected message with its fix until a later one arrives", async () => {
-    replies["chat.postMessage"] = { ok: false, error: "messages_tab_disabled" };
+    slack.replies["chat.postMessage"] = { ok: false, error: "messages_tab_disabled" };
     await expect(
       sendPersonalSlackNotification(runtime(), "owner", "workspace", "A note changed", "page"),
     ).rejects.toMatchObject({ code: "messages_tab_disabled" });
@@ -585,7 +519,7 @@ describe("personal message health", () => {
       code: "slack_message_rejected",
       message: expect.stringContaining("Messages tab is off"),
     });
-    delete replies["chat.postMessage"];
+    delete slack.replies["chat.postMessage"];
     await expect(sendSlackTestMessage(runtime(), owner)).rejects.toMatchObject({ code: "slack_rate_limited" });
     expect(sent("chat.postMessage")).toHaveLength(2);
     await env.DB.prepare(`UPDATE slack_test_messages SET requested_at = requested_at - 30000`).run();
@@ -714,14 +648,14 @@ describe("search by meaning", () => {
 
   it("remembers the results a retry actually showed", async () => {
     const session = await openResults(24);
-    replies["views.update"] = "busy";
+    slack.replies["views.update"] = "busy";
     await expect(turn(session, "next", "1700000900.000001")).rejects.toMatchObject({ method: "views.update" });
     // The ranking expires before the retry, so the retry shows fresh results from the first page.
     await env.DB.batch([
       env.DB.prepare(`UPDATE semantic_search_sessions SET expires_at = 1`),
       env.DB.prepare(`DELETE FROM slack_method_cooldowns`),
     ]);
-    replies["views.update"] = "lost";
+    slack.replies["views.update"] = "lost";
     const receipt = await env.DB.prepare(`SELECT id FROM slack_interaction_receipts WHERE processed_at IS NULL`).first<{
       id: string;
     }>();

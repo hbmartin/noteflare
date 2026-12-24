@@ -49,7 +49,8 @@ const INVITE = (channel: string) => `Add NoteFlare to #${channel} first. Type /i
 const PRIVATE_SPACE =
   "This page is in a private space that is not mapped to that channel. A workspace owner can map it in NoteFlare Slack settings.";
 
-async function interactionMember(env: Env, payload: SlackInteractionPayload) {
+/** The connected, current member behind a Slack interaction, or null. */
+export async function interactionMember(env: Env, payload: SlackInteractionPayload) {
   if (typeof payload.team?.id !== "string" || typeof payload.user?.id !== "string") return null;
   const installation = await currentInstallation(env, payload.team.id);
   const identity = installation ? await identityFor(env, installation, payload.user.id) : null;

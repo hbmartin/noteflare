@@ -104,7 +104,13 @@ export type SlackInteractionPayload = {
   action_ts?: unknown;
   channel?: { id?: unknown };
   message?: { ts?: unknown; text?: unknown; thread_ts?: unknown; user?: unknown };
-  actions?: Array<{ action_id?: unknown; action_ts?: unknown; value?: unknown; selected_option?: { value?: unknown } }>;
+  actions?: Array<{
+    action_id?: unknown;
+    action_ts?: unknown;
+    block_id?: unknown;
+    value?: unknown;
+    selected_option?: { value?: unknown };
+  }>;
   team?: { id?: unknown };
   user?: { id?: unknown };
   view?: {
@@ -2327,7 +2333,7 @@ export async function sendPersonalSlackNotification(
   workspaceId: string,
   text: string,
   pageId: string,
-  presentation?: { escaped: boolean; sections?: string[] },
+  presentation?: { escaped: boolean; sections?: string[]; blocks?: unknown[] },
   options: { tokenRefreshMode?: TokenRefreshMode; prepared?: PreparedPersonalSlackNotification } = {},
 ) {
   const prepared = options.prepared ?? (await preparePersonalSlackNotification(env, userId, workspaceId, options));
@@ -2360,20 +2366,22 @@ export async function sendPersonalSlackNotification(
       {
         channel: row.slack_user_id,
         text: safeText,
-        blocks: presentation?.sections
-          ? presentation.sections.map((section) => ({
-              type: "section",
-              text: { type: "mrkdwn", verbatim: true, text: section },
-            }))
-          : [
-              {
+        blocks: presentation?.blocks
+          ? presentation.blocks
+          : presentation?.sections
+            ? presentation.sections.map((section) => ({
                 type: "section",
-                text: {
-                  type: "mrkdwn",
-                  text: `${safeText}\n<${env.BETTER_AUTH_URL}/?page=${encodeURIComponent(pageId)}|Open in NoteFlare>`,
+                text: { type: "mrkdwn", verbatim: true, text: section },
+              }))
+            : [
+                {
+                  type: "section",
+                  text: {
+                    type: "mrkdwn",
+                    text: `${safeText}\n<${env.BETTER_AUTH_URL}/?page=${encodeURIComponent(pageId)}|Open in NoteFlare>`,
+                  },
                 },
-              },
-            ],
+              ],
       },
       {
         ...(options.tokenRefreshMode ? { tokenRefreshMode: options.tokenRefreshMode } : {}),
