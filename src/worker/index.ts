@@ -59,6 +59,7 @@ import { taskListStatements, listTasks, mutateTask, requireTaskProjectionReady, 
 import { acceptSlackReply, acceptSlackThreadAction, setSlackDiscussions, setSlackMirror } from "./slack-threads";
 import { acceptSlackDmInteraction } from "./slack-dm-actions";
 import { acceptSlackPostInteraction } from "./slack-posts";
+import { acceptSlackTriageInteraction } from "./slack-triage";
 import { postSlackTable, slackTables, stopSlackTable } from "./slack-tables";
 import { acceptSlackWorkspaceInteraction, openSlackSearch, purgeExpiredSlackSearchSessions } from "./slack-workspace";
 import {
@@ -3200,6 +3201,10 @@ app.post("/api/slack/interactions", async (c) => {
   if (personal.handled) {
     backgroundUsage(c.executionCtx, c.env, "outbox.sweep", {}, sweepOutbox);
     return c.json(personal.response ?? {});
+  }
+  if (await beforeAck(() => acceptSlackTriageInteraction(c.env, payload))) {
+    backgroundUsage(c.executionCtx, c.env, "outbox.sweep", {}, sweepOutbox);
+    return c.json({ ok: true });
   }
   if (await beforeAck(() => acceptSlackThreadAction(c.env, payload))) {
     backgroundUsage(c.executionCtx, c.env, "outbox.sweep", {}, sweepOutbox);

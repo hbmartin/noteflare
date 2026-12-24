@@ -55,6 +55,7 @@ import type { ComputedValue } from "../shared/formula";
 import { compileFormula, retypeFormulaProperties, prepareFormulaEvaluation } from "../shared/formula";
 import { compareTableProjectionContent, type TableSnapshot } from "./table-projection";
 import { broadcastWorkspaceEvent } from "./workspace-events";
+import { formResponsePost, OUTDATED_SLACK_POST_SQL } from "./slack-post-queue";
 import { calendarDay, moveCalendarDate, validateCalendarZone } from "../shared/table-calendar";
 import {
   closesDependencyLoop,
@@ -116,10 +117,6 @@ const PROJECTION_INSERT_SQL = {
 
 const COMPUTED_DELETE_SQL =
   "DELETE FROM table_computed_cells WHERE row_id IN (SELECT value FROM json_each(?)) AND row_id IN (SELECT id FROM table_rows WHERE page_id=?)";
-// A trigger queues this row for the first change since a posted table was last refreshed.
-const OUTDATED_SLACK_TABLE_SQL = `SELECT 1 FROM slack_posts post
-  JOIN outbox ON outbox.id = 'outbox:slack-post:' || post.id || ':' || (post.shown_revision + 1)
-  WHERE post.page_id = ? AND post.kind = 'table' AND post.state = 'sent' AND outbox.enqueued_at IS NULL LIMIT 1`;
 type Prerequisite = { table: string; columns: string[]; binds: ProjectionStatement["binds"] };
 type PendingEvent = {
   revision: number;
@@ -1060,7 +1057,14 @@ export class TableAuthority extends DurableObject<Env> {
               day,
             );
           }
-          this.command(actor, command, hash);
+          const form = actor.form!;
+          const post = formResponsePost({
+            formId: form.id,
+            rowId: String(command.payload.id),
+            principalId: form.principalId!,
+            now: Date.now(),
+          });
+          this.command({ ...actor, effectsAfter: [post] }, command, hash);
         });
         try {
           await this.project();
@@ -3818,9 +3822,9 @@ export class TableAuthority extends DurableObject<Env> {
           : []),
         this.env.DB.prepare("DELETE FROM table_publication_guards WHERE page_id=?").bind(meta.pageId),
         this.env.DB.prepare("DELETE FROM table_projection_context WHERE page_id=?").bind(meta.pageId),
-        this.env.DB.prepare(OUTDATED_SLACK_TABLE_SQL).bind(meta.pageId),
+        this.env.DB.prepare(OUTDATED_SLACK_POST_SQL).bind(meta.pageId),
       ]);
-      // The new revision made a table posted in Slack out of date. Nothing else may happen here to send it.
+      // This change queued a post for Slack. Nothing else may happen here to send it.
       if (results.at(-1)!.results.length) this.ctx.waitUntil(this.sweepOutbox());
     } catch (error) {
       await this.classifyProjectionFailure(error, repairRevision);

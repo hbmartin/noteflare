@@ -404,6 +404,30 @@ offered only to their members and to workspace owners.
 Posts are tracked in `slack_posts` and sent from the `slack_post` topic. Triggers from migration
 `0132_slack_live_tables.sql` queue an update when the table, its page, or its access changes.
 
+### Form responses in Slack
+
+An owner can send new form responses to a mapped, validated channel from **Forms → Slack** on the table. The post is
+saved in the same D1 batch as the response, so repeated submissions and recovery never add a second one. A form without
+a channel, or a disconnected Slack app, never keeps a response from being saved.
+
+- **Answers are hidden** until the owner selects them, up to 10 per form. Everyone in the channel can read the selected
+  ones. Answers are sent as literal text, so anonymous people cannot mention the channel or hide a link.
+- **Claim** adds the person who clicked to a person property. The first of two people gets the response.
+- **Status** is a menu for a status or select property with up to 100 options.
+- Both buttons need a connected Slack account and edit access to the table. Anyone else gets a private notice, and
+  nothing changes.
+- The message follows later edits to that response in NoteFlare. It is cleared when the response or its table is deleted,
+  or when the channel turns out to be shared with another organization at the next update.
+- A response is still posted up to 24 hours after a Slack outage. If the latest one could not be posted, the form
+  builder says why.
+
+Removing the channel mapping, archiving the table, or choosing **Nowhere** stops new posts and disables the buttons on
+earlier ones. Earlier messages keep the answers they already show until their response changes or someone clicks a
+button, which clears them. Delete them in Slack to remove them at once.
+
+The settings are in `public_forms.slack_json`, the posts are in `slack_posts` with kind `triage`, and clicks are saved
+in `slack_interaction_receipts` and applied from the `slack_triage_action` topic.
+
 Personal Slack messages are off until a member sets Slack to **Immediate** for an event in notification preferences. A
 message shows the comment it is about and offers only what that member can do at that moment:
 
