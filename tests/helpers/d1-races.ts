@@ -5,14 +5,17 @@ export function afterD1(
   db: D1Database,
   matches: (sql: string, method: string) => boolean,
   compete: () => Promise<void>,
+  /** Also competes right after a batch that contains a matching statement. */
+  { batches = false } = {},
 ) {
   let fired = false;
+  const queries = new WeakMap<D1PreparedStatement, string>();
   return new Proxy(db, {
     get(target, key) {
       if (key === "prepare")
         return (sql: string) => {
-          const wrap = (statement: D1PreparedStatement): D1PreparedStatement =>
-            new Proxy(statement, {
+          const wrap = (statement: D1PreparedStatement): D1PreparedStatement => {
+            const proxy = new Proxy(statement, {
               get(prepared, method) {
                 if (method === "bind") return (...args: unknown[]) => wrap(prepared.bind(...args));
                 const value = Reflect.get(prepared, method, prepared);
@@ -28,7 +31,19 @@ export function afterD1(
                 return typeof value === "function" ? value.bind(prepared) : value;
               },
             });
+            queries.set(proxy, sql);
+            return proxy;
+          };
           return wrap(target.prepare(sql));
+        };
+      if (key === "batch" && batches)
+        return async (statements: D1PreparedStatement[]) => {
+          const results = await target.batch(statements);
+          if (!fired && statements.some((statement) => matches(queries.get(statement) ?? "", "batch"))) {
+            fired = true;
+            await compete();
+          }
+          return results;
         };
       const value = Reflect.get(target, key, target);
       return typeof value === "function" ? value.bind(target) : value;

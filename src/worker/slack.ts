@@ -2751,9 +2751,10 @@ export async function deliverSlackConnectPrompt(env: Env, payload: Record<string
     `SELECT * FROM slack_installations WHERE id = ? AND generation = ? AND disconnected_at IS NULL
         AND auth_error IS NULL
         AND NOT EXISTS (SELECT 1 FROM slack_authorized_user_links link
-          WHERE link.installation_id = slack_installations.id AND link.slack_user_id = ?)`,
+          WHERE link.installation_id = slack_installations.id AND link.slack_user_id = ?)
+        AND EXISTS (SELECT 1 FROM slack_connect_prompts WHERE ${reservation} AND attempted_at IS NULL)`,
   )
-    .bind(installationId, generation, slackUserId)
+    .bind(installationId, generation, slackUserId, installationId, slackUserId, requestedAt)
     .first<SlackInstallation>();
   if (!installation) return;
   try {
@@ -2784,13 +2785,17 @@ export async function deliverSlackConnectPrompt(env: Env, payload: Record<string
       },
       {
         beforeDispatch: async () => {
-          await onReservation(
-            `UPDATE slack_connect_prompts SET attempted_at = unixepoch('subsec') * 1000 WHERE ${reservation}`,
+          const attempt = await onReservation(
+            `UPDATE slack_connect_prompts SET attempted_at = unixepoch('subsec') * 1000
+              WHERE ${reservation} AND attempted_at IS NULL`,
           );
+          // Another run of this request is sending the invitation.
+          if (!attempt.meta.changes) throw new DeliveryInProgressError();
         },
       },
     );
   } catch (error) {
+    if (error instanceof DeliveryInProgressError) return;
     const visible = error instanceof SlackApiError && error.method === "chat.unfurl";
     const rejected = definiteSlackRejection(error);
     if (rejected) await onReservation(`DELETE FROM slack_connect_prompts WHERE ${reservation}`);

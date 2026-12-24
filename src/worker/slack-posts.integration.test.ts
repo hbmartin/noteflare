@@ -429,12 +429,25 @@ describe("connection invitation", () => {
     replies["chat.unfurl"] = "lost";
     await deliver();
     expect(sent("chat.unfurl")).toHaveLength(1);
+    // The queue can deliver the same request again.
+    delete replies["chat.unfurl"];
+    await deliver();
+    expect(sent("chat.unfurl")).toHaveLength(1);
     expect(await waiting()).not.toBeNull();
+  });
 
-    // A definite rejection showed nothing, so the member's next link can still invite them.
+  it("sends one invitation when the same request runs twice at once", async () => {
+    await handleSlackEvent(runtime(), link("page", "Ev-twice"));
+    await Promise.all([deliver(), deliver()]);
+    expect(sent("users.info")).toHaveLength(2);
+    expect(sent("chat.unfurl")).toHaveLength(1);
+  });
+
+  it("frees the week when Slack definitely refuses an invitation", async () => {
+    await handleSlackEvent(runtime(), link("page", "Ev-refused"));
     replies["chat.unfurl"] = { ok: false, error: "cannot_unfurl_url" };
     await deliver();
-    expect(await waiting()).toBeNull();
+    expect(await env.DB.prepare(`SELECT 1 FROM slack_connect_prompts`).first()).toBeNull();
   });
 
   it("frees the week when an invitation expires unsent, but not when it may already be showing", async () => {
@@ -483,14 +496,18 @@ describe("page previews", () => {
   it("never shows text from before a private page was opened up", async () => {
     await env.DB.prepare(`UPDATE pages SET plain_text = 'Salary list' WHERE id = 'secret'`).run();
     const bindings = runtime();
+    let opened = 0;
+    // Lands between reading the text and checking access, wherever those are two reads.
     bindings.DB = afterD1(
       env.DB,
       (sql) => sql.includes("p.plain_text"),
       async () => {
-        await env.DB.prepare(
+        const change = await env.DB.prepare(
           `UPDATE pages SET plain_text = 'Nothing here', space_id = 'workspace-general', position = 'a9' WHERE id = 'secret'`,
         ).run();
+        opened = change.meta.changes;
       },
+      { batches: true },
     );
     await handleSlackEvent(bindings, {
       type: "event_callback",
@@ -505,6 +522,7 @@ describe("page previews", () => {
       },
     });
     const stored = await env.DB.prepare(`SELECT unfurls_json FROM slack_unfurls`).all<{ unfurls_json: string }>();
+    expect(opened).toBeGreaterThan(0);
     expect(JSON.stringify(stored.results)).not.toContain("Salary list");
   });
 
