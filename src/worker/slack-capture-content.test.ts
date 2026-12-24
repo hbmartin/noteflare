@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { captureMarkdown, MAX_CAPTURE_MARKDOWN_BYTES, MAX_CAPTURE_MESSAGES } from "./slack-capture-content";
+import {
+  captureMarkdown,
+  captureMemberIds,
+  captureTitle,
+  MAX_CAPTURE_MARKDOWN_BYTES,
+  MAX_CAPTURE_MESSAGES,
+  MAX_CAPTURE_NAME_LOOKUPS,
+  slackDisplayName,
+} from "./slack-capture-content";
 import { markdownToDocument } from "../shared/import-content";
 import type { ProseMirrorJson } from "../shared/types";
 
@@ -31,7 +39,7 @@ describe("Slack capture Markdown", () => {
       ],
     });
     expect(markdown).toContain("# Launch decision");
-    expect(markdown).toContain("2026-09-29T12:00:00.000Z");
+    expect(markdown).toContain("Captured from Slack on Sep 29, 2026, 12:00 PM UTC");
     expect(markdown).toContain("[View source](<https://workspace.slack.com/archives/C123/p1700000000000001>)");
     expect(markdown).toContain("[the plan](<https://example.com/path>)");
     expect(markdown).toContain("@Slack member");
@@ -135,8 +143,8 @@ describe("Slack capture Markdown", () => {
     expect(text).toEqual([
       "Launch decision",
       "Slack source",
-      "Captured from Slack on 2026-09-29T12:00:00.000Z. View source",
-      "UOWNER label · 1700000000.000001",
+      "Captured from Slack on Sep 29, 2026, 12:00 PM UTC. View source",
+      "Slack member · Nov 14, 2023, 10:13 PM UTC",
       "Ship the plan & tell @Slack member",
       "Attachment: Plan draft",
       "Attachment: Notes draft",
@@ -156,14 +164,61 @@ describe("Slack capture Markdown", () => {
       messages: [
         {
           ts: input.messages[0]!.ts,
-          bot_id: " BOT\r\n\tLABEL ",
+          bot_id: "B123",
+          bot_profile: { name: " Deploy\r\n\tbot " },
           text: "First message line\nSecond message line\n\n<https://example.com| label\rwith\ttabs >",
         },
       ],
     });
     expect(markdown).toContain("First description line\nSecond description line\n\nAnother paragraph");
-    expect(markdown).toContain("### BOT LABEL · 1700000000.000001");
+    expect(markdown).toContain("### Deploy bot · Nov 14, 2023, 10:13 PM UTC");
     expect(markdown).toContain("First message line\nSecond message line\n\n[label with tabs](<https://example.com/>)");
+  });
+
+  it("shows names and local times instead of member IDs and raw timestamps", () => {
+    const markdown = captureMarkdown({
+      ...input,
+      names: new Map([
+        ["UOWNER", "Ada *Lovelace*"],
+        ["UOTHER", "Grace"],
+      ]),
+      timeZone: "America/Los_Angeles",
+    });
+    expect(markdown).toContain("### Ada \\*Lovelace\\* · Nov 14, 2023, 2:13 PM PST");
+    expect(markdown).toContain("tell @Grace");
+    expect(markdown).not.toMatch(/UOWNER|UOTHER|1700000000\.000001/);
+  });
+
+  it("falls back to UTC for a time zone this runtime does not know", () => {
+    expect(captureMarkdown({ ...input, timeZone: "Not/AZone" })).toContain("10:13 PM UTC");
+  });
+
+  it("looks up each author before mentions and stops at the cap", () => {
+    const messages = [
+      { ts: "1", user: "U1", text: "<@U3> and <@U4|grace>" },
+      { ts: "2", user: "U2", text: "<@U1>" },
+      { ts: "3", bot_id: "B1" },
+    ];
+    expect(captureMemberIds(messages)).toEqual(["U1", "U2", "U3", "U4"]);
+    expect(captureMemberIds(Array.from({ length: 80 }, (_, index) => ({ ts: "1", user: `U${index}` })))).toHaveLength(
+      MAX_CAPTURE_NAME_LOOKUPS,
+    );
+  });
+
+  it("prefers the display name people see in Slack", () => {
+    expect(slackDisplayName({ id: "U1", name: "ada.l", real_name: "Ada L", profile: { display_name: "ada" } })).toBe(
+      "ada",
+    );
+    expect(slackDisplayName({ id: "U1", name: "ada.l", profile: { display_name: "", real_name: "Ada L" } })).toBe(
+      "Ada L",
+    );
+    expect(slackDisplayName(undefined)).toBe("");
+  });
+
+  it("suggests a title without Slack markup", () => {
+    expect(captureTitle("<!here> <@U1> ship <https://example.com/plan|the plan> in <#C1|launch>\n&amp; tell me")).toBe(
+      "@here @Slack member ship the plan in #launch & tell me",
+    );
   });
 
   it("keeps the user's description separate from attributed Slack messages", () => {

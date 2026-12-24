@@ -70,6 +70,58 @@ describe("SlackSettings", () => {
     expect(connect).toBeEnabled();
   });
 
+  it("sends a test message and explains why the last one failed", async () => {
+    const connected = {
+      available: true,
+      baseUrl: "https://notes.example.com",
+      installation: { connected: true, capabilities: { identity: { available: true } } },
+      identity: {
+        state: "verified",
+        slackUserId: "U1",
+        verifiedAt: 1,
+        messageFailure: { message: "The Messages tab is off in the Slack app.", failedAt: 1 },
+      },
+    };
+    let healthy = false;
+    vi.mocked(api).mockImplementation(async (path) => {
+      if (path === "/api/slack/test-message") {
+        healthy = true;
+        return { ok: true };
+      }
+      return healthy ? { ...connected, identity: { ...connected.identity, messageFailure: null } } : connected;
+    });
+    render(<SlackSettings owner={false} spaces={[space]} pages={[page]} />);
+    expect(await screen.findByText(/The Messages tab is off in the Slack app/)).toBeInTheDocument();
+    expect(screen.queryByText("Slack app manifest")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Send me a test message" }));
+    expect(await screen.findByText(/Test message sent/)).toBeInTheDocument();
+    expect(api).toHaveBeenCalledWith("/api/slack/test-message", { method: "POST" });
+    await waitFor(() => expect(screen.queryByText(/The Messages tab is off/)).not.toBeInTheDocument());
+  });
+
+  it("gives owners a manifest for this installation's address", async () => {
+    const writeText = vi.fn(async (_text: string) => undefined);
+    vi.stubGlobal("navigator", Object.assign(Object.create(navigator), { clipboard: { writeText } }));
+    vi.mocked(api).mockImplementation(async (path) =>
+      path === "/api/slack/channels"
+        ? { subscriptions: [] }
+        : {
+            available: true,
+            baseUrl: "https://notes.example.org",
+            installation: null,
+            identity: { state: "unlinked" },
+          },
+    );
+    render(<SlackSettings owner spaces={[space]} pages={[page]} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Copy app manifest", hidden: true }));
+    expect(await screen.findByText(/Manifest copied/)).toBeInTheDocument();
+    expect(writeText.mock.calls[0]![0]).toContain("https://notes.example.org/api/slack/events");
+    writeText.mockRejectedValueOnce(new Error("denied"));
+    fireEvent.click(screen.getByRole("button", { name: "Copy app manifest", hidden: true }));
+    expect(await screen.findByText(/could not be copied/)).toBeInTheDocument();
+    vi.unstubAllGlobals();
+  });
+
   it("shows the required security step when the server denies linking", async () => {
     vi.mocked(api).mockResolvedValue({
       available: true,

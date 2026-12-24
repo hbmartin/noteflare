@@ -18,13 +18,15 @@ import type {
   SlackChannelSubscription,
   SlackStatus,
 } from "../shared/types";
+import { SLACK_BOT_SCOPES } from "../shared/slack-manifest";
 import { tracing } from "cloudflare:workers";
 import { bytesToBase64Url, constantTimeEqual, hmacSha256 } from "../shared/security";
 import type { Env, MemberContext } from "./env";
 import { HttpError } from "./http";
 import { DeliveryInProgressError } from "./delivery-claim";
 import { publishSlackOutbox } from "./slack-outbox";
-import { safeSlackText, unfurlBlocks } from "./slack-blocks";
+import { pageCardBlocks, sharedPageBlocks } from "./slack-blocks";
+import { slackPageCard } from "./slack-page-card";
 import { currentObservabilityContext, logger, recordMetric, traced } from "./observability";
 
 import {
@@ -44,20 +46,6 @@ export { SLACK_REDRIVE_STALE_MS } from "./slack-outbox";
 
 const OAUTH_STATE_TTL_MS = 10 * 60_000;
 const REQUEST_WINDOW_SECONDS = 5 * 60;
-const SLACK_BOT_SCOPES = [
-  "commands",
-  "chat:write",
-  "links:read",
-  "links:write",
-  "channels:read",
-  "channels:history",
-  "groups:read",
-  "groups:history",
-  "users:read",
-  "reactions:read",
-  "files:write",
-] as const;
-
 const SLACK_CAPABILITY_SCOPES: Record<SlackCapability, readonly string[]> = {
   search: ["commands"],
   unfurls: ["links:read", "links:write"],
@@ -103,8 +91,10 @@ export type SlackEventPayload = {
     bot_id?: unknown;
     app_id?: unknown;
     channel_type?: unknown;
+    source?: unknown;
     links?: Array<{ url?: unknown }>;
   };
+  is_ext_shared_channel?: unknown;
 };
 
 export type SlackInteractionPayload = {
@@ -263,6 +253,10 @@ export type SlackUser = {
   is_restricted?: boolean;
   is_ultra_restricted?: boolean;
   is_stranger?: boolean;
+  name?: string;
+  real_name?: string;
+  tz?: string;
+  profile?: { display_name?: string; real_name?: string };
 };
 
 export type SlackApiContracts = {
@@ -356,10 +350,20 @@ export type SlackApiContracts = {
     output: { channel: string; ts: string; message?: { ts?: string } };
   };
   "chat.unfurl": {
-    input: { channel: string; ts: string; unfurls: Record<string, unknown> };
+    input: {
+      channel: string;
+      ts: string;
+      unfurls: Record<string, unknown>;
+      user_auth_required?: boolean;
+      user_auth_message?: string;
+    };
     output: Record<string, never>;
   };
   "views.open": {
+    input: { trigger_id: string; view: Record<string, unknown> };
+    output: { view: { id: string; hash?: string } };
+  };
+  "views.push": {
     input: { trigger_id: string; view: Record<string, unknown> };
     output: { view: { id: string; hash?: string } };
   };
@@ -377,6 +381,8 @@ export type SlackHistoryMessage = {
   ts: string;
   user?: string;
   bot_id?: string;
+  username?: string;
+  bot_profile?: { name?: string };
   thread_ts?: string;
   text?: string;
   subtype?: string;
@@ -786,6 +792,15 @@ export async function disconnectSlack(env: Env, member: MemberContext) {
     .run();
 }
 
+function slackMessageFailureText(code: string) {
+  if (code === "messages_tab_disabled")
+    return "Slack blocks direct messages because the app's Messages tab is off. To fix it, an owner copies the app manifest from NoteFlare's Slack settings into the Slack app.";
+  if (code === "missing_scope") return "Slack needs permission to send messages. Ask an owner to reauthorize Slack.";
+  if (["user_not_found", "channel_not_found", "user_disabled", "is_inactive"].includes(code))
+    return "Slack could not find your account. Disconnect your Slack identity, then connect it again.";
+  return `Slack rejected the message (${code}). Ask an owner to check the Slack app.`;
+}
+
 export async function slackWorkspaceStatus(env: Env, member: MemberContext) {
   const installation = await env.DB.prepare(
     `SELECT id, team_id, team_name, bot_user_id, scopes, disconnected_at, created_at, updated_at, auth_error, auth_error_at,file_scope_error_revision,
@@ -808,6 +823,16 @@ export async function slackWorkspaceStatus(env: Env, member: MemberContext) {
       scope_work_paused: number;
       file_scope_error_revision: number | null;
     }>();
+  const messageFailure = installation
+    ? await env.DB.prepare(
+        `SELECT failure.error, failure.failed_at FROM slack_dm_failures failure
+          WHERE failure.installation_id = ? AND failure.user_id = ?
+            AND failure.failed_at > coalesce((SELECT max(slack_at) FROM notifications
+              WHERE workspace_id = ? AND user_id = failure.user_id), 0)`,
+      )
+        .bind(installation.id, member.user.id, member.workspace.id)
+        .first<{ error: string; failed_at: number }>()
+    : null;
   const link = installation
     ? await env.DB.prepare(
         `SELECT slack_user_id, verified_at,
@@ -826,6 +851,7 @@ export async function slackWorkspaceStatus(env: Env, member: MemberContext) {
   const identityState = link ? "verified" : "unlinked";
   return {
     ...slackConfigurationStatus(env),
+    baseUrl: new URL(env.BETTER_AUTH_URL).origin,
     round2: {
       channels: env.SLACK_CHANNEL_VALIDATION_ENABLED === "true",
       shares: env.SLACK_SHARE_REFRESH_ENABLED === "true",
@@ -869,6 +895,10 @@ export async function slackWorkspaceStatus(env: Env, member: MemberContext) {
       verifiedAt: link?.verified_at ?? null,
       accessAuthorized: !!link?.access_authorized,
       reauthorizationRequired: Boolean(link && !link.access_authorized),
+      messageFailure:
+        link && messageFailure
+          ? { message: slackMessageFailureText(messageFailure.error), failedAt: messageFailure.failed_at }
+          : null,
     },
     reauthorization: {
       required: Boolean(
@@ -2243,6 +2273,49 @@ export async function preparePersonalSlackNotification(
   return { userId, installation, token };
 }
 
+/** Settings shows the latest rejection until a later message arrives. */
+function recordPersonalSlackFailure(env: Env, installationId: string, userId: string, code: string) {
+  return env.DB.prepare(
+    `INSERT INTO slack_dm_failures (installation_id, user_id, error, failed_at) VALUES (?, ?, ?, ?)
+      ON CONFLICT(installation_id, user_id) DO UPDATE SET error = excluded.error, failed_at = excluded.failed_at`,
+  )
+    .bind(installationId, userId, code, Date.now())
+    .run();
+}
+
+/** Sends the member one message on request, so they can check delivery without waiting for a notification. */
+export async function sendSlackTestMessage(env: Env, member: MemberContext) {
+  const settings = `${new URL(env.BETTER_AUTH_URL).origin}/?view=settings`;
+  const text =
+    "NoteFlare can send you messages here. Mentions, replies, assignments, and reminders will arrive in this conversation.";
+  let sent;
+  try {
+    sent = await sendPersonalSlackNotification(env, member.user.id, member.workspace.id, text, "", {
+      escaped: true,
+      sections: [`${text}\n<${settings}|Change notification settings>`],
+    });
+  } catch (error) {
+    if (error instanceof SlackRateLimitError)
+      throw new HttpError(429, "slack_rate_limited", "Slack is busy. Wait a minute, then try again.");
+    if (definiteSlackRejection(error))
+      throw new HttpError(409, "slack_message_rejected", slackMessageFailureText(error.code));
+    if (error instanceof SlackApiError || error instanceof SlackInstallationAuthError)
+      throw new HttpError(
+        503,
+        "slack_message_unconfirmed",
+        "Slack did not confirm the message. Check Slack, then try again.",
+      );
+    throw error;
+  }
+  if (!sent) throw new HttpError(409, "slack_identity_required", "Connect your Slack identity first.");
+  await env.DB.prepare(
+    `DELETE FROM slack_dm_failures WHERE user_id = ? AND installation_id IN
+      (SELECT id FROM slack_installations WHERE workspace_id = ?)`,
+  )
+    .bind(member.user.id, member.workspace.id)
+    .run();
+}
+
 export async function sendPersonalSlackNotification(
   env: Env,
   userId: string,
@@ -2317,6 +2390,18 @@ export async function sendPersonalSlackNotification(
         );
         throw new SlackInstallationHealthPersistenceError(error, secondary);
       }
+    } else if (definiteSlackRejection(error)) {
+      try {
+        await recordPersonalSlackFailure(env, row.id, userId, error.code);
+      } catch (secondary) {
+        logger.error(
+          "slack.personal.failure_record_failed",
+          "slack",
+          "Could not record a rejected personal Slack message.",
+          { userId, workspaceId, installationId: row.id },
+          secondary,
+        );
+      }
     }
     throw error;
   }
@@ -2375,9 +2460,22 @@ export async function handleSlackEvent(env: Env, payload: SlackEventPayload) {
   ) {
     return { ok: true };
   }
+  // Composer drafts have no message to attach a preview to. Slack sends the event again once posted.
+  if (payload.event.source === "composer") return { ok: true };
   const member = await linkedMember(env, payload.team_id, payload.event.user);
   const installation = await activeInstallation(env, payload.team_id);
-  if (!member || !installation) return { ok: true };
+  if (!installation) return { ok: true };
+  if (!member) {
+    if (payload.is_ext_shared_channel !== true)
+      await queueSlackConnectPrompt(env, installation, {
+        eventId: typeof payload.event_id === "string" ? payload.event_id : crypto.randomUUID(),
+        slackUserId: payload.event.user,
+        channelId: payload.event.channel,
+        messageTs: payload.event.message_ts,
+        links: payload.event.links ?? [],
+      });
+    return { ok: true };
+  }
   const unfurls: Record<string, unknown> = {};
   const shareReferences: D1PreparedStatement[] = [];
   const notesOrigin = new URL(env.BETTER_AUTH_URL).origin;
@@ -2403,8 +2501,7 @@ export async function handleSlackEvent(env: Env, payload: SlackEventPayload) {
     }
     if (!pageId) continue;
     const page = await env.DB.prepare(
-      `SELECT p.id, p.title, p.kind, p.plain_text, p.space_id, s.name space_name, s.visibility,
-              ${spaceVisibleSql()} accessible,
+      `SELECT p.id, p.kind, s.visibility, ${spaceVisibleSql()} accessible,
               EXISTS (SELECT 1 FROM slack_channel_subscriptions subscription
                 WHERE subscription.installation_id = ? AND subscription.channel_id = ?
                   AND subscription.space_id = p.space_id AND (subscription.page_id IS NULL OR subscription.page_id = p.id)) mapped,
@@ -2428,11 +2525,7 @@ export async function handleSlackEvent(env: Env, payload: SlackEventPayload) {
       )
       .first<{
         id: string;
-        title: string;
         kind: string;
-        plain_text: string;
-        space_id: string;
-        space_name: string;
         visibility: string;
         accessible: number;
         mapped: number;
@@ -2440,23 +2533,14 @@ export async function handleSlackEvent(env: Env, payload: SlackEventPayload) {
       }>();
     if (!page?.accessible || (page.visibility === "private" && !payload.event.channel.startsWith("D") && !page.mapped))
       continue;
+    const card = await slackPageCard(env, member.workspace.id, page.id);
+    if (!card) continue;
     if (
       env.SLACK_SHARE_REFRESH_ENABLED !== "true" ||
       !page.actionable ||
       !/^[CG][A-Z0-9]+$/.test(payload.event.channel)
     ) {
-      unfurls[link.url] = {
-        blocks: [
-          {
-            type: "section",
-            text: {
-              type: "mrkdwn",
-              verbatim: true,
-              text: `*${safeSlackText(page.title, 200)}*\n${safeSlackText(page.plain_text || `A page in ${page.space_name}`, 240)}`,
-            },
-          },
-        ],
-      };
+      unfurls[link.url] = { blocks: pageCardBlocks(card, { url: link.url }) };
       continue;
     }
     const existingReference = await env.DB.prepare(
@@ -2495,26 +2579,13 @@ export async function handleSlackEvent(env: Env, payload: SlackEventPayload) {
       ),
     );
     unfurls[link.url] = {
-      blocks: unfurlBlocks({
-        title: page.title,
-        excerpt: page.plain_text || `A page in ${page.space_name}`,
+      blocks: sharedPageBlocks(card, {
+        url: link.url,
+        pageUrl: `${notesOrigin}/?page=${encodeURIComponent(page.id)}`,
         referenceId,
-        shareActive: pinnedShare ? pinnedShare.revoked_at === null : Boolean(activeShare),
+        share: pinnedShare ? (pinnedShare.revoked_at === null ? "active" : "revoked") : activeShare ? "active" : "none",
       }),
     };
-    if (pinnedShare?.revoked_at !== null && pinnedShare)
-      unfurls[link.url] = {
-        blocks: [
-          {
-            type: "section",
-            text: {
-              type: "mrkdwn",
-              verbatim: true,
-              text: `*${safeSlackText(page.title, 200)}*\nPublic access was revoked.`,
-            },
-          },
-        ],
-      };
   }
   if (Object.keys(unfurls).length) {
     const id = typeof payload.event_id === "string" && payload.event_id ? payload.event_id : crypto.randomUUID();
@@ -2578,6 +2649,121 @@ export async function handleSlackEvent(env: Env, payload: SlackEventPayload) {
     }
   }
   return { ok: true };
+}
+
+const CONNECT_PROMPT_INTERVAL_MS = 7 * 86_400_000;
+const CONNECT_PROMPT_EXPIRY_MS = 10 * 60_000;
+
+/**
+ * Invites an unconnected member to connect. The decision uses only the shape of the link, so the prompt
+ * never reveals whether a page exists or who can read it.
+ */
+async function queueSlackConnectPrompt(
+  env: Env,
+  installation: SlackInstallation,
+  input: {
+    eventId: string;
+    slackUserId: string;
+    channelId: string;
+    messageTs: string;
+    links: ReadonlyArray<{ url?: unknown }>;
+  },
+) {
+  const notesOrigin = new URL(env.BETTER_AUTH_URL).origin;
+  const pageLink = input.links.some((link) => {
+    try {
+      const url = new URL(String(link.url));
+      return url.origin === notesOrigin && Boolean(url.searchParams.get("page"));
+    } catch {
+      return false;
+    }
+  });
+  if (!pageLink) return;
+  const now = Date.now();
+  await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO slack_connect_prompts (installation_id, slack_user_id, prompted_at) VALUES (?, ?, ?)
+        ON CONFLICT(installation_id, slack_user_id) DO UPDATE SET prompted_at = excluded.prompted_at
+        WHERE prompted_at <= ?`,
+    ).bind(installation.id, input.slackUserId, now, now - CONNECT_PROMPT_INTERVAL_MS),
+    env.DB.prepare(
+      `INSERT OR IGNORE INTO outbox (id, workspace_id, topic, payload_json, available_at, created_at)
+       SELECT ?, ?, 'slack_connect_prompt', ?, ?, ? FROM slack_connect_prompts
+        WHERE installation_id = ? AND slack_user_id = ? AND prompted_at = ?`,
+    ).bind(
+      `outbox:slack-connect:${input.eventId}`,
+      installation.workspace_id,
+      JSON.stringify({
+        installationId: installation.id,
+        generation: installation.generation,
+        slackUserId: input.slackUserId,
+        channelId: input.channelId,
+        messageTs: input.messageTs,
+        requestedAt: now,
+      }),
+      now,
+      now,
+      installation.id,
+      input.slackUserId,
+      now,
+    ),
+  ]);
+}
+
+export async function deliverSlackConnectPrompt(env: Env, payload: Record<string, unknown>) {
+  const { installationId, generation, slackUserId, channelId, messageTs, requestedAt } = payload;
+  if (
+    typeof installationId !== "string" ||
+    typeof generation !== "number" ||
+    typeof slackUserId !== "string" ||
+    typeof channelId !== "string" ||
+    typeof messageTs !== "string" ||
+    typeof requestedAt !== "number" ||
+    requestedAt <= Date.now() - CONNECT_PROMPT_EXPIRY_MS
+  )
+    return;
+  const installation = await env.DB.prepare(
+    `SELECT * FROM slack_installations WHERE id = ? AND generation = ? AND disconnected_at IS NULL
+        AND auth_error IS NULL
+        AND NOT EXISTS (SELECT 1 FROM slack_authorized_user_links link
+          WHERE link.installation_id = slack_installations.id AND link.slack_user_id = ?)`,
+  )
+    .bind(installationId, generation, slackUserId)
+    .first<SlackInstallation>();
+  if (!installation) return;
+  try {
+    const { user } = await slackApi(env, installation, "users.info", { user: slackUserId });
+    // These accounts cannot connect, so an invitation would lead nowhere.
+    if (
+      !user ||
+      user.team_id !== installation.team_id ||
+      user.deleted ||
+      user.is_bot ||
+      user.is_app_user ||
+      user.is_restricted ||
+      user.is_ultra_restricted ||
+      user.is_stranger
+    )
+      return;
+    const settings = `${new URL(env.BETTER_AUTH_URL).origin}/?view=settings`;
+    await slackApi(env, installation, "chat.unfurl", {
+      channel: channelId,
+      ts: messageTs,
+      unfurls: {},
+      user_auth_required: true,
+      user_auth_message: `<${settings}|Connect your Slack account in NoteFlare Settings> to show previews of the pages you can open and to search NoteFlare from Slack.`,
+    });
+  } catch (error) {
+    if (error instanceof SlackRateLimitError || slackTokenPreparationFailure(error)) throw error;
+    // An invitation is optional and may already be visible, so it is never repeated.
+    logger.warn(
+      "slack.connect_prompt.failed",
+      "slack",
+      "A Slack connection invitation was not confirmed.",
+      { installationId, code: error instanceof SlackApiError ? error.code : "unexpected" },
+      error,
+    );
+  }
 }
 
 async function retireSlackUnfurl(

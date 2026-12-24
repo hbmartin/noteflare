@@ -588,11 +588,18 @@ describe("deployment targets and portable configuration", () => {
       "OFFLINE_EDITING_ENABLED",
       "BLOCK_LINKS_ENABLED",
       "LIVE_DIAGRAM_EMBEDS_ENABLED",
-      "DIFF_DIGESTS_ENABLED",
     ]) {
       expect(root.vars[key]).toBe("true");
       expect(legacy.vars[key]).toBe("false");
     }
+    for (const key of [
+      "DIFF_DIGESTS_ENABLED",
+      "WORKSPACE_ACTIVITY_ENABLED",
+      "SLACK_CHANNEL_VALIDATION_ENABLED",
+      "SLACK_SHARE_REFRESH_ENABLED",
+      "SLACK_RICH_DIGESTS_ENABLED",
+    ])
+      expect(legacy.vars[key]).toBe("true");
     expect(root.vars.NOTION_MARKDOWN_WRITES_ENABLED).toBe("false");
     const overrides = portableOverrides(
       root,

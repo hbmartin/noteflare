@@ -113,7 +113,8 @@ Shared schema and queue wiring support the four increments; deployment verificat
 each.
 
 Release controls are `WORKSPACE_ACTIVITY_ENABLED`, `SLACK_CHANNEL_VALIDATION_ENABLED`,
-`SLACK_SHARE_REFRESH_ENABLED` and `SLACK_RICH_DIGESTS_ENABLED`, initially off in production. Before activating strict
+`SLACK_SHARE_REFRESH_ENABLED` and `SLACK_RICH_DIGESTS_ENABLED`. All four are on in production; the live exit matrix
+remains unverified. For another installation, before activating strict
 validation, an owner runs `POST /api/slack/channels/validate` for a read-only backfill report and resolves rejected
 channels/scopes. Configure the timezone before schedule migration, then call owner-only `POST /api/slack/configuration/sync` and check its result. Scheduled maintenance also synchronizes configuration. Sign-in and Slack acknowledgments do not perform configuration writes. Enable workspace activity and strict validation
 before rich digests. Share refresh can be enabled separately. Turning rich digests off removes image rendering while

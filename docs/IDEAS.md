@@ -69,7 +69,7 @@ Each stage is independently shippable and each one is visible to users.
 
 ### Navigation, search, structure
 
-23. **"Recently visited" and an Updates feed (S).** _Status: Partial — per-user recent pages implemented. The Activity/Open work feed is implemented behind `WORKSPACE_ACTIVITY_ENABLED`; production flag off._ `ActivitiesTray` today is background-job status, not activity. A per-user recents list (client-side is fine) plus a workspace "what changed" feed from `document_projections` timestamps.
+23. **"Recently visited" and an Updates feed (S).** _Status: Partial — per-user recent pages implemented. The Activity/Open work feed is implemented behind `WORKSPACE_ACTIVITY_ENABLED`; production flag on._ `ActivitiesTray` today is background-job status, not activity. A per-user recents list (client-side is fine) plus a workspace "what changed" feed from `document_projections` timestamps.
 24. **Search operators (S).** _Status: Open — search has dropdown filters persisted in the URL, but no `in:`/`by:` operators and no saved searches._ The search API already takes space/kind/author/date filters; expose them as `in:`, `by:`, `tag:`, `kind:`, `before:`/`after:` in the query box, and let people save searches.
 25. **Typo tolerance (M).** _Status: Open._ BM25 over FTS5 has none. Add a second FTS5 index with the trigram tokenizer for fallback matching when the main query returns nothing, plus prefix matching on titles.
 26. **Sidebar drag-and-drop with drop-into (M).** _Status: Partial — pointer drag-and-drop before, after, and inside works (`WorkspaceTree.tsx`). Multi-select and drag-to-favorite are open._ Fractional indexing and the move API exist; the alt+arrow keyboard path is already tested. Pointer DnD with nesting, multi-select, and drag-to-favorite.

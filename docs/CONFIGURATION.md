@@ -328,7 +328,12 @@ Unapplied buttons expire after ten minutes.
 ## Interactive Slack workspace
 
 `/notes <query>` opens a search modal with space, tag, page-kind, and archive filters. Search and pagination
-show ten currently accessible results at a time. The Slack App Home Mentions tab shows ten mentions per page,
+show ten currently accessible results at a time. Search matches meaning as well as words when
+`SEMANTIC_SEARCH_ENABLED` is on. A ranked result set lasts five minutes; paging after that restarts from the first page
+and says so. **Share** on a result posts its page card to an internal channel that both the member and the bot belong
+to, with an optional note. Pages in private spaces can go only to channels mapped to that space or page. Access is
+checked again before posting, a share older than ten minutes is dropped, and `slack_posts` holds the receipt used to
+find a post whose response was lost. The Slack App Home Mentions tab shows ten mentions per page,
 with unread state and a **Mark inbox read** action. Opening Home starts a fresh inbox snapshot; Next and Previous
 continue within that snapshot. Configure the manifest's interactivity **Options Load URL** alongside its Request URL
 to load Space and Tags options. Members must verify their Slack identity from NoteFlare Settings
@@ -350,6 +355,14 @@ or view the current public share from a supported root or mapped page unfurl. Th
 ephemeral to the acting user while they are active in Slack; an uncertain send is never blindly reposted. These actions
 recheck current identity, membership, mapping, and page permissions when delayed work runs; old buttons and
 saved modal state do not grant access. Owners may create a replacement share privately from a revoked pinned reference; its old public URL stays revoked.
+
+Page links posted in Slack show the space, kind, last editor, and, for tasks, status, assignee, and due date. When
+someone without a connected account posts a NoteFlare page link, Slack privately invites them to connect, at most once a
+week. The invitation reads the same whether or not the page exists, and is not sent to guests, bots, or people in
+channels shared with another organization.
+
+Captured threads use Slack display names and the capturing member's time zone. NoteFlare reads up to 50 profiles per
+capture through `users:read`; any it cannot read appear as “Slack member.”
 
 Before first Slack deployment, apply all forward migrations through `0079_slack_verified_recovery.sql` and
 configure `SLACK_DIGEST_DEFAULT_TIMEZONE` for new mappings. Follow the

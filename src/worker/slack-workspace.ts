@@ -16,7 +16,7 @@ import { HttpError } from "./http";
 import { mentionsInbox, type MentionCursor } from "./mentions-inbox";
 import { pageForMember } from "./page-access";
 import { memberPageVisibleSql, pageStateSql, spaceVisibleSql } from "./page-visibility";
-import { parseSearchRequest, searchPages } from "./search";
+import { parseSearchRequest, searchWithMode } from "./search";
 import { createShare, getShare } from "./shares";
 import { homeView, searchModal, slackLabel, type SearchModalFilters } from "./slack-blocks";
 import {
@@ -47,6 +47,7 @@ const SEARCH_SESSION_TTL_MS = 24 * 3_600_000;
 const SEARCH_PENDING_LEASE_MS = 30_000;
 const SEARCH_PENDING_ABANDON_MS = 10 * 60_000;
 const SEARCH_PENDING_ATTEMPTS = 5;
+const SEARCH_PAGE_SIZE = 10;
 const SEARCH_ACTIONS = new Set(["noteflare_search_run", "noteflare_search_next", "noteflare_search_previous"]);
 const HOME_ACTIONS = new Set(["noteflare_home_next", "noteflare_home_previous", "noteflare_home_read"]);
 const ROOT_ACTIONS = new Set([
@@ -59,6 +60,7 @@ const ROOT_ACTIONS = new Set([
   "noteflare_share_view",
 ]);
 const UNFURL_ACTIONS = new Set(["noteflare_unfurl_share_create", "noteflare_unfurl_share_view"]);
+const UNFURL_MENU = "noteflare_unfurl_menu";
 
 type Session = {
   id: string;
@@ -81,7 +83,8 @@ type Session = {
   updated_at: number;
 };
 type HomeState = { asOf: number; cursors: Array<MentionCursor | null>; page: number };
-type SearchState = SearchModalFilters;
+// Meaning search pages by cursor. Entry n opens the page of results at offset n * SEARCH_PAGE_SIZE.
+type SearchState = SearchModalFilters & { cursors?: Array<string | null> };
 type ActionInput = {
   actionId: string;
   installationId: string;
@@ -218,9 +221,39 @@ function searchRequest(state: SearchState) {
   for (const tag of state.tagIds ?? []) url.searchParams.append("tag", tag);
   if (state.kind) url.searchParams.set("kind", state.kind);
   if (state.archive) url.searchParams.set("archive", state.archive);
-  url.searchParams.set("limit", "10");
-  url.searchParams.set("offset", String(state.offset));
+  url.searchParams.set("limit", String(SEARCH_PAGE_SIZE));
+  // Meaning search needs words. Without them, keyword search still lists pages that match the filters.
+  if (state.query.trim()) url.searchParams.set("mode", "hybrid");
+  const cursor = state.cursors?.[state.offset / SEARCH_PAGE_SIZE];
+  if (cursor) url.searchParams.set("cursor", cursor);
+  else url.searchParams.set("offset", String(state.offset));
   return parseSearchRequest(url.href);
+}
+
+/** Runs one page of the same search as the app. An expired cursor restarts from fresh first results. */
+async function searchForSlack(env: Env, member: MemberContext, requested: SearchState) {
+  const run = async (state: SearchState) => {
+    const result = await searchWithMode(env, member, searchRequest(state));
+    const { cursors, ...filters } = state;
+    const next: SearchState = result.nextCursor
+      ? {
+          ...filters,
+          cursors: [...(cursors ?? [null]).slice(0, state.offset / SEARCH_PAGE_SIZE + 1), result.nextCursor],
+        }
+      : state;
+    return { result, state: next };
+  };
+  try {
+    return { ...(await run(requested)), notice: undefined };
+  } catch (error) {
+    if (!(error instanceof HttpError && ["search_cursor_expired", "invalid_search_cursor"].includes(error.code)))
+      throw error;
+    const { cursors: _expired, ...filters } = requested;
+    return {
+      ...(await run({ ...filters, offset: 0 })),
+      notice: "That search expired, so these are fresh results from the first page.",
+    };
+  }
 }
 
 export async function openSlackSearch(
@@ -322,7 +355,7 @@ async function reconcileOpenedSearchView(
   return current ?? session;
 }
 
-async function currentInstallation(env: Env, teamId: string) {
+export async function currentInstallation(env: Env, teamId: string) {
   return env.DB.prepare(`SELECT * FROM slack_installations WHERE team_id = ? AND disconnected_at IS NULL`)
     .bind(teamId)
     .first<SlackInstallation>();
@@ -378,7 +411,7 @@ async function suggestions(env: Env, payload: SlackInteractionPayload) {
   return { options: [] };
 }
 
-async function memberForCurrent(
+export async function memberForCurrent(
   env: Env,
   installation: SlackInstallation,
   userId: string,
@@ -403,6 +436,16 @@ async function memberForCurrent(
     workspace: { id: installation.workspace_id, name: row.workspace_name, locationHint: row.location_hint },
     session: { id: "slack-workspace", expiresAt: new Date(Date.now() + 60_000) },
   };
+}
+
+type SlackAction = NonNullable<SlackInteractionPayload["actions"]>[number];
+
+/** Previews offer public sharing in a menu. Resolve the choice to the button action older previews still send. */
+function unfurlMenuAction(action: SlackAction): SlackAction {
+  if (action.action_id !== UNFURL_MENU) return action;
+  const choice = action.selected_option?.value;
+  const [name, value] = typeof choice === "string" ? choice.split(":", 2) : [];
+  return { ...action, action_id: `noteflare_unfurl_${name}`, value };
 }
 
 export async function acceptSlackWorkspaceInteraction(env: Env, payload: SlackInteractionPayload) {
@@ -452,7 +495,7 @@ export async function acceptSlackWorkspaceInteraction(env: Env, payload: SlackIn
     typeof payload.user?.id !== "string"
   )
     return { handled: false };
-  const action = payload.actions[0]!;
+  const action = unfurlMenuAction(payload.actions[0]!);
   const actionId = action.action_id;
   if (typeof actionId !== "string" || typeof action.action_ts !== "string" || !TS.test(action.action_ts))
     return { handled: false };
@@ -488,12 +531,13 @@ export async function acceptSlackWorkspaceInteraction(env: Env, payload: SlackIn
     );
     const current = parseSession(session) as SearchState;
     const chosen = searchFromValues(payload.view?.state?.values, current);
-    const sameFilters = JSON.stringify({ ...current, offset: 0 }) === JSON.stringify(chosen);
+    const { cursors, ...currentFilters } = current;
+    const sameFilters = JSON.stringify({ ...currentFilters, offset: 0 }) === JSON.stringify(chosen);
     const offset =
       actionId === "noteflare_search_next" && sameFilters
-        ? Math.min(1000, current.offset + 10)
+        ? Math.min(1000, current.offset + SEARCH_PAGE_SIZE)
         : actionId === "noteflare_search_previous" && sameFilters
-          ? Math.max(0, current.offset - 10)
+          ? Math.max(0, current.offset - SEARCH_PAGE_SIZE)
           : 0;
     input.sessionId = sessionId;
     input.initialLoading =
@@ -502,7 +546,7 @@ export async function acceptSlackWorkspaceInteraction(env: Env, payload: SlackIn
     input.viewId = payload.view.id;
     if (typeof payload.view.hash === "string") input.viewHash = payload.view.hash;
     if (metadata.sessionId === sessionId && metadata.revision !== null) input.viewRevision = metadata.revision;
-    input.search = { ...chosen, offset };
+    input.search = { ...chosen, offset, ...(offset && cursors ? { cursors } : {}) };
     containerId = payload.view.id;
   } else if (HOME_ACTIONS.has(actionId)) {
     const sessionId = typeof action.value === "string" ? action.value : payload.view?.private_metadata;
@@ -673,7 +717,7 @@ async function deliverSearch(
     if (!rebased.meta.changes) return "deferred";
     row.view_hash = input.viewHash;
   }
-  const state = retryPending
+  let state = retryPending
     ? (JSON.parse(row.pending_state_json!) as SearchState)
     : (input?.search ?? (parseSession(row) as SearchState));
   const expectedHash = row.view_hash;
@@ -682,8 +726,9 @@ async function deliverSearch(
   try {
     const { member, identity } = await verifiedMember(env, installation, row.slack_user_id, input?.identity);
     authorize = slackAccessAuthorization(env, installation, identity);
-    const result = await searchPages(env.DB, member, searchRequest(state));
-    view = searchModal(row.id, state, origin(env), result, undefined, row.revision + 1);
+    const search = await searchForSlack(env, member, state);
+    state = search.state;
+    view = searchModal(row.id, state, origin(env), search.result, undefined, row.revision + 1, search.notice);
   } catch (error) {
     if (error instanceof HttpError && error.code === "slack_identity_required") {
       view = searchModal(
