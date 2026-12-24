@@ -6,6 +6,7 @@ import { pageStateSql } from "./page-visibility";
 import { queryTable, tableRegistry } from "./table-service";
 import { tableActorSignature, type TableActor } from "./table-authority";
 import { formFields, type FormField } from "../shared/public-forms";
+import { formSlackChannels, formSlackProblems, submittedFormSlack } from "./form-slack";
 import { assertSameOrigin, HttpError } from "./http";
 import { sha256Hex, uuidFromHash } from "../shared/import-integrity";
 import { verifyTurnstile } from "./turnstile";
@@ -22,6 +23,7 @@ export type PublicForm = {
   version: number;
   active: number;
   expires_at: number | null;
+  slack_json: string | null;
 };
 function requireFormChallenge(env: Env) {
   if (env.TURNSTILE_ENABLED !== "true" || !env.TURNSTILE_SITE_KEY || !env.TURNSTILE_SECRET_KEY)
@@ -41,16 +43,26 @@ export async function liveForm(env: Env, key: string): Promise<PublicForm | null
 export async function formsSettingsResponse(request: Request, env: Env, pageId: string): Promise<Response> {
   const member = await requireMember(request, env);
   requireOwner(member);
-  await pageForMember(env, member, pageId);
+  const formPage = await pageForMember(env, member, pageId);
   if (env.FORMS_ENABLED !== "true") throw new HttpError(404, "forms_disabled", "Forms are unavailable.");
-  if (request.method === "GET")
+  if (request.method === "GET") {
+    const [forms, slackChannels, problems] = await Promise.all([
+      env.DB.prepare("SELECT * FROM public_forms WHERE page_id=? AND workspace_id=? ORDER BY created_at")
+        .bind(pageId, member.workspace.id)
+        .all<PublicForm>(),
+      formSlackChannels(env, member.workspace.id, formPage),
+      formSlackProblems(env, pageId),
+    ]);
     return Response.json({
-      forms: (
-        await env.DB.prepare("SELECT * FROM public_forms WHERE page_id=? AND workspace_id=? ORDER BY created_at")
-          .bind(pageId, member.workspace.id)
-          .all<PublicForm>()
-      ).results.map((form) => ({ ...form, fields: JSON.parse(form.fields_json), fields_json: undefined })),
+      forms: forms.results.map(({ fields_json, slack_json, ...form }) => ({
+        ...form,
+        fields: JSON.parse(fields_json),
+        slack: slack_json ? JSON.parse(slack_json) : null,
+        slackProblem: slack_json ? (problems.get(form.id) ?? null) : null,
+      })),
+      slackChannels,
     });
+  }
   assertSameOrigin(request, env.BETTER_AUTH_URL);
   const input = await publicJson(request, 128 * 1024);
   if (input.active === true) requireFormChallenge(env);
@@ -79,6 +91,7 @@ export async function formsSettingsResponse(request: Request, env: Env, pageId: 
   if (input.id && !existing) throw new HttpError(404, "form_not_found", "Form not found.");
   if (existing && input.version !== existing.version)
     throw new HttpError(409, "form_changed", "Reload the form settings.");
+  const slack = await submittedFormSlack(env, input.slack, { page, columns: table.columns, fields, existing });
   const title = String(input.title ?? "")
     .trim()
     .slice(0, 200);
@@ -107,13 +120,14 @@ export async function formsSettingsResponse(request: Request, env: Env, pageId: 
     now = Date.now();
   const result = existing
     ? await env.DB.prepare(
-        `UPDATE public_forms SET title=?,description=?,success_message=?,fields_json=?,active=?,expires_at=?,version=version+1,updated_at=? WHERE id=? AND version=?`,
+        `UPDATE public_forms SET title=?,description=?,success_message=?,fields_json=?,slack_json=?,active=?,expires_at=?,version=version+1,updated_at=? WHERE id=? AND version=?`,
       )
         .bind(
           title,
           String(input.description ?? "").slice(0, 4000),
           String(input.successMessage ?? "Thank you. Your response was received.").slice(0, 1000),
           JSON.stringify(fields),
+          slack,
           Number(input.active === true),
           expires,
           now,
@@ -122,7 +136,7 @@ export async function formsSettingsResponse(request: Request, env: Env, pageId: 
         )
         .run()
     : await env.DB.prepare(
-        `INSERT INTO public_forms(id,workspace_id,page_id,url_key,title,description,success_message,fields_json,active,expires_at,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        `INSERT INTO public_forms(id,workspace_id,page_id,url_key,title,description,success_message,fields_json,slack_json,active,expires_at,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       )
         .bind(
           id,
@@ -133,6 +147,7 @@ export async function formsSettingsResponse(request: Request, env: Env, pageId: 
           String(input.description ?? "").slice(0, 4000),
           String(input.successMessage ?? "Thank you. Your response was received.").slice(0, 1000),
           JSON.stringify(fields),
+          slack,
           Number(input.active === true),
           expires,
           member.user.id,

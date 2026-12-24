@@ -27,6 +27,7 @@ import { deliverDigest } from "./slack-digests";
 import { deliverShareRefresh } from "./slack-shares";
 import { deliverSlackDmAction } from "./slack-dm-actions";
 import { deliverSlackPost, giveUpOnSlackPost, UNFINISHED_SLACK_POST_SQL } from "./slack-post-delivery";
+import { deliverSlackTriageAction } from "./slack-triage";
 import { deliverThumbnail } from "./slack-files";
 import { StaleSlackValidationError } from "./slack-channels";
 import { publishSlackOutbox } from "./slack-outbox";
@@ -1982,7 +1983,7 @@ async function enqueueOutbox(env: Env, row: SweepOutboxRow) {
     await env.DB.prepare(`UPDATE outbox SET enqueued_at = ?, attempts = attempts + 1,slack_enqueue_failure_count=0,
       last_error = NULL,
       slack_redrive_due_at = CASE WHEN topic IN
-        ('slack_bulk','slack_thread_reply','slack_inbound_reply','slack_thread_action','slack_workspace_action','slack_share_response','slack_unfurl','slack_post','slack_dm_action','slack_digest','slack_share_refresh','slack_file_upload')
+        ('slack_bulk','slack_thread_reply','slack_inbound_reply','slack_thread_action','slack_workspace_action','slack_share_response','slack_unfurl','slack_post','slack_dm_action','slack_triage_action','slack_digest','slack_share_refresh','slack_file_upload')
         THEN ? WHEN topic='slack_channel' THEN ? ELSE NULL END WHERE ${enqueueFence}`)
       .bind(now, now + SLACK_REDRIVE_STALE_MS, now + SLACK_REDRIVE_STALE_MS, ...enqueueBinds)
       .run();
@@ -2281,7 +2282,7 @@ async function redriveNonReceiptSlackOutbox(env: Env) {
                   : row.topic === "slack_share_response"
                     ? `SELECT response_delivery_state state FROM slack_interaction_receipts WHERE id=? AND outcome='accepted'
                     AND denial_sent_at IS NULL AND (response_delivery_state IS NULL OR response_delivery_state IN ('pending','sending'))`
-                    : row.topic === "slack_dm_action"
+                    : row.topic === "slack_dm_action" || row.topic === "slack_triage_action"
                       ? // The action is saved before its message is redrawn, and the redraw may still be owed.
                         `SELECT 1 FROM slack_interaction_receipts
                           WHERE id = ? AND (processed_at IS NULL OR response_delivery_state = 'pending')`
@@ -2613,7 +2614,7 @@ async function redriveNonReceiptSlackOutbox(env: Env) {
           await env.DB.batch([
             env.DB.prepare(`UPDATE slack_interaction_receipts SET processed_at=?,outcome='expired',payload_json=NULL
             WHERE id=? AND processed_at IS NULL`).bind(now, key),
-            ...(row.topic === "slack_dm_action"
+            ...(row.topic === "slack_dm_action" || row.topic === "slack_triage_action"
               ? [
                   env.DB.prepare(`UPDATE slack_interaction_receipts SET response_delivery_state='blocked',
                     response_delivery_error='redrive_exhausted' WHERE id=? AND response_delivery_state='pending'`).bind(
@@ -3066,6 +3067,11 @@ export async function consumeDeliveryMessage(
   } else if (row.topic === "slack_dm_action") {
     await deliverSlackDmAction(env, payload);
     // A reply or resolution queues its own notifications.
+    await sweepOutbox(env);
+  } else if (row.topic === "slack_triage_action") {
+    const postId = await deliverSlackTriageAction(env, payload);
+    // The redraw is queued as well, so a failure here only makes it slower.
+    if (postId) await deliverSlackPost(env, postId).catch(() => undefined);
     await sweepOutbox(env);
   } else if (row.topic === "slack_notification_snooze") {
     await deliverSnoozedNotification(env, outboxId, payload);

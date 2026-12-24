@@ -20,6 +20,7 @@ import {
   type SlackInstallation,
   type SlackInteractionPayload,
 } from "./slack";
+import { queueSlackAction, settleSlackAction, slackActionShown, slackClickTime } from "./slack-actions";
 import { REPLY_MODAL_CALLBACK, replyModal, replyStatusModal, SNOOZE_OPTIONS } from "./slack-blocks";
 import { recordDeliveryError } from "./slack-delivery";
 import { openSlackReceiptSql, slackActionGuard, slackActorGrantSql, SLACK_ACTION_EXPIRY_MS } from "./slack-identity";
@@ -70,12 +71,6 @@ function snoozeChoice(value: unknown): SnoozeChoice | undefined {
   return SNOOZE_OPTIONS.find(([choice]) => choice === value)?.[0];
 }
 
-/** When Slack says the button was pressed. Slack may deliver the press later, or out of order. */
-function clickTime(actionTs: unknown) {
-  const now = Date.now();
-  return typeof actionTs === "string" && SLACK_TS.test(actionTs) ? Math.min(now, Number(actionTs) * 1000) : now;
-}
-
 /** Counting from the click keeps the time the same when a queued action is delivered again. */
 function wakeTime(clickedAt: number, choice: SnoozeChoice, row: DeliveryRow) {
   return choice === "hour" ? clickedAt + 60 * 60_000 : nextMorning(clickedAt, choice, row.preference_timezone ?? "UTC");
@@ -106,35 +101,20 @@ async function queueAction(
   },
 ) {
   const { installation, notificationId, channelId, messageTs, slackUserId, action } = input;
-  const now = Date.now();
-  const interactionId = `${installation.id}:${slackUserId}:${input.interactionKey}`;
-  const job: Omit<Job, "receiptId"> = {
-    installationId: installation.id,
-    generation: installation.generation,
+  const job: Omit<Job, "receiptId" | "installationId" | "generation"> = {
     slackUserId,
     notificationId,
     channelId,
     messageTs,
     action,
   };
-  await env.DB.batch([
-    env.DB.prepare(
-      `INSERT OR IGNORE INTO slack_interaction_receipts (id, installation_id, interaction_id, callback_id, payload_json,
-          received_at, response_delivery_state) VALUES (?, ?, ?, ?, ?, ?, 'pending')`,
-    ).bind(
-      crypto.randomUUID(),
-      installation.id,
-      interactionId,
-      `noteflare_dm_${action}`,
-      JSON.stringify(input.receipt),
-      now,
-    ),
-    env.DB.prepare(
-      `INSERT OR IGNORE INTO outbox (id, workspace_id, topic, payload_json, available_at, created_at)
-        SELECT 'outbox:slack-dm:' || id, ?, 'slack_dm_action', json_set(?, '$.receiptId', id), ?, ?
-          FROM slack_interaction_receipts WHERE interaction_id = ? AND processed_at IS NULL`,
-    ).bind(installation.workspace_id, JSON.stringify(job), now, now, interactionId),
-  ]);
+  await queueSlackAction(env, installation, {
+    key: `${slackUserId}:${input.interactionKey}`,
+    callbackId: `noteflare_dm_${action}`,
+    topic: "slack_dm_action",
+    receipt: input.receipt,
+    job,
+  });
 }
 
 /** Opens the reply box, or explains why it cannot open. Returns false when the message itself is out of date. */
@@ -271,7 +251,7 @@ export async function acceptSlackDmInteraction(env: Env, payload: SlackInteracti
     interactionKey: `${target.channelId}:${target.messageTs}:${String(button?.action_ts)}:${actionId}`,
     receipt: {
       identity: await identityFor(env, installation, slackUserId),
-      ...(choice ? { choice, clickedAt: clickTime(button?.action_ts) } : {}),
+      ...(choice ? { choice, clickedAt: slackClickTime(button?.action_ts) } : {}),
     },
   });
   return { handled: true, response: {} };
@@ -431,39 +411,6 @@ function failureOutcome(error: unknown): Outcome | null {
   return error.status === 409 ? "conflict" : "failed";
 }
 
-/** Runs the action once and records how it ended. A repeated delivery returns the recorded outcome. */
-async function settleAction(env: Env, job: Job, installation: SlackInstallation | null): Promise<Outcome | null> {
-  const recorded = () =>
-    env.DB.prepare(
-      `SELECT payload_json, received_at, processed_at, outcome FROM slack_interaction_receipts WHERE id = ?`,
-    )
-      .bind(job.receiptId)
-      .first<{ payload_json: string | null; received_at: number; processed_at: number | null; outcome: Outcome }>();
-  const receipt = await recorded();
-  if (!receipt) return null;
-  if (receipt.processed_at !== null || !receipt.payload_json) return receipt.outcome;
-  try {
-    if (!installation) throw new HttpError(403, "slack_action_expired", FAILURE_TEXT.expired);
-    const input = JSON.parse(receipt.payload_json) as Receipt;
-    await applyAction(env, job, installation, { input, receivedAt: receipt.received_at });
-    return "accepted";
-  } catch (error) {
-    // Another consumer may have committed the same click first.
-    const current = await recorded();
-    if (current && current.processed_at !== null) return current.outcome;
-    const outcome = failureOutcome(error);
-    if (!outcome) throw error;
-    const saved = await env.DB.prepare(
-      `UPDATE slack_interaction_receipts SET processed_at = ?, outcome = ?, payload_json = NULL
-        WHERE id = ? AND processed_at IS NULL`,
-    )
-      .bind(Date.now(), outcome, job.receiptId)
-      .run();
-    // When another consumer finished in the meantime, its result is the one to show.
-    return saved.meta.changes ? outcome : ((await recorded())?.outcome ?? outcome);
-  }
-}
-
 async function acceptedStatus(env: Env, job: Job) {
   if (job.action === "reply") return "You replied in NoteFlare.";
   if (job.action === "resolve") return "This thread is resolved.";
@@ -537,15 +484,20 @@ export async function deliverSlackDmAction(env: Env, payload: Record<string, unk
   )
     .bind(job.installationId)
     .first<SlackInstallation>();
-  const redrawn = (state: "sent" | "blocked") =>
-    env.DB.prepare(`UPDATE slack_interaction_receipts SET response_delivery_state = ? WHERE id = ?`)
-      .bind(state, job.receiptId)
-      .run();
-  const outcome = await settleAction(env, job, installation);
+  const outcome = await settleSlackAction<Outcome>(
+    env,
+    job.receiptId,
+    async (input, receivedAt) => {
+      if (!installation) return "expired";
+      await applyAction(env, job, installation, { input: input as Receipt, receivedAt });
+      return "accepted";
+    },
+    failureOutcome,
+  );
   if (!outcome) return;
   if (!installation) {
     // Slack was disconnected, so there is no message left to update.
-    await redrawn("blocked");
+    await slackActionShown(env, job.receiptId, "blocked");
     return;
   }
   if (outcome === "accepted" && ["reply", "resolve", "done"].includes(job.action)) {
@@ -554,12 +506,12 @@ export async function deliverSlackDmAction(env: Env, payload: Record<string, unk
   }
   try {
     await redraw(env, job, installation, outcome);
-    await redrawn("sent");
+    await slackActionShown(env, job.receiptId, "sent");
   } catch (error) {
     await recordDeliveryError(env, installation, error);
     // The action is already saved. Only a message that Slack may still accept is worth another try.
     if (!definiteSlackRejection(error) || slackTokenPreparationFailure(error)) throw error;
-    await redrawn("blocked");
+    await slackActionShown(env, job.receiptId, "blocked");
     logger.warn("slack.dm.redraw_failed", "slack", "A personal Slack message was not updated.", {}, error);
   }
 }

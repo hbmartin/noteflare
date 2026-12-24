@@ -15,13 +15,15 @@ import { recordDeliveryError } from "./slack-delivery";
 import { verifyHistoryPage } from "./slack-history";
 import { sharePosts } from "./slack-posts";
 import { tablePosts } from "./slack-tables";
+import { triagePosts } from "./slack-triage";
 
 const POST_EVENT_TYPE = "noteflare_post";
 const CLAIM_MS = 60_000;
-// A post is a live request. Sending it long after the member moved on would surprise the channel.
+// Most posts are live requests. Sending one long after the member moved on would surprise the channel.
 const FIRST_SEND_EXPIRY_MS = 10 * 60_000;
 const RECONCILE_EXPIRY_MS = 24 * 60 * 60_000;
-const REFRESH_INTERVAL_MS = 60_000;
+// A table can change constantly. Other posts change only when someone acts on them, so they redraw at once.
+const TABLE_REFRESH_INTERVAL_MS = 60_000;
 const CLEAR_RETRY_MS = 60 * 60_000;
 /** Slack's ways of saying that NoteFlare cannot edit a message, or no longer reaches its channel. */
 const GONE = new Set([
@@ -36,11 +38,13 @@ const EDIT_METHODS = new Set<string>(["chat.update", "conversations.info"]);
 
 export type SlackPost = {
   id: string;
-  kind: "share" | "table";
+  kind: "share" | "table" | "triage";
   workspace_id: string;
   installation_id: string;
   installation_generation: number;
   page_id: string;
+  /** The form response shown by a triage post. */
+  row_id: string | null;
   created_by: string;
   channel_id: string;
   message_ts: string | null;
@@ -68,10 +72,16 @@ export type PostKind = {
   report?(env: Env, installation: SlackInstallation, post: SlackPost, result: PostResult): Promise<void>;
   /** Replaces a live post once nobody may see it there anymore. */
   withdrawn?: PostContent;
+  /** How long an unsent post stays worth sending. */
+  expiresAfterMs?: number;
 };
 export type PostOutcome = "done" | { retryAfter: number };
 
-const KINDS: Record<SlackPost["kind"], () => PostKind> = { share: () => sharePosts, table: () => tablePosts };
+const KINDS: Record<SlackPost["kind"], () => PostKind> = {
+  share: () => sharePosts,
+  table: () => tablePosts,
+  triage: () => triagePosts,
+};
 
 /** Posts that still need Slack: unsent ones, and live ones that are out of date. */
 export const UNFINISHED_SLACK_POST_SQL =
@@ -100,9 +110,9 @@ export async function giveUpOnSlackPost(env: Env, postId: string) {
   ]);
 }
 
-const refreshWait = (post: { refreshed_at: number | null; stop_requested_at: number | null }, now: number) =>
-  post.stop_requested_at === null && post.refreshed_at !== null
-    ? Math.max(0, post.refreshed_at + REFRESH_INTERVAL_MS - now)
+const refreshWait = (post: Pick<SlackPost, "kind" | "refreshed_at" | "stop_requested_at">, now: number) =>
+  post.kind === "table" && post.stop_requested_at === null && post.refreshed_at !== null
+    ? Math.max(0, post.refreshed_at + TABLE_REFRESH_INTERVAL_MS - now)
     : 0;
 const deniedAccess = (error: unknown) => error instanceof HttpError && [403, 404].includes(error.status);
 
@@ -110,17 +120,18 @@ async function claimPost(env: Env, postId: string, token: string, now: number): 
   const post = await env.DB.prepare(
     `UPDATE slack_posts SET claim_token = ?, claimed_at = ?, updated_at = ?
       WHERE id = ? AND (claimed_at IS NULL OR claimed_at <= ?) AND ${UNFINISHED_SLACK_POST_SQL}
-        AND (state <> 'sent' OR refreshed_at IS NULL OR refreshed_at <= ? OR stop_requested_at IS NOT NULL)
+        AND (state <> 'sent' OR kind <> 'table' OR refreshed_at IS NULL OR refreshed_at <= ? OR stop_requested_at IS NOT NULL)
       RETURNING *`,
   )
-    .bind(token, now, now, postId, now - CLAIM_MS, now - REFRESH_INTERVAL_MS)
+    .bind(token, now, now, postId, now - CLAIM_MS, now - TABLE_REFRESH_INTERVAL_MS)
     .first<SlackPost>();
   if (post) return post;
   const live = await env.DB.prepare(
-    `SELECT claimed_at, refreshed_at, stop_requested_at FROM slack_posts WHERE id = ? AND ${UNFINISHED_SLACK_POST_SQL}`,
+    `SELECT kind, claimed_at, refreshed_at, stop_requested_at FROM slack_posts
+      WHERE id = ? AND ${UNFINISHED_SLACK_POST_SQL}`,
   )
     .bind(postId)
-    .first<{ claimed_at: number | null; refreshed_at: number | null; stop_requested_at: number | null }>();
+    .first<Pick<SlackPost, "kind" | "refreshed_at" | "stop_requested_at"> & { claimed_at: number | null }>();
   if (!live) return "done";
   const wait = live.claimed_at !== null ? CLAIM_MS : refreshWait(live, now);
   return { retryAfter: Math.max(1, Math.ceil(wait / 1000)) };
@@ -146,7 +157,7 @@ export async function deliverSlackPost(env: Env, postId: string): Promise<PostOu
       `UPDATE slack_posts SET state = ?, message_ts = COALESCE(?, message_ts), last_error = ?, shown_revision = ?,
           payload_json = CASE WHEN kind = 'share' THEN '{}' ELSE payload_json END, refreshed_at = ?,
           claim_token = NULL, claimed_at = NULL, updated_at = ?
-        WHERE id = ? AND claim_token = ? RETURNING state, wanted_revision, shown_revision, refreshed_at, stop_requested_at`,
+        WHERE id = ? AND claim_token = ? RETURNING kind, state, wanted_revision, shown_revision, refreshed_at, stop_requested_at`,
     )
       .bind(
         state,
@@ -158,7 +169,7 @@ export async function deliverSlackPost(env: Env, postId: string): Promise<PostOu
         post.id,
         token,
       )
-      .first<Pick<SlackPost, "state" | "wanted_revision" | "shown_revision" | "refreshed_at" | "stop_requested_at">>();
+      .first<SlackPost>();
     if (saved?.state !== "sent" || saved.wanted_revision <= saved.shown_revision) return "done";
     return { retryAfter: Math.max(1, Math.ceil(refreshWait(saved, Date.now()) / 1000)) };
   };
@@ -250,7 +261,7 @@ async function sendPost({
       uncertain = false;
     }
     if (post.stop_requested_at !== null) return await settle("retired");
-    if (now - post.created_at > FIRST_SEND_EXPIRY_MS) return await fail("expired", "expired");
+    if (now - post.created_at > (kind.expiresAfterMs ?? FIRST_SEND_EXPIRY_MS)) return await fail("expired", "expired");
     const message = await kind.compose(env, installation, post);
     const sent = await slackApi(
       env,
