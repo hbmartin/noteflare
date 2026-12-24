@@ -26,7 +26,7 @@ import { enqueueRound2Outbox, redriveRound2Outbox, round2DeliveryStatus, round2R
 import { deliverDigest } from "./slack-digests";
 import { deliverShareRefresh } from "./slack-shares";
 import { deliverSlackDmAction } from "./slack-dm-actions";
-import { deliverSlackPost } from "./slack-posts";
+import { deliverSlackPost, giveUpOnSlackPost, UNFINISHED_SLACK_POST_SQL } from "./slack-post-delivery";
 import { deliverThumbnail } from "./slack-files";
 import { StaleSlackValidationError } from "./slack-channels";
 import { publishSlackOutbox } from "./slack-outbox";
@@ -2277,7 +2277,7 @@ async function redriveNonReceiptSlackOutbox(env: Env) {
               row.topic === "slack_unfurl"
                 ? `SELECT 1 FROM slack_unfurls WHERE id=? AND delivered_at IS NULL AND retired_at IS NULL`
                 : row.topic === "slack_post"
-                  ? `SELECT 1 FROM slack_posts WHERE id=? AND state IN ('pending','sending')`
+                  ? `SELECT 1 FROM slack_posts WHERE id=? AND ${UNFINISHED_SLACK_POST_SQL}`
                   : row.topic === "slack_share_response"
                     ? `SELECT response_delivery_state state FROM slack_interaction_receipts WHERE id=? AND outcome='accepted'
                     AND denial_sent_at IS NULL AND (response_delivery_state IS NULL OR response_delivery_state IN ('pending','sending'))`
@@ -2584,10 +2584,7 @@ async function redriveNonReceiptSlackOutbox(env: Env) {
             .bind(now, key)
             .run();
         } else if (row.topic === "slack_post") {
-          await env.DB.prepare(`UPDATE slack_posts SET state='blocked',last_error='redrive_exhausted',payload_json='{}',updated_at=?
-          WHERE id=? AND state IN ('pending','sending')`)
-            .bind(now, key)
-            .run();
+          await giveUpOnSlackPost(env, key);
         } else if (row.topic === "slack_inbound_reply") {
           await env.DB.prepare(`UPDATE slack_inbound_receipts SET processed_at=?,outcome='redrive_exhausted',payload_json=NULL
           WHERE id=? AND processed_at IS NULL`)

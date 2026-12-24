@@ -15,7 +15,8 @@ import {
   type SlackInstallation,
 } from "./slack";
 import { taskListStatements } from "./tasks";
-import { acceptSlackPostInteraction, deliverSlackPost } from "./slack-posts";
+import { deliverSlackPost } from "./slack-post-delivery";
+import { acceptSlackPostInteraction } from "./slack-posts";
 import {
   acceptSlackWorkspaceInteraction,
   deliverSlackSearchUpdate,

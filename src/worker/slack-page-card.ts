@@ -77,3 +77,7 @@ export async function slackPageCardWithAccess(
   const row = card!.results[0] as CardRow | undefined;
   return { card: row ? cardFrom(row) : null, access: checked!.results[0] ?? null };
 }
+
+export function slackPageUrl(env: Env, pageId: string) {
+  return `${new URL(env.BETTER_AUTH_URL).origin}/?page=${encodeURIComponent(pageId)}`;
+}

@@ -254,6 +254,27 @@ export function SlackSettings({ owner, spaces, pages }: { owner: boolean; spaces
     }
   }
 
+  async function toggleDiscussions(subscription: ChannelSubscription) {
+    setBusy(true);
+    setError("");
+    try {
+      await api(`/api/slack/channels/${encodeURIComponent(subscription.id)}/discussions`, {
+        method: "PATCH",
+        body: json({ discussionsEnabled: !subscription.discussionsEnabled }),
+      });
+      setNotice(
+        subscription.discussionsEnabled
+          ? "Replies under links no longer start comment threads. Threads that already started still sync."
+          : "Replies under a page link now start a comment thread on that page.",
+      );
+      await load();
+    } catch (cause) {
+      setError(apiErrorMessage(cause, "Discussions could not be changed."));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function verifyNotifications(subscription: ChannelSubscription, repair = false) {
     setBusy(true);
     setError("");
@@ -537,6 +558,9 @@ export function SlackSettings({ owner, spaces, pages }: { owner: boolean; spaces
                 (subscription.snoozedUntil ?? 0) > currentTime;
               const pauseLabel = paused ? "Unmute" : "Mute";
               const mirrorLabel = subscription.mirrorEnabled ? "Disable mirror" : "Validate and enable mirror";
+              const discussionsLabel = subscription.discussionsEnabled
+                ? "Stop saving replies under links"
+                : "Save replies under links";
               return (
                 <article key={subscription.id}>
                   <div>
@@ -546,6 +570,13 @@ export function SlackSettings({ owner, spaces, pages }: { owner: boolean; spaces
                       {page ? ` / ${page.title}` : " / all pages"} · {subscription.cadence}
                     </p>
                     <p>{subscription.mirrorEnabled ? "Thread mirror enabled" : "One-way notifications"}</p>
+                    {subscription.mirrorEnabled && (
+                      <p>
+                        {subscription.discussionsEnabled
+                          ? "Replies under a page link are saved as comments on that page."
+                          : "Replies under a page link stay in Slack."}
+                      </p>
+                    )}
                     {status?.round2?.channels && <SlackMappingEditor subscription={subscription} onSaved={load} />}
                     {subscription.nextDigestAt && subscription.cadence === "digest" && (
                       <p>
@@ -622,6 +653,15 @@ export function SlackSettings({ owner, spaces, pages }: { owner: boolean; spaces
                   >
                     {mirrorLabel}
                   </button>
+                  {subscription.mirrorEnabled && (
+                    <button
+                      disabled={busy}
+                      aria-label={`${discussionsLabel} in #${subscription.channelName || subscription.channelId}`}
+                      onClick={() => void toggleDiscussions(subscription)}
+                    >
+                      {discussionsLabel}
+                    </button>
+                  )}
                   {subscription.notificationBlockedAt && (
                     <button
                       disabled={busy || (verification[subscription.id]?.retryAt ?? 0) > currentTime}
