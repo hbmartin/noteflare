@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { pageCardBlocks, shareModal, slackLabel, type SlackPageCard } from "./slack-blocks";
+import {
+  pageCardBlocks,
+  sharedByBlocks,
+  sharedPageBlocks,
+  shareModal,
+  slackLabel,
+  type SlackPageCard,
+} from "./slack-blocks";
 
 describe("Slack labels", () => {
   it("keeps labels at the 75-code-point limit unchanged", () => {
@@ -47,6 +54,22 @@ describe("page cards", () => {
     expect(menu).toContain('"type":"overflow"');
     expect(menu).toContain("share_create:reference");
     expect(menu).not.toContain('"type":"button"');
+  });
+
+  it("withholds the page's content once its public link is revoked", () => {
+    const options = { url: "https://notes.example.com/share/a", pageUrl: "https://notes.example.com/?page=a" };
+    const text = JSON.stringify(sharedPageBlocks(card, { ...options, referenceId: "reference", share: "revoked" }));
+    expect(text).toContain("Public access was revoked.");
+    expect(text).toContain("share_create:reference");
+    expect(text).not.toMatch(/General|Ada|share\/a/);
+    expect(text).not.toContain(card.excerpt.slice(0, 10));
+  });
+
+  it("keeps a note within Slack's limit after escaping", () => {
+    const text = (note: string) => sharedByBlocks({ slackUserId: "UONE", note })[0]?.text?.text ?? "";
+    expect(text("&".repeat(1000)).length).toBeLessThanOrEqual(3000);
+    expect(text("&".repeat(1000))).toMatch(/^(&amp;)+$/);
+    expect(text("*Read* <!here>")).toBe("*Read* &lt;!here&gt;");
   });
 
   it("names the page in the share form", () => {

@@ -104,41 +104,28 @@ export function digestBlocks(pages: DigestPage[], origin: string, mappingId: str
   return blocks;
 }
 
-// Bound the escaped output as well as the source, including pathological names/excerpts.
-export function digestText(value: string, max: number) {
+const SLACK_ESCAPES: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", "|": "¦" };
+const SLACK_FORMATTING: Record<string, string> = { "*": "∗", _: "＿", "~": "～", "`": "ˋ" };
+
+/** Bounds the escaped output rather than the source, because Slack counts the escapes. */
+function boundedEscape(value: string, max: number, replacements: Record<string, string>) {
   let result = "";
   for (const char of value) {
-    const escaped =
-      char === "&"
-        ? "&amp;"
-        : char === "<"
-          ? "&lt;"
-          : char === ">"
-            ? "&gt;"
-            : char === "|"
-              ? "¦"
-              : char === "*"
-                ? "∗"
-                : char === "_"
-                  ? "＿"
-                  : char === "~"
-                    ? "～"
-                    : char === "`"
-                      ? "ˋ"
-                      : char;
+    const escaped = replacements[char] ?? char;
     if (result.length + escaped.length > max) break;
     result += escaped;
   }
   return result;
 }
 
+/** Page content that must not format the message or its surroundings. */
+export function digestText(value: string, max: number) {
+  return boundedEscape(value, max, { ...SLACK_ESCAPES, ...SLACK_FORMATTING });
+}
+
+/** Text a member wrote for Slack, which keeps its own formatting. */
 export function safeSlackText(value: string, max = 3000) {
-  return value
-    .slice(0, max)
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll("|", "¦");
+  return boundedEscape(value, max, SLACK_ESCAPES);
 }
 
 export function slackLabel(value: string) {
@@ -225,7 +212,7 @@ function slackDate(milliseconds: number) {
 /** The one preview of a NoteFlare page in Slack: link previews, refreshed previews and shared posts. */
 export function pageCardBlocks(
   card: SlackPageCard,
-  options: { url: string; notice?: string; publicShare?: { referenceId: string; active: boolean } },
+  options: { url: string; revoked?: boolean; publicShare?: { referenceId: string; active: boolean } },
 ) {
   const details = [
     card.task ? "Task" : (PAGE_KIND_LABELS[card.kind] ?? "Page"),
@@ -241,7 +228,8 @@ export function pageCardBlocks(
       ? `Edited by ${digestText(card.editorName, 100)} ${slackDate(card.updatedAt)}`
       : `Edited ${slackDate(card.updatedAt)}`,
   ];
-  const excerpt = digestText(card.excerpt.trim(), 300);
+  // Someone withdrew this link, so its preview stops showing what the page contains.
+  const excerpt = options.revoked ? "" : digestText(card.excerpt.trim(), 300);
   return [
     {
       type: "section",
@@ -265,10 +253,12 @@ export function pageCardBlocks(
           }
         : {}),
     },
-    ...(options.notice
-      ? [{ type: "section", text: { type: "mrkdwn", verbatim: true, text: `*${safeSlackText(options.notice, 200)}*` } }]
-      : []),
-    { type: "context", elements: [{ type: "mrkdwn", verbatim: true, text: details.join(" · ") }] },
+    {
+      type: "context",
+      elements: [
+        { type: "mrkdwn", verbatim: true, text: options.revoked ? "Public access was revoked." : details.join(" · ") },
+      ],
+    },
   ];
 }
 
@@ -281,7 +271,7 @@ export function sharedPageBlocks(
   return pageCardBlocks(card, {
     // A revoked link no longer opens. The owner menu returns its replacement privately.
     url: revoked ? options.pageUrl : options.url,
-    ...(revoked ? { notice: "Public access was revoked." } : {}),
+    revoked,
     // Diagrams have previews but no public shares.
     ...(card.kind === "diagram"
       ? {}
@@ -293,7 +283,7 @@ export function sharedPageBlocks(
 export function sharedByBlocks(input: { slackUserId: string; note: string }) {
   return [
     ...(input.note
-      ? [{ type: "section", text: { type: "mrkdwn", verbatim: true, text: safeSlackText(input.note, 2000) } }]
+      ? [{ type: "section", text: { type: "mrkdwn", verbatim: true, text: safeSlackText(input.note) } }]
       : []),
     {
       type: "context",

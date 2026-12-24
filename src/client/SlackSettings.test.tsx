@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Page, Space } from "../shared/types";
 import { api, ApiClientError, authClient } from "./api";
@@ -100,8 +101,8 @@ describe("SlackSettings", () => {
   });
 
   it("gives owners a manifest for this installation's address", async () => {
-    const writeText = vi.fn(async (_text: string) => undefined);
-    vi.stubGlobal("navigator", Object.assign(Object.create(navigator), { clipboard: { writeText } }));
+    const user = userEvent.setup();
+    const writeText = vi.spyOn(navigator.clipboard, "writeText");
     vi.mocked(api).mockImplementation(async (path) =>
       path === "/api/slack/channels"
         ? { subscriptions: [] }
@@ -113,13 +114,16 @@ describe("SlackSettings", () => {
           },
     );
     render(<SlackSettings owner spaces={[space]} pages={[page]} />);
-    fireEvent.click(await screen.findByRole("button", { name: "Copy app manifest", hidden: true }));
+    const panel = await screen.findByText("Slack app manifest");
+    expect(panel.closest("details")).not.toHaveAttribute("open");
+    await user.click(panel);
+    expect(panel.closest("details")).toHaveAttribute("open");
+    await user.click(screen.getByRole("button", { name: "Copy app manifest" }));
     expect(await screen.findByText(/Manifest copied/)).toBeInTheDocument();
     expect(writeText.mock.calls[0]![0]).toContain("https://notes.example.org/api/slack/events");
     writeText.mockRejectedValueOnce(new Error("denied"));
-    fireEvent.click(screen.getByRole("button", { name: "Copy app manifest", hidden: true }));
+    await user.click(screen.getByRole("button", { name: "Copy app manifest" }));
     expect(await screen.findByText(/could not be copied/)).toBeInTheDocument();
-    vi.unstubAllGlobals();
   });
 
   it("shows the required security step when the server denies linking", async () => {

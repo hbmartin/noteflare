@@ -1981,7 +1981,7 @@ async function enqueueOutbox(env: Env, row: SweepOutboxRow) {
     await env.DB.prepare(`UPDATE outbox SET enqueued_at = ?, attempts = attempts + 1,slack_enqueue_failure_count=0,
       last_error = NULL,
       slack_redrive_due_at = CASE WHEN topic IN
-        ('slack_bulk','slack_thread_reply','slack_inbound_reply','slack_thread_action','slack_workspace_action','slack_share_response','slack_unfurl','slack_digest','slack_share_refresh','slack_file_upload')
+        ('slack_bulk','slack_thread_reply','slack_inbound_reply','slack_thread_action','slack_workspace_action','slack_share_response','slack_unfurl','slack_post','slack_digest','slack_share_refresh','slack_file_upload')
         THEN ? WHEN topic='slack_channel' THEN ? ELSE NULL END WHERE ${enqueueFence}`)
       .bind(now, now + SLACK_REDRIVE_STALE_MS, now + SLACK_REDRIVE_STALE_MS, ...enqueueBinds)
       .run();
@@ -2241,7 +2241,9 @@ async function redriveNonReceiptSlackOutbox(env: Env) {
           ? payload.deliveryId
           : row.topic === "slack_unfurl"
             ? payload.unfurlId
-            : payload.receiptId;
+            : row.topic === "slack_post"
+              ? payload.postId
+              : payload.receiptId;
       if (typeof key !== "string") {
         await env.DB.prepare(
           `UPDATE outbox SET slack_redrive_due_at=NULL, last_error='Invalid Slack redrive payload' WHERE ${outboxFence}`,
@@ -2273,10 +2275,12 @@ async function redriveNonReceiptSlackOutbox(env: Env) {
           : await env.DB.prepare(
               row.topic === "slack_unfurl"
                 ? `SELECT 1 FROM slack_unfurls WHERE id=? AND delivered_at IS NULL AND retired_at IS NULL`
-                : row.topic === "slack_share_response"
-                  ? `SELECT response_delivery_state state FROM slack_interaction_receipts WHERE id=? AND outcome='accepted'
+                : row.topic === "slack_post"
+                  ? `SELECT 1 FROM slack_posts WHERE id=? AND state IN ('pending','sending')`
+                  : row.topic === "slack_share_response"
+                    ? `SELECT response_delivery_state state FROM slack_interaction_receipts WHERE id=? AND outcome='accepted'
                     AND denial_sent_at IS NULL AND (response_delivery_state IS NULL OR response_delivery_state IN ('pending','sending'))`
-                  : `SELECT 1 FROM ${row.topic === "slack_inbound_reply" ? "slack_inbound_receipts" : "slack_interaction_receipts"}
+                    : `SELECT 1 FROM ${row.topic === "slack_inbound_reply" ? "slack_inbound_receipts" : "slack_interaction_receipts"}
              WHERE id = ? AND processed_at IS NULL`,
             )
               .bind(key)
@@ -2572,6 +2576,11 @@ async function redriveNonReceiptSlackOutbox(env: Env) {
         } else if (row.topic === "slack_unfurl") {
           await env.DB.prepare(`UPDATE slack_unfurls SET retired_at=?,retirement_reason='redrive_exhausted'
           WHERE id=? AND delivered_at IS NULL AND retired_at IS NULL`)
+            .bind(now, key)
+            .run();
+        } else if (row.topic === "slack_post") {
+          await env.DB.prepare(`UPDATE slack_posts SET state='blocked',last_error='redrive_exhausted',payload_json='{}',updated_at=?
+          WHERE id=? AND state IN ('pending','sending')`)
             .bind(now, key)
             .run();
         } else if (row.topic === "slack_inbound_reply") {
@@ -2893,7 +2902,7 @@ export async function consumeDeliveryMessage(
     try {
       await env.DELIVERY_QUEUE.send({ outboxId }, { delaySeconds });
       await env.DB.prepare(`UPDATE outbox SET enqueued_at=?,
-        slack_redrive_due_at=CASE WHEN topic='slack_workspace_action' THEN ? ELSE NULL END WHERE id=?`)
+        slack_redrive_due_at=CASE WHEN topic IN ('slack_workspace_action','slack_post') THEN ? ELSE NULL END WHERE id=?`)
         .bind(now, now + SLACK_REDRIVE_STALE_MS, outboxId)
         .run();
     } catch {

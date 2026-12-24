@@ -16,7 +16,7 @@ import { HttpError } from "./http";
 import { mentionsInbox, type MentionCursor } from "./mentions-inbox";
 import { pageForMember } from "./page-access";
 import { memberPageVisibleSql, pageStateSql, spaceVisibleSql } from "./page-visibility";
-import { parseSearchRequest, searchWithMode } from "./search";
+import { firstPageCursor, parseSearchRequest, searchWithMode } from "./search";
 import { createShare, getShare } from "./shares";
 import { homeView, searchModal, slackLabel, type SearchModalFilters } from "./slack-blocks";
 import {
@@ -84,7 +84,7 @@ type Session = {
 };
 type HomeState = { asOf: number; cursors: Array<MentionCursor | null>; page: number };
 // Meaning search pages by cursor. Entry n opens the page of results at offset n * SEARCH_PAGE_SIZE.
-type SearchState = SearchModalFilters & { cursors?: Array<string | null> };
+type SearchState = SearchModalFilters & { cursors?: string[] };
 type ActionInput = {
   actionId: string;
   installationId: string;
@@ -233,15 +233,12 @@ function searchRequest(state: SearchState) {
 /** Runs one page of the same search as the app. An expired cursor restarts from fresh first results. */
 async function searchForSlack(env: Env, member: MemberContext, requested: SearchState) {
   const run = async (state: SearchState) => {
-    const result = await searchWithMode(env, member, searchRequest(state));
-    const { cursors, ...filters } = state;
-    const next: SearchState = result.nextCursor
-      ? {
-          ...filters,
-          cursors: [...(cursors ?? [null]).slice(0, state.offset / SEARCH_PAGE_SIZE + 1), result.nextCursor],
-        }
-      : state;
-    return { result, state: next };
+    const request = searchRequest(state);
+    const result = await searchWithMode(env, member, request);
+    if (!result.nextCursor) return { result, state };
+    const visited = state.cursors ?? [await firstPageCursor(env, member, request, result.nextCursor)];
+    const cursors = [...visited.slice(0, state.offset / SEARCH_PAGE_SIZE + 1), result.nextCursor];
+    return { result, state: { ...state, cursors } };
   };
   try {
     return { ...(await run(requested)), notice: undefined };
@@ -533,12 +530,13 @@ export async function acceptSlackWorkspaceInteraction(env: Env, payload: SlackIn
     const chosen = searchFromValues(payload.view?.state?.values, current);
     const { cursors, ...currentFilters } = current;
     const sameFilters = JSON.stringify({ ...currentFilters, offset: 0 }) === JSON.stringify(chosen);
-    const offset =
-      actionId === "noteflare_search_next" && sameFilters
-        ? Math.min(1000, current.offset + SEARCH_PAGE_SIZE)
-        : actionId === "noteflare_search_previous" && sameFilters
-          ? Math.max(0, current.offset - SEARCH_PAGE_SIZE)
+    const step =
+      sameFilters && actionId === "noteflare_search_next"
+        ? SEARCH_PAGE_SIZE
+        : sameFilters && actionId === "noteflare_search_previous"
+          ? -SEARCH_PAGE_SIZE
           : 0;
+    const offset = step ? Math.min(1000, Math.max(0, current.offset + step)) : 0;
     input.sessionId = sessionId;
     input.initialLoading =
       actionId === "noteflare_search_run" &&
@@ -546,7 +544,7 @@ export async function acceptSlackWorkspaceInteraction(env: Env, payload: SlackIn
     input.viewId = payload.view.id;
     if (typeof payload.view.hash === "string") input.viewHash = payload.view.hash;
     if (metadata.sessionId === sessionId && metadata.revision !== null) input.viewRevision = metadata.revision;
-    input.search = { ...chosen, offset, ...(offset && cursors ? { cursors } : {}) };
+    input.search = { ...chosen, offset, ...(step && cursors ? { cursors } : {}) };
     containerId = payload.view.id;
   } else if (HOME_ACTIONS.has(actionId)) {
     const sessionId = typeof action.value === "string" ? action.value : payload.view?.private_metadata;
@@ -765,15 +763,17 @@ async function deliverSearch(
   }
   // A lease spans both token rotation and views.update. Count only a claimed
   // Slack attempt; computation and ordering waits do not consume this budget.
+  // Until an attempt may have reached Slack, recovery must describe the view that this one sends.
   const now = Date.now();
   const leaseUntil = now + SEARCH_PENDING_LEASE_MS;
   const claimed = await env.DB.prepare(`UPDATE slack_view_sessions
-    SET pending_lease_until=?
+    SET pending_lease_until=?, pending_state_json=CASE WHEN pending_attempts=0 THEN ? ELSE pending_state_json END
     WHERE id=? AND pending_token=? AND pending_revision=?
       AND (pending_lease_until IS NULL OR pending_lease_until<=?)
       AND pending_attempts<? AND COALESCE(pending_started_at, updated_at)>?`)
     .bind(
       leaseUntil,
+      JSON.stringify(state),
       row.id,
       pendingToken,
       row.revision + 1,

@@ -39,3 +39,11 @@ CREATE TABLE slack_dm_failures (
   failed_at INTEGER NOT NULL,
   PRIMARY KEY (installation_id, user_id)
 ) WITHOUT ROWID;
+
+-- When a member last asked for a test message. Slack limits messages per installation.
+CREATE TABLE slack_test_messages (
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES user(id) ON DELETE CASCADE,
+  requested_at INTEGER NOT NULL,
+  PRIMARY KEY (workspace_id, user_id)
+) WITHOUT ROWID;

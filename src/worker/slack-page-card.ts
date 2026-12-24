@@ -3,9 +3,9 @@ import type { Env } from "./env";
 import type { SlackPageCard } from "./slack-blocks";
 
 /**
- * Loads what a Slack preview shows about one page. This applies no access rule: every caller first
- * authorizes the member and the destination channel for this page. That check covers the page's own
- * space, so task fields are left out when the task list is in another one.
+ * Loads what a Slack preview shows about one page. This applies no access rule: after loading the card,
+ * every caller authorizes the member and the destination channel for this page. That check covers the
+ * page's own space, so task fields are left out when the task list is in another one.
  */
 export async function slackPageCard(env: Env, workspaceId: string, pageId: string): Promise<SlackPageCard | null> {
   const row = await env.DB.prepare(

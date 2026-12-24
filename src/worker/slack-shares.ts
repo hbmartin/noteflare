@@ -35,6 +35,8 @@ type Refresh = {
   fallback_thread_ts: string | null;
 };
 async function shareRefreshBlocks(env: Env, row: Refresh) {
+  // Read the content before the access check, so a page that moves in between is judged by where it is now.
+  const card = await slackPageCard(env, row.workspace_id, row.page_id);
   const page = await env.DB.prepare(`SELECT p.archived_at,p.import_job_id,
     EXISTS(SELECT 1 FROM workspace_members wm JOIN spaces s ON s.id=p.space_id WHERE wm.workspace_id=p.workspace_id AND wm.user_id=?
       AND EXISTS(SELECT 1 FROM slack_authorized_user_links link JOIN slack_share_references reference ON reference.id=?
@@ -65,7 +67,6 @@ async function shareRefreshBlocks(env: Env, row: Refresh) {
     ORDER BY (s.revoked_at IS NULL) DESC,s.created_at DESC,s.id DESC LIMIT 1`)
     .bind(row.workspace_id, row.page_id, row.reference_kind, row.share_link_id)
     .first<{ id: string; url_key: string; revoked_at: number | null; owner_valid: number }>();
-  const card = page ? await slackPageCard(env, row.workspace_id, row.page_id) : null;
   if (
     !page ||
     !card ||

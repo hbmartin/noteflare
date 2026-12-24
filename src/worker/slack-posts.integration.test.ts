@@ -2,7 +2,7 @@ import { applyD1Migrations, env, reset } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { protectSlackFixtureUsers } from "../../tests/helpers/security";
 import type { Env, MemberContext } from "./env";
-import { consumeDeliveryMessage } from "./jobs";
+import { consumeDeliveryMessage, redriveStaleSlackOutbox, sweepOutbox } from "./jobs";
 import {
   encryptSlackToken,
   handleSlackEvent,
@@ -41,7 +41,7 @@ const POST_ID = "11111111-1111-4111-8111-111111111111";
 
 type Call = { method: string; payload: Record<string, unknown> };
 let calls: Call[] = [];
-let replies: Record<string, Record<string, unknown> | "lost"> = {};
+let replies: Record<string, Record<string, unknown> | "lost" | "busy"> = {};
 let history: Array<Record<string, unknown>> = [];
 const sent = (method: string) => calls.filter((call) => call.method === method);
 
@@ -54,9 +54,10 @@ async function mockSlack(input: RequestInfo | URL, init?: RequestInit) {
       : (JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
   calls.push({ method, payload });
   const reply = replies[method];
-  if (method === "chat.postMessage" && (!reply || reply === "lost" || reply.ok))
+  if (method === "chat.postMessage" && reply !== "busy" && (!reply || reply === "lost" || reply.ok))
     history.push({ ts: ((Date.now() - 1) / 1000).toFixed(6), user: "UBOT", metadata: payload.metadata });
   if (reply === "lost") throw new TypeError("connection lost");
+  if (reply === "busy") return new Response(null, { status: 429, headers: { "retry-after": "1" } });
   if (reply) return Response.json(reply);
   if (method === "users.info")
     return Response.json({ ok: true, user: { id: payload.user, team_id: "T123", name: "someone" } });
@@ -226,6 +227,23 @@ describe("Share to channel", () => {
     expect(await post()).toMatchObject({ state: "blocked", last_error: "slack_channel_unmapped" });
   });
 
+  it("stops when the channel mapping is removed after the first checks", async () => {
+    await env.DB.prepare(
+      `INSERT INTO slack_channel_subscriptions (id,installation_id,space_id,channel_id,channel_name,created_by,created_at,updated_at)
+        VALUES ('mapping','installation','private','CLAUNCH','launch','owner',1,1)`,
+    ).run();
+    await submit({ page: "secret" });
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes("conversations.members"))
+        await env.DB.prepare(`DELETE FROM slack_channel_subscriptions`).run();
+      return mockSlack(input, init);
+    });
+    expect(await deliverSlackPost(runtime(), POST_ID)).toBe("done");
+    expect(sent("conversations.members")).toHaveLength(1);
+    expect(sent("chat.postMessage")).toHaveLength(0);
+    expect(await post()).toMatchObject({ state: "blocked", last_error: "slack_channel_unmapped" });
+  });
+
   it("rechecks the member's access and channel membership before posting", async () => {
     await submit({ user: "UVIEWER" });
     await env.DB.prepare(`UPDATE pages SET space_id = 'private' WHERE id = 'page'`).run();
@@ -266,6 +284,47 @@ describe("Share to channel", () => {
     expect(sent("chat.postMessage")).toHaveLength(2);
     expect(history).toHaveLength(1);
     expect(await post()).toMatchObject({ state: "sent" });
+  });
+
+  it("stops looking for an unconfirmed post after a day, even when history cannot be read", async () => {
+    await submit();
+    replies["chat.postMessage"] = "lost";
+    await deliverSlackPost(runtime(), POST_ID);
+    replies["conversations.history"] = "lost";
+    await settleAttempt();
+    expect(await deliverSlackPost(runtime(), POST_ID)).toEqual({ retryAfter: 60 });
+    await env.DB.prepare(`UPDATE slack_posts SET created_at = ?`)
+      .bind(Date.now() - 25 * 60 * 60_000)
+      .run();
+    expect(await deliverSlackPost(runtime(), POST_ID)).toBe("done");
+    expect(await post()).toMatchObject({ state: "blocked", last_error: "send_unconfirmed" });
+    expect(sent("chat.postMessage")).toHaveLength(1);
+    expect(JSON.stringify(sent("views.update").at(-1)!.payload)).toContain("did not confirm this post");
+  });
+
+  it("queues a share again when its queue message was lost", async () => {
+    await submit();
+    const outboxId = `outbox:slack-post:${POST_ID}`;
+    const queue = { send: vi.fn(async () => undefined) };
+    const bindings = runtime({ DELIVERY_QUEUE: queue } as unknown as Partial<Env>);
+    const lose = (redrives: number) =>
+      env.DB.prepare(
+        `UPDATE outbox SET slack_redrive_due_at = 1, slack_redrive_count = ? WHERE id = ? AND slack_redrive_due_at > ?`,
+      )
+        .bind(redrives, outboxId, Date.now())
+        .run();
+    await sweepOutbox(bindings);
+    expect((await lose(0)).meta.changes).toBe(1);
+    expect(await redriveStaleSlackOutbox(bindings)).toBe(1);
+    await env.DB.prepare(`UPDATE outbox SET available_at = 1 WHERE id = ? AND enqueued_at IS NULL`)
+      .bind(outboxId)
+      .run();
+    await sweepOutbox(bindings);
+    expect(queue.send).toHaveBeenCalledTimes(2);
+    // A share that never runs is closed instead of waiting forever.
+    expect((await lose(8)).meta.changes).toBe(1);
+    await redriveStaleSlackOutbox(bindings);
+    expect(await post()).toMatchObject({ state: "blocked", last_error: "redrive_exhausted" });
   });
 
   it("gives up on a share that waited too long and on a replaced installation", async () => {
@@ -338,6 +397,14 @@ describe("connection invitation", () => {
     expect(await prompts()).toHaveLength(2);
   });
 
+  it("invites once when two links arrive in the same millisecond", async () => {
+    vi.spyOn(Date, "now").mockReturnValue(Date.now());
+    await handleSlackEvent(runtime(), link("page", "Ev-1"));
+    await handleSlackEvent(runtime(), link("page", "Ev-2"));
+    vi.restoreAllMocks();
+    expect(await prompts()).toHaveLength(1);
+  });
+
   it.each([
     ["links to other sites", { event: { links: [{ url: "https://example.org/?page=page" }] } }],
     ["links without a page", { event: { links: [{ url: "http://example.test/?view=settings" }] } }],
@@ -348,6 +415,23 @@ describe("connection invitation", () => {
     const base = link("page", "Ev-none", change);
     await handleSlackEvent(runtime(), { ...base, event: { ...base.event, ...(change.event as object | undefined) } });
     expect(await prompts()).toHaveLength(0);
+  });
+
+  it("tries again after a brief failure, but never repeats an invitation Slack may be showing", async () => {
+    const waiting = () => env.DB.prepare(`SELECT 1 FROM slack_connect_prompts`).first();
+    await handleSlackEvent(runtime(), link("page", "Ev-brief"));
+    replies["users.info"] = "lost";
+    await expect(deliver()).rejects.toMatchObject({ method: "users.info" });
+    delete replies["users.info"];
+    replies["chat.unfurl"] = "lost";
+    await deliver();
+    expect(sent("chat.unfurl")).toHaveLength(1);
+    expect(await waiting()).not.toBeNull();
+
+    // A definite rejection showed nothing, so the member's next link can still invite them.
+    replies["chat.unfurl"] = { ok: false, error: "cannot_unfurl_url" };
+    await deliver();
+    expect(await waiting()).toBeNull();
   });
 
   it.each([{ is_restricted: true }, { is_bot: true }, { team_id: "T999" }, { deleted: true }])(
@@ -422,12 +506,15 @@ describe("personal message health", () => {
       message: expect.stringContaining("Messages tab is off"),
     });
     delete replies["chat.postMessage"];
+    await expect(sendSlackTestMessage(runtime(), owner)).rejects.toMatchObject({ code: "slack_rate_limited" });
+    expect(sent("chat.postMessage")).toHaveLength(2);
+    await env.DB.prepare(`UPDATE slack_test_messages SET requested_at = requested_at - 30000`).run();
     await sendSlackTestMessage(runtime(), owner);
     expect(sent("chat.postMessage").at(-1)!.payload.channel).toBe("UOWNER");
     expect((await slackWorkspaceStatus(runtime(), owner)).identity.messageFailure).toBeNull();
   });
 
-  it("hides a failure that an ordinary notification has since outlived", async () => {
+  it("keeps a failure until Slack accepts a message, not just until a digest was skipped", async () => {
     await env.DB.batch([
       env.DB.prepare(`INSERT INTO slack_dm_failures VALUES ('installation','owner','messages_tab_disabled',100)`),
       env.DB.prepare(
@@ -435,6 +522,8 @@ describe("personal message health", () => {
           VALUES ('later','workspace','owner','viewer','page','mention','later','{}',150,200)`,
       ),
     ]);
+    expect((await slackWorkspaceStatus(runtime(), owner)).identity.messageFailure).not.toBeNull();
+    await sendPersonalSlackNotification(runtime(), "owner", "workspace", "A note changed", "page");
     expect((await slackWorkspaceStatus(runtime(), owner)).identity.messageFailure).toBeNull();
   });
 
@@ -505,6 +594,31 @@ describe("search by meaning", () => {
     expect(new Set([...first.titles, ...second.titles, ...third.titles]).size).toBe(24);
     expect((await turn(session, "previous", "1700000900.000003")).titles).toEqual(second.titles);
     expect((await turn(session, "previous", "1700000900.000004")).titles).toEqual(first.titles);
+    // Paging back reuses the ranking instead of spending another meaning search.
+    expect(await env.DB.prepare(`SELECT count(*) count FROM semantic_search_sessions`).first()).toEqual({ count: 1 });
+  });
+
+  it("remembers the results a retry actually showed", async () => {
+    const session = await openResults(24);
+    replies["views.update"] = "busy";
+    await expect(turn(session, "next", "1700000900.000001")).rejects.toMatchObject({ method: "views.update" });
+    // The ranking expires before the retry, so the retry shows fresh results from the first page.
+    await env.DB.batch([
+      env.DB.prepare(`UPDATE semantic_search_sessions SET expires_at = 1`),
+      env.DB.prepare(`DELETE FROM slack_method_cooldowns`),
+    ]);
+    replies["views.update"] = "lost";
+    const receipt = await env.DB.prepare(`SELECT id FROM slack_interaction_receipts WHERE processed_at IS NULL`).first<{
+      id: string;
+    }>();
+    await expect(deliverSlackWorkspaceAction(semantic(), receipt!.id)).rejects.toMatchObject({
+      method: "views.update",
+    });
+    expect(shown().view).toContain("That search expired");
+    const pending = await env.DB.prepare(`SELECT pending_state_json FROM slack_view_sessions WHERE id = ?`)
+      .bind(session)
+      .first<string>("pending_state_json");
+    expect(JSON.parse(pending!)).toMatchObject({ offset: 0 });
   });
 
   it("restarts from the first page when the ranked results expire", async () => {

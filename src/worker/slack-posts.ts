@@ -276,7 +276,11 @@ export async function deliverSlackPost(env: Env, postId: string): Promise<PostOu
       .bind(state, messageTs, error, Date.now(), row.id, token)
       .run();
   };
+  const unconfirmed = `Check #${input.channelName}: Slack did not confirm this post.`;
   const release = async (retryAfter: number, state: "pending" | "sending"): Promise<PostOutcome> => {
+    // Slack history can stay unreadable, for example after the app loses access. The search has to end.
+    if (state === "sending" && now - row.created_at >= RECONCILE_EXPIRY_MS)
+      return await fail("send_unconfirmed", unconfirmed);
     await env.DB.prepare(
       `UPDATE slack_posts SET state = ?, attempted_at = CASE WHEN ? = 'pending' THEN NULL ELSE attempted_at END,
           claim_token = NULL, claimed_at = NULL, updated_at = ? WHERE id = ? AND claim_token = ?`,
@@ -310,8 +314,6 @@ export async function deliverSlackPost(env: Env, postId: string): Promise<PostOu
     await report(text);
     return "done";
   };
-
-  const unconfirmed = `Check #${input.channelName}: Slack did not confirm this post.`;
   // An earlier attempt may already be in the channel until its history has been searched.
   let uncertain = row.state === "sending";
   const waiting = () => (uncertain ? "sending" : "pending");
@@ -327,10 +329,7 @@ export async function deliverSlackPost(env: Env, postId: string): Promise<PostOu
         { eventType: POST_EVENT_TYPE },
       );
       if (history.status === "confirmed") return await succeed(history.ts);
-      if (history.status === "incomplete") {
-        if (now - row.created_at < RECONCILE_EXPIRY_MS) return await release(60, "sending");
-        return await fail("send_unconfirmed", unconfirmed);
-      }
+      if (history.status === "incomplete") return await release(60, "sending");
       if (history.status === "ambiguous" || history.reason)
         return await fail(history.reason ?? "ambiguous", unconfirmed);
       // A complete search found no post, so sending it is not a repeat.
@@ -368,8 +367,9 @@ export async function deliverSlackPost(env: Env, postId: string): Promise<PostOu
       {
         beforeDispatch: async () => {
           await authorize();
-          // Token preparation can take seconds, so check the page again with live membership.
-          await pageForMember(env, member, row.page_id, false, "live");
+          // Token preparation can take seconds, so check the page and its channel mapping again.
+          const current = await pageForMember(env, member, row.page_id, false, "live");
+          await requireShareableChannel(env, installation, current, row.channel_id);
           const started = await env.DB.prepare(
             `UPDATE slack_posts SET state = 'sending', attempted_at = ? WHERE id = ? AND claim_token = ? AND state = 'pending'`,
           )

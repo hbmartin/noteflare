@@ -826,11 +826,9 @@ export async function slackWorkspaceStatus(env: Env, member: MemberContext) {
   const messageFailure = installation
     ? await env.DB.prepare(
         `SELECT failure.error, failure.failed_at FROM slack_dm_failures failure
-          WHERE failure.installation_id = ? AND failure.user_id = ?
-            AND failure.failed_at > coalesce((SELECT max(slack_at) FROM notifications
-              WHERE workspace_id = ? AND user_id = failure.user_id), 0)`,
+          WHERE failure.installation_id = ? AND failure.user_id = ?`,
       )
-        .bind(installation.id, member.user.id, member.workspace.id)
+        .bind(installation.id, member.user.id)
         .first<{ error: string; failed_at: number }>()
     : null;
   const link = installation
@@ -2236,12 +2234,15 @@ export type PersonalSlackRecipient = SlackInstallation & {
   verifiedAt: number | null;
   accountId: string | null;
   securityGeneration: number;
+  recordedFailure: number;
 };
 
 async function personalSlackRecipient(env: Env, userId: string, workspaceId: string) {
   // A user linked in several workspaces must only hear about a workspace through that workspace's installation.
   return env.DB.prepare(
-    `SELECT link.slack_user_id,link.linked_at linkedAt,link.verified_at verifiedAt,link.better_auth_account_id accountId,link.security_generation securityGeneration, installation.* FROM slack_authorized_user_links link
+    `SELECT link.slack_user_id,link.linked_at linkedAt,link.verified_at verifiedAt,link.better_auth_account_id accountId,link.security_generation securityGeneration,
+        EXISTS(SELECT 1 FROM slack_dm_failures failure WHERE failure.installation_id=installation.id AND failure.user_id=link.user_id) recordedFailure,
+        installation.* FROM slack_authorized_user_links link
        JOIN slack_installations installation ON installation.id = link.installation_id
       WHERE link.user_id = ? AND installation.workspace_id = ? AND installation.disconnected_at IS NULL`,
   )
@@ -2273,7 +2274,7 @@ export async function preparePersonalSlackNotification(
   return { userId, installation, token };
 }
 
-/** Settings shows the latest rejection until a later message arrives. */
+/** Settings shows the latest rejection until Slack accepts a later message. */
 function recordPersonalSlackFailure(env: Env, installationId: string, userId: string, code: string) {
   return env.DB.prepare(
     `INSERT INTO slack_dm_failures (installation_id, user_id, error, failed_at) VALUES (?, ?, ?, ?)
@@ -2283,11 +2284,23 @@ function recordPersonalSlackFailure(env: Env, installationId: string, userId: st
     .run();
 }
 
+const TEST_MESSAGE_INTERVAL_MS = 30_000;
+
 /** Sends the member one message on request, so they can check delivery without waiting for a notification. */
 export async function sendSlackTestMessage(env: Env, member: MemberContext) {
   const settings = `${new URL(env.BETTER_AUTH_URL).origin}/?view=settings`;
   const text =
     "NoteFlare can send you messages here. Mentions, replies, assignments, and reminders will arrive in this conversation.";
+  // Slack limits messages for the whole installation, so one member must not use up everyone's allowance.
+  const now = Date.now();
+  const allowed = await env.DB.prepare(
+    `INSERT INTO slack_test_messages (workspace_id, user_id, requested_at) VALUES (?, ?, ?)
+      ON CONFLICT(workspace_id, user_id) DO UPDATE SET requested_at = excluded.requested_at WHERE requested_at <= ?`,
+  )
+    .bind(member.workspace.id, member.user.id, now, now - TEST_MESSAGE_INTERVAL_MS)
+    .run();
+  if (!allowed.meta.changes)
+    throw new HttpError(429, "slack_rate_limited", "Wait 30 seconds before sending another test message.");
   let sent;
   try {
     sent = await sendPersonalSlackNotification(env, member.user.id, member.workspace.id, text, "", {
@@ -2308,12 +2321,6 @@ export async function sendSlackTestMessage(env: Env, member: MemberContext) {
     throw error;
   }
   if (!sent) throw new HttpError(409, "slack_identity_required", "Connect your Slack identity first.");
-  await env.DB.prepare(
-    `DELETE FROM slack_dm_failures WHERE user_id = ? AND installation_id IN
-      (SELECT id FROM slack_installations WHERE workspace_id = ?)`,
-  )
-    .bind(member.user.id, member.workspace.id)
-    .run();
 }
 
 export async function sendPersonalSlackNotification(
@@ -2405,6 +2412,14 @@ export async function sendPersonalSlackNotification(
     }
     throw error;
   }
+  if (row.recordedFailure)
+    await env.DB.prepare(`DELETE FROM slack_dm_failures WHERE installation_id = ? AND user_id = ?`)
+      .bind(row.id, userId)
+      .run()
+      .catch((error: unknown) =>
+        // The message arrived. Failing here would send it again.
+        logger.warn("slack.personal.failure_clear_failed", "slack", "Could not clear a Slack failure.", {}, error),
+      );
   return true;
 }
 
@@ -2500,6 +2515,8 @@ export async function handleSlackEvent(env: Env, payload: SlackEventPayload) {
       continue;
     }
     if (!pageId) continue;
+    // Read the content before the access check, so a page that moves in between is judged by where it is now.
+    const card = await slackPageCard(env, member.workspace.id, pageId);
     const page = await env.DB.prepare(
       `SELECT p.id, p.kind, s.visibility, ${spaceVisibleSql()} accessible,
               EXISTS (SELECT 1 FROM slack_channel_subscriptions subscription
@@ -2533,7 +2550,6 @@ export async function handleSlackEvent(env: Env, payload: SlackEventPayload) {
       }>();
     if (!page?.accessible || (page.visibility === "private" && !payload.event.channel.startsWith("D") && !page.mapped))
       continue;
-    const card = await slackPageCard(env, member.workspace.id, page.id);
     if (!card) continue;
     if (
       env.SLACK_SHARE_REFRESH_ENABLED !== "true" ||
@@ -2680,6 +2696,7 @@ async function queueSlackConnectPrompt(
   });
   if (!pageLink) return;
   const now = Date.now();
+  // changes() counts the statement above it, so only the event that claims the week queues an invitation.
   await env.DB.batch([
     env.DB.prepare(
       `INSERT INTO slack_connect_prompts (installation_id, slack_user_id, prompted_at) VALUES (?, ?, ?)
@@ -2688,8 +2705,7 @@ async function queueSlackConnectPrompt(
     ).bind(installation.id, input.slackUserId, now, now - CONNECT_PROMPT_INTERVAL_MS),
     env.DB.prepare(
       `INSERT OR IGNORE INTO outbox (id, workspace_id, topic, payload_json, available_at, created_at)
-       SELECT ?, ?, 'slack_connect_prompt', ?, ?, ? FROM slack_connect_prompts
-        WHERE installation_id = ? AND slack_user_id = ? AND prompted_at = ?`,
+       SELECT ?, ?, 'slack_connect_prompt', ?, ?, ? WHERE changes() > 0`,
     ).bind(
       `outbox:slack-connect:${input.eventId}`,
       installation.workspace_id,
@@ -2703,9 +2719,6 @@ async function queueSlackConnectPrompt(
       }),
       now,
       now,
-      installation.id,
-      input.slackUserId,
-      now,
     ),
   ]);
 }
@@ -2718,10 +2731,20 @@ export async function deliverSlackConnectPrompt(env: Env, payload: Record<string
     typeof slackUserId !== "string" ||
     typeof channelId !== "string" ||
     typeof messageTs !== "string" ||
-    typeof requestedAt !== "number" ||
-    requestedAt <= Date.now() - CONNECT_PROMPT_EXPIRY_MS
+    typeof requestedAt !== "number"
   )
     return;
+  // An invitation that never appeared must not use up the member's week.
+  const undelivered = () =>
+    env.DB.prepare(
+      `DELETE FROM slack_connect_prompts WHERE installation_id = ? AND slack_user_id = ? AND prompted_at = ?`,
+    )
+      .bind(installationId, slackUserId, requestedAt)
+      .run();
+  if (requestedAt <= Date.now() - CONNECT_PROMPT_EXPIRY_MS) {
+    await undelivered();
+    return;
+  }
   const installation = await env.DB.prepare(
     `SELECT * FROM slack_installations WHERE id = ? AND generation = ? AND disconnected_at IS NULL
         AND auth_error IS NULL
@@ -2754,8 +2777,11 @@ export async function deliverSlackConnectPrompt(env: Env, payload: Record<string
       user_auth_message: `<${settings}|Connect your Slack account in NoteFlare Settings> to show previews of the pages you can open and to search NoteFlare from Slack.`,
     });
   } catch (error) {
-    if (error instanceof SlackRateLimitError || slackTokenPreparationFailure(error)) throw error;
-    // An invitation is optional and may already be visible, so it is never repeated.
+    const visible = error instanceof SlackApiError && error.method === "chat.unfurl";
+    const rejected = definiteSlackRejection(error);
+    if (rejected) await undelivered();
+    // Slack may already show an unconfirmed invitation, so that one is never repeated.
+    else if (!(visible && !slackTokenPreparationFailure(error))) throw error;
     logger.warn(
       "slack.connect_prompt.failed",
       "slack",
