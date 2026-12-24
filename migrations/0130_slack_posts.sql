@@ -28,6 +28,8 @@ CREATE TABLE slack_connect_prompts (
   installation_id TEXT NOT NULL REFERENCES slack_installations(id) ON DELETE CASCADE,
   slack_user_id TEXT NOT NULL,
   prompted_at INTEGER NOT NULL,
+  -- Set right before sending. From then on Slack may be showing the invitation.
+  attempted_at INTEGER,
   PRIMARY KEY (installation_id, slack_user_id)
 ) WITHOUT ROWID;
 

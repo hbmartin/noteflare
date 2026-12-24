@@ -7,7 +7,7 @@ import { definiteSlackRejection, recordDeliveryError, retireObsoleteReceipt } fr
 import type { Env } from "./env";
 import { sha256Hex } from "../shared/import-integrity";
 import { sharedPageBlocks } from "./slack-blocks";
-import { slackPageCard } from "./slack-page-card";
+import { slackPageCardWithAccess } from "./slack-page-card";
 import { round2Installation } from "./slack-channels";
 import { channelInvalidReason } from "./slack-schedule";
 import { reconcileBotPost } from "./slack-digests";
@@ -35,9 +35,11 @@ type Refresh = {
   fallback_thread_ts: string | null;
 };
 async function shareRefreshBlocks(env: Env, row: Refresh) {
-  // Read the content before the access check, so a page that moves in between is judged by where it is now.
-  const card = await slackPageCard(env, row.workspace_id, row.page_id);
-  const page = await env.DB.prepare(`SELECT p.archived_at,p.import_job_id,
+  const { card, access } = await slackPageCardWithAccess(
+    env,
+    row.workspace_id,
+    row.page_id,
+    env.DB.prepare(`SELECT p.archived_at,p.import_job_id,
     EXISTS(SELECT 1 FROM workspace_members wm JOIN spaces s ON s.id=p.space_id WHERE wm.workspace_id=p.workspace_id AND wm.user_id=?
       AND EXISTS(SELECT 1 FROM slack_authorized_user_links link JOIN slack_share_references reference ON reference.id=?
         WHERE link.user_id=wm.user_id AND link.installation_id=? AND link.authorization_started_at<=reference.created_at)
@@ -45,8 +47,7 @@ async function shareRefreshBlocks(env: Env, row: Refresh) {
     EXISTS(SELECT 1 FROM slack_channel_subscriptions m WHERE m.installation_id=? AND m.channel_id=? AND m.space_id=p.space_id
       AND (m.page_id IS NULL OR m.page_id=p.id) AND m.validation_state='valid'
       AND EXISTS(SELECT 1 FROM workspace_members owner WHERE owner.workspace_id=p.workspace_id AND owner.user_id=m.created_by AND owner.role='owner')) mapped
-    FROM pages p WHERE p.id=? AND p.workspace_id=?`)
-    .bind(
+    FROM pages p WHERE p.id=? AND p.workspace_id=?`).bind(
       row.observed_user_id,
       row.reference_id,
       row.installation_id,
@@ -54,13 +55,14 @@ async function shareRefreshBlocks(env: Env, row: Refresh) {
       row.channel_id,
       row.page_id,
       row.workspace_id,
-    )
-    .first<{
-      archived_at: number | null;
-      import_job_id: string | null;
-      can_read: number;
-      mapped: number;
-    }>();
+    ),
+  );
+  const page = access as {
+    archived_at: number | null;
+    import_job_id: string | null;
+    can_read: number;
+    mapped: number;
+  } | null;
   const share = await env.DB.prepare(`SELECT s.id,s.url_key,s.revoked_at,
     EXISTS(SELECT 1 FROM workspace_members wm WHERE wm.workspace_id=s.workspace_id AND wm.user_id=s.created_by AND wm.role='owner') owner_valid
     FROM share_links s WHERE s.workspace_id=? AND s.root_page_id=? AND (?='page' OR s.id=?)

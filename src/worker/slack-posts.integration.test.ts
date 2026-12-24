@@ -1,11 +1,14 @@
 import { applyD1Migrations, env, reset } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterD1 } from "../../tests/helpers/d1-races";
 import { protectSlackFixtureUsers } from "../../tests/helpers/security";
 import type { Env, MemberContext } from "./env";
 import { consumeDeliveryMessage, redriveStaleSlackOutbox, sweepOutbox } from "./jobs";
 import {
+  deliverSlackConnectPrompt,
   encryptSlackToken,
   handleSlackEvent,
+  preparePersonalSlackNotification,
   sendPersonalSlackNotification,
   sendSlackTestMessage,
   slackWorkspaceStatus,
@@ -434,6 +437,37 @@ describe("connection invitation", () => {
     expect(await waiting()).toBeNull();
   });
 
+  it("frees the week when an invitation expires unsent, but not when it may already be showing", async () => {
+    const reservation = () => env.DB.prepare(`SELECT 1 FROM slack_connect_prompts`).first();
+    const expire = async () => {
+      await env.DB.batch([
+        env.DB.prepare(`UPDATE slack_connect_prompts SET prompted_at = prompted_at - 600000`),
+        env.DB.prepare(
+          `UPDATE outbox SET payload_json = json_set(payload_json, '$.requestedAt', json_extract(payload_json, '$.requestedAt') - 600000)
+            WHERE topic = 'slack_connect_prompt'`,
+        ),
+      ]);
+      const [prompt] = await prompts();
+      await deliverSlackConnectPrompt(runtime(), JSON.parse(prompt!.payload_json) as Record<string, unknown>);
+    };
+    await handleSlackEvent(runtime(), link("page", "Ev-shown"));
+    await deliver();
+    expect(sent("chat.unfurl")).toHaveLength(1);
+    await expire();
+    expect(await reservation()).not.toBeNull();
+
+    await env.DB.batch([
+      env.DB.prepare(`DELETE FROM slack_connect_prompts`),
+      env.DB.prepare(`DELETE FROM outbox WHERE topic = 'slack_connect_prompt'`),
+    ]);
+    await handleSlackEvent(runtime(), link("page", "Ev-busy"));
+    replies["chat.unfurl"] = "busy";
+    await expect(deliver()).rejects.toMatchObject({ name: "SlackRateLimitError" });
+    await expire();
+    expect(await reservation()).toBeNull();
+    expect(sent("chat.unfurl")).toHaveLength(2);
+  });
+
   it.each([{ is_restricted: true }, { is_bot: true }, { team_id: "T999" }, { deleted: true }])(
     "does not invite accounts that cannot connect: %o",
     async (extra) => {
@@ -446,6 +480,34 @@ describe("connection invitation", () => {
 });
 
 describe("page previews", () => {
+  it("never shows text from before a private page was opened up", async () => {
+    await env.DB.prepare(`UPDATE pages SET plain_text = 'Salary list' WHERE id = 'secret'`).run();
+    const bindings = runtime();
+    bindings.DB = afterD1(
+      env.DB,
+      (sql) => sql.includes("p.plain_text"),
+      async () => {
+        await env.DB.prepare(
+          `UPDATE pages SET plain_text = 'Nothing here', space_id = 'workspace-general', position = 'a9' WHERE id = 'secret'`,
+        ).run();
+      },
+    );
+    await handleSlackEvent(bindings, {
+      type: "event_callback",
+      team_id: "T123",
+      event_id: "Ev-opened",
+      event: {
+        type: "link_shared",
+        user: "UVIEWER",
+        channel: "D123",
+        message_ts: "1700000000.000100",
+        links: [{ url: "http://example.test/?page=secret" }],
+      },
+    });
+    const stored = await env.DB.prepare(`SELECT unfurls_json FROM slack_unfurls`).all<{ unfurls_json: string }>();
+    expect(JSON.stringify(stored.results)).not.toContain("Salary list");
+  });
+
   it("shows where a page lives, who edited it, and a task's state", async () => {
     await env.DB.batch([
       env.DB.prepare(
@@ -525,6 +587,40 @@ describe("personal message health", () => {
     expect((await slackWorkspaceStatus(runtime(), owner)).identity.messageFailure).not.toBeNull();
     await sendPersonalSlackNotification(runtime(), "owner", "workspace", "A note changed", "page");
     expect((await slackWorkspaceStatus(runtime(), owner)).identity.messageFailure).toBeNull();
+  });
+
+  it("clears only the rejections that came before an accepted message", async () => {
+    const reject = (at: number) =>
+      env.DB.prepare(
+        `INSERT INTO slack_dm_failures VALUES ('installation','owner','messages_tab_disabled',?)
+          ON CONFLICT(installation_id, user_id) DO UPDATE SET failed_at = excluded.failed_at`,
+      )
+        .bind(at)
+        .run();
+    const failedAt = () => env.DB.prepare(`SELECT failed_at FROM slack_dm_failures`).first<number>("failed_at");
+    const prepared = await preparePersonalSlackNotification(runtime(), "owner", "workspace");
+    const send = (during?: () => Promise<unknown>) => {
+      const bindings = runtime();
+      if (during)
+        bindings.DB = afterD1(
+          env.DB,
+          (sql) => sql.includes("message_failed_at"),
+          async () => {
+            await during();
+          },
+        );
+      return sendPersonalSlackNotification(bindings, "owner", "workspace", "A note changed", "page", undefined, {
+        prepared: prepared!,
+      });
+    };
+    // Rejected after this message was prepared, but before it was sent.
+    await reject(100);
+    await send();
+    expect(await failedAt()).toBeNull();
+    // Rejected while this message was on its way.
+    await reject(200);
+    await send(() => reject(300));
+    expect(await failedAt()).toBe(300);
   });
 
   it("asks an unconnected member to connect", async () => {

@@ -57,8 +57,8 @@ export function slackCaptureAccessSql(capture: string) {
       AND ${SLACK_PRODUCT_SESSION_ACCESS_SQL})`;
 }
 
-// Recheck the captured grant after token preparation, immediately before Slack dispatch.
-export function slackAccessAuthorization(
+/** Checks the captured grant, and reports when a personal message to this member was last rejected. */
+export function slackAccessCheck(
   env: Env,
   installation: { id: string; generation: number },
   identity: {
@@ -81,19 +81,21 @@ export function slackAccessAuthorization(
   ] as const;
   const snapshot = fields.filter(([, value]) => value !== undefined);
   return async () => {
-    const allowed =
-      await env.DB.prepare(`SELECT ${requireHealthyInstallation ? "installation.auth_error" : "1"} FROM slack_authorized_user_links link
+    const allowed = await env.DB.prepare(`SELECT ${requireHealthyInstallation ? "installation.auth_error" : "1"},
+        (SELECT failed_at FROM slack_dm_failures failure
+          WHERE failure.installation_id=link.installation_id AND failure.user_id=link.user_id) message_failed_at
+      FROM slack_authorized_user_links link
       ${requireHealthyInstallation ? "JOIN slack_installations installation ON installation.id=link.installation_id" : ""}
       WHERE installation_id=? AND installation_generation=? AND user_id=?
       ${snapshot.map(([field]) => `AND ${field} IS ?`).join(" ")} ${createdAt === undefined ? "" : "AND authorization_started_at<=?"}`)
-        .bind(
-          installation.id,
-          installation.generation,
-          identity.userId,
-          ...snapshot.map(([, value]) => value),
-          ...(createdAt === undefined ? [] : [createdAt]),
-        )
-        .first<{ auth_error: string | null }>();
+      .bind(
+        installation.id,
+        installation.generation,
+        identity.userId,
+        ...snapshot.map(([, value]) => value),
+        ...(createdAt === undefined ? [] : [createdAt]),
+      )
+      .first<{ auth_error: string | null; message_failed_at: number | null }>();
     if (!allowed)
       throw new HttpError(
         403,
@@ -101,6 +103,15 @@ export function slackAccessAuthorization(
         "Slack access changed. Verify your account protection and reconnect Slack in Settings.",
       );
     if (requireHealthyInstallation && allowed.auth_error) throw new SlackInstallationAuthError(allowed.auth_error);
+    return { messageFailedAt: allowed.message_failed_at };
+  };
+}
+
+// Recheck the captured grant after token preparation, immediately before Slack dispatch.
+export function slackAccessAuthorization(...grant: Parameters<typeof slackAccessCheck>) {
+  const check = slackAccessCheck(...grant);
+  return async () => {
+    await check();
   };
 }
 
