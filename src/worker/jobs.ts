@@ -2616,6 +2616,14 @@ async function redriveNonReceiptSlackOutbox(env: Env) {
           await env.DB.batch([
             env.DB.prepare(`UPDATE slack_interaction_receipts SET processed_at=?,outcome='expired',payload_json=NULL
             WHERE id=? AND processed_at IS NULL`).bind(now, key),
+            ...(row.topic === "slack_dm_action"
+              ? [
+                  env.DB.prepare(`UPDATE slack_interaction_receipts SET response_delivery_state='blocked',
+                    response_delivery_error='redrive_exhausted' WHERE id=? AND response_delivery_state='pending'`).bind(
+                    key,
+                  ),
+                ]
+              : []),
             ...(typeof input.installationId === "string" &&
             typeof input.generation === "number" &&
             typeof input.channelId === "string" &&

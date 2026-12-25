@@ -5,7 +5,7 @@ import { seedSlackWorkspace, sent, slack } from "../../tests/helpers/slack";
 import { createCommentThread, setThreadResolved, type CommentPage } from "./comments";
 import type { Env, MemberContext } from "./env";
 import { consumeDeliveryMessage, redriveStaleSlackOutbox } from "./jobs";
-import { deliverNotification, latestSnooze } from "./notifications";
+import { deliverNotification, latestSnooze, markNotifications } from "./notifications";
 import { encryptSlackToken } from "./slack";
 import { acceptSlackDmInteraction } from "./slack-dm-actions";
 import { nextMorning } from "./slack-schedule";
@@ -349,6 +349,20 @@ describe("Resolve and Mark done", () => {
     expect(await receipt()).toMatchObject({ outcome: "denied" });
   });
 
+  it("sends no text to a Slack account that is disconnected while the message is redrawn", async () => {
+    const { id } = await mention("owner");
+    await press(id, "resolve", { user: "UOWNER" });
+    let reads = 0;
+    const bindings = racing(
+      (sql) => sql.startsWith("SELECT user_id, workspace_id FROM notifications") && ++reads === 2,
+      () => env.DB.prepare(`DELETE FROM slack_user_links WHERE user_id = 'owner'`).run(),
+    );
+    await deliver("slack_dm_action", bindings);
+    expect(reads).toBe(2);
+    expect(await receipt()).toMatchObject({ outcome: "accepted" });
+    expect(lastView("chat.update")).not.toMatch(/Launch|Can you check/);
+  });
+
   it("shows the result of the delivery that finished first", async () => {
     const { id } = await mention();
     await press(id, "resolve");
@@ -417,6 +431,24 @@ describe("Resolve and Mark done", () => {
     expect(lastView("chat.update")).toContain("This thread is resolved.");
     await abandon();
     expect(await redriveStaleSlackOutbox(runtime())).toBe(0);
+  });
+
+  it("stops retrying an update that Slack never accepts", async () => {
+    const { id } = await mention("owner");
+    await press(id, "resolve", { user: "UOWNER" });
+    slack.replies["chat.update"] = "busy";
+    await expect(deliver()).rejects.toMatchObject({ method: "chat.update" });
+    await env.DB.prepare(
+      `UPDATE outbox SET enqueued_at = 1, slack_redrive_due_at = 1, slack_redrive_count = 8 WHERE topic = 'slack_dm_action'`,
+    ).run();
+    expect(await redriveStaleSlackOutbox(runtime())).toBe(0);
+    expect(
+      await first(`SELECT outcome, response_delivery_state, response_delivery_error FROM slack_interaction_receipts`),
+    ).toEqual({
+      outcome: "accepted",
+      response_delivery_state: "blocked",
+      response_delivery_error: "redrive_exhausted",
+    });
   });
 
   it.each([false, true])("completes the task once, even if the delivery is repeated (live: %s)", async (live) => {
@@ -535,15 +567,37 @@ describe("Snooze", () => {
     expect(sent("chat.postMessage")).toHaveLength(1);
   });
 
-  it("reminds a member who snoozed a message after reading it", async () => {
-    const { id } = await mention();
-    await env.DB.prepare(`UPDATE notifications SET read_at = ?`)
-      .bind(Date.now() - 60_000)
-      .run();
-    await press(id, "snooze", { choice: "hour", at: slackTime() });
-    await deliver();
-    await wake();
-    expect(sent("chat.postMessage")).toHaveLength(1);
+  const viewer: MemberContext = { ...owner, user: { ...owner.user, id: "viewer" }, role: "viewer" };
+  it.each(["read", "archive"] as const)(
+    "reminds a member who snoozed after %s, until they do it again",
+    async (action) => {
+      const { id } = await mention();
+      await markNotifications(runtime(), viewer, action, [id]);
+      // Pressing the button a moment later makes the notification unread again.
+      await env.DB.prepare(
+        `UPDATE notifications SET read_at = read_at - 60000, archived_at = archived_at - 60000`,
+      ).run();
+      await press(id, "snooze", { choice: "hour", at: slackTime() });
+      await deliver();
+      expect(await first(`SELECT read_at, archived_at FROM notifications WHERE id = ?`, id)).toEqual({
+        read_at: null,
+        archived_at: null,
+      });
+      await wake();
+      expect(sent("chat.postMessage")).toHaveLength(1);
+      await press(id, "snooze", { choice: "hour", at: slackTime() });
+      await deliver();
+      await markNotifications(runtime(), viewer, action, [id]);
+      await wake();
+      expect(sent("chat.postMessage")).toHaveLength(1);
+    },
+  );
+
+  it("does not send a date reminder that was removed before it reached Slack", async () => {
+    const id = await remind();
+    await env.DB.prepare(`UPDATE date_reminders SET state = 'canceled'`).run();
+    await deliverNotification(runtime(), id, `outbox:${id}`);
+    expect(sent("chat.postMessage")).toHaveLength(0);
   });
 
   it("says so when there is nothing left to snooze", async () => {
@@ -551,13 +605,16 @@ describe("Snooze", () => {
     await setThreadResolved(runtime(), owner, page, threadId, true);
     await press(id, "snooze", { choice: "hour", at: slackTime() });
     await deliver();
-    expect(await latestSnooze(runtime(), id)).toBeNull();
     expect(lastView("chat.update")).toContain("nothing to snooze");
+    expect(lastView("chat.update")).not.toContain("Snoozed until");
+    await wake();
+    expect(sent("chat.postMessage")).toHaveLength(0);
   });
 
   it.each([
     ["is still set", "SELECT 1", 1],
     ["was removed", `UPDATE date_reminders SET state = 'canceled'`, 0],
+    ["was removed long ago", `DELETE FROM date_reminders`, 0],
     ["was moved to another time", `UPDATE date_reminders SET state = 'active', due_at = 9`, 0],
   ])("handles a snoozed date reminder that %s", async (_case, change, messages) => {
     const id = await remind();

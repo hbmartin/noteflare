@@ -1,5 +1,10 @@
 import { encryptionConfigured, encryptManaged, decryptManaged } from "./secrets";
-import { slackAccessAuthorization, slackAccessCheck, SlackInstallationAuthError } from "./slack-identity";
+import {
+  slackAccessAuthorization,
+  slackAccessCheck,
+  slackActorGrantSql,
+  SlackInstallationAuthError,
+} from "./slack-identity";
 import {
   slackRefreshableAuthError,
   slackCredentialError,
@@ -2337,8 +2342,8 @@ export async function sendPersonalSlackNotification(
   options: {
     tokenRefreshMode?: TokenRefreshMode;
     prepared?: PreparedPersonalSlackNotification;
-    /** Reads the message again just before it is sent. Throws when the member may no longer see it. */
-    current?: () => Promise<{ text: string; blocks: unknown[] }>;
+    /** Reads the message again just before it is sent. Throws unless the member and this account may still see it. */
+    current?: (recipient: { sql: string; binds: unknown[] }) => Promise<{ text: string; blocks: unknown[] }>;
   } = {},
 ) {
   const prepared = options.prepared ?? (await preparePersonalSlackNotification(env, userId, workspaceId, options));
@@ -2393,7 +2398,14 @@ export async function sendPersonalSlackNotification(
         ...(prepared ? { preparedToken: prepared.token } : {}),
         beforeDispatch: async () => {
           ({ messageFailedAt: earlierFailure } = await checkAccess());
-          return options.current ? { channel: row.slack_user_id, ...(await options.current()) } : undefined;
+          if (!options.current) return undefined;
+          const { accountId, verifiedAt, slack_user_id: slackUserId } = row;
+          const recipient = slackActorGrantSql({
+            installationId: row.id,
+            generation: row.generation,
+            identity: { userId, accountId: accountId ?? "", verifiedAt: verifiedAt ?? -1, slackUserId },
+          });
+          return { channel: slackUserId, ...(await options.current(recipient)) };
         },
       },
     );
