@@ -133,9 +133,9 @@ export function slackLabel(value: string) {
   return characters.length <= 75 ? value : `${characters.slice(0, 74).join("")}…`;
 }
 
-const plain = (text: string) => ({ type: "plain_text", text: text.slice(0, 150) });
+export const plain = (text: string) => ({ type: "plain_text", text: text.slice(0, 150) });
 const optionLabel = (text: string) => plain(slackLabel(text));
-const button = (actionId: string, text: string, value: string) => ({
+export const button = (actionId: string, text: string, value: string) => ({
   type: "button",
   action_id: actionId,
   text: plain(slackLabel(text)),

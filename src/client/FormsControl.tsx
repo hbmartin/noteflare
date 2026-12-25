@@ -2,6 +2,8 @@ import { useState } from "react";
 import type { CollaborativeColumn } from "../shared/table-protocol";
 import { FORM_TYPES, type FormField } from "../shared/public-forms";
 import { api, json, apiErrorMessage } from "./api";
+import { canClaimWith, canTrackWith, type FormSlack } from "../shared/form-slack";
+import { FormSlackSettings, type SlackChannel } from "./FormSlackSettings";
 type FormSettings = {
   id?: string;
   version?: number;
@@ -12,7 +14,23 @@ type FormSettings = {
   fields: FormField[];
   active: number;
   expires_at: number | null;
+  slack: FormSlack | null;
+  slackProblem?: string | null;
 };
+const usable = (columns: CollaborativeColumn[], id: string | null, allowed: (column: CollaborativeColumn) => boolean) =>
+  columns.some((column) => column.id === id && allowed(column)) ? id : null;
+// A property that was deleted or changed since can no longer be saved, so it falls back to "none". The same goes for an
+// answer whose question is gone.
+const savable = (form: FormSettings, columns: CollaborativeColumn[]): FormSettings => ({
+  ...form,
+  slack: form.slack && {
+    ...form.slack,
+    personColumnId: usable(columns, form.slack.personColumnId, canClaimWith),
+    statusColumnId: usable(columns, form.slack.statusColumnId, canTrackWith),
+    visibleColumnIds: form.slack.visibleColumnIds.filter((id) => form.fields.some(({ columnId }) => columnId === id)),
+  },
+});
+type FormsResponse = { forms: FormSettings[]; slackChannels: SlackChannel[] | null };
 export function FormsControl({
   pageId,
   title,
@@ -24,10 +42,13 @@ export function FormsControl({
 }) {
   const [open, setOpen] = useState(false),
     [forms, setForms] = useState<FormSettings[]>([]),
-    [draft, setDraft] = useState<FormSettings | null>(null),
+    [edited, setDraft] = useState<FormSettings | null>(null),
     [error, setError] = useState(""),
     [url, setUrl] = useState(""),
+    [slackChannels, setSlackChannels] = useState<SlackChannel[] | null>(null),
     [busy, setBusy] = useState(false);
+  // The table can change while the form is open.
+  const draft = edited && savable(edited, columns);
   const supported = columns.filter(
     (column) => FORM_TYPES.includes(column.type as (typeof FORM_TYPES)[number]) && !column.conversion,
   );
@@ -38,14 +59,19 @@ export function FormsControl({
     fields: [],
     active: 0,
     expires_at: null,
+    slack: null,
   });
+  function show({ forms: current, slackChannels: channels }: FormsResponse) {
+    setForms(current);
+    setSlackChannels(channels);
+    return current;
+  }
   async function load() {
     setBusy(true);
     setError("");
     try {
-      const result = await api<{ forms: FormSettings[] }>(`/api/pages/${pageId}/forms`);
-      setForms(result.forms);
-      setDraft(result.forms[0] ?? fresh());
+      const loaded = show(await api<FormsResponse>(`/api/pages/${pageId}/forms`));
+      setDraft(loaded[0] ?? fresh());
       setOpen(true);
     } catch (cause) {
       setError(apiErrorMessage(cause, "Forms are not available."));
@@ -75,8 +101,7 @@ export function FormsControl({
       });
       setDraft({ ...draft, id: result.id, version: result.version });
       setUrl(result.url);
-      const refreshed = await api<{ forms: FormSettings[] }>(`/api/pages/${pageId}/forms`);
-      setForms(refreshed.forms);
+      show(await api<FormsResponse>(`/api/pages/${pageId}/forms`));
     } catch (cause) {
       setError(apiErrorMessage(cause, "The form could not be saved."));
     } finally {
@@ -166,7 +191,18 @@ export function FormsControl({
               >
                 Move up
               </button>
-              <button onClick={() => setDraft({ ...draft, fields: draft.fields.filter((_, i) => i !== index) })}>
+              <button
+                onClick={() =>
+                  setDraft({
+                    ...draft,
+                    fields: draft.fields.filter((_, i) => i !== index),
+                    slack: draft.slack && {
+                      ...draft.slack,
+                      visibleColumnIds: draft.slack.visibleColumnIds.filter((id) => id !== item.columnId),
+                    },
+                  })
+                }
+              >
                 Remove field
               </button>
             </fieldset>
@@ -206,6 +242,17 @@ export function FormsControl({
                 ))}
             </select>
           </label>
+          {/* A form that posts to Slack can still be told to stop while Slack is disconnected. */}
+          {(slackChannels || draft.slack) && (
+            <FormSlackSettings
+              channels={slackChannels ?? []}
+              columns={columns}
+              fields={draft.fields}
+              value={draft.slack}
+              problem={draft.slackProblem ?? null}
+              onChange={(slack) => setDraft({ ...draft, slack })}
+            />
+          )}
           <label>
             Success message
             <textarea
