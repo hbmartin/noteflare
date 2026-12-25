@@ -384,7 +384,7 @@ async function changeComment(env: Env, actor: Actor, page: CommentPage, payload:
   ).rich_text_value;
   if (payload.type === "view_submission" && payload.view?.callback_id === "work-object-post-comment")
     return postComment(env, actor, page, payload, rich);
-  const guard = slackAccessGuard(env, [viewerSql(actor, page.id)]);
+  const viewer = viewerSql(actor, page.id);
   const key = payload.type === "view_submission" ? payload.view?.external_id : payload.actions?.[0]?.value;
   const located = (await locateComments(await listCommentThreads(env, actor.member, page))).find(
     (item) => item.key === key,
@@ -398,12 +398,17 @@ async function changeComment(env: Env, actor: Actor, page: CommentPage, payload:
       throw new HttpError(409, "comment_not_editable", "Slack cannot show all of this comment. Edit it in NoteFlare.");
     const members = await mentionedMembers(env, actor.installation, page, rich);
     const body = richTextComment(rich, members, actor.installation.team_id);
+    const unchanged = {
+      sql: `EXISTS (SELECT 1 FROM comments WHERE id = ? AND updated_at = ?)`,
+      binds: [comment.id, comment.updatedAt],
+    };
+    const guard = slackAccessGuard(env, [viewer, unchanged]);
     return {
       thread: await updateComment(env, actor.member, page, thread.id, comment.id, body, guard),
       commentId: comment.id,
     };
   }
-  await softDeleteComment(env, actor.member, page, thread.id, comment.id, guard);
+  await softDeleteComment(env, actor.member, page, thread.id, comment.id, slackAccessGuard(env, [viewer]));
   return null;
 }
 

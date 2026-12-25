@@ -527,7 +527,20 @@ describe("comments in the panel", () => {
     await write(rich("Plain"));
     const { id } = acknowledged().comment;
     const red = [{ type: "paragraph", content: [{ type: "text", text: "Red", styles: { textColor: "red" } }] }];
-    await run(`UPDATE comments SET body_json = ?, plain_text = 'Red'`, JSON.stringify(red));
+    const format = () =>
+      run(`UPDATE comments SET body_json = ?, plain_text = 'Red', updated_at = updated_at + 1000`, JSON.stringify(red));
+    const racing = runtime({
+      DB: afterD1(
+        env.DB,
+        (sql) => sql.includes("SELECT user_id, deleted_at, body_json FROM comments"),
+        async () => {
+          await format();
+        },
+      ),
+    });
+    await write(rich("Changed"), { trigger: "racing", edit: id, env: racing });
+    expect(acknowledged().error).toEqual(expect.any(String));
+    expect(await stored()).toMatchObject([{ plain_text: "Red" }]);
     await write(rich("Changed"), { trigger: "edit", edit: id });
     expect(acknowledged().error).toContain("Edit it in NoteFlare");
     expect(await stored()).toMatchObject([{ plain_text: "Red" }]);
