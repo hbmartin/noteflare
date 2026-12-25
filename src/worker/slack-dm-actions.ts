@@ -2,15 +2,16 @@ import { addCommentReply, setThreadResolved, validatedCommentBody, type CommentP
 import type { Env, MemberContext } from "./env";
 import { HttpError } from "./http";
 import {
+  latestSnooze,
   notificationCopy,
   notificationForDelivery,
-  snoozeOutboxId,
+  readBySlackAction,
+  snoozeStatement,
   type DeliveryRow,
-  type SnoozePayload,
 } from "./notifications";
 import { logger } from "./observability";
 import { pageForMember } from "./page-access";
-import { memberPageVisibleSql } from "./page-visibility";
+import { memberPageVisibleSql, spaceEditableSql } from "./page-visibility";
 import {
   definiteSlackRejection,
   slackApi,
@@ -21,12 +22,7 @@ import {
 } from "./slack";
 import { REPLY_MODAL_CALLBACK, replyModal, replyStatusModal, SNOOZE_OPTIONS } from "./slack-blocks";
 import { recordDeliveryError } from "./slack-delivery";
-import {
-  slackAccessAuthorization,
-  slackActionGuard,
-  slackActorGrantSql,
-  SLACK_ACTION_EXPIRY_MS,
-} from "./slack-identity";
+import { openSlackReceiptSql, slackActionGuard, slackActorGrantSql, SLACK_ACTION_EXPIRY_MS } from "./slack-identity";
 import { personalSlackMessage } from "./slack-personal-message";
 import { interactionMember } from "./slack-posts";
 import { nextMorning } from "./slack-schedule";
@@ -46,7 +42,7 @@ const ACTIONS = {
 type DmAction = (typeof ACTIONS)[keyof typeof ACTIONS] | "refresh";
 type SnoozeChoice = (typeof SNOOZE_OPTIONS)[number][0];
 type Target = { notificationId: string; channelId: string; messageTs: string };
-type Receipt = { identity: Identity | null; text?: string; choice?: SnoozeChoice };
+type Receipt = { identity: Identity | null; text?: string; choice?: SnoozeChoice; clickedAt?: number };
 type Job = Target & {
   receiptId: string;
   installationId: string;
@@ -60,6 +56,7 @@ const REPLY_MAX = 3000;
 const TASK_ATTEMPTS = 3;
 const SLACK_TS = /^\d{1,20}\.\d{1,9}$/;
 const GONE = "This notification is no longer available to you.";
+const FINISHED = "This is already finished, so there is nothing to snooze.";
 const RECONNECT = "Connect your Slack account in NoteFlare Settings to use these buttons.";
 
 const FAILURE_TEXT: Record<Exclude<Outcome, "accepted" | "denied">, string> = {
@@ -71,6 +68,12 @@ const FAILURE_TEXT: Record<Exclude<Outcome, "accepted" | "denied">, string> = {
 
 function snoozeChoice(value: unknown): SnoozeChoice | undefined {
   return SNOOZE_OPTIONS.find(([choice]) => choice === value)?.[0];
+}
+
+/** When Slack says the button was pressed. Slack may deliver the press later, or out of order. */
+function clickTime(actionTs: unknown) {
+  const now = Date.now();
+  return typeof actionTs === "string" && SLACK_TS.test(actionTs) ? Math.min(now, Number(actionTs) * 1000) : now;
 }
 
 /** Counting from the click keeps the time the same when a queued action is delivered again. */
@@ -117,7 +120,7 @@ async function queueAction(
   await env.DB.batch([
     env.DB.prepare(
       `INSERT OR IGNORE INTO slack_interaction_receipts (id, installation_id, interaction_id, callback_id, payload_json,
-          received_at) VALUES (?, ?, ?, ?, ?, ?)`,
+          received_at, response_delivery_state) VALUES (?, ?, ?, ?, ?, ?, 'pending')`,
     ).bind(
       crypto.randomUUID(),
       installation.id,
@@ -139,28 +142,32 @@ async function openReply(env: Env, payload: SlackInteractionPayload, target: Tar
   const actor = await interactionMember(env, payload);
   if (!actor || typeof payload.trigger_id !== "string") return false;
   const { installation, identity, member } = actor;
-  const row = await notificationForDelivery(env, target.notificationId);
-  const owned = row?.user_id === member.user.id && row.workspace_id === installation.workspace_id;
-  const message = row && owned ? await personalSlackMessage(env, row, notificationCopy(row)) : null;
-  const view = message?.threadId
-    ? replyModal({
+  const closed = { trigger_id: payload.trigger_id, view: replyStatusModal(GONE) };
+  const recipient = slackActorGrantSql({
+    installationId: installation.id,
+    generation: installation.generation,
+    identity,
+  });
+  let opened = false;
+  await slackApi(env, installation, "views.open", closed, {
+    signal: AbortSignal.timeout(Math.max(1, deadlineAt - Date.now() - 150)),
+    // The form quotes the comment, so access is read with the comment just before Slack receives it.
+    beforeDispatch: async () => {
+      const row = await notificationForDelivery(env, target.notificationId);
+      const owned = row?.user_id === member.user.id && row.workspace_id === installation.workspace_id;
+      const message = row && owned ? await personalSlackMessage(env, row, notificationCopy(row), { recipient }) : null;
+      opened = Boolean(message?.threadId);
+      if (!row || !message?.threadId) return closed;
+      const view = replyModal({
         metadata: JSON.stringify(target),
-        context: notificationCopy(row!),
+        context: notificationCopy(row),
         excerpt: message.commentText,
         maxLength: REPLY_MAX,
-      })
-    : replyStatusModal(GONE);
-  await slackApi(
-    env,
-    installation,
-    "views.open",
-    { trigger_id: payload.trigger_id, view },
-    {
-      timeoutMs: Math.max(1, deadlineAt - Date.now() - 150),
-      beforeDispatch: slackAccessAuthorization(env, installation, identity),
+      });
+      return { ...closed, view };
     },
-  );
-  return Boolean(message?.threadId);
+  });
+  return opened;
 }
 
 function replyTarget(metadata: unknown): Target | null {
@@ -201,6 +208,23 @@ async function submitReply(env: Env, payload: SlackInteractionPayload) {
   });
 }
 
+/** The form was refused because access changed, so the message behind it may still show text it should not. */
+async function refreshAfterRefusal(env: Env, payload: SlackInteractionPayload) {
+  const target = replyTarget(payload.view?.private_metadata);
+  const slackUserId = payload.user?.id;
+  if (!target || typeof slackUserId !== "string" || typeof payload.team?.id !== "string") return;
+  const installation = await currentInstallation(env, payload.team.id);
+  if (!installation) return;
+  await queueAction(env, {
+    ...target,
+    installation,
+    slackUserId,
+    action: "refresh",
+    interactionKey: `${String(payload.view?.id)}:refresh`,
+    receipt: { identity: await identityFor(env, installation, slackUserId) },
+  });
+}
+
 export async function acceptSlackDmInteraction(env: Env, payload: SlackInteractionPayload, deadlineAt: number) {
   if (payload.type === "view_submission" && payload.view?.callback_id === REPLY_MODAL_CALLBACK) {
     try {
@@ -209,6 +233,10 @@ export async function acceptSlackDmInteraction(env: Env, payload: SlackInteracti
     } catch (error) {
       if (!(error instanceof HttpError))
         logger.warn("slack.dm.reply_failed", "slack", "A Slack reply could not be queued.", {}, error);
+      else if (["slack_identity_required", "notification_unavailable"].includes(error.code))
+        await refreshAfterRefusal(env, payload).catch((refreshError: unknown) =>
+          logger.warn("slack.dm.refresh_failed", "slack", "A Slack message refresh was not queued.", {}, refreshError),
+        );
       const message =
         error instanceof HttpError ? error.message : "Your reply was not sent. Try again; you will not post it twice.";
       return { handled: true, response: { response_action: "errors", errors: { reply: message } } };
@@ -241,7 +269,10 @@ export async function acceptSlackDmInteraction(env: Env, payload: SlackInteracti
     slackUserId,
     action,
     interactionKey: `${target.channelId}:${target.messageTs}:${String(button?.action_ts)}:${actionId}`,
-    receipt: { identity: await identityFor(env, installation, slackUserId), ...(choice ? { choice } : {}) },
+    receipt: {
+      identity: await identityFor(env, installation, slackUserId),
+      ...(choice ? { choice, clickedAt: clickTime(button?.action_ts) } : {}),
+    },
   });
   return { handled: true, response: {} };
 }
@@ -256,6 +287,27 @@ function recipientGrantSql(row: DeliveryRow) {
       WHERE n.id = ? AND n.user_id = ? AND ${memberPageVisibleSql({ role: "wm.role", templates: "exclude" })})`,
     binds: [row.id, row.user_id] as unknown[],
   };
+}
+
+/** The recipient may still resolve this thread, as an editor or as the person who started it. */
+function resolverGrantSql(row: DeliveryRow) {
+  return {
+    sql: `EXISTS(SELECT 1 FROM comment_threads thread JOIN pages p ON p.id = thread.page_id JOIN spaces s ON s.id = p.space_id
+      JOIN workspace_members wm ON wm.workspace_id = thread.workspace_id AND wm.user_id = ?
+      LEFT JOIN space_members sm ON sm.space_id = s.id AND sm.user_id = wm.user_id
+      WHERE thread.id = ? AND (thread.created_by = wm.user_id OR ${spaceEditableSql("wm.role")}))`,
+    binds: [row.user_id, row.thread_id] as unknown[],
+  };
+}
+
+/** The task list this press already changed, if an earlier delivery stopped before it could say so. */
+function changedTaskList(env: Env, workspaceId: string, userId: string, receiptId: string) {
+  return env.DB.prepare(
+    `SELECT task.page_id FROM task_mutation_receipts receipt JOIN table_rows task ON task.id = receipt.row_id
+      WHERE receipt.workspace_id = ? AND receipt.actor_id = ? AND receipt.operation_id = ?`,
+  )
+    .bind(workspaceId, userId, receiptId)
+    .first<string>("page_id");
 }
 
 async function completeTask(
@@ -280,8 +332,7 @@ async function completeTask(
     const { tasks } = await listTasks(env, member, { listId: location.page_id, rowId: location.id });
     const task = tasks[0];
     if (!task) throw new HttpError(404, "task_not_found", GONE);
-    // A repeated delivery finds the change it already made.
-    if (task.status === "done") return location.page_id;
+    if (task.status === "done") return { listId: location.page_id, changed: false };
     try {
       await mutateTask(
         env,
@@ -291,7 +342,7 @@ async function completeTask(
         { operationId, expectedRevision: task.revision, status: "done" },
         authorization,
       );
-      return location.page_id;
+      return { listId: location.page_id, changed: true };
     } catch (error) {
       if (!(error instanceof HttpError && error.status === 409) || attempt === TASK_ATTEMPTS) throw error;
     }
@@ -305,7 +356,22 @@ async function applyAction(
   receipt: { input: Receipt; receivedAt: number },
 ) {
   const { input, receivedAt } = receipt;
-  if (receivedAt <= Date.now() - SLACK_ACTION_EXPIRY_MS)
+  const accept = env.DB.prepare(
+    `UPDATE slack_interaction_receipts SET processed_at = ?, outcome = 'accepted', payload_json = NULL WHERE id = ?`,
+  ).bind(Date.now(), job.receiptId);
+  const live = (event: Parameters<typeof broadcastWorkspaceEvent>[2]) =>
+    broadcastWorkspaceEvent(env, installation.workspace_id, event);
+  if (job.action === "done" && input.identity) {
+    // The task was saved before this press could be recorded. Later checks must not call that a failure.
+    const listId = await changedTaskList(env, installation.workspace_id, input.identity.userId, job.receiptId);
+    if (listId) {
+      await accept.run();
+      await live({ type: "task-list-invalidated", pageId: listId });
+      return;
+    }
+  }
+  // A press made before the app was reinstalled does not carry over to the new connection.
+  if (job.generation !== installation.generation || receivedAt <= Date.now() - SLACK_ACTION_EXPIRY_MS)
     throw new HttpError(403, "slack_action_expired", FAILURE_TEXT.expired);
   // The Slack connection that pressed the button must still be the current one.
   const { identity, member } = await verifiedMember(env, installation, job.slackUserId, input.identity);
@@ -315,13 +381,8 @@ async function applyAction(
   const page = await pageForMember(env, member, row.page_id);
   const commentPage: CommentPage = { ...page, space_id: page.space_id! };
   const actor = slackActorGrantSql({ installationId: installation.id, generation: installation.generation, identity });
-  const grants = [actor, recipientGrantSql(row)];
+  const grants = [actor, recipientGrantSql(row), ...(job.action === "resolve" ? [resolverGrantSql(row)] : [])];
   const guard = slackActionGuard(env, job.receiptId, grants);
-  const accept = env.DB.prepare(
-    `UPDATE slack_interaction_receipts SET processed_at = ?, outcome = 'accepted', payload_json = NULL WHERE id = ?`,
-  ).bind(Date.now(), job.receiptId);
-  const live = (event: Parameters<typeof broadcastWorkspaceEvent>[2]) =>
-    broadcastWorkspaceEvent(env, row.workspace_id, event);
   if (job.action === "reply" && row.thread_id && input.text) {
     await addCommentReply(env, member, commentPage, row.thread_id, plainCommentBody(input.text), undefined, undefined, {
       commentId: job.receiptId,
@@ -333,25 +394,27 @@ async function applyAction(
     await setThreadResolved(env, member, commentPage, row.thread_id, true, { receiptId: job.receiptId, guard });
     await live({ type: "comments-invalidated", pageId: page.id });
   } else if (job.action === "done") {
-    const listId = await completeTask(env, member, row, job.receiptId, grants);
-    await env.DB.batch([guard, accept]);
+    const { listId, changed } = await completeTask(env, member, row, job.receiptId, [
+      openSlackReceiptSql(job.receiptId),
+      ...grants,
+    ]);
+    // A change was committed under these same conditions, so losing access since then does not undo it.
+    await (changed ? accept.run() : env.DB.batch([guard, accept]));
     await live({ type: "task-list-invalidated", pageId: listId });
   } else if (job.action === "snooze" && input.choice) {
-    const wakeAt = wakeTime(receivedAt, input.choice, row);
-    const outboxId = snoozeOutboxId(row.id);
-    const payload: SnoozePayload = { notificationId: row.id, wakeAt };
+    const snoozedAt = input.clickedAt ?? receivedAt;
+    const wakeAt = wakeTime(snoozedAt, input.choice, row);
     await env.DB.batch([
       guard,
-      // One row per notification, so choosing again moves the reminder rather than adding a second one.
+      snoozeStatement(env, row.workspace_id, job.receiptId, { notificationId: row.id, wakeAt, snoozedAt }),
+      // A message can be snoozed after it was read. It is unread again, so reading it later cancels the reminder.
       env.DB.prepare(
-        `INSERT INTO outbox (id, workspace_id, topic, payload_json, available_at, created_at)
-          VALUES (?, ?, 'slack_notification_snooze', ?, ?, ?)
-          ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json, available_at = excluded.available_at,
-            enqueued_at = NULL, attempts = 0, last_error = NULL`,
-      ).bind(outboxId, row.workspace_id, JSON.stringify(payload), wakeAt, Date.now()),
-      env.DB.prepare(`DELETE FROM deliveries WHERE outbox_id = ?`).bind(outboxId),
+        `UPDATE notifications SET read_at = NULL, archived_at = NULL
+          WHERE id = ? AND max(coalesce(read_at, 0), coalesce(archived_at, 0)) BETWEEN 1 AND ?`,
+      ).bind(row.id, snoozedAt),
       accept,
     ]);
+    await live({ type: "notifications-invalidated" });
   } else await env.DB.batch([guard, accept]);
 }
 
@@ -369,7 +432,7 @@ function failureOutcome(error: unknown): Outcome | null {
 }
 
 /** Runs the action once and records how it ended. A repeated delivery returns the recorded outcome. */
-async function settleAction(env: Env, job: Job, installation: SlackInstallation): Promise<Outcome | null> {
+async function settleAction(env: Env, job: Job, installation: SlackInstallation | null): Promise<Outcome | null> {
   const recorded = () =>
     env.DB.prepare(
       `SELECT payload_json, received_at, processed_at, outcome FROM slack_interaction_receipts WHERE id = ?`,
@@ -380,6 +443,7 @@ async function settleAction(env: Env, job: Job, installation: SlackInstallation)
   if (!receipt) return null;
   if (receipt.processed_at !== null || !receipt.payload_json) return receipt.outcome;
   try {
+    if (!installation) throw new HttpError(403, "slack_action_expired", FAILURE_TEXT.expired);
     const input = JSON.parse(receipt.payload_json) as Receipt;
     await applyAction(env, job, installation, { input, receivedAt: receipt.received_at });
     return "accepted";
@@ -389,13 +453,14 @@ async function settleAction(env: Env, job: Job, installation: SlackInstallation)
     if (current && current.processed_at !== null) return current.outcome;
     const outcome = failureOutcome(error);
     if (!outcome) throw error;
-    await env.DB.prepare(
+    const saved = await env.DB.prepare(
       `UPDATE slack_interaction_receipts SET processed_at = ?, outcome = ?, payload_json = NULL
         WHERE id = ? AND processed_at IS NULL`,
     )
       .bind(Date.now(), outcome, job.receiptId)
       .run();
-    return outcome;
+    // When another consumer finished in the meantime, its result is the one to show.
+    return saved.meta.changes ? outcome : ((await recorded())?.outcome ?? outcome);
   }
 }
 
@@ -404,10 +469,8 @@ async function acceptedStatus(env: Env, job: Job) {
   if (job.action === "resolve") return "This thread is resolved.";
   if (job.action === "done") return "This task is done.";
   if (job.action === "refresh") return undefined;
-  const wakeAt = await env.DB.prepare(`SELECT available_at FROM outbox WHERE id = ?`)
-    .bind(snoozeOutboxId(job.notificationId))
-    .first<number>("available_at");
-  if (wakeAt === null) return "Snoozed.";
+  const wakeAt = (await latestSnooze(env, job.notificationId))?.wakeAt;
+  if (!wakeAt) return "Snoozed.";
   // Slack shows this in the reader's own time zone.
   const fallback = `${new Date(wakeAt).toISOString().slice(0, 16).replace("T", " ")} UTC`;
   return `Snoozed until <!date^${Math.floor(wakeAt / 1000)}^{date_short_pretty} at {time}|${fallback}>.`;
@@ -415,30 +478,38 @@ async function acceptedStatus(env: Env, job: Job) {
 
 /** Redraws the message from the member's current access. Without access, the original text is removed. */
 async function redraw(env: Env, job: Job, installation: SlackInstallation, outcome: Outcome) {
-  const identity = await identityFor(env, installation, job.slackUserId);
-  const row = identity ? await notificationForDelivery(env, job.notificationId) : null;
-  const status =
-    outcome === "accepted" ? await acceptedStatus(env, job) : outcome === "denied" ? "" : FAILURE_TEXT[outcome];
-  const message =
-    row && identity && row.user_id === identity.userId && row.workspace_id === installation.workspace_id
-      ? await personalSlackMessage(env, row, notificationCopy(row), {
-          ...(status ? { status } : {}),
+  const target = { channel: job.channelId, ts: job.messageTs };
+  const notice = (text: string) => ({
+    ...target,
+    text,
+    blocks: [{ type: "section", text: { type: "plain_text", text } }],
+  });
+  await slackApi(env, installation, "chat.update", notice(GONE), {
+    // Read just before the update, so text that the member can no longer see is not sent.
+    beforeDispatch: async () => {
+      const identity = await identityFor(env, installation, job.slackUserId);
+      if (!identity) return notice(RECONNECT);
+      const row = await notificationForDelivery(env, job.notificationId);
+      if (!row || row.user_id !== identity.userId || row.workspace_id !== installation.workspace_id)
+        return notice(GONE);
+      const status =
+        outcome === "accepted" ? await acceptedStatus(env, job) : outcome === "denied" ? "" : FAILURE_TEXT[outcome];
+      const read = (text: string | undefined) =>
+        personalSlackMessage(env, row, notificationCopy(row), {
+          ...(text ? { status: text } : {}),
           replied: outcome === "accepted" && job.action === "reply",
-        })
-      : null;
-  const notice = identity ? GONE : RECONNECT;
-  await slackApi(
-    env,
-    installation,
-    "chat.update",
-    {
-      channel: job.channelId,
-      ts: job.messageTs,
-      text: message?.text ?? notice,
-      blocks: message?.blocks ?? [{ type: "section", text: { type: "plain_text", text: notice } }],
+          recipient: slackActorGrantSql({
+            installationId: installation.id,
+            generation: installation.generation,
+            identity,
+          }),
+        });
+      let message = await read(status);
+      // The thread or task was finished first, so the reminder will not be sent.
+      if (message?.settled && outcome === "accepted" && job.action === "snooze") message = await read(FINISHED);
+      return message ? { ...target, text: message.text, blocks: message.blocks } : notice(GONE);
     },
-    message && identity ? { beforeDispatch: slackAccessAuthorization(env, installation, identity) } : {},
-  );
+  });
 }
 
 function parseJob(payload: Record<string, unknown>): Job | null {
@@ -462,27 +533,33 @@ export async function deliverSlackDmAction(env: Env, payload: Record<string, unk
   const job = parseJob(payload);
   if (!job) return;
   const installation = await env.DB.prepare(
-    `SELECT * FROM slack_installations WHERE id = ? AND generation = ? AND disconnected_at IS NULL`,
+    `SELECT * FROM slack_installations WHERE id = ? AND disconnected_at IS NULL`,
   )
-    .bind(job.installationId, job.generation)
+    .bind(job.installationId)
     .first<SlackInstallation>();
-  // The app was reinstalled after the press. A new press uses the new connection.
-  if (!installation) return;
+  const redrawn = (state: "sent" | "blocked") =>
+    env.DB.prepare(`UPDATE slack_interaction_receipts SET response_delivery_state = ? WHERE id = ?`)
+      .bind(state, job.receiptId)
+      .run();
   const outcome = await settleAction(env, job, installation);
   if (!outcome) return;
+  if (!installation) {
+    // Slack was disconnected, so there is no message left to update.
+    await redrawn("blocked");
+    return;
+  }
   if (outcome === "accepted" && ["reply", "resolve", "done"].includes(job.action)) {
-    const read = await env.DB.prepare(`UPDATE notifications SET read_at = ? WHERE id = ? AND read_at IS NULL`)
-      .bind(Date.now(), job.notificationId)
-      .run();
-    if (read.meta.changes)
+    if (await readBySlackAction(env, job.notificationId, job.receiptId))
       await broadcastWorkspaceEvent(env, installation.workspace_id, { type: "notifications-invalidated" });
   }
   try {
     await redraw(env, job, installation, outcome);
+    await redrawn("sent");
   } catch (error) {
     await recordDeliveryError(env, installation, error);
     // The action is already saved. Only a message that Slack may still accept is worth another try.
     if (!definiteSlackRejection(error) || slackTokenPreparationFailure(error)) throw error;
+    await redrawn("blocked");
     logger.warn("slack.dm.redraw_failed", "slack", "A personal Slack message was not updated.", {}, error);
   }
 }

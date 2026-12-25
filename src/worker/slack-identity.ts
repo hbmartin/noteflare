@@ -144,6 +144,15 @@ export function slackActorGrantSql({ installationId, generation, identity }: Sla
 
 export const SLACK_ACTION_EXPIRY_MS = 10 * 60_000;
 
+/** The click has not been applied yet and is still recent enough to apply. */
+export function openSlackReceiptSql(receiptId: string) {
+  return {
+    sql: `EXISTS(SELECT 1 FROM slack_interaction_receipts receipt WHERE receipt.id = ? AND receipt.processed_at IS NULL
+          AND receipt.received_at > unixepoch('subsec') * 1000 - ${SLACK_ACTION_EXPIRY_MS})`,
+    binds: [receiptId] as unknown[],
+  };
+}
+
 /**
  * Aborts the surrounding transaction unless the receipt is still open and every condition holds. The
  * receipt can commit once, so a repeated delivery cannot apply the same click twice.
@@ -153,12 +162,10 @@ export function slackActionGuard(
   receiptId: string,
   conditions: ReadonlyArray<{ sql: string; binds: readonly unknown[] }>,
 ) {
+  const required = [openSlackReceiptSql(receiptId), ...conditions];
   return env.DB.prepare(
-    `INSERT INTO slack_action_commits (receipt_id, authorized) VALUES (?, EXISTS(
-        SELECT 1 FROM slack_interaction_receipts receipt WHERE receipt.id = ? AND receipt.processed_at IS NULL
-          AND receipt.received_at > unixepoch('subsec') * 1000 - ${SLACK_ACTION_EXPIRY_MS})
-      ${conditions.map(({ sql }) => `AND ${sql}`).join("\n      ")})`,
-  ).bind(receiptId, receiptId, ...conditions.flatMap(({ binds }) => binds));
+    `INSERT INTO slack_action_commits (receipt_id, authorized) VALUES (?, ${required.map(({ sql }) => sql).join("\n      AND ")})`,
+  ).bind(receiptId, ...required.flatMap(({ binds }) => binds));
 }
 
 export async function authorizeSlackLink(env: Env, userId: string, sessionId: string): Promise<SlackLinkAuthorization> {

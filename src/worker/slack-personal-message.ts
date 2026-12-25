@@ -18,18 +18,27 @@ export type PersonalMessageRow = {
 
 /**
  * Builds one personal Slack message and offers only the actions this member can finish now. Returns null
- * when the recipient can no longer see the page.
+ * when the recipient can no longer see the page or, if checked, no longer uses that Slack account.
  */
 export async function personalSlackMessage(
   env: Env,
   row: PersonalMessageRow,
   copy: string,
-  options: { status?: string; replied?: boolean } = {},
+  options: {
+    status?: string;
+    replied?: boolean;
+    /** The Slack account that will receive the message is still linked. Checked in the same read as page access. */
+    recipient?: { sql: string; binds: unknown[] };
+  } = {},
 ) {
   const context = await env.DB.prepare(
     `SELECT wm.role, s.visibility, sm.role space_role, n.user_id, thread.id thread_id, thread.created_by thread_author,
         thread.resolved_at, comment.plain_text comment_text, task_list.id task_list_id,
         coalesce(status.select_value, task_list.id || '-todo') task_status, list_space.visibility list_visibility,
+        n.event_type = 'reminder' AND json_extract(n.data_json, '$.tokenId') IS NOT NULL AND NOT EXISTS(
+          SELECT 1 FROM date_reminders reminder WHERE reminder.page_id = p.id AND reminder.user_id = n.user_id
+            AND reminder.token_id = json_extract(n.data_json, '$.tokenId') AND reminder.state <> 'canceled'
+            AND reminder.due_at = json_extract(n.data_json, '$.dueAt')) reminder_replaced,
         list_member.role list_role
        FROM notifications n JOIN pages p ON p.id = n.page_id JOIN spaces s ON s.id = p.space_id
        JOIN workspace_members wm ON wm.workspace_id = n.workspace_id AND wm.user_id = n.user_id
@@ -44,9 +53,10 @@ export async function personalSlackMessage(
        LEFT JOIN spaces list_space ON list_space.id = task_list.space_id
        LEFT JOIN space_members list_member ON list_member.space_id = list_space.id AND list_member.user_id = n.user_id
        LEFT JOIN table_cells status ON status.row_id = task_row.id AND status.column_id = task_list.id || '-status'
-      WHERE n.id = ? AND ${memberPageVisibleSql({ role: "wm.role", templates: "exclude" })}`,
+      WHERE n.id = ? AND ${memberPageVisibleSql({ role: "wm.role", templates: "exclude" })}
+        ${options.recipient ? `AND ${options.recipient.sql}` : ""}`,
   )
-    .bind(row.id)
+    .bind(row.id, ...(options.recipient?.binds ?? []))
     .first<{
       role: Role;
       visibility: "workspace" | "private";
@@ -58,6 +68,7 @@ export async function personalSlackMessage(
       comment_text: string | null;
       task_list_id: string | null;
       task_status: string | null;
+      reminder_replaced: number;
       list_visibility: "workspace" | "private" | null;
       list_role: Exclude<Role, "owner"> | null;
     }>();
@@ -65,7 +76,8 @@ export async function personalSlackMessage(
   const conversation = ["mention", "reply"].includes(row.event_type) && context.thread_id !== null;
   const settled = conversation
     ? context.resolved_at !== null
-    : context.task_list_id !== null && context.task_status === `${context.task_list_id}-done`;
+    : context.reminder_replaced === 1 ||
+      (context.task_list_id !== null && context.task_status === `${context.task_list_id}-done`);
   const pageRole = effectiveSpaceRole(context.role, context.visibility, context.space_role);
   const listRole = context.list_visibility
     ? effectiveSpaceRole(context.role, context.list_visibility, context.list_role)

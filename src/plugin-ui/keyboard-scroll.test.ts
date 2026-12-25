@@ -76,6 +76,12 @@ describe("keyboard scroll lifetime", () => {
     expect(keyboardScrollEnded(scroll, { frame: 20, time: 330 }, "chromium")).toBe(true);
   });
 
+  it("keeps a finished scroll through the rest of its last frame", () => {
+    const scroll = { ...arrowDown, lastMovement: { frame: 9, time: 150 }, ended: { frame: 10, time: 166 } };
+    expect(keyboardScrollEnded(scroll, { frame: 10, time: 167 }, "chromium")).toBe(false);
+    expect(keyboardScrollEnded(scroll, { frame: 11, time: 183 }, "chromium")).toBe(true);
+  });
+
   it("bounds continuous ambiguous movement in Chromium", () => {
     const scroll = { ...arrowDown, lastMovement: { frame: 23, time: 395 } };
     expect(keyboardScrollEnded(scroll, { frame: 23, time: 410 }, "chromium")).toBe(false);

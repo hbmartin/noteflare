@@ -1252,12 +1252,11 @@ export function PluginApp({
       if (!event.isTrusted) return;
       const element = scrollEventElement(event);
       if (!element) return;
-      // An intent from a newer key can be waiting for its first offset change.
-      const scrolls = liveKeyboardScrolls(element, frameTime());
-      trackKeyboardScrolls(
-        element,
-        scrolls.filter((scroll) => !scroll.lastMovement),
-      );
+      const now = frameTime();
+      for (const scroll of liveKeyboardScrolls(element, now)) {
+        // An intent from a newer key can be waiting for its first offset change.
+        if (scroll.lastMovement) scroll.ended ??= now;
+      }
     }
 
     function onScroll(event: Event) {

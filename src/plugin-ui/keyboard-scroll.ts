@@ -8,6 +8,8 @@ export type KeyboardScroll = ScrollDirection & {
   pressed: FrameTime;
   released?: FrameTime;
   lastMovement?: FrameTime;
+  // When the browser reported the end of the scroll.
+  ended?: FrameTime;
 };
 
 export type KeyboardScrollPolicy = {
@@ -95,10 +97,12 @@ function elapsed(since: FrameTime, { frames, ms }: Budget, now: FrameTime) {
 }
 
 export function keyboardScrollEnded(
-  { pressed, released, lastMovement }: KeyboardScroll,
+  { pressed, released, lastMovement, ended }: KeyboardScroll,
   now: FrameTime,
   browser: KeyboardScrollPolicy["browser"],
 ) {
+  // Chromium can report the end before the last scroll event of the same frame.
+  if (ended && now.frame > ended.frame) return true;
   if (elapsed(lastMovement ?? pressed, keyboardScrollIdle, now)) return true;
   // WebKit can scroll until keyup.
   if (browser === "webkit" && released) return elapsed(released, keyboardScrollLimit, now);
