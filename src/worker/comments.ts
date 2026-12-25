@@ -482,7 +482,7 @@ export async function addCommentReply(
   bodyValue: unknown,
   requestedParentId?: unknown,
   source?: { receiptId: string; commentId: string; guard: D1PreparedStatement; slackOrderUs?: number },
-  browser?: { commentId: string; receipt: D1PreparedStatement },
+  request?: { commentId: string; receipt: D1PreparedStatement; guard?: D1PreparedStatement },
 ) {
   const thread = await threadRow(env, page, threadId);
   const body = validatedCommentBody(bodyValue);
@@ -503,12 +503,13 @@ export async function addCommentReply(
           .first<{ id: string }>()
       )?.id ?? null;
   }
-  const commentId = source?.commentId ?? browser?.commentId ?? crypto.randomUUID();
+  const commentId = source?.commentId ?? request?.commentId ?? crypto.randomUUID();
   const timestamp = Date.now();
   const mentionedUserIds = commentMentionUserIds(body.body);
   const participantIds = (await threadParticipantIds(env, threadId)).filter((id) => !mentionedUserIds.includes(id));
   await env.DB.batch([
     ...(source ? [source.guard] : []),
+    ...(request?.guard ? [request.guard] : []),
     env.DB.prepare(
       `INSERT INTO comments
         (id, thread_id, parent_id, user_id, body_json, plain_text, created_at, updated_at, slack_source_receipt_id, slack_order_us)
@@ -580,7 +581,7 @@ export async function addCommentReply(
         ]
       : []),
     ...refreshPageSearchV2Statements(env.DB, page.id),
-    ...(browser ? [browser.receipt] : []),
+    ...(request ? [request.receipt] : []),
   ]);
   return commentThread(env, member, page, threadId);
 }

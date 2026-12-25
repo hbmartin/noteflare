@@ -120,6 +120,47 @@ export function slackAccessAuthorization(...grant: Parameters<typeof slackAccess
   };
 }
 
+export type SlackActorGrant = {
+  installationId: string;
+  generation: number;
+  identity: { userId: string; accountId: string; verifiedAt: number; slackUserId: string };
+};
+
+/** Rechecks the linked identity and installation generation inside the committing transaction. */
+export function slackActorGrantSql({ installationId, generation, identity }: SlackActorGrant) {
+  return {
+    sql: `EXISTS(SELECT 1 FROM slack_installations i JOIN slack_authorized_user_links l ON l.installation_id=i.id AND l.installation_generation=i.generation JOIN account a ON a.id=l.better_auth_account_id AND a.userId=l.user_id
+    WHERE i.id=? AND i.generation=? AND i.disconnected_at IS NULL AND l.slack_user_id=? AND l.user_id=? AND l.better_auth_account_id=? AND l.verified_at=? AND l.verification_method='slack_openid' AND a.providerId='slack' AND a.accountId=i.team_id||':'||l.slack_user_id)`,
+    binds: [
+      installationId,
+      generation,
+      identity.slackUserId,
+      identity.userId,
+      identity.accountId,
+      identity.verifiedAt,
+    ] as unknown[],
+  };
+}
+
+export const SLACK_ACTION_EXPIRY_MS = 10 * 60_000;
+
+/**
+ * Aborts the surrounding transaction unless the receipt is still open and every condition holds. The
+ * receipt can commit once, so a repeated delivery cannot apply the same click twice.
+ */
+export function slackActionGuard(
+  env: Env,
+  receiptId: string,
+  conditions: ReadonlyArray<{ sql: string; binds: readonly unknown[] }>,
+) {
+  return env.DB.prepare(
+    `INSERT INTO slack_action_commits (receipt_id, authorized) VALUES (?, EXISTS(
+        SELECT 1 FROM slack_interaction_receipts receipt WHERE receipt.id = ? AND receipt.processed_at IS NULL
+          AND receipt.received_at > unixepoch('subsec') * 1000 - ${SLACK_ACTION_EXPIRY_MS})
+      ${conditions.map(({ sql }) => `AND ${sql}`).join("\n      ")})`,
+  ).bind(receiptId, receiptId, ...conditions.flatMap(({ binds }) => binds));
+}
+
 export async function authorizeSlackLink(env: Env, userId: string, sessionId: string): Promise<SlackLinkAuthorization> {
   const authorization = await freshSecurityAuthorization(env, userId, sessionId);
   const bindings =

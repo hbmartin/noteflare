@@ -1,4 +1,4 @@
-import { slackAccessAuthorization } from "./slack-identity";
+import { slackAccessAuthorization, slackActorGrantSql } from "./slack-identity";
 import { generateJitteredKeyBetween } from "fractional-indexing-jittered";
 import type { Env, MemberContext } from "./env";
 import { HttpError } from "./http";
@@ -366,21 +366,12 @@ async function destination(env: Env, member: MemberContext, value: string | null
     throw new HttpError(403, "destination_unavailable", "This destination is unavailable.");
   return { spaceId: space.id, parentId: null, taskList: false };
 }
-// Recheck the linked identity and installation generation in the committing transaction.
 function authorization(session: Session) {
-  const identity = JSON.parse(session.identity_json) as NonNullable<Identity>;
-  return {
-    sql: `EXISTS(SELECT 1 FROM slack_installations i JOIN slack_authorized_user_links l ON l.installation_id=i.id AND l.installation_generation=i.generation JOIN account a ON a.id=l.better_auth_account_id AND a.userId=l.user_id
-    WHERE i.id=? AND i.generation=? AND i.disconnected_at IS NULL AND l.slack_user_id=? AND l.user_id=? AND l.better_auth_account_id=? AND l.verified_at=? AND l.verification_method='slack_openid' AND a.providerId='slack' AND a.accountId=i.team_id||':'||l.slack_user_id)`,
-    binds: [
-      session.installation_id,
-      session.generation,
-      session.slack_user_id,
-      identity.userId,
-      identity.accountId,
-      identity.verifiedAt,
-    ],
-  };
+  return slackActorGrantSql({
+    installationId: session.installation_id,
+    generation: session.generation,
+    identity: JSON.parse(session.identity_json) as NonNullable<Identity>,
+  });
 }
 function resultView(env: Env, id: string, pageId: string, pending: boolean) {
   return modal(id, [

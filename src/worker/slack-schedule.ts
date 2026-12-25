@@ -41,6 +41,14 @@ export function digestWindow(timestamp: number, time: string, timezone: string) 
     next: resolveLocalDateTime(adjacentDate(date, 1), timezone, hour!, minute!)!,
   };
 }
+/** The next 9:00 in the member's zone, either tomorrow or on the coming Monday. */
+export function nextMorning(timestamp: number, day: "tomorrow" | "monday", timezone: string) {
+  const zone = validTimezone(timezone) ? timezone : "UTC";
+  const today = dateInZone(timestamp, zone);
+  const weekday = new Date(`${today}T12:00:00Z`).getUTCDay();
+  const days = day === "tomorrow" ? 1 : (8 - weekday) % 7 || 7;
+  return resolveLocalDateTime(adjacentDate(today, days), zone, 9, 0)!;
+}
 export function defaultDigestTimezone(env: Env) {
   const zone = env.SLACK_DIGEST_DEFAULT_TIMEZONE;
   if (!zone || !validTimezone(zone))

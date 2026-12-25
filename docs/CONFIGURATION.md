@@ -361,6 +361,23 @@ someone without a connected account posts a NoteFlare page link, Slack privately
 week. The invitation reads the same whether or not the page exists, and is not sent to guests, bots, or people in
 channels shared with another organization.
 
+Personal Slack messages are off until a member sets Slack to **Immediate** for an event in notification preferences. A
+message shows the comment it is about and offers only what that member can do at that moment:
+
+| Message          | Buttons                                                              |
+| ---------------- | -------------------------------------------------------------------- |
+| Mention or reply | **Reply**, **Resolve** (editors and the thread's author), **Snooze** |
+| Task assigned    | **Mark done** (editors of the task list), **Snooze**                 |
+| Reminder         | **Snooze**                                                           |
+
+**Reply** opens a form, so NoteFlare never reads direct messages. Each press is saved in `slack_interaction_receipts`
+and runs once from the `slack_dm_action` topic. It works only for the recipient, rechecks their Slack identity and page
+access in the transaction that makes the change, and is dropped after ten minutes. The message then updates to show the
+result; if the member has lost access, its text is removed. **Snooze** sends the message again after an hour, at 9:00 the
+next morning, or at 9:00 on the next Monday, in the time zone from the member's notification preferences. A snoozed
+message is not sent if the notification was read, the thread or task was finished, access was lost, or Slack messages
+were turned off in the meantime.
+
 Captured threads use Slack display names and the capturing member's time zone. NoteFlare reads up to 50 profiles per
 capture through `users:read`; any it cannot read appear as “Slack member.”
 

@@ -15,6 +15,19 @@ const decode = (value: string) =>
 export const escapeSlackText = (value: string) =>
   value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 
+/** A reply typed into a plain Slack text box. Slack sends it unescaped and without formatting. */
+export function plainCommentBody(text: string): CommentBody {
+  return text
+    .trim()
+    .split("\n")
+    .map((line) => ({
+      type: "paragraph",
+      props: {},
+      content: line ? [{ type: "text", text: line, styles: {} }] : [],
+      children: [],
+    }));
+}
+
 // Only recognized Slack tokens become structured nodes. HTML and broadcasts stay text.
 export async function slackReplyBody(
   text: string,

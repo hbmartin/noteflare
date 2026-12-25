@@ -28,6 +28,7 @@ import {
   SlackTokenRefreshInProgressError,
   slackChannelFanoutStatements,
 } from "./slack";
+import { personalSlackMessage } from "./slack-personal-message";
 import { currentObservabilityContext, logger, recordMetric, safeTelemetryErrorMessage, traced } from "./observability";
 import { memberPageVisibleSql, pageStateSql, spaceVisibleSql } from "./page-visibility";
 
@@ -61,7 +62,7 @@ export type NotificationFanout = {
   createdAt: number;
 };
 
-type NotificationRow = {
+export type NotificationRow = {
   id: string;
   event_type: NotificationEventType;
   actor_id: string | null;
@@ -80,7 +81,7 @@ type NotificationRow = {
   created_at: number;
 };
 
-type DeliveryRow = NotificationRow & {
+export type DeliveryRow = NotificationRow & {
   workspace_id: string;
   user_id: string;
   recipient_name: string;
@@ -511,7 +512,7 @@ function slackMode(row: DeliveryRow) {
   return row.preference_slack ?? "off";
 }
 
-async function notificationForDelivery(env: Env, notificationId: string) {
+export async function notificationForDelivery(env: Env, notificationId: string) {
   const locator = await env.DB.prepare(`SELECT user_id, workspace_id FROM notifications WHERE id = ?`)
     .bind(notificationId)
     .first<{ user_id: string; workspace_id: string }>();
@@ -727,7 +728,7 @@ async function accessibleNotifications(
   return { rows: rows.results, suppressed: notificationIds.filter((id) => !accessible.has(id)) };
 }
 
-function notificationCopy(row: DeliveryRow) {
+export function notificationCopy(row: DeliveryRow) {
   const contributors = eventContributors(row.contributors_json);
   const actor =
     row.event_type === "page_edit" && contributors.length
@@ -802,35 +803,63 @@ export async function deliverNotification(env: Env, notificationId: string, outb
       throw error;
     }
   }
-  const slackClaim =
-    slackMode(row) === "immediate" ? await claimDelivery(env, outboxId, "slack") : { state: "settled" as const };
-  if (slackClaim.state === "in_progress") deferred = true;
-  if (slackClaim.state === "claimed") {
-    try {
-      if (!(await sendPersonalSlackNotification(env, row.user_id, row.workspace_id, copy, row.page_id))) {
-        await finishClaimedDelivery(env, outboxId, "slack", slackClaim.token, "failed", "unavailable");
-      } else {
-        const finished = await finishClaimedDelivery(env, outboxId, "slack", slackClaim.token, "sent");
-        if (finished.meta.changes) {
-          await env.DB.prepare(`UPDATE notifications SET slack_at = COALESCE(slack_at, ?) WHERE id = ?`)
-            .bind(Date.now(), notificationId)
-            .run();
-        }
-      }
-    } catch (error) {
-      await finishClaimedDelivery(
-        env,
-        outboxId,
-        "slack",
-        slackClaim.token,
-        "failed",
-        safeTelemetryErrorMessage(error, "Slack delivery failed."),
-      );
-      throw error;
-    }
+  if (slackMode(row) === "immediate") {
+    const message = await personalSlackMessage(env, row, copy);
+    if (message && !(await deliverPersonalSlack(env, row, outboxId, message))) deferred = true;
   }
   // Another consumer holds a live claim; let the queue redeliver once it settles or goes stale.
   if (deferred) throw new DeliveryInProgressError();
+}
+
+/** Returns false while another consumer holds this delivery. */
+async function deliverPersonalSlack(
+  env: Env,
+  row: DeliveryRow,
+  outboxId: string,
+  message: { text: string; blocks: unknown[] },
+) {
+  const claim = await claimDelivery(env, outboxId, "slack");
+  if (claim.state !== "claimed") return claim.state === "settled";
+  try {
+    const sent = await sendPersonalSlackNotification(env, row.user_id, row.workspace_id, message.text, row.page_id, {
+      escaped: true,
+      blocks: message.blocks,
+    });
+    if (!sent) await finishClaimedDelivery(env, outboxId, "slack", claim.token, "failed", "unavailable");
+    else if ((await finishClaimedDelivery(env, outboxId, "slack", claim.token, "sent")).meta.changes)
+      await env.DB.prepare(`UPDATE notifications SET slack_at = COALESCE(slack_at, ?) WHERE id = ?`)
+        .bind(Date.now(), row.id)
+        .run();
+  } catch (error) {
+    await finishClaimedDelivery(
+      env,
+      outboxId,
+      "slack",
+      claim.token,
+      "failed",
+      safeTelemetryErrorMessage(error, "Slack delivery failed."),
+    );
+    throw error;
+  }
+  return true;
+}
+
+export function snoozeOutboxId(notificationId: string) {
+  return `outbox:slack-snooze:${notificationId}`;
+}
+
+export type SnoozePayload = { notificationId: string; wakeAt: number };
+
+/** Sends a snoozed notification again, unless there is nothing left to do or the member can no longer see it. */
+export async function deliverSnoozedNotification(env: Env, outboxId: string, payload: Record<string, unknown>) {
+  if (typeof payload.notificationId !== "string" || typeof payload.wakeAt !== "number") return;
+  // A later snooze reuses this outbox row. Its own enqueue delivers the message at the new time.
+  if (payload.wakeAt > Date.now()) return;
+  const row = await notificationForDelivery(env, payload.notificationId);
+  if (!row || row.read_at !== null || row.archived_at !== null || slackMode(row) === "off") return;
+  const message = await personalSlackMessage(env, row, notificationCopy(row), { status: "You snoozed this message." });
+  if (!message || message.settled) return;
+  if (!(await deliverPersonalSlack(env, row, outboxId, message))) throw new DeliveryInProgressError();
 }
 
 // Reserve refresh, recovery, finalization and cleanup costs before dispatch.
