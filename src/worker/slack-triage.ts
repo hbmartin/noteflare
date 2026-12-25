@@ -389,9 +389,11 @@ export async function deliverSlackTriageAction(env: Env, payload: Record<string,
     await slackActionShown(env, job.receiptId, "blocked");
     return null;
   }
-  // Slack shows the choice somebody made even when it was refused, so every click redraws the message.
+  // Slack shows the choice somebody made even when it was refused, so every click redraws the message. A message can be
+  // clicked before its own delivery has been recorded.
   await env.DB.prepare(
-    `UPDATE slack_posts SET wanted_revision = wanted_revision + 1 WHERE id = ? AND kind = 'triage' AND state = 'sent'`,
+    `UPDATE slack_posts SET wanted_revision = wanted_revision + 1
+      WHERE id = ? AND kind = 'triage' AND state IN ('sending', 'sent')`,
   )
     .bind(job.postId)
     .run();

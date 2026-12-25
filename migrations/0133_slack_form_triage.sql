@@ -25,6 +25,15 @@ BEGIN
     WHERE row_id = NEW.id AND state IN ('pending', 'sending', 'sent');
 END;
 
+-- A channel that is found to be shared with another organization must not keep answers until a response changes.
+CREATE TRIGGER slack_response_channel_shared AFTER UPDATE OF validation_error ON slack_channel_subscriptions
+WHEN NEW.validation_error = 'shared_channel' AND OLD.validation_error IS NOT 'shared_channel'
+BEGIN
+  UPDATE slack_posts SET wanted_revision = wanted_revision + 1
+    WHERE kind = 'triage' AND state IN ('pending', 'sending', 'sent')
+      AND installation_id = NEW.installation_id AND channel_id = NEW.channel_id;
+END;
+
 CREATE TRIGGER slack_response_deleted AFTER DELETE ON table_rows
 BEGIN
   UPDATE slack_posts SET wanted_revision = wanted_revision + 1

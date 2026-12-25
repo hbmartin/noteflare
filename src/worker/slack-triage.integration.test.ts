@@ -7,6 +7,7 @@ import type { Env, MemberContext } from "./env";
 import { formSlackChannels, formSlackProblems, submittedFormSlack } from "./form-slack";
 import { consumeDeliveryMessage, redriveStaleSlackOutbox } from "./jobs";
 import { encryptSlackToken } from "./slack";
+import { revalidateMappings } from "./slack-channels";
 import { deliverSlackPost } from "./slack-post-delivery";
 import { acceptSlackTriageInteraction } from "./slack-triage";
 import { tableActorSignature, type TableActor } from "./table-authority";
@@ -281,16 +282,30 @@ describe("posting form responses", () => {
 });
 
 describe("clearing responses that may no longer be shown", () => {
+  const externallyShared = {
+    ok: true,
+    channel: { id: "CLAUNCH", name: "launch", is_channel: true, is_member: true, is_ext_shared: true },
+  };
   beforeEach(async () => {
     await submit();
     await work();
   });
 
+  it("clears every message once a routine check finds the channel shared outside the company", async () => {
+    await submit("submission-0000002");
+    await work();
+    slack.replies["conversations.info"] = externallyShared;
+    await revalidateMappings(runtime({ SLACK_CHANNEL_VALIDATION_ENABLED: "true" }));
+    await work();
+    expect(sent("chat.update").map(({ payload }) => JSON.stringify(payload.blocks))).toEqual([
+      expect.stringContaining("no longer shared here"),
+      expect.stringContaining("no longer shared here"),
+    ]);
+    expect(await posts()).toMatchObject([{ state: "retired" }, { state: "retired" }]);
+  });
+
   it("clears the message instead of redrawing it once the channel is shared outside the company", async () => {
-    slack.replies["conversations.info"] = {
-      ok: true,
-      channel: { id: "CLAUNCH", name: "launch", is_channel: true, is_member: true, is_ext_shared: true },
-    };
+    slack.replies["conversations.info"] = externallyShared;
     await click("UVIEWER", "claim");
     await work();
     expect(shown()).toContain("no longer shared here");
@@ -328,7 +343,8 @@ describe("working on a response in Slack", () => {
     await work();
     const claimed = (await response())!.person;
     expect([["viewer"], ["owner"]]).toContainEqual(claimed);
-    expect(notices()).toMatchObject([{ text: "Someone else already claimed this response." }]);
+    const refused = (claimed as string[])[0] === "viewer" ? "UOWNER" : "UVIEWER";
+    expect(notices()).toMatchObject([{ user: refused, text: "Someone else already claimed this response." }]);
   });
 
   it("changes the status, also when Slack delivers the click twice", async () => {
@@ -441,6 +457,21 @@ describe("working on a response in Slack", () => {
     ]);
     expect(buttons()!.block_id).not.toBe(before);
     expect(buttons()!.elements.at(-1)!.initial_option).toBeUndefined();
+  });
+
+  it("puts the menu back when a refused click arrives before the message's own delivery was recorded", async () => {
+    await env.DB.prepare(`UPDATE workspace_members SET role = 'viewer' WHERE user_id = 'viewer'`).run();
+    const [post] = await posts();
+    await env.DB.prepare(`UPDATE slack_posts SET state = 'sending', claim_token = 'sender', claimed_at = ?`)
+      .bind(Date.now())
+      .run();
+    await click("UVIEWER", "status", "done");
+    await work();
+    expect(sent("chat.update")).toEqual([]);
+    // What the sender records once Slack has answered.
+    await env.DB.prepare(`UPDATE slack_posts SET state = 'sent', claim_token = NULL, claimed_at = NULL`).run();
+    expect(await deliverSlackPost(runtime(), post!.id)).toBe("done");
+    expect(sent("chat.update")).toHaveLength(1);
   });
 
   it("ignores clicks that arrive late, name another channel, or lost their Slack connection", async () => {

@@ -418,8 +418,9 @@ a channel, or a disconnected Slack app, never keeps a response from being saved.
   drawn. Choosing one, or changing the response, brings the list up to date.
 - Both buttons need a connected Slack account and edit access to the table. Anyone else gets a private notice, and
   nothing changes.
-- The message follows later edits to that response in NoteFlare. It is cleared when the response or its table is deleted,
-  or when the channel turns out to be shared with another organization at the next update.
+- The message follows later edits to that response in NoteFlare. It is cleared when the response or its table is deleted.
+- When NoteFlare finds that the channel is shared with another organization, every form response there is cleared. With
+  `SLACK_CHANNEL_VALIDATION_ENABLED` it checks about every 15 minutes, and it always checks before showing answers.
 - A response is still posted up to 24 hours after a Slack outage. If the latest one could not be posted, the form
   builder says why.
 

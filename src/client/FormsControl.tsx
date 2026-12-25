@@ -19,6 +19,17 @@ type FormSettings = {
 };
 const usable = (columns: CollaborativeColumn[], id: string | null, allowed: (column: CollaborativeColumn) => boolean) =>
   columns.some((column) => column.id === id && allowed(column)) ? id : null;
+// A property that was deleted or changed since can no longer be saved, so it falls back to "none". The same goes for an
+// answer whose question is gone.
+const savable = (form: FormSettings, columns: CollaborativeColumn[]): FormSettings => ({
+  ...form,
+  slack: form.slack && {
+    ...form.slack,
+    personColumnId: usable(columns, form.slack.personColumnId, canClaimWith),
+    statusColumnId: usable(columns, form.slack.statusColumnId, canTrackWith),
+    visibleColumnIds: form.slack.visibleColumnIds.filter((id) => form.fields.some(({ columnId }) => columnId === id)),
+  },
+});
 type FormsResponse = { forms: FormSettings[]; slackChannels: SlackChannel[] | null };
 export function FormsControl({
   pageId,
@@ -31,11 +42,13 @@ export function FormsControl({
 }) {
   const [open, setOpen] = useState(false),
     [forms, setForms] = useState<FormSettings[]>([]),
-    [draft, setDraft] = useState<FormSettings | null>(null),
+    [edited, setDraft] = useState<FormSettings | null>(null),
     [error, setError] = useState(""),
     [url, setUrl] = useState(""),
     [slackChannels, setSlackChannels] = useState<SlackChannel[] | null>(null),
     [busy, setBusy] = useState(false);
+  // The table can change while the form is open.
+  const draft = edited && savable(edited, columns);
   const supported = columns.filter(
     (column) => FORM_TYPES.includes(column.type as (typeof FORM_TYPES)[number]) && !column.conversion,
   );
@@ -48,22 +61,9 @@ export function FormsControl({
     expires_at: null,
     slack: null,
   });
-  // A property that was deleted or changed since can no longer be saved, so it falls back to "none". The same goes for
-  // an answer whose question is gone.
-  function show(received: FormsResponse) {
-    const current = received.forms.map((form) => ({
-      ...form,
-      slack: form.slack && {
-        ...form.slack,
-        personColumnId: usable(columns, form.slack.personColumnId, canClaimWith),
-        statusColumnId: usable(columns, form.slack.statusColumnId, canTrackWith),
-        visibleColumnIds: form.slack.visibleColumnIds.filter((id) =>
-          form.fields.some(({ columnId }) => columnId === id),
-        ),
-      },
-    }));
+  function show({ forms: current, slackChannels: channels }: FormsResponse) {
     setForms(current);
-    setSlackChannels(received.slackChannels);
+    setSlackChannels(channels);
     return current;
   }
   async function load() {

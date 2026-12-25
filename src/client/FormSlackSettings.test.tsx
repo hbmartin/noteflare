@@ -59,9 +59,10 @@ const respond = (overrides: Partial<typeof form> = {}, slackChannels: typeof cha
         : { forms: [{ ...form, ...overrides }], slackChannels },
     );
 async function open() {
-  render(<FormsControl pageId="table" title="Requests" columns={columns} />);
+  const view = render(<FormsControl pageId="table" title="Requests" columns={columns} />);
   await userEvent.click(screen.getByRole("button", { name: "Forms" }));
   await screen.findByLabelText("Title");
+  return view;
 }
 const saved = () =>
   JSON.parse(String(vi.mocked(api).mock.calls.find(([, init]) => init?.method === "PUT")![1]!.body)) as {
@@ -121,6 +122,16 @@ describe("Slack settings of a form", () => {
       statusColumnId: "stage",
       visibleColumnIds: [],
     });
+  });
+
+  it("can still be saved when a property is deleted while the form is open", async () => {
+    respond({
+      slack: { channelId: "C1", personColumnId: "person", statusColumnId: "stage", visibleColumnIds: ["topic"] },
+    });
+    const { rerender } = await open();
+    rerender(<FormsControl pageId="table" title="Requests" columns={columns.filter(({ id }) => id !== "person")} />);
+    await userEvent.click(screen.getByRole("button", { name: "Save form" }));
+    expect(saved().slack).toMatchObject({ personColumnId: null, statusColumnId: "stage" });
   });
 
   it("says why responses are missing from Slack and keeps an unmapped channel until it is changed", async () => {
