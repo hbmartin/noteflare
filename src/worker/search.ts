@@ -462,6 +462,24 @@ function hydratedResult(row: HydratedRow) {
     snippet: { source: "body" as const, text: row.plain_text.slice(0, 240) || row.title },
   };
 }
+
+/** A cursor only opens the same member's same query and filters. */
+async function searchCursorScope(member: MemberContext, request: ReturnType<typeof parseSearchRequest>) {
+  const queryHash = await sha256(JSON.stringify({ query: request.query, filters: request.filters }));
+  return { queryHash, cursorContext: `search:${member.workspace.id}:${member.user.id}:${queryHash}` };
+}
+
+/** Points back to the first page of the ranking that `cursor` continues, so paging back does not search again. */
+export async function firstPageCursor(
+  env: Env,
+  member: MemberContext,
+  request: ReturnType<typeof parseSearchRequest>,
+  cursor: string,
+) {
+  const { cursorContext } = await searchCursorScope(member, request);
+  const { id } = await unseal<{ id: string }>(env.BETTER_AUTH_SECRET, cursorContext, cursor);
+  return seal(env.BETTER_AUTH_SECRET, cursorContext, { id, offset: 0 });
+}
 export async function searchWithMode(
   env: Env,
   member: MemberContext,
@@ -484,8 +502,7 @@ export async function searchWithMode(
       nextCursor: null,
       retrievalStatus: "available",
     };
-  const queryHash = await sha256(JSON.stringify({ query: request.query, filters: request.filters }));
-  const cursorContext = `search:${member.workspace.id}:${member.user.id}:${queryHash}`;
+  const { queryHash, cursorContext } = await searchCursorScope(member, request);
   let sessionId: string,
     offset = 0,
     references: SearchReference[],

@@ -1992,7 +1992,7 @@ describe("notification feed and subscriptions", () => {
               property === "first" &&
               !failed &&
               (failure === "identity-revoked" || failure === "identity-cleanup") &&
-              sql.includes("SELECT installation.auth_error FROM slack_authorized_user_links link") &&
+              sql.includes("message_failed_at") &&
               values[2] === "recovery-a"
             ) {
               return async () => {
@@ -2017,8 +2017,7 @@ describe("notification feed and subscriptions", () => {
                 ((failure === "preparation" &&
                   sql.startsWith("WITH eligible") &&
                   sql.includes(channel === "email" ? "n.emailed_at" : "n.slack_at")) ||
-                  (failure === "dispatch-database" &&
-                    sql.includes("SELECT installation.auth_error FROM slack_authorized_user_links link")) ||
+                  (failure === "dispatch-database" && sql.includes("message_failed_at")) ||
                   (failure === "token-database" && sql.includes("SELECT link.slack_user_id,link.linked_at")) ||
                   (failure === "installation-health" && sql.includes("UPDATE slack_installations SET auth_error=?")))
               ) {

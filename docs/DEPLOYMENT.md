@@ -261,8 +261,8 @@ Optionally set `DO_LOCATION_HINT` to one of `wnam`, `enam`, `sam`, `weur`, `eeur
 or `me`. If omitted, bootstrap maps the initial request continent to a broad Cloudflare hint. The saved
 workspace hint is immutable in v1, and it is an optimization rather than a data-residency guarantee.
 
-Slack is optional. Import `slack-app-manifest.yaml` in Slack, then set all four values before installing
-from Workspace settings:
+Slack is optional. Create the Slack app from `slack-app-manifest.yaml` after replacing `notes.example.com` with your
+application host, then set all four values before installing from Workspace settings:
 
 ```sh
 pnpm wrangler secret put SLACK_CLIENT_ID --env production
@@ -283,6 +283,22 @@ workspace owner use **Reauthorize Slack** once and confirm that Settings reports
 The bot install callback and Better Auth OpenID callback are intentionally separate. Reauthorization
 must use the Slack team already bound to the NoteFlare workspace; changing teams requires a future
 explicit reset flow. Slash search, unfurls, and personal notifications require verified Slack identities and their capability scopes.
+
+### Keep the Slack app in step
+
+An owner can copy a ready-to-paste manifest for this installation's own address from **Settings → Slack → Slack app
+manifest**. In the Slack app's settings, open **App Manifest**, replace the YAML, and save. Slack asks for a reinstall
+only when permissions change. Repeat this after changing `BETTER_AUTH_URL` or when a release note says the manifest
+changed. The manifest sets three things that are easy to miss when an app was configured by hand:
+
+- **Link previews** need the application host under `unfurl_domains`. Slack sends no `link_shared` event without it.
+  Slack accepts public host names only, so a `localhost` manifest leaves this out.
+- **Personal messages** need the App Home **Messages tab**, set to read-only. With the tab off, Slack rejects them as
+  `messages_tab_disabled`.
+- **Request URLs** for events, commands, interactivity, options, and both OAuth redirects use the application host.
+
+Then each member connects Slack in Settings and selects **Send me a test message**. A rejected personal message appears
+there with its fix until a later one arrives.
 
 ## 4. Configure rate limiting
 

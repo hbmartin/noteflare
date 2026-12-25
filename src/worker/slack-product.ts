@@ -15,6 +15,7 @@ import { broadcastWorkspaceEvent } from "./workspace-events";
 import type { ProseMirrorJson } from "../shared/document-projection";
 import { PAGE_TITLE_MAX } from "../shared/validation";
 import { logger } from "./observability";
+import { captureTitle } from "./slack-capture-content";
 import {
   claimSlackCapture,
   retryFailedSlackCapture,
@@ -204,9 +205,9 @@ function composeView(id: string, state: State) {
     input("title", "Title", {
       type: "plain_text_input",
       max_length: PAGE_TITLE_MAX,
-      ...(task?.title || state.source?.text
+      ...(task?.title || captureTitle(state.source?.text ?? "")
         ? {
-            initial_value: truncateTitle(task?.title ?? state.source!.text),
+            initial_value: truncateTitle(task?.title ?? captureTitle(state.source!.text)),
           }
         : {}),
     }),

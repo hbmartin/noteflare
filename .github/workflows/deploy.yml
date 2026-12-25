@@ -46,7 +46,9 @@ jobs:
   gate:
     name: Release gate
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # Manual deployments run unit and Worker coverage, then both builds in
+    # sequence. Allow time for all of them without changing any test timeout.
+    timeout-minutes: 50
     outputs:
       should_deploy: ${{ steps.target.outputs.should_deploy }}
       deploy_sha: ${{ steps.target.outputs.deploy_sha }}

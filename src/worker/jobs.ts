@@ -25,6 +25,7 @@ import { deliverRound2ChannelEvent } from "./slack-channel-events";
 import { enqueueRound2Outbox, redriveRound2Outbox, round2DeliveryStatus, round2Receipts } from "./slack-recovery";
 import { deliverDigest } from "./slack-digests";
 import { deliverShareRefresh } from "./slack-shares";
+import { deliverSlackPost } from "./slack-posts";
 import { deliverThumbnail } from "./slack-files";
 import { StaleSlackValidationError } from "./slack-channels";
 import { publishSlackOutbox } from "./slack-outbox";
@@ -66,6 +67,7 @@ import { cleanupExport, runExport } from "./exporter";
 import { cleanupImport, runImport } from "./importer";
 import {
   deliverSlackControlsExpiry,
+  deliverSlackConnectPrompt,
   deliverSlackUnfurl,
   retireObsoleteSlackUnfurl,
   SlackApiError,
@@ -1979,7 +1981,7 @@ async function enqueueOutbox(env: Env, row: SweepOutboxRow) {
     await env.DB.prepare(`UPDATE outbox SET enqueued_at = ?, attempts = attempts + 1,slack_enqueue_failure_count=0,
       last_error = NULL,
       slack_redrive_due_at = CASE WHEN topic IN
-        ('slack_bulk','slack_thread_reply','slack_inbound_reply','slack_thread_action','slack_workspace_action','slack_share_response','slack_unfurl','slack_digest','slack_share_refresh','slack_file_upload')
+        ('slack_bulk','slack_thread_reply','slack_inbound_reply','slack_thread_action','slack_workspace_action','slack_share_response','slack_unfurl','slack_post','slack_digest','slack_share_refresh','slack_file_upload')
         THEN ? WHEN topic='slack_channel' THEN ? ELSE NULL END WHERE ${enqueueFence}`)
       .bind(now, now + SLACK_REDRIVE_STALE_MS, now + SLACK_REDRIVE_STALE_MS, ...enqueueBinds)
       .run();
@@ -2239,7 +2241,9 @@ async function redriveNonReceiptSlackOutbox(env: Env) {
           ? payload.deliveryId
           : row.topic === "slack_unfurl"
             ? payload.unfurlId
-            : payload.receiptId;
+            : row.topic === "slack_post"
+              ? payload.postId
+              : payload.receiptId;
       if (typeof key !== "string") {
         await env.DB.prepare(
           `UPDATE outbox SET slack_redrive_due_at=NULL, last_error='Invalid Slack redrive payload' WHERE ${outboxFence}`,
@@ -2271,10 +2275,12 @@ async function redriveNonReceiptSlackOutbox(env: Env) {
           : await env.DB.prepare(
               row.topic === "slack_unfurl"
                 ? `SELECT 1 FROM slack_unfurls WHERE id=? AND delivered_at IS NULL AND retired_at IS NULL`
-                : row.topic === "slack_share_response"
-                  ? `SELECT response_delivery_state state FROM slack_interaction_receipts WHERE id=? AND outcome='accepted'
+                : row.topic === "slack_post"
+                  ? `SELECT 1 FROM slack_posts WHERE id=? AND state IN ('pending','sending')`
+                  : row.topic === "slack_share_response"
+                    ? `SELECT response_delivery_state state FROM slack_interaction_receipts WHERE id=? AND outcome='accepted'
                     AND denial_sent_at IS NULL AND (response_delivery_state IS NULL OR response_delivery_state IN ('pending','sending'))`
-                  : `SELECT 1 FROM ${row.topic === "slack_inbound_reply" ? "slack_inbound_receipts" : "slack_interaction_receipts"}
+                    : `SELECT 1 FROM ${row.topic === "slack_inbound_reply" ? "slack_inbound_receipts" : "slack_interaction_receipts"}
              WHERE id = ? AND processed_at IS NULL`,
             )
               .bind(key)
@@ -2570,6 +2576,11 @@ async function redriveNonReceiptSlackOutbox(env: Env) {
         } else if (row.topic === "slack_unfurl") {
           await env.DB.prepare(`UPDATE slack_unfurls SET retired_at=?,retirement_reason='redrive_exhausted'
           WHERE id=? AND delivered_at IS NULL AND retired_at IS NULL`)
+            .bind(now, key)
+            .run();
+        } else if (row.topic === "slack_post") {
+          await env.DB.prepare(`UPDATE slack_posts SET state='blocked',last_error='redrive_exhausted',payload_json='{}',updated_at=?
+          WHERE id=? AND state IN ('pending','sending')`)
             .bind(now, key)
             .run();
         } else if (row.topic === "slack_inbound_reply") {
@@ -2882,15 +2893,16 @@ export async function consumeDeliveryMessage(
     }
   };
 
-  const deferSlackView = async (): Promise<DeliveryMessageOutcome> => {
+  const deferSlackWork = async (delaySeconds = 2): Promise<DeliveryMessageOutcome> => {
     const now = Date.now();
     await env.DB.prepare(`UPDATE outbox SET enqueued_at=NULL, available_at=?, slack_redrive_due_at=NULL
       WHERE id=?`)
-      .bind(now + 2_000, outboxId)
+      .bind(now + delaySeconds * 1000, outboxId)
       .run();
     try {
-      await env.DELIVERY_QUEUE.send({ outboxId }, { delaySeconds: 2 });
-      await env.DB.prepare(`UPDATE outbox SET enqueued_at=?, slack_redrive_due_at=? WHERE id=?`)
+      await env.DELIVERY_QUEUE.send({ outboxId }, { delaySeconds });
+      await env.DB.prepare(`UPDATE outbox SET enqueued_at=?,
+        slack_redrive_due_at=CASE WHEN topic IN ('slack_workspace_action','slack_post') THEN ? ELSE NULL END WHERE id=?`)
         .bind(now, now + SLACK_REDRIVE_STALE_MS, outboxId)
         .run();
     } catch {
@@ -3029,14 +3041,20 @@ export async function consumeDeliveryMessage(
     await deliverSlackCaptureFeedback(env, payload.captureId, payload.state as "queued" | "succeeded" | "failed");
   } else if (row.topic === "slack_workspace_action") {
     if (typeof payload.receiptId !== "string") return await rejectPayload("Slack workspace receipt is invalid.");
-    if ((await deliverSlackWorkspaceAction(env, payload.receiptId)) === "deferred") return await deferSlackView();
+    if ((await deliverSlackWorkspaceAction(env, payload.receiptId)) === "deferred") return await deferSlackWork();
     await sweepOutbox(env);
   } else if (row.topic === "slack_search_update") {
     if (typeof payload.sessionId !== "string" || typeof payload.revision !== "number")
       return await rejectPayload("Slack search update is invalid.");
     if ((await deliverSlackSearchUpdate(env, payload.sessionId, payload.revision)) === "deferred")
-      return await deferSlackView();
+      return await deferSlackWork();
     await sweepOutbox(env);
+  } else if (row.topic === "slack_post") {
+    if (typeof payload.postId !== "string") return await rejectPayload("Slack post is invalid.");
+    const outcome = await deliverSlackPost(env, payload.postId);
+    if (outcome !== "done") return await deferSlackWork(outcome.retryAfter);
+  } else if (row.topic === "slack_connect_prompt") {
+    await deliverSlackConnectPrompt(env, payload);
   } else if (row.topic === "slack_share_response") {
     if (typeof payload.receiptId !== "string") return await rejectPayload("Slack share receipt is invalid.");
     await startSlackShareEligibleClockStatement(env, outboxId, Date.now(), {

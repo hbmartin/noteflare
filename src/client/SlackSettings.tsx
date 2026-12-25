@@ -1,6 +1,7 @@
 import { slackAuthErrorMessage } from "./slack-auth-errors";
 import { SlackChannelPicker } from "./SlackChannelPicker";
 import { ACTIVITY_LABELS, CHANNEL_EVENT_TYPES } from "../shared/activity";
+import { slackAppManifestYaml } from "../shared/slack-manifest";
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import type {
   Page,
@@ -108,6 +109,31 @@ export function SlackSettings({ owner, spaces, pages }: { owner: boolean; spaces
     } catch (cause) {
       setError(apiErrorMessage(cause, "Slack authorization could not be started."));
       setBusy(false);
+    }
+  }
+
+  async function sendTestMessage() {
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      await api("/api/slack/test-message", { method: "POST" });
+      setNotice("Test message sent. Look for NoteFlare under Apps in Slack.");
+    } catch (cause) {
+      setError(apiErrorMessage(cause, "The test message could not be sent."));
+    } finally {
+      await load();
+      setBusy(false);
+    }
+  }
+
+  async function copyManifest(manifest: string) {
+    setError("");
+    try {
+      await navigator.clipboard.writeText(manifest);
+      setNotice("Manifest copied. Paste it into your Slack app's App Manifest page and save.");
+    } catch {
+      setError("The manifest could not be copied. Select the text below and copy it.");
     }
   }
 
@@ -363,9 +389,19 @@ export function SlackSettings({ owner, spaces, pages }: { owner: boolean; spaces
         )}
       {status?.identity?.reauthorizationRequired && <p>Verify your account protection and reconnect Slack access.</p>}
       {connected && identityState === "verified" && (
-        <button disabled={busy} onClick={() => void disconnectIdentity()}>
-          Disconnect Slack access
-        </button>
+        <div className="slack-identity-actions">
+          <button disabled={busy} onClick={() => void sendTestMessage()}>
+            Send me a test message
+          </button>
+          <button disabled={busy} onClick={() => void disconnectIdentity()}>
+            Disconnect Slack access
+          </button>
+        </div>
+      )}
+      {connected && status?.identity.messageFailure && (
+        <output className="channel-status">
+          Your last Slack message was not delivered. {status.identity.messageFailure.message}
+        </output>
       )}
       {connected && status?.installation?.authError && (
         <output className="channel-status">
@@ -381,6 +417,24 @@ export function SlackSettings({ owner, spaces, pages }: { owner: boolean; spaces
           <p>Granted: {status.installation!.scopeHealth.granted.join(", ") || "none"}</p>
           <p>Missing: {status.installation!.scopeHealth.missing.join(", ") || "none"}</p>
         </div>
+      )}
+      {owner && status?.baseUrl && (
+        <details className="slack-app-manifest">
+          <summary>Slack app manifest</summary>
+          <p>
+            This sets up link previews, direct messages, commands, and events for {new URL(status.baseUrl).host}. In
+            Slack, open your app&apos;s settings, choose <strong>App Manifest</strong>, replace the YAML, and save.
+            Slack asks you to reinstall only if permissions changed.
+          </p>
+          <button onClick={() => void copyManifest(slackAppManifestYaml(status.baseUrl!))}>Copy app manifest</button>
+          <textarea
+            aria-label="Slack app manifest YAML"
+            readOnly
+            rows={12}
+            spellCheck={false}
+            value={slackAppManifestYaml(status.baseUrl)}
+          />
+        </details>
       )}
       {notice && <output className="slack-notice">{notice}</output>}
       {error && (

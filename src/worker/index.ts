@@ -57,6 +57,7 @@ import { acceptSlackProductInteraction, openSlackProduct } from "./slack-product
 import { authorizeSlackCaptureJobRetry } from "./slack-capture";
 import { taskListStatements, listTasks, mutateTask, requireTaskProjectionReady, taskAssignees } from "./tasks";
 import { acceptSlackReply, acceptSlackThreadAction, setSlackMirror } from "./slack-threads";
+import { acceptSlackPostInteraction } from "./slack-posts";
 import { acceptSlackWorkspaceInteraction, openSlackSearch, purgeExpiredSlackSearchSessions } from "./slack-workspace";
 import {
   editableSpaceForMember,
@@ -334,6 +335,7 @@ import {
   slackConfigurationStatus,
   slackIdentityAvailability,
   slackScopeHealth,
+  sendSlackTestMessage,
   slackWorkspaceStatus,
   upsertSlackChannelSubscription,
   verifySlackRequest,
@@ -3092,6 +3094,12 @@ app.delete("/api/slack/identity", async (c) => {
   return c.json({ ok: true });
 });
 
+app.post("/api/slack/test-message", async (c) => {
+  const member = await requireMember(c.req.raw, c.env);
+  await sendSlackTestMessage(c.env, member);
+  return c.json({ ok: true });
+});
+
 app.post("/api/slack/commands", async (c) => {
   const deadlineAt = Date.now() + 2_500;
   const beforeAck = async <T>(work: Promise<T>): Promise<T> => {
@@ -3179,6 +3187,11 @@ app.post("/api/slack/interactions", async (c) => {
   if (product.handled) {
     backgroundUsage(c.executionCtx, c.env, "outbox.sweep", {}, sweepOutbox);
     return c.json(product.response ?? {});
+  }
+  const post = await beforeAck(() => acceptSlackPostInteraction(c.env, payload, deadlineAt));
+  if (post.handled) {
+    backgroundUsage(c.executionCtx, c.env, "outbox.sweep", {}, sweepOutbox);
+    return c.json(post.response ?? {});
   }
   if (await beforeAck(() => acceptSlackThreadAction(c.env, payload))) {
     backgroundUsage(c.executionCtx, c.env, "outbox.sweep", {}, sweepOutbox);

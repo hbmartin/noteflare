@@ -104,41 +104,28 @@ export function digestBlocks(pages: DigestPage[], origin: string, mappingId: str
   return blocks;
 }
 
-// Bound the escaped output as well as the source, including pathological names/excerpts.
-export function digestText(value: string, max: number) {
+const SLACK_ESCAPES: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", "|": "¦" };
+const SLACK_FORMATTING: Record<string, string> = { "*": "∗", _: "＿", "~": "～", "`": "ˋ" };
+
+/** Bounds the escaped output rather than the source, because Slack counts the escapes. */
+function boundedEscape(value: string, max: number, replacements: Record<string, string>) {
   let result = "";
   for (const char of value) {
-    const escaped =
-      char === "&"
-        ? "&amp;"
-        : char === "<"
-          ? "&lt;"
-          : char === ">"
-            ? "&gt;"
-            : char === "|"
-              ? "¦"
-              : char === "*"
-                ? "∗"
-                : char === "_"
-                  ? "＿"
-                  : char === "~"
-                    ? "～"
-                    : char === "`"
-                      ? "ˋ"
-                      : char;
+    const escaped = replacements[char] ?? char;
     if (result.length + escaped.length > max) break;
     result += escaped;
   }
   return result;
 }
 
+/** Page content that must not format the message or its surroundings. */
+export function digestText(value: string, max: number) {
+  return boundedEscape(value, max, { ...SLACK_ESCAPES, ...SLACK_FORMATTING });
+}
+
+/** Text a member wrote for Slack, which keeps its own formatting. */
 export function safeSlackText(value: string, max = 3000) {
-  return value
-    .slice(0, max)
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll("|", "¦");
+  return boundedEscape(value, max, SLACK_ESCAPES);
 }
 
 export function slackLabel(value: string) {
@@ -205,27 +192,147 @@ export function threadRootBlocks(input: {
   ];
 }
 
-export function unfurlBlocks(input: { title: string; excerpt: string; referenceId: string; shareActive: boolean }) {
+export type SlackPageCard = {
+  title: string;
+  kind: string;
+  excerpt: string;
+  spaceName: string;
+  editorName: string | null;
+  updatedAt: number;
+  task: { status: TaskStatus; assigneeName: string | null; dueDate: string | null } | null;
+};
+
+const PAGE_KIND_LABELS: Record<string, string> = { document: "Document", table: "Table", diagram: "Diagram" };
+
+/** Slack renders the date in each viewer's own time zone. */
+function slackDate(milliseconds: number) {
+  return `<!date^${Math.floor(milliseconds / 1000)}^{date_short_pretty}|${new Date(milliseconds).toISOString().slice(0, 10)}>`;
+}
+
+/** The one preview of a NoteFlare page in Slack: link previews, refreshed previews and shared posts. */
+export function pageCardBlocks(
+  card: SlackPageCard,
+  options: { url: string; revoked?: boolean; publicShare?: { referenceId: string; active: boolean } },
+) {
+  const details = [
+    card.task ? "Task" : (PAGE_KIND_LABELS[card.kind] ?? "Page"),
+    digestText(card.spaceName, 100),
+    ...(card.task
+      ? [
+          `*${TASK_STATUS_LABELS[card.task.status]}*`,
+          card.task.assigneeName ? `Assigned to ${digestText(card.task.assigneeName, 100)}` : "Unassigned",
+          ...(card.task.dueDate ? [`Due ${digestText(card.task.dueDate, 20)}`] : []),
+        ]
+      : []),
+    card.editorName
+      ? `Edited by ${digestText(card.editorName, 100)} ${slackDate(card.updatedAt)}`
+      : `Edited ${slackDate(card.updatedAt)}`,
+  ];
+  // Someone withdrew this link, so its preview stops showing what the page contains.
+  const excerpt = options.revoked ? "" : digestText(card.excerpt.trim(), 300);
   return [
     {
       type: "section",
       text: {
         type: "mrkdwn",
         verbatim: true,
-        text: `*${safeSlackText(input.title, 200)}*\n${safeSlackText(input.excerpt, 240)}`,
+        text: `*${digestLink(options.url, card.title)}*${excerpt ? `\n${excerpt}` : ""}`,
       },
+      ...(options.publicShare
+        ? {
+            accessory: {
+              type: "overflow",
+              action_id: "noteflare_unfurl_menu",
+              options: [
+                {
+                  text: plain(options.publicShare.active ? "View public share" : "Create public share"),
+                  value: `${options.publicShare.active ? "share_view" : "share_create"}:${options.publicShare.referenceId}`,
+                },
+              ],
+            },
+          }
+        : {}),
     },
     {
-      type: "actions",
+      type: "context",
       elements: [
-        button(
-          input.shareActive ? "noteflare_unfurl_share_view" : "noteflare_unfurl_share_create",
-          input.shareActive ? "View public share" : "Create public share",
-          input.referenceId,
-        ),
+        { type: "mrkdwn", verbatim: true, text: options.revoked ? "Public access was revoked." : details.join(" · ") },
       ],
     },
   ];
+}
+
+/** A preview whose page can be shared publicly, with the state of that share. */
+export function sharedPageBlocks(
+  card: SlackPageCard,
+  options: { url: string; pageUrl: string; referenceId: string; share: "active" | "revoked" | "none" },
+) {
+  const revoked = options.share === "revoked";
+  return pageCardBlocks(card, {
+    // A revoked link no longer opens. The owner menu returns its replacement privately.
+    url: revoked ? options.pageUrl : options.url,
+    revoked,
+    // Diagrams have previews but no public shares.
+    ...(card.kind === "diagram"
+      ? {}
+      : { publicShare: { referenceId: options.referenceId, active: options.share === "active" } }),
+  });
+}
+
+/** Introduces a page that a member shared from Slack search. */
+export function sharedByBlocks(input: { slackUserId: string; note: string }) {
+  return [
+    ...(input.note
+      ? [{ type: "section", text: { type: "mrkdwn", verbatim: true, text: safeSlackText(input.note) } }]
+      : []),
+    {
+      type: "context",
+      elements: [{ type: "mrkdwn", verbatim: true, text: `<@${input.slackUserId}> shared a page from NoteFlare` }],
+    },
+  ];
+}
+
+export function shareModal(input: { id: string; title: string; noteMax: number }) {
+  return {
+    type: "modal",
+    callback_id: "noteflare_share_post",
+    private_metadata: input.id,
+    title: plain("Share to channel"),
+    submit: plain("Share"),
+    close: plain("Back"),
+    blocks: [
+      { type: "section", text: { type: "mrkdwn", verbatim: true, text: `*${digestText(input.title, 300)}*` } },
+      {
+        type: "input",
+        block_id: "channel",
+        label: plain("Channel"),
+        hint: plain("Everyone in the channel sees the page title and a short preview."),
+        element: {
+          type: "conversations_select",
+          action_id: "value",
+          default_to_current_conversation: true,
+          filter: { include: ["public", "private"], exclude_external_shared_channels: true, exclude_bot_users: true },
+        },
+      },
+      {
+        type: "input",
+        block_id: "note",
+        optional: true,
+        label: plain("Note"),
+        element: { type: "plain_text_input", action_id: "value", multiline: true, max_length: input.noteMax },
+      },
+    ],
+  };
+}
+
+export function shareStatusModal(text: string) {
+  return {
+    type: "modal",
+    callback_id: "noteflare_share_status",
+    title: plain("Share to channel"),
+    close: plain("Back"),
+    blocks: [{ type: "section", text: { type: "plain_text", text: text.slice(0, 3000) } }],
+  };
 }
 
 export type SearchModalFilters = {
@@ -244,6 +351,7 @@ export function searchModal(
   result?: SearchResponse,
   error?: string,
   revision = 0,
+  notice?: string,
 ) {
   const filterBlocks: unknown[] = [
     {
@@ -321,6 +429,9 @@ export function searchModal(
               verbatim: true,
               text: `*<${origin}/?page=${encodeURIComponent(item.page.id)}|${safeSlackText(item.page.title, 180)}>* · ${safeSlackText(item.space.name, 100)}\n${safeSlackText(item.snippet.text, 240)}`,
             },
+            ...(item.page.archivedAt === null
+              ? { accessory: button("noteflare_share_open", "Share", item.page.id) }
+              : {}),
           }))
         : [{ type: "section", text: { type: "plain_text", text: "No accessible pages matched." } }]
       : [
@@ -352,7 +463,12 @@ export function searchModal(
     title: plain("Search NoteFlare"),
     close: plain("Close"),
     submit: plain("Done"),
-    blocks: [...filterBlocks, ...resultBlocks, ...nav],
+    blocks: [
+      ...filterBlocks,
+      ...(notice ? [{ type: "context", elements: [plain(notice)] }] : []),
+      ...resultBlocks,
+      ...nav,
+    ],
   };
 }
 

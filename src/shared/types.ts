@@ -300,6 +300,8 @@ export type SlackChannelSubscription = {
 };
 
 export type SlackStatus = {
+  /** The public origin Slack must call, which can differ from the address in the browser. */
+  baseUrl?: string;
   round2?: { channels: boolean; shares: boolean; richDigests: boolean; defaultTimezone: string | null };
   available: boolean;
   missing: string[];
@@ -327,6 +329,8 @@ export type SlackStatus = {
     state: "unlinked" | "verified";
     slackUserId: string | null;
     verifiedAt: number | null;
+    /** The latest rejected direct message, until a later one arrives. */
+    messageFailure?: { message: string; failedAt: number } | null;
   };
   reauthorization?: {
     required: boolean;

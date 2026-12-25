@@ -6,7 +6,8 @@ import { slackDeliveryFeatures } from "./slack-delivery-contracts";
 import { definiteSlackRejection, recordDeliveryError, retireObsoleteReceipt } from "./slack-delivery";
 import type { Env } from "./env";
 import { sha256Hex } from "../shared/import-integrity";
-import { unfurlBlocks } from "./slack-blocks";
+import { sharedPageBlocks } from "./slack-blocks";
+import { slackPageCardWithAccess } from "./slack-page-card";
 import { round2Installation } from "./slack-channels";
 import { channelInvalidReason } from "./slack-schedule";
 import { reconcileBotPost } from "./slack-digests";
@@ -34,7 +35,11 @@ type Refresh = {
   fallback_thread_ts: string | null;
 };
 async function shareRefreshBlocks(env: Env, row: Refresh) {
-  const page = await env.DB.prepare(`SELECT p.title,p.kind,p.plain_text,p.archived_at,p.import_job_id,
+  const { card, access } = await slackPageCardWithAccess(
+    env,
+    row.workspace_id,
+    row.page_id,
+    env.DB.prepare(`SELECT p.archived_at,p.import_job_id,
     EXISTS(SELECT 1 FROM workspace_members wm JOIN spaces s ON s.id=p.space_id WHERE wm.workspace_id=p.workspace_id AND wm.user_id=?
       AND EXISTS(SELECT 1 FROM slack_authorized_user_links link JOIN slack_share_references reference ON reference.id=?
         WHERE link.user_id=wm.user_id AND link.installation_id=? AND link.authorization_started_at<=reference.created_at)
@@ -42,8 +47,7 @@ async function shareRefreshBlocks(env: Env, row: Refresh) {
     EXISTS(SELECT 1 FROM slack_channel_subscriptions m WHERE m.installation_id=? AND m.channel_id=? AND m.space_id=p.space_id
       AND (m.page_id IS NULL OR m.page_id=p.id) AND m.validation_state='valid'
       AND EXISTS(SELECT 1 FROM workspace_members owner WHERE owner.workspace_id=p.workspace_id AND owner.user_id=m.created_by AND owner.role='owner')) mapped
-    FROM pages p WHERE p.id=? AND p.workspace_id=?`)
-    .bind(
+    FROM pages p WHERE p.id=? AND p.workspace_id=?`).bind(
       row.observed_user_id,
       row.reference_id,
       row.installation_id,
@@ -51,16 +55,14 @@ async function shareRefreshBlocks(env: Env, row: Refresh) {
       row.channel_id,
       row.page_id,
       row.workspace_id,
-    )
-    .first<{
-      title: string;
-      kind: string;
-      plain_text: string;
-      archived_at: number | null;
-      import_job_id: string | null;
-      can_read: number;
-      mapped: number;
-    }>();
+    ),
+  );
+  const page = access as {
+    archived_at: number | null;
+    import_job_id: string | null;
+    can_read: number;
+    mapped: number;
+  } | null;
   const share = await env.DB.prepare(`SELECT s.id,s.url_key,s.revoked_at,
     EXISTS(SELECT 1 FROM workspace_members wm WHERE wm.workspace_id=s.workspace_id AND wm.user_id=s.created_by AND wm.role='owner') owner_valid
     FROM share_links s WHERE s.workspace_id=? AND s.root_page_id=? AND (?='page' OR s.id=?)
@@ -69,6 +71,7 @@ async function shareRefreshBlocks(env: Env, row: Refresh) {
     .first<{ id: string; url_key: string; revoked_at: number | null; owner_valid: number }>();
   if (
     !page ||
+    !card ||
     !page.can_read ||
     !page.mapped ||
     page.archived_at !== null ||
@@ -83,21 +86,12 @@ async function shareRefreshBlocks(env: Env, row: Refresh) {
     };
   }
   const revoked = Boolean(share && share.revoked_at !== null);
-  const blocks = unfurlBlocks({
-    title: page.title,
-    excerpt: page.plain_text || "A NoteFlare page",
+  const blocks = sharedPageBlocks(card, {
+    url: row.url,
+    pageUrl: `${new URL(env.BETTER_AUTH_URL).origin}/?page=${encodeURIComponent(row.page_id)}`,
     referenceId: row.reference_id,
-    shareActive: Boolean(share && !revoked),
+    share: revoked ? "revoked" : share ? "active" : "none",
   });
-  // Diagrams have previews but do not support public shares.
-  if (page.kind === "diagram") blocks.splice(1, 1);
-  if (revoked) {
-    blocks.splice(1, 0, {
-      type: "section",
-      text: { type: "mrkdwn", verbatim: true, text: "*Public access was revoked.*" },
-    } as (typeof blocks)[number]);
-    // The owner action returns a replacement privately; this URL stays pinned to its revoked share.
-  }
   return {
     state: revoked ? "revoked" : share ? "active" : "unshared",
     shareId: share?.id ?? null,

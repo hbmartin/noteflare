@@ -3,8 +3,21 @@ import { effectiveSpaceRole, pageForMember } from "./page-access";
 import type { Env, MemberContext } from "./env";
 import { HttpError } from "./http";
 import type { JobRow } from "./jobs";
-import { captureMarkdown, MAX_CAPTURE_MARKDOWN_BYTES, MAX_CAPTURE_MESSAGES } from "./slack-capture-content";
-import { slackApi, SlackApiError, type SlackHistoryMessage, type SlackInstallation } from "./slack";
+import {
+  captureMarkdown,
+  captureMemberIds,
+  MAX_CAPTURE_MARKDOWN_BYTES,
+  MAX_CAPTURE_MESSAGES,
+  slackDisplayName,
+} from "./slack-capture-content";
+import {
+  slackApi,
+  SlackApiError,
+  SlackRateLimitError,
+  type SlackHistoryMessage,
+  type SlackInstallation,
+  type SlackUser,
+} from "./slack";
 import { requireChannelMember, validateChannel, verifiedMember } from "./slack-threads";
 import { taskAssignees } from "./tasks";
 import { logger } from "./observability";
@@ -458,10 +471,30 @@ async function cleanupSupersededCaptureInputs(env: Env, capture: CaptureRow) {
   }
 }
 
+/** Names are presentation only: a failed lookup leaves the generic label and never fails the capture. */
+async function captureMembers(env: Env, installation: SlackInstallation, ids: readonly string[]) {
+  const people = new Map<string, SlackUser>();
+  const pending = [...new Set(ids)];
+  const deadline = Date.now() + 15_000;
+  let limited = false;
+  const work = async () => {
+    for (let id = pending.shift(); id && !limited && Date.now() < deadline; id = pending.shift()) {
+      try {
+        const { user } = await slackApi(env, installation, "users.info", { user: id }, { timeoutMs: 5_000 });
+        if (user?.id === id) people.set(id, user);
+      } catch (error) {
+        limited ||= error instanceof SlackRateLimitError;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: 5 }, work));
+  return people;
+}
+
 async function stageCaptureInput(
   env: Env,
   capture: CaptureRow,
-  session: { state_json: string },
+  session: { state_json: string; slack_user_id: string },
   installation: SlackInstallation,
 ) {
   const inputKey = captureInputKey(capture);
@@ -473,12 +506,22 @@ async function stageCaptureInput(
       message_ts: capture.source_ts,
     }),
   );
+  const messages = await sourceMessages(env, installation, capture, source);
+  const people = await captureMembers(env, installation, [session.slack_user_id, ...captureMemberIds(messages)]);
+  const timeZone = people.get(session.slack_user_id)?.tz;
   const markdown = captureMarkdown({
     title: capture.title,
     ...(capture.body ? { description: capture.body } : {}),
     permalink,
     capturedAt: Date.now(),
-    messages: await sourceMessages(env, installation, capture, source),
+    messages,
+    names: new Map(
+      [...people].flatMap(([id, user]): Array<[string, string]> => {
+        const name = slackDisplayName(user);
+        return name ? [[id, name]] : [];
+      }),
+    ),
+    ...(timeZone ? { timeZone } : {}),
   });
   // A reconnect can supersede this worker while it fetches Slack. A generation
   // specific key prevents its old transcript from replacing the new input.
