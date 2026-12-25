@@ -57,6 +57,7 @@ import { acceptSlackProductInteraction, openSlackProduct } from "./slack-product
 import { authorizeSlackCaptureJobRetry } from "./slack-capture";
 import { taskListStatements, listTasks, mutateTask, requireTaskProjectionReady, taskAssignees } from "./tasks";
 import { acceptSlackReply, acceptSlackThreadAction, setSlackDiscussions, setSlackMirror } from "./slack-threads";
+import { acceptSlackEntityInteraction, answerSlackEntityEvent, isSlackEntityEvent } from "./slack-entities";
 import { acceptSlackDmInteraction } from "./slack-dm-actions";
 import { acceptSlackPostInteraction } from "./slack-posts";
 import { acceptSlackTriageInteraction } from "./slack-triage";
@@ -3153,6 +3154,11 @@ app.post("/api/slack/events", async (c) => {
   } catch {
     throw new HttpError(422, "invalid_slack_event", "Slack event payload is invalid.");
   }
+  if (isSlackEntityEvent(payload)) {
+    // Slack waits for the panel's content separately, through its own API.
+    backgroundUsage(c.executionCtx, c.env, "slack.work_object", {}, (env) => answerSlackEntityEvent(env, payload));
+    return c.json({ ok: true });
+  }
   const result = (await acceptSlackReply(c.env, payload)) ? { ok: true } : await handleSlackEvent(c.env, payload);
   backgroundUsage(c.executionCtx, c.env, "outbox.sweep", {}, sweepOutbox);
   return c.json(result);
@@ -3186,6 +3192,15 @@ app.post("/api/slack/interactions", async (c) => {
     payload = JSON.parse(form.get("payload") ?? "") as SlackInteractionPayload;
   } catch {
     throw new HttpError(422, "invalid_slack_interaction", "Slack interaction payload is invalid.");
+  }
+  const entity = await beforeAck(() => acceptSlackEntityInteraction(c.env, payload));
+  if (entity.handled) {
+    const { after } = entity;
+    backgroundUsage(c.executionCtx, c.env, "slack.work_object", {}, async (env) => {
+      await after?.(env);
+      await sweepOutbox(env);
+    });
+    return c.json(entity.response ?? {});
   }
   const product = await beforeAck(() => acceptSlackProductInteraction(c.env, payload, deadlineAt));
   if (product.handled) {

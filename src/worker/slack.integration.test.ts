@@ -1057,6 +1057,63 @@ describe("Slack security and integration", () => {
     );
   });
 
+  it("acknowledges Work Object requests at once and answers them afterwards", async () => {
+    const installed = await bootstrap();
+    await installSlack(installed.member);
+    const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => Response.json({ ok: true }));
+    vi.stubGlobal("fetch", fetchMock);
+    const send = async (path: string, body: string) => {
+      const timestamp = Math.floor(Date.now() / 1000);
+      const context = createExecutionContext();
+      const response = await worker.fetch(
+        new Request(`http://example.test/api/slack/${path}`, {
+          method: "POST",
+          headers: {
+            "x-slack-request-timestamp": String(timestamp),
+            "x-slack-signature": await slackSignature(timestamp, body),
+          },
+          body,
+        }),
+        { ...slackEnv(), SLACK_WORK_OBJECTS_ENABLED: "true" },
+        context,
+      );
+      const acknowledged = { status: response.status, body: await response.json() };
+      await waitOnExecutionContext(context);
+      return { acknowledged, called: fetchMock.mock.calls.at(-1) };
+    };
+    const reference = { external_ref: { id: "page" } };
+    const opened = await send(
+      "events",
+      JSON.stringify({
+        type: "event_callback",
+        team_id: "T123",
+        event: { type: "entity_details_requested", user: "USTRANGER", trigger_id: "open", ...reference },
+      }),
+    );
+    expect(opened.acknowledged).toEqual({ status: 200, body: { ok: true } });
+    expect(opened.called).toEqual([
+      "https://slack.com/api/entity.presentDetails",
+      expect.objectContaining({ body: expect.stringContaining('"user_auth_required":true') }),
+    ]);
+    const saved = await send(
+      "interactions",
+      new URLSearchParams({
+        payload: JSON.stringify({
+          type: "view_submission",
+          team: { id: "T123" },
+          user: { id: "USTRANGER" },
+          trigger_id: "save",
+          view: { type: "entity_detail", ...reference },
+        }),
+      }).toString(),
+    );
+    expect(saved.acknowledged).toEqual({ status: 200, body: {} });
+    expect(saved.called).toEqual([
+      "https://slack.com/api/entity.presentDetails",
+      expect.objectContaining({ body: expect.stringContaining('"edit_error"') }),
+    ]);
+  });
+
   it("encrypts tokens and rejects stale, forged, and replayed requests", async () => {
     const configured = slackEnv();
     const ciphertext = await encryptSlackToken(configured, "xoxb-sensitive");

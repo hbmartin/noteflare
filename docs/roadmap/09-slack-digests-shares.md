@@ -121,26 +121,33 @@ before rich digests. Share refresh can be enabled separately. Turning rich diges
 retaining grouped text, scheduling, validation and receipts. Release-paused queued work preserves recovery markers.
 See [Flags](../FLAGS.md) and [Configuration](../CONFIGURATION.md).
 
+`SLACK_WORK_OBJECTS_ENABLED` is separate and off everywhere. It shows page links as
+[Work Objects](../CONFIGURATION.md#tasks-and-pages-as-slack-work-objects) and needs the Work Object checks below.
+
 ## Exit matrix
 
 Local automated coverage is in `slack-round2.integration.test.ts`, the Activity/picker client tests and
 `tests/e2e/slack-round2.spec.ts`. See the [review-fix evidence](../evidence/09-review-fixes-evidence.md) for the five increments,
 local gate results, bundle verification and DOCX memory measurements. These do not replace the live Slack/Worker matrix.
 
-| Scenario                                                                                    | Required result                                                                                             |
-| ------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| Paginated search; public/private joined; shared/archived/DM/MPIM                            | Only valid joined channels selectable; canonical names; later-page matches found                            |
-| Bot removal, missing scopes, automatic repair                                               | Specific Settings health; no delivery; repair preserves mute/snooze/mirror                                  |
-| Timezone migration/edit, weekends, DST gap/repeat, midnight, delayed tick                   | Saved defaults, next-future edits, latest window only, one logical send per boundary                        |
-| Browser/Slack/API/MCP/tasks/import/template publication and retries                         | Canonical metadata once, only successful publication, no fabricated history                                 |
-| Activity permissions, filters, cursor, 30-day retention and Open work                       | Current access on every request; old unfinished work visible; valid deployed continuation                   |
-| Grouped events, mirrored suppression, many actors/pages, quiet days                         | Deterministic ten-page cap, escaped bounded text, no duplicated mirrored activity, no empty post            |
-| Unchanged unfinished tasks/comments, archives and moves                                     | “No new activity”; current status/counts; authorized departure titles; no departure excerpts/images         |
-| Concurrent consumers, rate limits, lost post response or checkpoint                         | Durable claims; Retry-After; history reconciliation; blocked visible uncertainty; no blind duplicate        |
-| Private/public channels, cache revisions, stale projections and upload failure              | Private PNG upload, ready-file reuse, multiple revisions per epoch; immediate text fallback; no later edits |
-| Page/direct-share URLs, create/revoke on both surfaces, reversed queues, replacement shares | All references reflect current state; old public URLs remain revoked                                        |
-| Access loss after mapping/member/page changes and deletions                                 | Generic unavailable attachment, no actions/URLs, cleanup survives cascades                                  |
-| Permanent old-message rejection, deleted originals, transient failure                       | One thread fallback per transition; none for missing originals; retry transient failures                    |
+| Scenario                                                                                                     | Required result                                                                                             |
+| ------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------- |
+| Paginated search; public/private joined; shared/archived/DM/MPIM                                             | Only valid joined channels selectable; canonical names; later-page matches found                            |
+| Bot removal, missing scopes, automatic repair                                                                | Specific Settings health; no delivery; repair preserves mute/snooze/mirror                                  |
+| Timezone migration/edit, weekends, DST gap/repeat, midnight, delayed tick                                    | Saved defaults, next-future edits, latest window only, one logical send per boundary                        |
+| Browser/Slack/API/MCP/tasks/import/template publication and retries                                          | Canonical metadata once, only successful publication, no fabricated history                                 |
+| Activity permissions, filters, cursor, 30-day retention and Open work                                        | Current access on every request; old unfinished work visible; valid deployed continuation                   |
+| Grouped events, mirrored suppression, many actors/pages, quiet days                                          | Deterministic ten-page cap, escaped bounded text, no duplicated mirrored activity, no empty post            |
+| Unchanged unfinished tasks/comments, archives and moves                                                      | “No new activity”; current status/counts; authorized departure titles; no departure excerpts/images         |
+| Concurrent consumers, rate limits, lost post response or checkpoint                                          | Durable claims; Retry-After; history reconciliation; blocked visible uncertainty; no blind duplicate        |
+| Private/public channels, cache revisions, stale projections and upload failure                               | Private PNG upload, ready-file reuse, multiple revisions per epoch; immediate text fallback; no later edits |
+| Page/direct-share URLs, create/revoke on both surfaces, reversed queues, replacement shares                  | All references reflect current state; old public URLs remain revoked                                        |
+| Access loss after mapping/member/page changes and deletions                                                  | Generic unavailable attachment, no actions/URLs, cleanup survives cascades                                  |
+| Permanent old-message rejection, deleted originals, transient failure                                        | One thread fallback per transition; none for missing originals; retry transient failures                    |
+| Work Object preview and panel for a page and a task, opened by an editor, a viewer and someone not connected | Each sees only what NoteFlare allows them; hidden and missing pages look the same                           |
+| Title, status, assignee and due date edited in the panel, also against a change made in NoteFlare            | Saved once and shown in both places; the same field asks first, other fields are kept                       |
+| Comment, reply, edit, delete and mention in the Comments tab                                                 | The comment appears in NoteFlare as that person; mentions notify; other people's comments cannot be changed |
+| App without Work Object Previews                                                                             | The ordinary preview card appears                                                                           |
 
 Do not mark Phase 9 shipped until repository checks, relevant Worker/client tests, cross-browser verification and the
 live exit matrix all pass. Record deployed evidence with each increment. Phase 10 operations alerts are excluded.

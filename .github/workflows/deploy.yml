@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       enable_platform_features:
-        description: Comma-separated features to enable (semantic,images,publishing,audit,turnstile,forms,tables,costs)
+        description: Comma-separated features to enable (semantic,images,publishing,audit,turnstile,forms,tables,costs,slack-work-objects)
         required: false
         type: string
       replace_turnstile_widget:
