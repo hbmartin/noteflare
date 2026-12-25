@@ -904,6 +904,24 @@ export async function latestSnooze(env: Env, notificationId: string) {
     .first<{ id: string; wakeAt: number; snoozedAt: number }>();
 }
 
+/**
+ * Marks a notification read as of a saved Slack action. A repeated delivery of that action leaves a snooze that the
+ * member pressed after it alone. Returns whether anything changed.
+ */
+export async function readBySlackAction(env: Env, notificationId: string, receiptId: string) {
+  const prefix = snoozeOutboxPrefix(notificationId);
+  const read = await env.DB.prepare(
+    `UPDATE notifications SET read_at = receipt.received_at FROM slack_interaction_receipts receipt
+      WHERE notifications.id = ? AND notifications.read_at IS NULL AND receipt.id = ? AND NOT EXISTS (
+        SELECT 1 FROM outbox snooze WHERE snooze.id >= ? AND snooze.id < ?
+          AND json_extract(snooze.payload_json, '$.notificationId') = notifications.id
+          AND coalesce(json_extract(snooze.payload_json, '$.snoozedAt'), snooze.created_at) > receipt.received_at)`,
+  )
+    .bind(notificationId, receiptId, prefix, `${prefix};`)
+    .run();
+  return read.meta.changes > 0;
+}
+
 /** Sends a snoozed notification again, unless there is nothing left to do or the member can no longer see it. */
 export async function deliverSnoozedNotification(env: Env, outboxId: string, payload: Record<string, unknown>) {
   const { notificationId, wakeAt } = payload;

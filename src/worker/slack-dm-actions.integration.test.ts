@@ -170,8 +170,10 @@ async function sendReply(notificationId: string, text: string, user = "UVIEWER")
   );
 }
 /** Delivers every queued press, as often as asked. */
-async function deliver(topic = "slack_dm_action", bindings: Env = runtime()) {
-  const rows = await env.DB.prepare(`SELECT id FROM outbox WHERE topic = ?`).bind(topic).all<{ id: string }>();
+async function deliver(topic = "slack_dm_action", bindings: Env = runtime(), order: "ASC" | "DESC" = "ASC") {
+  const rows = await env.DB.prepare(`SELECT id FROM outbox WHERE topic = ? ORDER BY rowid ${order}`)
+    .bind(topic)
+    .all<{ id: string }>();
   for (const { id } of rows.results)
     await consumeDeliveryMessage(bindings, { body: {}, attempts: 1, ack: vi.fn(), retry: vi.fn() } as never, {
       outboxId: id,
@@ -592,6 +594,31 @@ describe("Snooze", () => {
       expect(sent("chat.postMessage")).toHaveLength(1);
     },
   );
+
+  it.each([
+    ["its message update failed", true],
+    ["it was still queued", false],
+  ])("keeps a snooze pressed after a reply, when %s", async (_, saved) => {
+    const { id } = await mention();
+    await sendReply(id, "Friday");
+    slack.replies["chat.update"] = "busy";
+    if (saved) await deliver().catch(() => undefined);
+    expect((await readAt(id)) !== null).toBe(saved);
+    delete slack.replies["chat.update"];
+    await env.DB.batch([
+      env.DB.prepare(`DELETE FROM slack_method_cooldowns`),
+      env.DB.prepare(`UPDATE slack_interaction_receipts SET received_at = received_at - 1000`),
+      env.DB.prepare(`UPDATE notifications SET read_at = read_at - 1000`),
+    ]);
+    await press(id, "snooze", { choice: "hour", at: slackTime() });
+    // The snooze is handled first, and the reply again after it.
+    await env.DB.prepare(`UPDATE outbox SET enqueued_at = NULL WHERE topic = 'slack_dm_action'`).run();
+    await deliver("slack_dm_action", runtime(), "DESC");
+    expect(await comments()).toHaveLength(2);
+    expect(await readAt(id)).toBeNull();
+    await wake();
+    expect(sent("chat.postMessage")).toHaveLength(1);
+  });
 
   it("does not send a date reminder that was removed before it reached Slack", async () => {
     const id = await remind();

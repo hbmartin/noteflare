@@ -5,6 +5,7 @@ import {
   latestSnooze,
   notificationCopy,
   notificationForDelivery,
+  readBySlackAction,
   snoozeStatement,
   type DeliveryRow,
 } from "./notifications";
@@ -548,10 +549,7 @@ export async function deliverSlackDmAction(env: Env, payload: Record<string, unk
     return;
   }
   if (outcome === "accepted" && ["reply", "resolve", "done"].includes(job.action)) {
-    const read = await env.DB.prepare(`UPDATE notifications SET read_at = ? WHERE id = ? AND read_at IS NULL`)
-      .bind(Date.now(), job.notificationId)
-      .run();
-    if (read.meta.changes)
+    if (await readBySlackAction(env, job.notificationId, job.receiptId))
       await broadcastWorkspaceEvent(env, installation.workspace_id, { type: "notifications-invalidated" });
   }
   try {
