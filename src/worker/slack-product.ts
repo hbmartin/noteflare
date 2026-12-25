@@ -667,7 +667,8 @@ function submittedTaskFields(payload: SlackInteractionPayload, base?: Task): Tas
   };
 }
 
-function mergeConflictedTask(base: Task, current: Task, submitted: TaskFields) {
+/** Keeps the submitted changes that nobody else made at the same time, and lists the fields where somebody did. */
+export function mergeConflictedTask(base: Task, current: Task, submitted: TaskFields) {
   const fields: Array<keyof TaskFields> = ["title", "status", "assigneeId", "dueDate"];
   const conflicts: Array<keyof TaskFields> = [];
   const merged = { ...current };

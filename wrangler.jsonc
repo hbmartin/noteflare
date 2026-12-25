@@ -122,6 +122,7 @@
     "SLACK_CHANNEL_VALIDATION_ENABLED": "false",
     "SLACK_SHARE_REFRESH_ENABLED": "false",
     "SLACK_RICH_DIGESTS_ENABLED": "false",
+    "SLACK_WORK_OBJECTS_ENABLED": "false",
     "SLACK_DIGEST_DEFAULT_TIMEZONE": "America/Los_Angeles",
   },
   "env": {
@@ -240,6 +241,7 @@
         "SLACK_CHANNEL_VALIDATION_ENABLED": "true",
         "SLACK_SHARE_REFRESH_ENABLED": "true",
         "SLACK_RICH_DIGESTS_ENABLED": "true",
+        "SLACK_WORK_OBJECTS_ENABLED": "false",
         "SLACK_DIGEST_DEFAULT_TIMEZONE": "America/Los_Angeles",
       },
     },
@@ -337,6 +339,7 @@
         "SLACK_CHANNEL_VALIDATION_ENABLED": "false",
         "SLACK_SHARE_REFRESH_ENABLED": "false",
         "SLACK_RICH_DIGESTS_ENABLED": "false",
+        "SLACK_WORK_OBJECTS_ENABLED": "false",
         "SLACK_DIGEST_DEFAULT_TIMEZONE": "America/Los_Angeles",
       },
     },

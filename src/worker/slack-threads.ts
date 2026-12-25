@@ -242,7 +242,7 @@ export async function requireChannelMember(
   }
   unavailable();
 }
-function asCommentPage(page: Awaited<ReturnType<typeof pageForMember>>): CommentPage {
+export function asCommentPage(page: Awaited<ReturnType<typeof pageForMember>>): CommentPage {
   return { ...page, space_id: page.space_id!, effective_role: page.effective_role };
 }
 

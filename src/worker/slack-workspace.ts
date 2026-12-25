@@ -585,9 +585,11 @@ export async function acceptSlackWorkspaceInteraction(env: Env, payload: SlackIn
     input.referenceId = refId;
     input.channelId = channelId;
     input.messageTs = messageTs;
+    // A button on a Work Object names the posted link in its container. Its attachment can hold another form of it.
+    const workObject = typeof payload.container?.external_ref?.id === "string";
     if (
       typeof payload.container?.app_unfurl_url !== "string" ||
-      payload.container.app_unfurl_url !== payload.app_unfurl?.app_unfurl_url
+      (!workObject && payload.container.app_unfurl_url !== payload.app_unfurl?.app_unfurl_url)
     )
       return { handled: true, response: { ok: true } };
     input.unfurlUrl = payload.container.app_unfurl_url;

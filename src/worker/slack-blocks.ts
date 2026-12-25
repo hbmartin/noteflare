@@ -230,7 +230,7 @@ export type SlackPageCard = {
   task: { status: TaskStatus; assigneeName: string | null; dueDate: string | null } | null;
 };
 
-const PAGE_KIND_LABELS: Record<string, string> = { document: "Document", table: "Table", diagram: "Diagram" };
+export const PAGE_KIND_LABELS: Record<string, string> = { document: "Document", table: "Table", diagram: "Diagram" };
 
 /** Slack renders the date in each viewer's own time zone. */
 /** A date each reader sees in their own timezone. */

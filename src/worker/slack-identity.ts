@@ -168,6 +168,14 @@ export function slackActionGuard(
   ).bind(receiptId, ...required.flatMap(({ binds }) => binds));
 }
 
+/** Aborts the surrounding transaction unless every condition holds. It writes nothing, and needs no receipt. */
+export function slackAccessGuard(env: Env, conditions: ReadonlyArray<{ sql: string; binds: readonly unknown[] }>) {
+  // SQLite has no way to raise an error outside a trigger, but it does stop at text that is not JSON.
+  return env.DB.prepare(
+    `SELECT CASE WHEN ${conditions.map(({ sql }) => sql).join(" AND ")} THEN 1 ELSE json('access lost') END`,
+  ).bind(...conditions.flatMap(({ binds }) => binds));
+}
+
 export async function authorizeSlackLink(env: Env, userId: string, sessionId: string): Promise<SlackLinkAuthorization> {
   const authorization = await freshSecurityAuthorization(env, userId, sessionId);
   const bindings =

@@ -7,11 +7,12 @@ import { definiteSlackRejection, recordDeliveryError, retireObsoleteReceipt } fr
 import type { Env } from "./env";
 import { sha256Hex } from "../shared/import-integrity";
 import { sharedPageBlocks } from "./slack-blocks";
-import { slackPageCardWithAccess } from "./slack-page-card";
+import { slackEntity, unavailableSlackEntity } from "./slack-entity-metadata";
+import { slackPageUrl, slackPageWithAccess } from "./slack-page-card";
 import { round2Installation } from "./slack-channels";
 import { channelInvalidReason } from "./slack-schedule";
 import { reconcileBotPost } from "./slack-digests";
-import { slackTokenPreparationFailure, slackApi, SlackApiError, SlackRateLimitError } from "./slack";
+import { sendSlackPreviews, slackTokenPreparationFailure, slackApi, SlackApiError, SlackRateLimitError } from "./slack";
 import { DeliveryInProgressError } from "./notifications";
 import { spaceVisibleSql } from "./page-visibility";
 
@@ -34,11 +35,10 @@ type Refresh = {
   rendered_hash: string | null;
   fallback_thread_ts: string | null;
 };
-async function shareRefreshBlocks(env: Env, row: Refresh) {
-  const { card, access } = await slackPageCardWithAccess(
+async function shareRefreshPreview(env: Env, row: Refresh) {
+  const { page: content, access } = await slackPageWithAccess(
     env,
-    row.workspace_id,
-    row.page_id,
+    { installationId: row.installation_id, workspaceId: row.workspace_id, pageId: row.page_id },
     env.DB.prepare(`SELECT p.archived_at,p.import_job_id,
     EXISTS(SELECT 1 FROM workspace_members wm JOIN spaces s ON s.id=p.space_id WHERE wm.workspace_id=p.workspace_id AND wm.user_id=?
       AND EXISTS(SELECT 1 FROM slack_authorized_user_links link JOIN slack_share_references reference ON reference.id=?
@@ -69,9 +69,12 @@ async function shareRefreshBlocks(env: Env, row: Refresh) {
     ORDER BY (s.revoked_at IS NULL) DESC,s.created_at DESC,s.id DESC LIMIT 1`)
     .bind(row.workspace_id, row.page_id, row.reference_kind, row.share_link_id)
     .first<{ id: string; url_key: string; revoked_at: number | null; owner_valid: number }>();
+  const pageUrl = slackPageUrl(env, row.page_id);
+  // A public share link shows the shared copy, so only links to the page itself open the panel.
+  const workObject = env.SLACK_WORK_OBJECTS_ENABLED === "true" && row.reference_kind === "page";
   if (
     !page ||
-    !card ||
+    !content ||
     !page.can_read ||
     !page.mapped ||
     page.archived_at !== null ||
@@ -82,20 +85,33 @@ async function shareRefreshBlocks(env: Env, row: Refresh) {
       state: "unavailable",
       shareId: share?.id ?? null,
       blocks: [{ type: "section", text: { type: "plain_text", text: "This NoteFlare page is no longer available." } }],
+      ...(workObject
+        ? { entity: unavailableSlackEntity({ pageId: row.page_id, url: pageUrl, postedUrl: row.url }) }
+        : {}),
       text: "This NoteFlare page is no longer available.",
     };
   }
   const revoked = Boolean(share && share.revoked_at !== null);
-  const blocks = sharedPageBlocks(card, {
+  const shareState = revoked ? "revoked" : share ? "active" : "none";
+  const blocks = sharedPageBlocks(content.card, {
     url: row.url,
-    pageUrl: `${new URL(env.BETTER_AUTH_URL).origin}/?page=${encodeURIComponent(row.page_id)}`,
+    pageUrl,
     referenceId: row.reference_id,
-    share: revoked ? "revoked" : share ? "active" : "none",
+    share: shareState,
   });
   return {
     state: revoked ? "revoked" : share ? "active" : "unshared",
     shareId: share?.id ?? null,
     blocks,
+    ...(workObject
+      ? {
+          entity: slackEntity(content, {
+            url: pageUrl,
+            postedUrl: row.url,
+            publicShare: { referenceId: row.reference_id, state: shareState },
+          }),
+        }
+      : {}),
     text: revoked
       ? "Public access to this NoteFlare page was revoked."
       : share
@@ -195,9 +211,14 @@ export async function deliverShareRefresh(
       .bind(row.reference_id, row.installation_generation)
       .first<{ observed_user_id: string | null; created_at: number }>();
     if (reference) row.observed_user_id = reference.observed_user_id;
-    const rendered = await shareRefreshBlocks(env, row);
+    const rendered = await shareRefreshPreview(env, row);
     const hash = await sha256Hex(
-      JSON.stringify({ state: rendered.state, share: rendered.shareId, blocks: rendered.blocks }),
+      JSON.stringify({
+        state: rendered.state,
+        share: rendered.shareId,
+        blocks: rendered.blocks,
+        entity: rendered.entity,
+      }),
     );
     const prior = await env.DB.prepare(`SELECT rendered_hash FROM slack_share_references WHERE id=?
       UNION ALL SELECT rendered_hash FROM (SELECT rendered_hash FROM slack_share_refreshes WHERE reference_id=? AND state IN ('sent','retired') ORDER BY revision DESC LIMIT 1) LIMIT 1`)
@@ -220,15 +241,11 @@ export async function deliverShareRefresh(
       return;
     }
     try {
-      await slackApi(
+      await sendSlackPreviews(
         env,
         installation,
-        "chat.unfurl",
-        {
-          channel: row.channel_id,
-          ts: row.message_ts,
-          unfurls: { [row.url]: { blocks: rendered.blocks } },
-        },
+        { channel: row.channel_id, ts: row.message_ts },
+        [{ url: row.url, blocks: rendered.blocks, entity: rendered.entity }],
         {
           beforeDispatch:
             rendered.state !== "unavailable" && row.observed_user_id
