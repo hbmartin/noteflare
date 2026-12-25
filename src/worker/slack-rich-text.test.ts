@@ -10,7 +10,7 @@ const text = (value: string, styles: Record<string, boolean> = {}) => ({ type: "
 const block = (type: string, content: unknown[], props = {}): Block => ({ type, props, content, children: [] });
 const rich = (...elements: unknown[]) => ({ type: "rich_text", elements });
 const section = (...elements: unknown[]) => ({ type: "rich_text_section", elements });
-const comment = (value: unknown) => richTextComment(value, members);
+const comment = (value: unknown) => richTextComment(value, members, "T123");
 
 describe("Slack rich text", () => {
   it("returns a comment unchanged after a trip through Slack", () => {
@@ -24,6 +24,7 @@ describe("Slack rich text", () => {
       ]),
       block("quote", [text("Quoted")]),
       block("codeBlock", [text("const a = 1;\nconst b = 2;")], { language: "text" }),
+      block("codeBlock", [text("npm test")], { language: "text" }),
       block("paragraph", [text("Done", { strike: true, underline: true })]),
     ];
     const { blocks, complete } = shown(body);
@@ -39,7 +40,14 @@ describe("Slack rich text", () => {
     expect(comment(blocks)).toEqual(body);
   });
 
+  it("offers to edit a comment whose block settings are the usual ones", () => {
+    const usual = { textColor: "default", backgroundColor: "default", textAlignment: "left" };
+    expect(shown([block("paragraph", [text("Plain")], usual)]).complete).toBe(true);
+  });
+
   it.each([
+    ["code in a named language", [block("codeBlock", [text("let a;")], { language: "javascript" })], "let a;"],
+    ["a centred paragraph", [block("paragraph", [text("Middle")], { textAlignment: "center" })], "Middle"],
     ["a mention of someone Slack does not know", [block("paragraph", [mention("stranger")])], "@Person"],
     ["a block Slack does not have", [block("heading", [text("Plan")])], "Plan"],
     [
@@ -59,6 +67,28 @@ describe("Slack rich text", () => {
     expect(complete).toBe(false);
     expect(JSON.stringify(blocks)).toContain(words);
     expect(JSON.stringify(blocks)).not.toContain("javascript:");
+  });
+
+  it("keeps which channel was meant", () => {
+    const body = comment(
+      rich(
+        section(
+          { type: "channel", channel_id: "CRELEASES" },
+          { type: "text", text: " and " },
+          { type: "channel", channel_id: "GSUPPORT" },
+          { type: "channel", channel_id: "not a channel" },
+        ),
+      ),
+    );
+    const link = (id: string) => ({
+      type: "link",
+      href: `https://slack.com/app_redirect?channel=${id}&team=T123`,
+      content: [text("#channel")],
+    });
+    expect(body).toEqual([block("paragraph", [link("CRELEASES"), text(" and "), link("GSUPPORT"), text("#channel")])]);
+    const { blocks, complete } = shown(body as Block[]);
+    expect(complete).toBe(true);
+    expect(comment(blocks)).toEqual(body);
   });
 
   it("never sends an empty block, which Slack rejects", () => {

@@ -119,27 +119,32 @@ async function openForm(user = "UOWNER") {
   const { metadata } = await request("details", { user });
   return metadata.entity_payload.fields.status.edit!.select.current_value.split(":")[1]!;
 }
-const save = (formId: string, values: Record<string, Record<string, unknown>> = {}, options: { user?: string } = {}) =>
-  interact({
-    type: "view_submission",
-    team: { id: "T123" },
-    user: { id: options.user ?? "UOWNER" },
-    trigger_id: "save",
-    view: {
-      type: "entity_detail",
-      external_ref: { id: "page" },
-      state: {
-        values: Object.fromEntries(
-          Object.entries({
-            title: { value: "Launch *plan*" },
-            status: { selected_option: { value: `todo:${formId}` } },
-            due_date: { selected_date: null },
-            ...values,
-          }).map(([name, value]) => [name, { [`${name}.input`]: value }]),
-        ),
-      },
+/** Each press of Save has its own trigger, unless the test names one to repeat a delivery. */
+const submission = (
+  formId: string,
+  values: Record<string, Record<string, unknown>> = {},
+  { user = "UOWNER", trigger = crypto.randomUUID() }: { user?: string; trigger?: string } = {},
+): SlackInteractionPayload => ({
+  type: "view_submission",
+  team: { id: "T123" },
+  user: { id: user },
+  trigger_id: trigger,
+  view: {
+    type: "entity_detail",
+    external_ref: { id: "page" },
+    state: {
+      values: Object.fromEntries(
+        Object.entries({
+          title: { value: "Launch *plan*" },
+          status: { selected_option: { value: `todo:${formId}` } },
+          due_date: { selected_date: null },
+          ...values,
+        }).map(([name, value]) => [name, { [`${name}.input`]: value }]),
+      ),
     },
-  });
+  },
+});
+const save = (...submitted: Parameters<typeof submission>) => interact(submission(...submitted));
 
 describe("the Work Object panel", () => {
   it("shows a page to someone who can open it", async () => {
@@ -174,6 +179,26 @@ describe("the Work Object panel", () => {
     expect(await request("details")).toMatchObject({ user_auth_required: true });
   });
 
+  it.each([{ is_restricted: true }, { deleted: true }, { is_stranger: true }])(
+    "shows and saves nothing once Slack says that a connected account is %o",
+    async (status) => {
+      await makeTask();
+      const form = await openForm();
+      slack.replies["users.info"] = { ok: true, user: { id: "UOWNER", team_id: "T123", name: "someone", ...status } };
+      expect(await request("details")).toMatchObject({ error: { status: "custom" } });
+      expect(await request("comments")).toEqual({ trigger_id: "trigger", comments: [], can_post_comment: false });
+      await save(form, { title: { value: "Changed" } });
+      expect(last("entity.presentDetails").error).toMatchObject({ status: "edit_error" });
+      expect(await task()).toMatchObject({ title: "Launch *plan*" });
+    },
+  );
+
+  it("still answers when Slack cannot say who the person is", async () => {
+    slack.replies["users.info"] = "busy";
+    expect(await request("details")).toEqual({ trigger_id: "trigger", error: { status: "internal_error" } });
+    expect(await request("comments")).toMatchObject({ comments: [], can_post_comment: false });
+  });
+
   it("shows nothing while the feature is off", async () => {
     expect(await request("details", { env: off() })).toMatchObject({ error: { status: "custom" } });
     expect(await request("comments", { env: off() })).toMatchObject({ comments: [], can_post_comment: false });
@@ -190,6 +215,12 @@ describe("the Work Object panel", () => {
       trigger_id: "trigger",
       error: { status: "internal_error" },
     });
+  });
+
+  it("answers again when Slack rejects the content", async () => {
+    slack.replies["entity.presentDetails"] = { ok: false, error: "invalid_metadata_format" };
+    expect(await request("details")).toEqual({ trigger_id: "trigger", error: { status: "internal_error" } });
+    expect(sent("entity.presentDetails")).toHaveLength(2);
   });
 
   it("shows nothing when access ends while the form is prepared", async () => {
@@ -220,12 +251,16 @@ describe("editing a task in the panel", () => {
 
   it("saves every changed field and shows the result", async () => {
     const form = await openForm();
-    const reply = await save(form, {
-      title: { value: "Launch party" },
-      status: { selected_option: { value: `done:${form}` } },
-      assignee: { selected_option: { value: "member:viewer" } },
-      due_date: { selected_date: "2026-12-31" },
-    });
+    const reply = await save(
+      form,
+      {
+        title: { value: "Launch party" },
+        status: { selected_option: { value: `done:${form}` } },
+        assignee: { selected_option: { value: "member:viewer" } },
+        due_date: { selected_date: "2026-12-31" },
+      },
+      { trigger: "save" },
+    );
     expect(reply).toBeUndefined();
     expect(await task()).toMatchObject({
       title: "Launch party",
@@ -278,6 +313,22 @@ describe("editing a task in the panel", () => {
     expect(await task()).toMatchObject({ title: "My title" });
   });
 
+  it("asks again when the same press is delivered again, or was not answered in time", async () => {
+    const form = await openForm();
+    await setCell("title", "text_value", "Their title");
+    const change = { title: { value: "My title" } };
+    const asks = { errors: { title: expect.stringContaining("Their title") } };
+    // The route gives up on a slow answer, and then the work that follows an answer does not run.
+    expect((await acceptSlackEntityInteraction(runtime(), submission(form, change))).response).toMatchObject(asks);
+    expect(await save(form, change, { trigger: "press" })).toMatchObject(asks);
+    expect(await save(form, change, { trigger: "press" })).toMatchObject(asks);
+    expect(await task()).toMatchObject({ title: "Their title" });
+    await setCell("title", "text_value", "Newer title");
+    expect(await save(form, change)).toMatchObject({ errors: { title: expect.stringContaining("Newer title") } });
+    expect(await save(form, change)).toBeUndefined();
+    expect(await task()).toMatchObject({ title: "My title" });
+  });
+
   it("shows a problem next to its field", async () => {
     const form = await openForm();
     expect(await save(form, { title: { value: " " } })).toMatchObject({ errors: { title: expect.any(String) } });
@@ -324,28 +375,28 @@ describe("editing a task in the panel", () => {
   });
 
   it("lists the people who can be assigned", async () => {
-    const options = (value: string, user = "UOWNER", bindings = runtime()) =>
-      interact(
-        {
-          type: "block_suggestion",
-          team: { id: "T123" },
-          user: { id: user },
-          action_id: "assignee.input",
-          value,
-          view: { external_ref: { id: "page" } },
+    const { metadata } = await request("details");
+    expect(metadata.entity_payload.fields).toMatchObject({
+      assignee: {
+        edit: {
+          select: {
+            current_value: "member:owner",
+            static_options: [{ value: "unassigned" }, { value: "member:owner" }, { value: "member:viewer" }],
+          },
         },
-        bindings,
-      );
-    expect(await options("")).toEqual({
-      options: [
-        { text: { type: "plain_text", text: "Unassigned" }, value: "unassigned" },
-        { text: { type: "plain_text", text: "Owner" }, value: "member:owner" },
-        { text: { type: "plain_text", text: "Viewer" }, value: "member:viewer" },
-      ],
+      },
     });
-    expect((await options("view"))?.options).toHaveLength(1);
-    expect(await options("", "UGUEST")).toEqual({ options: [] });
-    expect(await options("", "UOWNER", off())).toEqual({ options: [] });
+  });
+
+  it("saves a form from which Slack left out the unchanged status", async () => {
+    await setCell("status", "select_value", "tasks-doing");
+    await openForm();
+    await setCell("title", "text_value", "Their title");
+    await openForm();
+    const press = submission("", { title: { value: "My title" } });
+    delete (press.view!.state!.values as Record<string, unknown>).status;
+    expect(await interact(press)).toBeUndefined();
+    expect(await task()).toMatchObject({ title: "My title", status: "doing", assignee: "owner" });
   });
 });
 
@@ -472,13 +523,44 @@ describe("comments in the panel", () => {
     ]);
   });
 
+  it("does not replace formatting that was added after the panel was opened", async () => {
+    await write(rich("Plain"));
+    const { id } = acknowledged().comment;
+    const red = [{ type: "paragraph", content: [{ type: "text", text: "Red", styles: { textColor: "red" } }] }];
+    await run(`UPDATE comments SET body_json = ?, plain_text = 'Red'`, JSON.stringify(red));
+    await write(rich("Changed"), { trigger: "edit", edit: id });
+    expect(acknowledged().error).toContain("Edit it in NoteFlare");
+    expect(await stored()).toMatchObject([{ plain_text: "Red" }]);
+  });
+
   it("leaves out resolved discussions", async () => {
     const thread = await createCommentThread(runtime(), member("owner"), page, body("Settled"));
     await setThreadResolved(runtime(), member("owner"), page, thread.id, true);
     expect((await request("comments")).comments).toEqual([]);
   });
 
-  it("shows the newest comments first and older ones on request", async () => {
+  it("saves no reply to a discussion that was resolved while the panel was open", async () => {
+    await write(rich("Question"));
+    const root = acknowledged().comment.id;
+    const { id } = (await env.DB.prepare(`SELECT id FROM comment_threads`).first<{ id: string }>())!;
+    const racing = runtime({
+      DB: afterD1(
+        env.DB,
+        (sql) => sql.includes("SELECT * FROM comment_operations"),
+        async () => {
+          await setThreadResolved(runtime(), member("owner"), page, id, true);
+        },
+      ),
+    });
+    await write(rich("Racing"), { root, trigger: "racing", env: racing });
+    expect(acknowledged().error).toEqual(expect.any(String));
+    await write(rich("Late"), { root, trigger: "late" });
+    expect(acknowledged().error).toContain("Reopen it in NoteFlare");
+    expect(await stored()).toMatchObject([{ plain_text: "Question" }]);
+    expect(await stored()).toHaveLength(1);
+  });
+
+  it("shows the latest comments and earlier ones on request", async () => {
     for (const [index, text] of ["One", "Two", "Three"].entries()) {
       const { id } = await createCommentThread(runtime(), member("owner"), page, body(text));
       await run(`UPDATE comments SET created_at = ? WHERE thread_id = ?`, 1000 + index, id);
@@ -560,6 +642,13 @@ describe("comments in the panel", () => {
     expect(acknowledged().error).toContain("not taking changes");
     await write(rich("Hello"), { user: "UGUEST" });
     expect(acknowledged().error).toContain("Connect");
+    slack.replies["users.info"] = {
+      ok: true,
+      user: { id: "UOWNER", team_id: "T123", name: "someone", is_restricted: true },
+    };
+    await write(rich("Hello"), { user: "UOWNER" });
+    expect(acknowledged().error).toContain("guest accounts");
+    delete slack.replies["users.info"];
     await write(rich("Hello"), { root: "missing" });
     expect(acknowledged().error).toContain("no longer exists");
     await write({ type: "rich_text", elements: [] });

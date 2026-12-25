@@ -19,6 +19,7 @@ export type SlackRichText = {
 
 const STYLES = ["bold", "italic", "strike", "underline", "code"] as const;
 const SLACK_USER = /^[UW][A-Z0-9]+$/;
+const SLACK_CHANNEL = /^[CG][A-Z0-9]+$/;
 const TEXT_MAX = 8_000;
 const DEPTH_MAX = 20;
 const BLOCKS = {
@@ -26,6 +27,14 @@ const BLOCKS = {
   quote: "rich_text_quote",
   codeBlock: "rich_text_preformatted",
 } as const;
+
+/** Block settings that a comment typed in Slack gets. Slack cannot return any other setting. */
+const PLAIN_SETTINGS = new Map<string, unknown>([
+  ["language", "text"],
+  ["textColor", "default"],
+  ["backgroundColor", "default"],
+  ["textAlignment", "left"],
+]);
 
 type Fields = Record<string, unknown>;
 const fields = (value: unknown): Fields =>
@@ -52,6 +61,11 @@ function commentStyle(node: Fields) {
   return { style: Object.keys(style).length ? { style } : {}, complete: names.size === 0 };
 }
 
+const hasPlainSettings = (block: Fields) =>
+  Object.entries({ ...fields(block.attrs), ...fields(block.props) }).every(
+    ([name, value]) => value === null || value === undefined || value === "" || value === PLAIN_SETTINGS.get(name),
+  );
+
 /**
  * Renders a comment for Slack. `complete` is false when Slack cannot show some of it. Saving such a comment from
  * Slack would drop that part, so it can only be edited in NoteFlare.
@@ -72,7 +86,9 @@ export function slackRichText(body: CommentBody | null, slackIds: ReadonlyMap<st
   };
   const push = (type: SlackRichText["elements"][number]["type"], inline: RichTextInline[]) => {
     const last = elements.at(-1);
-    if (last?.type === type) last.elements.push({ type: "text", text: "\n" }, ...inline);
+    // Neighbouring paragraphs are split at their line breaks later, but code keeps its line breaks.
+    if (last?.type === type && type !== "rich_text_preformatted")
+      last.elements.push({ type: "text", text: "\n" }, ...inline);
     else elements.push({ type, elements: inline });
   };
   const inlineOf = (value: unknown, depth: number): RichTextInline[] => {
@@ -124,7 +140,7 @@ export function slackRichText(body: CommentBody | null, slackIds: ReadonlyMap<st
       return;
     }
     const known = typeof node.type === "string" && Object.hasOwn(BLOCKS, node.type);
-    if (!known) complete = false;
+    if (!known || !hasPlainSettings(node)) complete = false;
     const content = typeof node.content === "string" ? [node.content] : list(node.content);
     push(
       known ? BLOCKS[node.type as keyof typeof BLOCKS] : "rich_text_section",
@@ -186,6 +202,7 @@ function emojiText(element: Fields) {
 export function richTextComment(
   value: unknown,
   members: ReadonlyMap<string, { id: string; name: string }>,
+  teamId: string,
 ): CommentBody {
   const blocks: CommentNode[] = [];
   const inline = (raw: unknown): CommentNode => {
@@ -209,8 +226,13 @@ export function richTextComment(
         return text(emojiText(element));
       case "broadcast":
         return text(`@${String(element.range ?? "channel")}`);
-      case "channel":
-        return text("#channel");
+      case "channel": {
+        // Slack gives no name with the channel, so a link keeps which one it was.
+        const id = element.channel_id;
+        if (typeof id !== "string" || !SLACK_CHANNEL.test(id)) return text("#channel");
+        const href = `https://slack.com/app_redirect?${new URLSearchParams({ channel: id, team: teamId }).toString()}`;
+        return { type: "link", href, content: [text("#channel")] };
+      }
       case "date":
         return text(typeof element.fallback === "string" ? element.fallback : "");
       default:

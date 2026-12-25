@@ -1,7 +1,13 @@
 import { describe, expect, it } from "vitest";
 import type { Task } from "../shared/tasks";
 import type { SlackPageCard } from "./slack-blocks";
-import { parseStatusValue, slackEntity, statusValue, unavailableSlackEntity } from "./slack-entity-metadata";
+import {
+  parseAssigneeValue,
+  parseStatusValue,
+  slackEntity,
+  statusValue,
+  unavailableSlackEntity,
+} from "./slack-entity-metadata";
 import type { SlackPageDetails } from "./slack-page-card";
 
 const FORM = "0123456789abcdef0123456789abcdef";
@@ -22,11 +28,16 @@ const details: SlackPageDetails = {
   creatorName: "Owner",
   creatorSlackId: "UOWNER",
   editorSlackId: null,
+  assigneeId: "viewer",
   assigneeSlackId: "UVIEWER",
   comments: { count: 2, latestAt: 1_700_000_001_000 },
   task: null,
 };
 const taskCard: SlackPageCard = { ...card, task: { status: "doing", assigneeName: "Viewer", dueDate: "2026-12-31" } };
+const people = [
+  { id: "owner", name: "Owner" },
+  { id: "viewer", name: "Viewer" },
+];
 const task = { title: "Launch plan", status: "todo", assigneeId: null, assigneeName: null, dueDate: null } as Task;
 
 describe("Slack Work Objects", () => {
@@ -80,12 +91,20 @@ describe("Slack Work Objects", () => {
   });
 
   it("fills the form from the copy that a save is compared with", () => {
-    const entity = slackEntity({ card: taskCard, details }, { url, form: { id: FORM, task } });
+    const entity = slackEntity({ card: taskCard, details }, { url, form: { id: FORM, task, people } });
     expect(entity.entity_payload).toMatchObject({
       attributes: { title: { edit: { enabled: true } } },
       fields: {
         status: { value: "To do", edit: { select: { current_value: `todo:${FORM}` } } },
-        assignee: { user: { text: "Unassigned" }, edit: { select: { fetch_options_dynamically: true } } },
+        assignee: {
+          user: { text: "Unassigned" },
+          edit: {
+            select: {
+              current_value: "unassigned",
+              static_options: [{ value: "unassigned" }, { value: "member:owner" }, { value: "member:viewer" }],
+            },
+          },
+        },
         due_date: { edit: { enabled: true, optional: true } },
       },
     });
@@ -93,20 +112,52 @@ describe("Slack Work Objects", () => {
   });
 
   it("does not pair a changed assignee with the previous person's Slack account", () => {
-    const form = { id: FORM, task: { ...task, assigneeId: "other", assigneeName: "Someone else" } };
+    const form = { id: FORM, people, task: { ...task, assigneeId: "other", assigneeName: "Viewer" } };
     expect(slackEntity({ card: taskCard, details }, { url, form }).entity_payload).toMatchObject({
-      fields: { assignee: { user: { text: "Someone else" } } },
+      fields: { assignee: { user: { text: "Viewer" } } },
     });
   });
 
-  it("stops showing content once its public link is revoked", () => {
+  it("preselects only someone who is on the menu", () => {
+    const select = (assigneeId: string) => {
+      const form = { id: FORM, people, task: { ...task, assigneeId, assigneeName: "Someone" } };
+      const { fields } = slackEntity({ card: taskCard, details }, { url, form }).entity_payload as {
+        fields: { assignee: { edit: { select: object } } };
+      };
+      return fields.assignee.edit.select;
+    };
+    expect(select("viewer")).toHaveProperty("current_value", "member:viewer");
+    expect(select("former-member")).not.toHaveProperty("current_value");
+  });
+
+  it("uses Slack's own list of people for a team that does not fit in a menu", () => {
+    const many = Array.from({ length: 100 }, (_, index) => ({ id: `member-${index}`, name: `Member ${index}` }));
+    const { entity_payload: payload } = slackEntity(
+      { card: taskCard, details },
+      { url, form: { id: FORM, task, people: many } },
+    );
+    expect(payload).toMatchObject({ fields: { assignee: { edit: { enabled: true } } } });
+    expect(payload.fields).not.toHaveProperty("assignee.edit.select");
+  });
+
+  it("reads only its own assignee options", () => {
+    expect(parseAssigneeValue("member:viewer")).toBe("viewer");
+    expect(parseAssigneeValue("unassigned")).toBeNull();
+    expect(parseAssigneeValue("Viewer")).toBeUndefined();
+    expect(parseAssigneeValue(undefined)).toBeUndefined();
+  });
+
+  it("shows only the title once its public link is revoked", () => {
     const entity = slackEntity(
       { card, details },
       { url, postedUrl: url, publicShare: { referenceId: "ref", state: "revoked" } },
     );
-    expect(JSON.stringify(entity)).not.toContain("Ship on Friday");
+    expect(entity).not.toHaveProperty("entity_comments");
+    expect(entity.entity_payload.fields).toEqual({});
     expect(entity.entity_payload).toMatchObject({
-      custom_fields: [{ key: "space" }, { key: "public_link", value: "Revoked" }],
+      attributes: { title: { text: expect.stringContaining("Launch") } },
+      custom_fields: [{ key: "public_link", value: "Revoked" }],
+      display_order: ["public_link"],
       actions: { overflow_actions: [{ action_id: "noteflare_unfurl_share_create", value: "ref" }] },
     });
   });

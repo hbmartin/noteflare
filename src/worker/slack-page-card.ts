@@ -87,6 +87,7 @@ export type SlackPageDetails = {
   creatorName: string | null;
   creatorSlackId: string | null;
   editorSlackId: string | null;
+  assigneeId: string | null;
   assigneeSlackId: string | null;
   comments: { count: number; latestAt: number | null };
   task: { rowId: string; listId: string } | null;
@@ -99,6 +100,7 @@ type DetailsRow = {
   creator_name: string | null;
   creator_slack_id: string | null;
   editor_slack_id: string | null;
+  assignee_id: string | null;
   assignee_slack_id: string | null;
   comment_count: number;
   comment_latest: number | null;
@@ -118,7 +120,7 @@ function detailsStatement(env: Env, installationId: string, workspaceId: string,
   return env.DB.prepare(
     `SELECT p.id, p.created_at, p.updated_at, creator.name creator_name,
         ${slackIdSql("p.created_by")} creator_slack_id, ${slackIdSql("p.updated_by")} editor_slack_id,
-        ${slackIdSql("assigned.text_value")} assignee_slack_id,
+        assigned.text_value assignee_id, ${slackIdSql("assigned.text_value")} assignee_slack_id,
         ${openCommentsSql("count(*)")} comment_count, ${openCommentsSql("max(c.created_at)")} comment_latest,
         task_row.id row_id, task_row.updated_at row_updated_at, task_list.id list_id
        FROM pages p LEFT JOIN user creator ON creator.id = p.created_by
@@ -140,6 +142,7 @@ function detailsFrom(row: DetailsRow): SlackPageDetails {
     creatorName: row.creator_name,
     creatorSlackId: row.creator_slack_id,
     editorSlackId: row.editor_slack_id,
+    assigneeId: row.assignee_id,
     assigneeSlackId: row.assignee_slack_id,
     comments: { count: row.comment_count, latestAt: row.comment_latest },
     task,

@@ -389,14 +389,16 @@ with the page's details and comments. The Slack app needs **Work Object Previews
 Slack Settings does. No new permission is needed. If Slack does not accept a Work Object, the ordinary preview is sent
 and `slack.work_object.rejected` is logged.
 
-- NoteFlare checks the viewer's connected account and page access each time Slack asks for the panel. A page they cannot
-  open and a page that does not exist give the same answer. Slack may show a panel again for up to ten minutes without
-  asking.
+- NoteFlare checks the viewer's connected account and page access each time Slack asks for the panel. Slack must still
+  report the account as an active full member. A page they cannot open and a page that does not exist give the same
+  answer. Slack may show a panel again for up to ten minutes without asking.
 - People who can edit a task can change its title, status, assignee and due date. If someone else changed the same field
   in the meantime, the form names their value and asks before replacing it. Changes to other fields are kept.
-- The Comments tab shows open discussions, newest first. Members can comment, reply, and edit or delete their own
-  comments. A comment with formatting that Slack cannot show can be edited only in NoteFlare. Resolved discussions stay
-  in NoteFlare.
+  The assignee menu lists everyone who can be given the task. Teams of 100 people or more get Slack's own list instead,
+  which works for people who have connected their Slack account.
+- The Comments tab shows open discussions from oldest to newest, starting with the latest 30. Members can comment, reply,
+  and edit or delete their own comments. A comment with formatting that Slack cannot show can be edited only in
+  NoteFlare. Resolved discussions stay in NoteFlare, and accept no replies from Slack.
 - A person mentioned in Slack is notified if they have connected their account and can open the page. Otherwise the
   comment says “@Slack member.”
 

@@ -31,16 +31,22 @@ const FIELD_ORDER = [
   "created_by",
   "date_created",
 ];
-export const UNASSIGNED = "unassigned";
+const UNASSIGNED = "unassigned";
+const MEMBER_OPTION = "member:";
+/** A Slack menu holds at most this many options. */
+const OPTIONS_MAX = 100;
 
 const seconds = (milliseconds: number) => Math.floor(milliseconds / 1000);
 const clip = (text: string, max: number) => (text.length > max ? `${text.slice(0, max - 1)}…` : text);
 export const slackUserField = (slackId: string | null | undefined, name: string): SlackUserField =>
   slackId ? { user_id: slackId } : { text: name };
 
+/** The people who can be given the task, and the saved copy of it that the form shows. */
+export type SlackTaskForm = { id: string; task: Task; people: ReadonlyArray<{ id: string; name: string }> };
+
 /**
- * Slack returns the chosen option when the form is saved, and nothing else that says which version of the task
- * the form was filled from. The status options therefore carry the saved copy's ID.
+ * Nothing in a saved form says which version of the task it was filled from. The status options therefore carry the
+ * saved copy's ID. Slack may leave the status out when it was not changed.
  */
 export const statusValue = (status: TaskStatus, formId: string) => `${status}:${formId}`;
 export function parseStatusValue(value: unknown) {
@@ -48,10 +54,41 @@ export function parseStatusValue(value: unknown) {
   return match ? { status: match[1] as TaskStatus, formId: match[2]! } : null;
 }
 
-function taskFields(card: SlackPageCard, details: SlackPageDetails, form?: { id: string; task: Task }) {
+const assigneeValue = (userId: string | null) => (userId === null ? UNASSIGNED : `${MEMBER_OPTION}${userId}`);
+/** The chosen member, null for nobody, or undefined when the value is not one of our options. */
+export function parseAssigneeValue(value: unknown) {
+  if (value === UNASSIGNED) return null;
+  return typeof value === "string" && value.startsWith(MEMBER_OPTION) ? value.slice(MEMBER_OPTION.length) : undefined;
+}
+
+/**
+ * Slack sends the choice from a fixed menu when the form is saved. It does not promise that for a menu whose options are
+ * loaded while typing. A team too large for a fixed menu gets Slack's own list of people instead.
+ */
+function assigneeEdit({ task, people }: SlackTaskForm) {
+  const edit = { enabled: true, optional: true };
+  if (people.length >= OPTIONS_MAX)
+    return { ...edit, hint: { type: "plain_text", text: "To remove the assignee, open the task in NoteFlare." } };
+  const listed = task.assigneeId === null || people.some(({ id }) => id === task.assigneeId);
+  return {
+    ...edit,
+    hint: { type: "plain_text", text: "Choose Unassigned to remove the assignee." },
+    select: {
+      ...(listed ? { current_value: assigneeValue(task.assigneeId) } : {}),
+      static_options: [{ id: null, name: "Unassigned" }, ...people].map(({ id, name }) => ({
+        value: assigneeValue(id),
+        text: { type: "plain_text", text: clip(name.trim(), 75) || "Member" },
+      })),
+    },
+  };
+}
+
+function taskFields(card: SlackPageCard, details: SlackPageDetails, form?: SlackTaskForm) {
   const task = card.task!;
   const status = form?.task.status ?? task.status;
   const assigneeName = form ? form.task.assigneeName : task.assigneeName;
+  // The form's copy is read a moment later, so it can name someone else than the page's details do.
+  const assigneeSlackId = !form || form.task.assigneeId === details.assigneeId ? details.assigneeSlackId : null;
   const dueDate = form ? form.task.dueDate : task.dueDate;
   return {
     status: {
@@ -74,20 +111,8 @@ function taskFields(card: SlackPageCard, details: SlackPageDetails, form?: { id:
     },
     assignee: {
       type: USER,
-      user: assigneeName
-        ? // The form's copy is read a moment later, so it can name someone else than this Slack account.
-          slackUserField(assigneeName === task.assigneeName ? details.assigneeSlackId : null, assigneeName)
-        : { text: "Unassigned" },
-      ...(form
-        ? {
-            edit: {
-              enabled: true,
-              optional: true,
-              hint: { type: "plain_text", text: "Choose Unassigned to remove the assignee." },
-              select: { fetch_options_dynamically: true, min_query_length: 0 },
-            },
-          }
-        : {}),
+      user: assigneeName ? slackUserField(assigneeSlackId, assigneeName) : { text: "Unassigned" },
+      ...(form ? { edit: assigneeEdit(form) } : {}),
     },
     ...(dueDate || form
       ? {
@@ -105,8 +130,8 @@ export type SlackEntityOptions = {
   url: string;
   /** The link as it was posted, for a preview. Without it this is the panel. */
   postedUrl?: string;
-  /** Makes a task editable. `task` is what the form shows, and `id` names the saved copy of it. */
-  form?: { id: string; task: Task };
+  /** Makes a task editable. */
+  form?: SlackTaskForm;
   publicShare?: { referenceId: string; state: "active" | "revoked" | "none" };
 };
 
@@ -115,14 +140,12 @@ export function slackEntity(
   options: SlackEntityOptions,
 ): SlackEntity {
   const { form, publicShare } = options;
-  // Someone withdrew this link, so its preview stops showing what the page contains.
-  const excerpt =
-    publicShare?.state === "revoked"
-      ? ""
-      : clip(card.excerpt.trim(), options.postedUrl ? PREVIEW_EXCERPT_MAX : PANEL_EXCERPT_MAX);
+  // Someone withdrew this link, so its preview names the page and shows nothing else about it.
+  const revoked = publicShare?.state === "revoked";
+  const excerpt = clip(card.excerpt.trim(), options.postedUrl ? PREVIEW_EXCERPT_MAX : PANEL_EXCERPT_MAX);
   const title = form?.task.title ?? card.title;
   const custom = [
-    { key: "space", label: "Space", type: "string", value: clip(card.spaceName, 100) },
+    ...(revoked ? [] : [{ key: "space", label: "Space", type: "string", value: clip(card.spaceName, 100) }]),
     ...(publicShare && publicShare.state !== "none"
       ? [
           {
@@ -139,7 +162,7 @@ export function slackEntity(
     : undefined;
   // Diagrams have previews but no public shares.
   const shareState = card.kind === "diagram" ? undefined : publicShare;
-  const fields = {
+  const pageFields = {
     ...(card.task ? taskFields(card, details, form) : {}),
     ...(excerpt ? { description: { type: "string", value: excerpt, long: true } } : {}),
     ...(details.creatorName
@@ -149,6 +172,7 @@ export function slackEntity(
     date_updated: { value: seconds(card.updatedAt) },
     ...(editor && !card.task ? { last_modified_by: editor } : {}),
   };
+  const fields: Partial<typeof pageFields> = revoked ? {} : pageFields;
   const shown = new Set([...Object.keys(fields), ...custom.map(({ key }) => key)]);
   return {
     ...(options.postedUrl ? { app_unfurl_url: options.postedUrl } : {}),
@@ -183,10 +207,14 @@ export function slackEntity(
           }
         : {}),
     },
-    entity_comments: {
-      count: details.comments.count,
-      ...(details.comments.latestAt ? { latest_timestamp: seconds(details.comments.latestAt) } : {}),
-    },
+    ...(revoked
+      ? {}
+      : {
+          entity_comments: {
+            count: details.comments.count,
+            ...(details.comments.latestAt ? { latest_timestamp: seconds(details.comments.latestAt) } : {}),
+          },
+        }),
   };
 }
 

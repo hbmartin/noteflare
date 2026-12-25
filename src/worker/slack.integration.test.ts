@@ -1060,7 +1060,11 @@ describe("Slack security and integration", () => {
   it("acknowledges Work Object requests at once and answers them afterwards", async () => {
     const installed = await bootstrap();
     await installSlack(installed.member);
-    const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => Response.json({ ok: true }));
+    const pending: Array<() => void> = [];
+    const fetchMock = vi.fn(
+      (_url: string, _init: RequestInit) =>
+        new Promise<Response>((resolve) => pending.push(() => resolve(Response.json({ ok: true })))),
+    );
     vi.stubGlobal("fetch", fetchMock);
     const send = async (path: string, body: string) => {
       const timestamp = Math.floor(Date.now() / 1000);
@@ -1078,6 +1082,9 @@ describe("Slack security and integration", () => {
         context,
       );
       const acknowledged = { status: response.status, body: await response.json() };
+      // Slack answers NoteFlare only now, after NoteFlare has acknowledged the request.
+      await vi.waitFor(() => expect(pending).toHaveLength(1));
+      pending.pop()!();
       await waitOnExecutionContext(context);
       return { acknowledged, called: fetchMock.mock.calls.at(-1) };
     };
