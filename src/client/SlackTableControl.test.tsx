@@ -32,9 +32,9 @@ const live = {
   problem: null,
   canStop: true,
 } as const;
-async function open(current: TableView | null = view()) {
-  render(<SlackTableControl pageId="table" view={current} views={[view()]} />);
-  await userEvent.click(screen.getByRole("button", { name: "Post to Slack" }));
+async function open(current: TableView | null = view(), canPost = true) {
+  render(<SlackTableControl pageId="table" canPost={canPost} view={current} views={[view()]} />);
+  await userEvent.click(screen.getByRole("button", { name: canPost ? "Post to Slack" : "Slack posts" }));
 }
 const posts = () => vi.mocked(api).mock.calls.filter(([, init]) => init?.method === "POST");
 
@@ -59,6 +59,17 @@ describe("SlackTableControl", () => {
     expect(vi.mocked(api)).toHaveBeenLastCalledWith("/api/pages/table/slack-tables/post", { method: "DELETE" });
   });
 
+  it("lets someone who can only read the table stop what they posted", async () => {
+    vi.mocked(api).mockResolvedValue(ready({ channels: [], posts: [live] }));
+    await open(view(), false);
+    const stop = await screen.findByRole("button", { name: "Stop sharing Open work in #support" });
+    expect(screen.queryByText(/No channel is available/)).toBeNull();
+    vi.mocked(api).mockResolvedValue(ready({ channels: [] }));
+    await userEvent.click(stop);
+    expect(await screen.findByText("This table is not posted in Slack.")).toBeTruthy();
+    expect(vi.mocked(api)).toHaveBeenLastCalledWith("/api/pages/table/slack-tables/post", { method: "DELETE" });
+  });
+
   it("repeats an unanswered request with the same ID", async () => {
     vi.mocked(api).mockResolvedValueOnce(ready());
     await open();
@@ -79,6 +90,9 @@ describe("SlackTableControl", () => {
     vi.mocked(api).mockResolvedValue(ready({ posts: [{ ...live, state: "posting" }] }));
     await open();
     await screen.findByText(/Posting…/);
+    vi.mocked(api).mockRejectedValueOnce(new Error("offline"));
+    await vi.advanceTimersByTimeAsync(3000);
+    expect((await screen.findByRole("alert")).textContent).toContain("could not be loaded");
     vi.mocked(api).mockResolvedValue(
       ready({ posts: [{ ...live, state: "failed", problem: "Invite the app first." }] }),
     );

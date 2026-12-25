@@ -44,7 +44,7 @@ function cell(table: SlackTableData, column: CollaborativeColumn, row: Collabora
 
 /** Draws one saved view as a Slack table, saying so whenever Slack's limits leave something out. */
 export function tableBlocks(table: SlackTableData, input: { title: string; url: string; updatedAt: number }) {
-  const visible = table.view?.visibleColumnIds.length
+  const visible = table.view
     ? table.view.visibleColumnIds.flatMap((id) => table.columns.find((column) => column.id === id) ?? [])
     : table.columns;
   const columns = visible.slice(0, COLUMNS);
@@ -57,11 +57,14 @@ export function tableBlocks(table: SlackTableData, input: { title: string; url: 
     if (size > CHARACTERS) break;
     rows.push(cells);
   }
-  const shown = rows.length - 1;
+  // A view can hide every property. Slack needs at least one column, and hidden values must stay hidden.
+  const shown = columns.length ? rows.length - 1 : 0;
   const name = table.view?.name ?? "All rows";
   const details = [
     digestText(name, 100),
-    shown < table.rowCount ? `First ${shown} of ${table.rowCount} rows` : `${shown} ${shown === 1 ? "row" : "rows"}`,
+    columns.length && shown < table.rowCount
+      ? `First ${shown} of ${table.rowCount} rows`
+      : `${table.rowCount} ${table.rowCount === 1 ? "row" : "rows"}`,
     ...(columns.length < visible.length ? [`First ${columns.length} of ${visible.length} properties`] : []),
     `Updated ${slackDate(input.updatedAt, "time")}`,
   ];
@@ -82,7 +85,16 @@ export function tableBlocks(table: SlackTableData, input: { title: string; url: 
               rows,
             },
           ]
-        : [{ type: "section", text: { type: "mrkdwn", verbatim: true, text: "_No rows yet_" } }]),
+        : [
+            {
+              type: "section",
+              text: {
+                type: "mrkdwn",
+                verbatim: true,
+                text: columns.length ? "_No rows yet_" : "_This view hides every property_",
+              },
+            },
+          ]),
       { type: "context", elements: [{ type: "mrkdwn", verbatim: true, text: details.join(" · ") }] },
     ],
   };

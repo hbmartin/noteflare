@@ -50,6 +50,14 @@ const queued = async () =>
 /** Lets the next refresh start at once instead of a minute after the last one. */
 const minuteLater = () => env.DB.prepare(`UPDATE slack_posts SET refreshed_at = refreshed_at - 60000`).run();
 const shown = (method: "chat.postMessage" | "chat.update") => JSON.stringify(sent(method).at(-1)!.payload.blocks);
+/** Deletes for good, which also needs permission to delete the table's own data. */
+const purge = (sql: string) =>
+  env.DB.batch([
+    env.DB.prepare(
+      `INSERT OR REPLACE INTO table_projection_context (page_id, generation) SELECT page_id, generation FROM table_authority`,
+    ),
+    env.DB.prepare(sql),
+  ]);
 async function posted() {
   await share();
   expect(await deliverSlackPost(runtime(), post)).toBe("done");
@@ -70,7 +78,8 @@ beforeEach(async () => {
     env.DB.prepare(`INSERT INTO table_state (page_id) VALUES ('table')`),
     env.DB.prepare(
       `INSERT INTO table_columns (id,page_id,name,type,position) VALUES
-        ('name','table','Name','text',0), ('count','table','Count','number',1), ('stage','table','Stage','select',2)`,
+        ('name','table','Name','text',0), ('count','table','Count','number',1), ('stage','table','Stage','select',2),
+        ('maker','table','Made by','created_by',3)`,
     ),
     env.DB.prepare(
       `INSERT INTO table_select_options (id,column_id,label,position) VALUES ('open','stage','Open',0), ('done','stage','Done',1)`,
@@ -100,7 +109,7 @@ beforeEach(async () => {
     columnId: null,
     filters: { kind: "condition", columnId: "stage", operator: "eq", value: "open" },
     sorts: [],
-    visibleColumnIds: ["stage", "name", "count"],
+    visibleColumnIds: ["stage", "name", "count", "maker"],
   };
   await command("save_view", { id: VIEW, ...saved, personal: false });
   await command("save_view", { id: "view-mine", ...saved, name: "Mine", personal: true });
@@ -124,8 +133,8 @@ describe("posting a table to Slack", () => {
     expect(blocks.find((block) => block.type === "data_table")).toMatchObject({
       caption: "Launch <tasks>: Open work",
       rows: [
-        [{ text: "Stage" }, { text: "Name" }, { text: "Count" }],
-        [{ text: "Open" }, { text: "Write the brief" }, { type: "raw_number", value: 3, text: "3" }],
+        [{ text: "Stage" }, { text: "Name" }, { text: "Count" }, { text: "Made by" }],
+        [{ text: "Open" }, { text: "Write the brief" }, { type: "raw_number", value: 3, text: "3" }, { text: "Owner" }],
       ],
     });
     expect(JSON.stringify(blocks)).not.toContain("Hidden by the filter");
@@ -155,10 +164,35 @@ describe("posting a table to Slack", () => {
     await env.DB.prepare(`UPDATE slack_channel_subscriptions SET channel_type = 'private_channel'`).run();
     await posted();
     slack.replies["conversations.members"] = { ok: true, members: ["UOWNER"] };
+    slack.replies["users.conversations"] = { ok: true, channels: [{ id: "CELSEWHERE" }] };
     const seen = await slackTables(runtime(), editor, "table");
     expect(seen.channels).toEqual([]);
     expect(seen.posts).toMatchObject([{ channelName: "a private channel", canStop: false }]);
     await expect(share({ id: crypto.randomUUID() }, editor)).rejects.toMatchObject({ code: "slack_channel_unmapped" });
+  });
+
+  it("asks Slack once about all private channels, and not at all for readers", async () => {
+    await env.DB.batch([
+      env.DB.prepare(`UPDATE slack_channel_subscriptions SET channel_type = 'private_channel'`),
+      env.DB.prepare(
+        `INSERT INTO slack_channel_subscriptions (id,installation_id,space_id,page_id,channel_id,channel_name,channel_type,event_types_json,cadence,created_by,created_at,updated_at,validation_state)
+          VALUES ('mapping-2','installation','workspace-general',NULL,'CSECRET','secret','private_channel','[]','immediate','owner',1,1,'valid')`,
+      ),
+    ]);
+    slack.replies["users.conversations"] = { ok: true, channels: [{ id: "CLAUNCH" }] };
+    expect((await slackTables(runtime(), editor, "table")).channels).toEqual([{ id: "CLAUNCH", name: "launch" }]);
+    expect(slack.calls.map((call) => call.method)).toEqual(["users.conversations"]);
+    expect(slack.calls[0]!.payload).toMatchObject({ user: "UVIEWER", types: "private_channel" });
+
+    slack.calls = [];
+    expect((await slackTables(runtime(), memberOf("viewer", "viewer"), "table")).channels).toEqual([]);
+    expect(slack.calls).toEqual([]);
+
+    await env.DB.prepare(
+      `UPDATE rateLimit SET count = 40, lastRequest = lastRequest + 60000 WHERE key LIKE '%viewer'`,
+    ).run();
+    await expect(slackTables(runtime(), editor, "table")).rejects.toMatchObject({ status: 429 });
+    expect(slack.calls).toEqual([]);
   });
 
   it("explains why a post did not go through, and lets the member dismiss it", async () => {
@@ -172,6 +206,24 @@ describe("posting a table to Slack", () => {
     expect((await slackTables(runtime(), editor, "table")).posts).toEqual([]);
     await stopSlackTable(runtime(), owner, "table", post);
     expect((await slackTables(runtime(), owner, "table")).posts).toEqual([]);
+  });
+
+  it("does not post for someone who becomes a reader just before the message is sent", async () => {
+    await share({}, editor);
+    const bindings = runtime();
+    let calls = 0;
+    // Slack is asked about the person, the channel and its members before it gets the message.
+    bindings.DB = afterD1(
+      env.DB,
+      (sql) => sql.includes("slack_method_cooldowns") && ++calls === 4,
+      async () => {
+        await env.DB.prepare(`UPDATE workspace_members SET role = 'viewer' WHERE user_id = 'viewer'`).run();
+      },
+    );
+    expect(await deliverSlackPost(bindings, post)).toBe("done");
+    expect(calls).toBe(4);
+    expect(sent("chat.postMessage")).toHaveLength(0);
+    expect(await row()).toMatchObject({ state: "blocked", last_error: "read_only" });
   });
 
   it("stops before sending when asked in time", async () => {
@@ -270,6 +322,103 @@ describe("keeping a posted table current", () => {
     expect(await deliverSlackPost(runtime(), post)).toBe("done");
     expect(shown("chat.update")).toContain("no longer shared here");
     expect(await row()).toMatchObject({ state: "retired" });
+  });
+
+  it("clears a private table when the owner who posted it loses that role", async () => {
+    await env.DB.batch([
+      env.DB.prepare(`UPDATE pages SET space_id = 'private', position = 'b1' WHERE id = 'table'`),
+      env.DB.prepare(`UPDATE slack_channel_subscriptions SET space_id = 'private'`),
+    ]);
+    await posted();
+    await env.DB.batch([
+      env.DB.prepare(`UPDATE workspace_members SET role = 'owner' WHERE user_id = 'viewer'`),
+      env.DB.prepare(`UPDATE workspace_members SET role = 'editor' WHERE user_id = 'owner'`),
+    ]);
+    expect(await queued()).toBe(2);
+    expect(await deliverSlackPost(runtime(), post)).toBe("done");
+    expect(shown("chat.update")).toContain("no longer shared here");
+  });
+
+  it("clears the message instead of updating it once the channel is shared outside the company", async () => {
+    await posted();
+    await edit("For our eyes only");
+    slack.replies["conversations.info"] = {
+      ok: true,
+      channel: { id: "CLAUNCH", name: "launch", is_channel: true, is_member: true, is_ext_shared: true },
+    };
+    expect(await deliverSlackPost(runtime(), post)).toBe("done");
+    expect(sent("chat.update")).toHaveLength(1);
+    expect(shown("chat.update")).toContain("no longer shared here");
+    expect(await row()).toMatchObject({ state: "retired", last_error: "slack_channel_invalid" });
+  });
+
+  it.each(["archived first", "at once"])("clears the message when the table is deleted for good, %s", async (how) => {
+    await posted();
+    if (how === "archived first") await env.DB.prepare(`UPDATE pages SET archived_at = 1 WHERE id = 'table'`).run();
+    await purge(`DELETE FROM pages WHERE id = 'table'`);
+    expect(await queued()).toBe(2);
+    slack.replies["chat.update"] = "lost";
+    await expect(deliverSlackPost(runtime(), post)).rejects.toMatchObject({ name: "SlackApiError" });
+    delete slack.replies["chat.update"];
+    expect(await deliverSlackPost(runtime(), post)).toBe("done");
+    expect(shown("chat.update")).toContain("no longer shared here");
+    // Nothing about the deleted table is kept once Slack has cleared it.
+    expect(await row()).toBeNull();
+  });
+
+  it("does not outlive a deleted workspace", async () => {
+    await posted();
+    await purge(`DELETE FROM workspaces WHERE id = 'workspace'`);
+    expect(await row()).toBeNull();
+    expect(await queued()).toBe(0);
+  });
+
+  it("keeps clearing a message until Slack does it, even after an outage or a lost connection", async () => {
+    await posted();
+    await env.DB.prepare(`DELETE FROM slack_channel_subscriptions`).run();
+    slack.replies["chat.update"] = { ok: false, error: "invalid_auth" };
+    await expect(deliverSlackPost(runtime(), post)).rejects.toMatchObject({ code: "invalid_auth" });
+    expect((await slackTables(runtime(), owner, "table")).posts).toMatchObject([{ state: "stopping" }]);
+    await giveUpOnSlackPost(runtime(), post);
+    const next = await env.DB.prepare(`SELECT available_at FROM outbox WHERE instr(id, ?) = 1`)
+      .bind(`outbox:slack-post:${post}:clear:`)
+      .first<number>("available_at");
+    expect(next).toBeGreaterThan(Date.now() + 50 * 60_000);
+    // An owner reauthorizes Slack.
+    delete slack.replies["chat.update"];
+    await env.DB.prepare(`UPDATE slack_installations SET auth_error = NULL, auth_error_at = NULL`).run();
+    expect(await deliverSlackPost(runtime(), post)).toBe("done");
+    expect(shown("chat.update")).toContain("no longer shared here");
+    expect(await row()).toMatchObject({ state: "retired", last_error: "slack_channel_unmapped" });
+  });
+
+  it("shows an edit that Slack refused while the connection was lost", async () => {
+    await posted();
+    await edit("Write the plan");
+    slack.replies["chat.update"] = { ok: false, error: "token_revoked" };
+    await expect(deliverSlackPost(runtime(), post)).rejects.toMatchObject({ code: "token_revoked" });
+    delete slack.replies["chat.update"];
+    await env.DB.prepare(`UPDATE slack_installations SET auth_error = NULL, auth_error_at = NULL`).run();
+    expect(await deliverSlackPost(runtime(), post)).toBe("done");
+    expect(shown("chat.update")).toContain("Write the plan");
+  });
+
+  it("clears the message when the view is made personal just before the edit is sent", async () => {
+    await posted();
+    await edit("Too late");
+    const bindings = runtime();
+    let calls = 0;
+    // The first Slack call checks the channel. The second is the edit, after the table was read.
+    bindings.DB = afterD1(
+      env.DB,
+      (sql) => sql.includes("slack_method_cooldowns") && ++calls === 2,
+      async () => {
+        await command("save_view", { id: VIEW, revision: 1, personal: true });
+      },
+    );
+    expect(await deliverSlackPost(bindings, post)).toBe("done");
+    expect(sent("chat.update")).toHaveLength(1);
+    expect(shown("chat.update")).toContain("no longer shared here");
   });
 
   it("clears the message when access ends just before the edit is sent", async () => {

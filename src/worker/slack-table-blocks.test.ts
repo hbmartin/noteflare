@@ -32,7 +32,7 @@ function draw(
       columns,
       rows,
       rowCount: more.rowCount ?? rows.length,
-      view: { name: "Open *work*", visibleColumnIds: [], ...more.view } as TableView,
+      view: { name: "Open *work*", visibleColumnIds: columns.map(({ id }) => id), ...more.view } as TableView,
       people: [{ id: "ada", name: "Ada", active: true }],
     },
     { title: "Launch", url: "https://notes.example.test/?page=table", updatedAt: Date.UTC(2026, 11, 24, 10, 0) },
@@ -139,5 +139,15 @@ describe("a table in Slack", () => {
     const empty = draw([column("a", "text")], []);
     expect(empty.rows).toEqual([]);
     expect(empty.blocks).toContain("No rows yet");
+  });
+
+  it("keeps every property hidden when the view hides them all", () => {
+    const hidden = draw([column("a", "text")], [row({ a: "Salary" }), row({ a: "Bonus" })], {
+      view: { visibleColumnIds: [] },
+    });
+    expect(hidden.rows).toEqual([]);
+    expect(hidden.blocks).toContain("This view hides every property");
+    expect(hidden.blocks).not.toContain("Salary");
+    expect(hidden.context).toContain("2 rows");
   });
 });

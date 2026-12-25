@@ -468,7 +468,9 @@ describe("Slack thread mirror controls", () => {
       expect.objectContaining({ method: "PATCH", body: JSON.stringify({ discussionsEnabled: true }) }),
     );
     await userEvent.click(screen.getByRole("button", { name: "Stop saving replies under links in #product" }));
-    expect(await screen.findByText("Replies under a page link stay in Slack.")).toBeVisible();
+    expect(
+      await screen.findByText("Replies under new page links stay in Slack. Threads that already started keep syncing."),
+    ).toBeVisible();
   });
   it("offers no reply saving in a channel without mirroring", async () => {
     setupMirror();

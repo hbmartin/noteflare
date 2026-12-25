@@ -12,13 +12,18 @@ const STATES: Record<SlackTablePost["state"], string> = {
 };
 const settling = (post: SlackTablePost) => post.state === "posting" || post.state === "stopping";
 
-/** Posts a saved view to Slack, where it follows later edits, and lists where the table is shown. */
+/**
+ * Posts a saved view to Slack, where it follows later edits, and lists where the table is shown. Someone who can no
+ * longer edit the table can still find and stop what they posted.
+ */
 export function SlackTableControl({
   pageId,
+  canPost,
   view,
   views,
 }: {
   pageId: string;
+  canPost: boolean;
   view: TableView | null;
   views: TableView[];
 }) {
@@ -41,7 +46,10 @@ export function SlackTableControl({
       setError("");
       return true;
     } catch (cause) {
-      if (sequence === latest.current) setError(apiErrorMessage(cause, failure));
+      if (sequence !== latest.current) return false;
+      setError(apiErrorMessage(cause, failure));
+      // A new copy lets the effect below schedule another check after a failed one.
+      setTables((current) => current && { ...current });
       return false;
     }
   }, []);
@@ -59,6 +67,7 @@ export function SlackTableControl({
     return () => window.clearTimeout(timer);
   }, [open, busy, tables, load]);
 
+  const title = canPost ? "Post to Slack" : "Slack posts";
   const channels = tables?.channels ?? [];
   const channel = channels.find((candidate) => candidate.id === channelId) ?? channels[0];
   const shared = view !== null && view.ownerId === null && !view.invalid;
@@ -84,14 +93,16 @@ export function SlackTableControl({
           if (!open) void load();
         }}
       >
-        Post to Slack
+        {title}
       </button>
       {open && error && <p role="alert">{error}</p>}
-      {open && !tables && !error && <output>Loading Slack channels…</output>}
+      {open && !tables && !error && <output>Loading Slack posts…</output>}
       {open && tables && (
-        <section aria-label="Post to Slack">
-          <h3>Post to Slack</h3>
-          {tables.status === "unavailable" ? (
+        <section aria-label={title}>
+          <h3>{title}</h3>
+          {!canPost ? (
+            tables.posts.length === 0 && <p>This table is not posted in Slack.</p>
+          ) : tables.status === "unavailable" ? (
             <p>Slack is not connected to this workspace. An owner can connect it in Settings.</p>
           ) : tables.status === "disconnected" ? (
             <p>Connect your Slack account in Settings to post this table.</p>

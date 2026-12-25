@@ -574,7 +574,7 @@ export function SlackSettings({ owner, spaces, pages }: { owner: boolean; spaces
                       <p>
                         {subscription.discussionsEnabled
                           ? "Replies under a page link are saved as comments on that page."
-                          : "Replies under a page link stay in Slack."}
+                          : "Replies under new page links stay in Slack. Threads that already started keep syncing."}
                       </p>
                     )}
                     {status?.round2?.channels && <SlackMappingEditor subscription={subscription} onSaved={load} />}

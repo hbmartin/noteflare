@@ -35,6 +35,7 @@ export async function mockSlack(input: RequestInfo | URL, init?: RequestInit) {
       ok: true,
       channel: { id: payload.channel, name: "launch", is_channel: true, is_member: true },
     });
+  if (method === "users.conversations") return Response.json({ ok: true, channels: [] });
   if (method === "conversations.members") return Response.json({ ok: true, members: ["UOWNER", "UVIEWER"] });
   if (method === "conversations.history") return Response.json({ ok: true, messages: slack.history });
   if (method === "chat.postMessage")

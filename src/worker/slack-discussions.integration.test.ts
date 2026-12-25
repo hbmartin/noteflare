@@ -1,10 +1,11 @@
 import { applyD1Migrations, env, reset } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterD1 } from "../../tests/helpers/d1-races";
 import { seedSlackWorkspace, sent, slack } from "../../tests/helpers/slack";
 import { addCommentReply, listCommentThreads, setThreadResolved, type CommentPage } from "./comments";
 import type { Env, MemberContext } from "./env";
 import { consumeDeliveryMessage } from "./jobs";
-import { encryptSlackToken, listSlackChannelSubscriptions } from "./slack";
+import { encryptSlackToken, handleSlackEvent, listSlackChannelSubscriptions, pruneSlackSecurityRecords } from "./slack";
 import {
   acceptSlackReply,
   acceptSlackThreadAction,
@@ -14,6 +15,8 @@ import {
 } from "./slack-threads";
 
 const ROOT = "1700000000.000100";
+/** Who posted the first message. Replies count even if this person never connected NoteFlare. */
+const author = "USTRANGER";
 const page: CommentPage = {
   id: "page",
   workspace_id: "workspace",
@@ -47,7 +50,21 @@ beforeEach(async () => {
         created_at,updated_at,validation_state,mirror_enabled,discussions_enabled)
       VALUES ('mapping','installation','workspace-general','C123','launch','["mention"]','owner',1,1,'valid',1,1)`,
   ).run();
-  await link("page");
+  await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO pages (id,workspace_id,space_id,kind,position,title,created_by,created_at,updated_at)
+        VALUES ('other','workspace','workspace-general','document','a1','Other','owner',1,1)`,
+    ),
+    env.DB.prepare(
+      `INSERT INTO pages (id,workspace_id,space_id,kind,position,title,created_by,created_at,updated_at,archived_at)
+        VALUES ('archived','workspace','workspace-general','document','a2','Archived','owner',1,1,1)`,
+    ),
+    env.DB.prepare(
+      `INSERT INTO share_links (id,workspace_id,root_page_id,url_key,created_by,created_at,updated_at)
+        VALUES ('share','workspace','other','plans','owner',1,1)`,
+    ),
+  ]);
+  await postLinks("?page=page");
 });
 afterEach(() => {
   vi.useRealTimers();
@@ -55,15 +72,23 @@ afterEach(() => {
 });
 
 const change = (set: string) => env.DB.prepare(`UPDATE slack_channel_subscriptions SET ${set}`).run();
-/** Records that the first message in the Slack thread links to this page. */
-async function link(pageId: string, state = "updated") {
-  await env.DB.prepare(
-    `INSERT INTO slack_share_references (id,installation_id,installation_generation,page_id,channel_id,message_ts,url,
-        observed_user_id,reference_kind,state,created_at,updated_at)
-      VALUES (?,'installation',0,?,'C123',?,?,'owner','page',?,1,1)`,
-  )
-    .bind(crypto.randomUUID(), pageId, ROOT, `https://notes.example.test/?page=${pageId}&${crypto.randomUUID()}`, state)
-    .run();
+/** Posts a message with these NoteFlare links in Slack, or edits it. Slack reports only the links it adds. */
+async function postLinks(...paths: string[]) {
+  const urls = paths.map((path) => `http://example.test/${path}`);
+  await handleSlackEvent(runtime(), {
+    type: "event_callback",
+    team_id: "T123",
+    event_id: crypto.randomUUID(),
+    event: {
+      type: "link_shared",
+      user: author,
+      channel: "C123",
+      message_ts: ROOT,
+      links: urls.map((url) => ({ url })),
+    },
+  });
+  const text = `Look: ${urls.map((url) => `<${url.replaceAll("&", "&amp;")}|here>`).join(" and ")}`;
+  slack.history = [...slack.history.filter((message) => message.ts !== ROOT), { ts: ROOT, user: author, text }];
 }
 let clock = 0;
 const reply = (text: string, user = "UOWNER") =>
@@ -112,6 +137,27 @@ describe("starting a discussion from a Slack reply", () => {
     expect(await said()).toEqual([["Can we ship this week?", "Friday works"]]);
     expect(posted()).toHaveLength(1);
     expect((await threads())[0]!.comments.map((comment) => comment.userId)).toEqual(["owner", "viewer"]);
+  });
+
+  it("covers pages that NoteFlare shared itself, without reading the message", async () => {
+    await env.DB.batch([
+      env.DB.prepare(`DELETE FROM slack_linked_messages`),
+      env.DB.prepare(
+        `INSERT INTO slack_posts (id,kind,workspace_id,installation_id,installation_generation,page_id,created_by,channel_id,message_ts,state,created_at,updated_at)
+          VALUES ('post','share','workspace','installation',0,'page','owner','C123',?,'sent',1,1)`,
+      ).bind(ROOT),
+    ]);
+    await reply("Can we ship this week?");
+    await deliver();
+    expect(await said()).toEqual([["Can we ship this week?"]]);
+  });
+
+  it("forgets linked messages after three months", async () => {
+    const remembered = () => env.DB.prepare(`SELECT COUNT(*) total FROM slack_linked_messages`).first<number>("total");
+    await pruneSlackSecurityRecords(runtime());
+    expect(await remembered()).toBe(1);
+    await pruneSlackSecurityRecords(runtime(), Date.now() + 91 * 24 * 60 * 60_000);
+    expect(await remembered()).toBe(0);
   });
 
   it("sends NoteFlare answers back to the thread without touching the member's own message", async () => {
@@ -190,17 +236,51 @@ describe("replies that stay in Slack", () => {
     ["mirroring is off", "mirror_enabled = 0"],
     ["the channel is muted", "muted_at = 1"],
     ["the channel failed validation", "validation_state = 'invalid'"],
-    ["the channel is mapped to another page", "page_id = 'secret'"],
+    ["the channel is mapped to another page", "page_id = 'other'"],
   ])("ignores a reply when %s", async (_reason, set) => {
     await change(set);
     await reply("Hello");
     expect(await outcome()).toEqual(nothing);
   });
 
+  it("lets a mapping of the page itself decide instead of its space's", async () => {
+    await env.DB.prepare(
+      `INSERT INTO slack_channel_subscriptions (id,installation_id,space_id,page_id,channel_id,channel_name,event_types_json,created_by,
+          created_at,updated_at,validation_state,mirror_enabled,discussions_enabled)
+        VALUES ('page-mapping','installation','workspace-general','page','C123','launch','["mention"]','owner',1,1,'valid',1,0)`,
+    ).run();
+    await reply("Hello");
+    expect(await outcome()).toEqual(nothing);
+    await env.DB.prepare(`UPDATE slack_channel_subscriptions SET mirror_enabled = 0 WHERE id = 'page-mapping'`).run();
+    await reply("Hello again");
+    await deliver();
+    expect(await said()).toEqual([["Hello again"]]);
+  });
+
   it("ignores a reply when the switch is turned off before the reply is saved", async () => {
     await reply("Hello");
-    await change("discussions_enabled = 0");
+    const bindings = runtime();
+    // After the last check before the save, so only the save itself can notice.
+    bindings.DB = afterD1(
+      env.DB,
+      (sql) => sql.startsWith("SELECT p.id FROM pages p") && sql.includes("discussions_enabled"),
+      async () => {
+        await change("discussions_enabled = 0");
+      },
+    );
+    const receipt = await env.DB.prepare(`SELECT id FROM slack_inbound_receipts`).first<string>("id");
+    await deliverSlackMutation(bindings, receipt!, false);
+    expect(await env.DB.prepare(`SELECT outcome, payload_json FROM slack_inbound_receipts`).first()).toEqual({
+      outcome: "denied",
+      payload_json: null,
+    });
     expect(await outcome()).toEqual(nothing);
+  });
+
+  it("ignores a reply under a message without a NoteFlare link, without saving its text", async () => {
+    await env.DB.prepare(`DELETE FROM slack_linked_messages`).run();
+    await reply("Lunch?");
+    expect(await env.DB.prepare(`SELECT COUNT(*) total FROM slack_inbound_receipts`).first<number>("total")).toBe(0);
   });
 
   it("ignores a reply from someone who has not connected NoteFlare", async () => {
@@ -209,19 +289,43 @@ describe("replies that stay in Slack", () => {
     expect(await outcome()).toEqual(nothing);
   });
 
-  it("ignores a message that links to two pages, but not one that links to the same page twice", async () => {
-    await env.DB.prepare(
-      `INSERT INTO pages (id,workspace_id,space_id,kind,position,title,created_by,created_at,updated_at)
-        VALUES ('other','workspace','workspace-general','document','a1','Other','owner',1,1)`,
-    ).run();
-    await link("other");
+  it.each([
+    ["an open page", "?page=other"],
+    ["an archived page", "?page=archived"],
+    ["a private page that gets no preview", "?page=secret"],
+    ["a public share of another page", "share/plans"],
+    ["a page inside a public share", "share/plans/pages/other"],
+    ["a share that no longer exists", "share/gone"],
+  ])("ignores a message that also links to %s", async (_, path) => {
+    await postLinks("?page=page", path);
     await reply("Hello");
     expect(await outcome()).toEqual(nothing);
-    await env.DB.prepare(`DELETE FROM slack_share_references WHERE page_id = 'other'`).run();
-    await link("page");
-    await reply("Hello again");
+  });
+
+  it("counts links to one page once, and ignores other sites", async () => {
+    await env.DB.prepare(`UPDATE share_links SET root_page_id = 'page'`).run();
+    await postLinks("?page=page", "?page=page&row=1", "share/plans", "settings");
+    slack.history.at(-1)!.text += " <https://elsewhere.test/?page=other>";
+    await reply("Hello");
     await deliver();
-    expect(await said()).toEqual([["Hello again"]]);
+    expect(await said()).toEqual([["Hello"]]);
+  });
+
+  it("follows the message as it reads now, not as it was first posted", async () => {
+    await postLinks("?page=other");
+    await reply("About the other page");
+    await deliver();
+    expect(await said()).toEqual([]);
+    expect(await listCommentThreads(runtime(), owner, { ...page, id: "other" })).toHaveLength(1);
+  });
+
+  it("ignores a reply once the link was edited out of the message or the message is gone", async () => {
+    slack.history = [{ ts: ROOT, user: author, text: "Never mind" }];
+    await reply("Hello");
+    expect(await outcome()).toEqual(nothing);
+    slack.history = [];
+    await reply("Hello again");
+    expect(await outcome()).toEqual(nothing);
   });
 
   it("drops a reply quietly when its author can no longer see the page", async () => {

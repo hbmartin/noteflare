@@ -35,7 +35,7 @@ import {
 } from "./slack";
 import { escapeSlackText, slackCommentText, slackReplyBody } from "./slack-thread-text";
 import { discussionNotice, threadRootBlocks } from "./slack-blocks";
-import { discussedPage, discussionLinkStatement } from "./slack-discussions";
+import { discussedPage, discussionLinkStatement, mayStartDiscussion } from "./slack-discussions";
 
 const ID = /^[A-Za-z0-9_-]{1,100}$/;
 const TS = /^\d{1,16}\.\d{1,16}$/;
@@ -66,7 +66,7 @@ export type Input = {
   generation: number;
   linkId: string;
   /** Set when this reply may start a discussion. Then linkId is the link to create. */
-  pageId?: string;
+  discussion?: boolean;
   channelId: string;
   threadTs: string;
   slackUserId: string;
@@ -509,8 +509,7 @@ export async function acceptSlackReply(env: Env, payload: SlackEventPayload) {
     .first<SlackInstallation>();
   if (!installation || installation.bot_user_id === event.user) return true;
   const link = await activeLink(env, installation.id, event.channel, event.thread_ts);
-  const pageId = link ? null : await discussedPage(env, installation.id, event.channel, event.thread_ts);
-  if (!link && !pageId) return true;
+  if (!link && !(await mayStartDiscussion(env, installation.id, event.channel, event.thread_ts))) return true;
   const identity = await identityFor(env, installation, event.user);
   // People can chat under a link without NoteFlare. Only a connected member's reply starts a discussion.
   if (!link && !identity) return true;
@@ -520,7 +519,7 @@ export async function acceptSlackReply(env: Env, payload: SlackEventPayload) {
     installationId: installation.id,
     generation: installation.generation,
     linkId: link?.id ?? crypto.randomUUID(),
-    ...(pageId ? { pageId } : {}),
+    ...(link ? {} : { discussion: true }),
     channelId: event.channel,
     threadTs: event.thread_ts,
     slackUserId: event.user,
@@ -695,7 +694,9 @@ async function startDiscussion(env: Env, receiptId: string, input: Input, messag
   const { member } = await verifiedMember(env, installation, input.slackUserId, input.identity);
   await validateChannel(env, installation, input.channelId);
   await requireChannelMember(env, installation, input.channelId, input.slackUserId);
-  const page = asCommentPage(await pageForMember(env, member, input.pageId!));
+  const pageId = await discussedPage(env, installation, input.channelId, input.threadTs);
+  if (!pageId) unavailable();
+  const page = asCommentPage(await pageForMember(env, member, pageId));
   const { body, orderUs } = await replyContent(env, installation, input, messageTs, page.id);
   const threadId = crypto.randomUUID();
   const noticeId = `${input.linkId}:root`;
@@ -751,7 +752,7 @@ export async function deliverSlackMutation(env: Env, receiptId: string, action: 
   try {
     if (action && receipt.received_at <= Date.now() - 10 * 60_000)
       throw new HttpError(403, "slack_action_expired", DENIED);
-    if (input.pageId) {
+    if (input.discussion) {
       const started = await activeLink(env, input.installationId, input.channelId, input.threadTs);
       if (!started) {
         const page = await startDiscussion(env, receiptId, input, receipt.message_ts);
@@ -761,7 +762,7 @@ export async function deliverSlackMutation(env: Env, receiptId: string, action: 
       }
       // Another reply started this discussion first, so this one joins it.
       input.linkId = started.id;
-      delete input.pageId;
+      delete input.discussion;
     }
     const { installation, link, member, page } = await currentInput(env, input);
     if (action) {
@@ -841,7 +842,7 @@ export async function deliverSlackMutation(env: Env, receiptId: string, action: 
           ? EXPIRED_ACTION
           : DENIED;
     // A reply that only might have started a discussion is dropped quietly, unless its text was the problem.
-    const silent = input.pageId !== undefined && !contentError;
+    const silent = input.discussion && !contentError;
     const installation = silent
       ? null
       : await env.DB.prepare(`SELECT workspace_id FROM slack_installations WHERE id = ?`)

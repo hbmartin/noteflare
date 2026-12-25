@@ -6,6 +6,7 @@ import {
   definiteSlackRejection,
   slackApi,
   SlackApiError,
+  slackInstallationError,
   SlackRateLimitError,
   slackTokenPreparationFailure,
   type SlackInstallation,
@@ -21,7 +22,8 @@ const CLAIM_MS = 60_000;
 const FIRST_SEND_EXPIRY_MS = 10 * 60_000;
 const RECONCILE_EXPIRY_MS = 24 * 60 * 60_000;
 const REFRESH_INTERVAL_MS = 60_000;
-/** Slack's ways of saying that a message can never be edited again. */
+const CLEAR_RETRY_MS = 60 * 60_000;
+/** Slack's ways of saying that NoteFlare cannot edit a message, or no longer reaches its channel. */
 const GONE = new Set([
   "message_not_found",
   "cant_update_message",
@@ -30,6 +32,7 @@ const GONE = new Set([
   "is_archived",
   "not_in_channel",
 ]);
+const EDIT_METHODS = new Set<string>(["chat.update", "conversations.info"]);
 
 export type SlackPost = {
   id: string;
@@ -48,7 +51,9 @@ export type SlackPost = {
   wanted_revision: number;
   shown_revision: number;
   refreshed_at: number | null;
+  /** Once set, the message must be cleared, however long that takes. */
   stop_requested_at: number | null;
+  last_error: string | null;
 };
 export type PostContent = { text: string; blocks: unknown[] };
 export type PostMessage = PostContent & {
@@ -72,16 +77,27 @@ const KINDS: Record<SlackPost["kind"], () => PostKind> = { share: () => sharePos
 export const UNFINISHED_SLACK_POST_SQL =
   "(state IN ('pending', 'sending') OR (state = 'sent' AND wanted_revision > shown_revision))";
 
-/** After too many failures an unsent post is blocked, and a live one waits for its next change. */
+/**
+ * After too many failures an unsent post is blocked, and a live one waits for its next change. A message that must be
+ * cleared starts over instead, because people can still read it.
+ */
 export async function giveUpOnSlackPost(env: Env, postId: string) {
-  await env.DB.prepare(
-    `UPDATE slack_posts SET state = CASE WHEN state = 'sent' THEN 'sent' ELSE 'blocked' END,
-        last_error = 'redrive_exhausted', shown_revision = wanted_revision, updated_at = ?,
-        payload_json = CASE WHEN kind = 'share' THEN '{}' ELSE payload_json END
-      WHERE id = ? AND ${UNFINISHED_SLACK_POST_SQL}`,
-  )
-    .bind(Date.now(), postId)
-    .run();
+  const now = Date.now();
+  const clearing = "(state = 'sent' AND stop_requested_at IS NOT NULL)";
+  await env.DB.batch([
+    env.DB.prepare(
+      `UPDATE slack_posts SET state = CASE WHEN state = 'sent' THEN 'sent' ELSE 'blocked' END,
+          last_error = 'redrive_exhausted', shown_revision = wanted_revision, updated_at = ?,
+          payload_json = CASE WHEN kind = 'share' THEN '{}' ELSE payload_json END
+        WHERE id = ? AND ${UNFINISHED_SLACK_POST_SQL} AND NOT ${clearing}`,
+    ).bind(now, postId),
+    env.DB.prepare(
+      `INSERT OR IGNORE INTO outbox (id, workspace_id, topic, payload_json, available_at, created_at)
+        SELECT 'outbox:slack-post:' || id || ':clear:' || ?, workspace_id, 'slack_post',
+            json_object('postId', id, 'installationId', installation_id, 'generation', installation_generation), ?, ?
+          FROM slack_posts WHERE id = ? AND ${UNFINISHED_SLACK_POST_SQL} AND ${clearing}`,
+    ).bind(now, now + CLEAR_RETRY_MS, now + CLEAR_RETRY_MS, postId),
+  ]);
 }
 
 const refreshWait = (post: { refreshed_at: number | null; stop_requested_at: number | null }, now: number) =>
@@ -284,9 +300,10 @@ async function sendPost({
 }
 
 /** Replaces a live message with what it should say now. Editing it twice changes nothing, so uncertainty is harmless. */
-async function refreshPost({ env, installation, post, kind, settle, release }: Delivery): Promise<PostOutcome> {
+async function refreshPost({ env, installation, post, kind, token, settle, release }: Delivery): Promise<PostOutcome> {
   const { withdrawn } = kind;
   if (!withdrawn) return await settle("sent");
+  let clearing = post.stop_requested_at !== null;
   const edit = async (content: PostContent, authorize?: () => Promise<void>) => {
     await slackApi(
       env,
@@ -296,26 +313,37 @@ async function refreshPost({ env, installation, post, kind, settle, release }: D
       authorize ? { beforeDispatch: authorize } : {},
     );
   };
-  const withdraw = async (reason?: string) => {
+  const clear = async (reason: string | null) => {
     await edit(withdrawn);
     return await settle("retired", reason ? { error: reason } : {});
   };
   try {
-    if (post.stop_requested_at !== null) return await withdraw();
+    if (clearing) return await clear(post.last_error);
     try {
       const message = await kind.compose(env, installation, post);
       await edit(message, () => message.authorize());
     } catch (error) {
       if (!deniedAccess(error)) throw error;
-      return await withdraw((error as HttpError).code);
+      const { code } = error as HttpError;
+      // Saved first, so that a failed edit is repeated even if nothing about the page ever changes again.
+      clearing = true;
+      await env.DB.prepare(
+        `UPDATE slack_posts SET stop_requested_at = coalesce(stop_requested_at, ?), last_error = ?
+          WHERE id = ? AND claim_token = ?`,
+      )
+        .bind(Date.now(), code, post.id, token)
+        .run();
+      return await clear(code);
     }
     return await settle("sent");
   } catch (error) {
     if (error instanceof SlackApiError) await recordDeliveryError(env, installation, error);
-    if (error instanceof SlackApiError && error.method === "chat.update" && GONE.has(error.code))
+    if (error instanceof SlackApiError && EDIT_METHODS.has(error.method) && GONE.has(error.code))
       return await settle("retired", { error: error.code });
-    // The view needs repair, or Slack refused this content. The next change tries again.
-    if ((error instanceof HttpError && error.status === 422) || definiteSlackRejection(error))
+    // The view needs repair, or Slack refused this content. The next change tries again. A lost Slack connection is
+    // different: the queue waits for an owner to reauthorize.
+    const refused = definiteSlackRejection(error) && !slackInstallationError(error);
+    if (!clearing && (refused || (error instanceof HttpError && error.status === 422)))
       return await settle("sent", { error: error.code });
     await release("sent");
     if (error instanceof SlackRateLimitError) return { retryAfter: error.retryAfter };

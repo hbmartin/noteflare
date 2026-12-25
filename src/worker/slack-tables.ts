@@ -3,7 +3,8 @@ import type { Env, MemberContext } from "./env";
 import { HttpError } from "./http";
 import { logger } from "./observability";
 import { pageForMember, requirePageEditor, type PageRow } from "./page-access";
-import type { SlackInstallation } from "./slack";
+import { consumeFixedWindow } from "./rate-limit";
+import { slackApi, type SlackInstallation } from "./slack";
 import { slackAccessAuthorization } from "./slack-identity";
 import { slackPageUrl } from "./slack-page-card";
 import type { PostKind } from "./slack-post-delivery";
@@ -71,18 +72,20 @@ export const tablePosts: PostKind = {
     if (!member) throw denied();
     const page = await pageForMember(env, member, post.page_id);
     await requireMappedChannel(env, installation.id, page, post.channel_id, first);
-    if (first) {
-      requirePageEditor(page);
-      await validateChannel(env, installation, post.channel_id);
-      await requireChannelMember(env, installation, post.channel_id, input.identity.slackUserId);
-    }
+    if (first) requirePageEditor(page);
+    // Saved validation can be out of date. A channel that is now shared outside the company must not get new rows.
+    await validateChannel(env, installation, post.channel_id);
+    if (first) await requireChannelMember(env, installation, post.channel_id, input.identity.slackUserId);
     const table = await savedView(env, member, page.id, input.viewId, SLACK_TABLE_ROWS);
     const authorize = first ? slackAccessAuthorization(env, installation, input.identity, undefined, true) : undefined;
     return {
       ...tableBlocks(table, { title: page.title, url: slackPageUrl(env, page.id), updatedAt: Date.now() }),
       async authorize() {
         await authorize?.();
+        // The view may have been made personal or deleted since it was read.
+        await savedView(env, member, page.id, input.viewId, 1);
         const current = await pageForMember(env, member, page.id, false, "live");
+        if (first) requirePageEditor(current);
         await requireMappedChannel(env, installation.id, current, post.channel_id, first);
       },
     };
@@ -132,24 +135,37 @@ async function connection(env: Env, member: MemberContext) {
   return { installation, identity: identity?.userId === member.user.id ? identity : null };
 }
 
-/** Private channel names are shown to workspace owners, who map them, and to the channel's own members. */
-async function canSeeChannel(
+/**
+ * Private channel names are shown to workspace owners, who map them, and to the channel's own members. One list of the
+ * member's channels answers that for every mapped channel at once.
+ */
+async function joinedPrivateChannels(
   env: Env,
   member: MemberContext,
   installation: SlackInstallation,
-  identity: Identity | null,
-  channel: { channel_id: string; channel_type: string | null },
+  identity: Identity,
 ) {
-  if (channel.channel_type === "public_channel" || member.role === "owner") return true;
-  if (!identity) return false;
+  const rate = await consumeFixedWindow(env, `slack-table-channels:${member.user.id}`, { window: 60, max: 40 });
+  if (!rate.allowed) throw new HttpError(429, "slack_table_rate_limit", "Wait a minute, then try again.");
+  const joined = new Set<string>();
   try {
-    await requireChannelMember(env, installation, channel.channel_id, identity.slackUserId);
-    return true;
+    let cursor: string | undefined;
+    for (let page = 0; page < 10; page++) {
+      const result = await slackApi(env, installation, "users.conversations", {
+        user: identity.slackUserId,
+        types: "private_channel",
+        exclude_archived: true,
+        limit: 200,
+        ...(cursor ? { cursor } : {}),
+      });
+      for (const channel of result.channels) joined.add(channel.id);
+      cursor = result.response_metadata?.next_cursor;
+      if (!cursor) break;
+    }
   } catch (error) {
-    if (!(error instanceof HttpError))
-      logger.warn("slack.table.channel_check_failed", "slack", "Could not check a Slack channel.", {}, error);
-    return false;
+    logger.warn("slack.table.channels_failed", "slack", "Could not list a member's Slack channels.", {}, error);
   }
+  return joined;
 }
 
 /** The channels this member may post the table to, and where it is already posted. */
@@ -175,14 +191,19 @@ export async function slackTables(env: Env, member: MemberContext, pageId: strin
     channel_name: string;
     channel_type: string | null;
   }>;
-  const visible = await Promise.all(
-    candidates.map((channel) => canSeeChannel(env, member, installation, identity, channel)),
-  );
-  const channels = candidates.filter((_, index) => visible[index]);
+  // Readers cannot post, so there is no need to ask Slack which channels they are in.
+  const editor = page.effective_role !== "viewer";
+  const hidden = (channel: { channel_type: string | null }) =>
+    channel.channel_type !== "public_channel" && member.role !== "owner";
+  const joined =
+    editor && identity && candidates.some(hidden)
+      ? await joinedPrivateChannels(env, member, installation, identity)
+      : new Set<string>();
+  const channels = candidates.filter((channel) => !hidden(channel) || joined.has(channel.channel_id));
   const known = new Set(channels.map((channel) => channel.channel_id));
   return {
     status: identity ? "ready" : "disconnected",
-    channels: channels.map((channel) => ({ id: channel.channel_id, name: channel.channel_name })),
+    channels: editor ? channels.map((channel) => ({ id: channel.channel_id, name: channel.channel_name })) : [],
     posts: (
       posts!.results as Array<{
         id: string;
@@ -237,9 +258,16 @@ export async function postSlackTable(
   )
     .bind(installation.id, page.space_id, page.id, channelId)
     .first<{ channel_name: string; channel_type: string | null }>();
-  // Someone who cannot see a private channel gets the same answer as for one that is not mapped.
-  if (!channel || !(await canSeeChannel(env, member, installation, identity, { channel_id: channelId, ...channel })))
-    throw denied();
+  if (!channel) throw denied();
+  if (channel.channel_type !== "public_channel" && member.role !== "owner")
+    try {
+      await requireChannelMember(env, installation, channelId, identity.slackUserId);
+    } catch (error) {
+      if (!(error instanceof HttpError))
+        logger.warn("slack.table.channel_check_failed", "slack", "Could not check a Slack channel.", {}, error);
+      // Someone outside a private channel gets the same answer as for one that is not mapped.
+      throw denied();
+    }
   const now = Date.now();
   const payload: TablePayload = { viewId, channelName: channel.channel_name, identity };
   // A repeated request carries the same ID, which makes it a no-op.
@@ -295,7 +323,7 @@ export async function stopSlackTable(env: Env, member: MemberContext, pageId: st
   await pageForMember(env, member, pageId);
   const now = Date.now();
   const stopped = await env.DB.prepare(
-    `UPDATE slack_posts SET stop_requested_at = COALESCE(stop_requested_at, ?), updated_at = ?,
+    `UPDATE slack_posts SET stop_requested_at = COALESCE(stop_requested_at, ?), last_error = NULL, updated_at = ?,
         state = CASE WHEN state = 'blocked' THEN 'retired' ELSE state END,
         wanted_revision = wanted_revision + (stop_requested_at IS NULL AND ${LIVE_SQL})
       WHERE id = ? AND page_id = ? AND workspace_id = ? AND kind = 'table' AND (created_by = ? OR ?)

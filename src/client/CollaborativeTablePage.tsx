@@ -1474,8 +1474,8 @@ export function CollaborativeTablePage({
         {member.role === "owner" && !page.taskList && !embedded && (
           <FormsControl pageId={page.id} title={page.title} columns={data.columns} />
         )}
-        {member.features?.slack && data.canEdit !== false && !embedded && !queryBase && (
-          <SlackTableControl pageId={page.id} view={data.view} views={data.views} />
+        {member.features?.slack && !embedded && !queryBase && (
+          <SlackTableControl pageId={page.id} canPost={data.canEdit !== false} view={data.view} views={data.views} />
         )}
         <div className="table-toolbar">
           <select

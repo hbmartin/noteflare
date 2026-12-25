@@ -336,7 +336,11 @@ any other mirror. This covers links that members post and pages shared by the bo
 - NoteFlare never edits a member's message. It posts one notice in the Slack thread saying that replies are saved, with
   **Resolve** and **Reopen** buttons.
 - The page must be covered by the channel's mapping, and the channel must not be muted or snoozed when the thread starts.
-- A message that links to two or more different pages starts nothing.
+  A mirrored mapping of the page itself decides instead of its space's.
+- A message that links to two or more different pages starts nothing, even if some of them are archived or private.
+- The person who posted the link does not need a NoteFlare account. NoteFlare notes which messages in mapped channels have
+  a link, in `slack_linked_messages`, for 90 days. When a reply arrives it reads that message from Slack, so an edited
+  message counts as it reads now. Replies under other messages are ignored without being saved.
 
 Turning the switch off stops new threads. Threads that already started keep syncing until mirroring is turned off.
 
@@ -387,10 +391,14 @@ offered only to their members and to workspace owners.
 - **Everyone in the channel can read the message**, including people who cannot open the table in NoteFlare.
 - Edits update the message about once a minute at most. An edit made while Slack is unavailable is retried.
 - Each update checks access again. If the person who posted it loses access, the mapping is removed or fails validation,
-  or the table or view is archived, moved out of reach, deleted, or made personal, the message is replaced with “This
-  NoteFlare table is no longer shared here.”
+  the channel is shared with another organization, or the table or view is archived, moved out of reach, deleted, or made
+  personal, the message is replaced with “This NoteFlare table is no longer shared here.”
+- Clearing a message is repeated until Slack does it, through outages and lost authorization. The record outlasts a
+  deleted table for that long. If Slack is disconnected, NoteFlare is removed from the channel, or the channel is
+  archived, NoteFlare cannot edit the message anymore, so delete it in Slack.
 - A view that needs repair keeps its last contents, because it would otherwise show rows that its filter leaves out.
 - The person who posted it and workspace owners can choose **Stop sharing**, which clears the message the same way.
+  Someone who can no longer edit the table finds it under **Slack posts**.
 
 Posts are tracked in `slack_posts` and sent from the `slack_post` topic. Triggers from migration
 `0132_slack_live_tables.sql` queue an update when the table, its page, or its access changes.

@@ -2246,4 +2246,41 @@ describe("D1 migrations", () => {
       ["versioned", JSON.stringify(versioned)],
     ]);
   });
+
+  it("keeps every Slack post when they stop being deleted with their page", async () => {
+    const index = env.TEST_MIGRATIONS!.findIndex(({ name }) => name === "0132_slack_live_tables.sql");
+    expect(index).toBeGreaterThan(0);
+    await applyD1Migrations(env.DB, env.TEST_MIGRATIONS!.slice(0, index));
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO user (id, name, email, createdAt, updatedAt) VALUES ('owner', 'Owner', 'owner@example.test', 1, 1)`,
+      ),
+      env.DB.prepare(`INSERT INTO workspaces (id, name, created_at) VALUES ('workspace', 'Notes', 1)`),
+      env.DB.prepare(
+        `INSERT INTO pages (id, workspace_id, space_id, kind, position, title, created_by, created_at, updated_at)
+          VALUES ('page', 'workspace', 'workspace-general', 'document', 'a', 'Page', 'owner', 1, 1)`,
+      ),
+      env.DB.prepare(
+        `INSERT INTO slack_installations (id, workspace_id, team_id, team_name, bot_user_id, bot_token_ciphertext, scopes, installed_by, created_at, updated_at)
+          VALUES ('installation', 'workspace', 'T1', 'Slack', 'UBOT', 'token', '', 'owner', 1, 1)`,
+      ),
+      env.DB.prepare(
+        `INSERT INTO slack_posts (id, kind, workspace_id, installation_id, installation_generation, page_id, created_by, channel_id,
+            message_ts, payload_json, state, attempted_at, claim_token, claimed_at, last_error, created_at, updated_at)
+          VALUES ('sent', 'share', 'workspace', 'installation', 3, 'page', 'owner', 'C1', '1.2', '{}', 'sent', 4, NULL, NULL, NULL, 5, 6),
+            ('open', 'share', 'workspace', 'installation', 3, 'page', 'owner', 'C1', NULL, '{"note":"Hi"}', 'sending', 7, 'claim', 8, 'busy', 9, 10)`,
+      ),
+    ]);
+    const posts = () =>
+      env.DB.prepare(`SELECT * FROM slack_posts ORDER BY id`)
+        .all()
+        .then(({ results }) => results);
+    const before = await posts();
+    await applyD1Migrations(env.DB, env.TEST_MIGRATIONS!.slice(0, index + 1));
+    const added = { wanted_revision: 0, shown_revision: 0, refreshed_at: null, stop_requested_at: null };
+    expect(await posts()).toEqual(before.map((post) => ({ ...post, ...added })));
+    // Only live tables outlast their page. A share still ends with it.
+    await env.DB.prepare(`DELETE FROM pages WHERE id = 'page'`).run();
+    expect(await posts()).toEqual([]);
+  });
 });
