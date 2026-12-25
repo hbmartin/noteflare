@@ -582,6 +582,20 @@ describe("Snooze", () => {
     expect(sent("chat.postMessage")).toHaveLength(0);
   });
 
+  it("still sends a snooze saved by the first release, unless the member chooses again", async () => {
+    const { id } = await mention();
+    await env.DB.prepare(
+      `INSERT INTO outbox (id,workspace_id,topic,payload_json,available_at,created_at) VALUES (?,'workspace','slack_notification_snooze',?,1,?)`,
+    )
+      .bind(`outbox:slack-snooze:${id}`, JSON.stringify({ notificationId: id, wakeAt: 1 }), Date.now() - 60_000)
+      .run();
+    await deliver("slack_notification_snooze");
+    expect(sent("chat.postMessage")).toHaveLength(1);
+    await press(id, "snooze", { choice: "hour", at: slackTime() });
+    await deliver();
+    expect((await latestSnooze(runtime(), id))!.wakeAt).toBeGreaterThan(Date.now());
+  });
+
   it("ignores a time that was not offered", async () => {
     const { id } = await mention();
     await press(id, "snooze", { choice: "never" });
