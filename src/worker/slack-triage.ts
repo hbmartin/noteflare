@@ -49,6 +49,11 @@ const NOTICES: Record<Exclude<Outcome, "accepted">, string> = {
   gone: "This response, or the property behind that button, is no longer available, so nothing changed.",
 };
 
+/** Matches a property that a button sets while it still has a type that the button can write. */
+const controlSql = (setting: keyof FormSlack, types: string) =>
+  `EXISTS (SELECT 1 FROM table_columns control WHERE control.id = json_extract(form.slack_json, '$.${setting}')
+    AND control.page_id = p.id AND control.type IN (${types}))`;
+
 /** The form still posts here, an owner still maps the channel to its table, and the response still exists. */
 async function requireDestination(env: Env, post: SlackPost, confirmed: boolean) {
   const row = await env.DB.prepare(
@@ -57,7 +62,9 @@ async function requireDestination(env: Env, post: SlackPost, confirmed: boolean)
         EXISTS (SELECT 1 FROM slack_channel_subscriptions mapping WHERE mapping.installation_id = ?
           AND mapping.channel_id = ? AND mapping.space_id = p.space_id
           AND (mapping.page_id IS NULL OR mapping.page_id = p.id)
-          AND mapping.validation_state ${confirmed ? "= 'valid'" : "<> 'invalid'"}) mapped
+          AND mapping.validation_state ${confirmed ? "= 'valid'" : "<> 'invalid'"}) mapped,
+        ${controlSql("personColumnId", "'person'")} can_claim,
+        ${controlSql("statusColumnId", "'status', 'select'")} can_track
       FROM public_forms form JOIN pages p ON p.id = form.page_id
       LEFT JOIN table_rows response ON response.page_id = p.id AND response.id = ?
       WHERE form.id = ? AND form.page_id = ? AND ${pageStateSql()}`,
@@ -76,14 +83,22 @@ async function requireDestination(env: Env, post: SlackPost, confirmed: boolean)
       received_at: number | null;
       channel_id: string | null;
       mapped: number;
+      can_claim: number;
+      can_track: number;
     }>();
   if (!row || row.received_at === null) throw new HttpError(404, "response_not_found", NOTICES.gone);
   if (!row.slack_json || row.channel_id !== post.channel_id || !row.mapped)
     throw new HttpError(403, "slack_channel_unmapped", NOTICES.gone);
+  const slack = JSON.parse(row.slack_json) as FormSlack;
   return {
     title: row.title,
     fields: JSON.parse(row.fields_json) as FormField[],
-    slack: JSON.parse(row.slack_json) as FormSlack,
+    slack: {
+      ...slack,
+      // A property keeps its ID when it becomes text, which would accept an option's ID as its new value.
+      personColumnId: row.can_claim ? slack.personColumnId : null,
+      statusColumnId: row.can_track ? slack.statusColumnId : null,
+    },
     receivedAt: row.received_at,
   };
 }
@@ -159,7 +174,7 @@ export const triagePosts: PostKind = {
           : null,
         // The form decides the order. A field that was taken out of the form is no longer shown.
         answers: form.fields
-          .filter((field) => slack.visibleColumnIds.includes(field.columnId))
+          .filter(({ columnId }) => slack.visibleColumnIds.includes(columnId) && columnId !== slack.statusColumnId)
           .map((field) => ({
             label: field.label,
             value: answerText(
@@ -288,8 +303,9 @@ async function applyAction(
           payload: {
             rowId: post.row_id,
             values: { [columnId]: job.action === "claim" ? [member.user.id] : input.optionId },
-            // Two people can press Claim at once. Only the first one gets it.
-            ...(job.action === "claim" ? { expectedCellRevisions: { [columnId]: cell?.cell_revision ?? 0 } } : {}),
+            // Two people can press Claim at once, and only the first one gets it. Converting a property rewrites its
+            // cells, so this also keeps an option's ID out of a property that has just become text.
+            expectedCellRevisions: { [columnId]: cell?.cell_revision ?? 0 },
           },
         },
         { authorization },

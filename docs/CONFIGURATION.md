@@ -413,7 +413,9 @@ a channel, or a disconnected Slack app, never keeps a response from being saved.
 - **Answers are hidden** until the owner selects them, up to 10 per form. Everyone in the channel can read the selected
   ones. Answers are sent as literal text, so anonymous people cannot mention the channel or hide a link.
 - **Claim** adds the person who clicked to a person property. The first of two people gets the response.
-- **Status** is a menu for a status or select property with up to 100 options.
+- **Status** is a menu for a status or select property with up to 100 options. The channel always sees its current
+  value, also when that property is a question on the form. A message lists the options that existed when it was last
+  drawn. Choosing one, or changing the response, brings the list up to date.
 - Both buttons need a connected Slack account and edit access to the table. Anyone else gets a private notice, and
   nothing changes.
 - The message follows later edits to that response in NoteFlare. It is cleared when the response or its table is deleted,

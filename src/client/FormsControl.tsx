@@ -48,7 +48,8 @@ export function FormsControl({
     expires_at: null,
     slack: null,
   });
-  // A property that was deleted or changed since can no longer be saved, so it falls back to "none".
+  // A property that was deleted or changed since can no longer be saved, so it falls back to "none". The same goes for
+  // an answer whose question is gone.
   function show(received: FormsResponse) {
     const current = received.forms.map((form) => ({
       ...form,
@@ -56,6 +57,9 @@ export function FormsControl({
         ...form.slack,
         personColumnId: usable(columns, form.slack.personColumnId, canClaimWith),
         statusColumnId: usable(columns, form.slack.statusColumnId, canTrackWith),
+        visibleColumnIds: form.slack.visibleColumnIds.filter((id) =>
+          form.fields.some(({ columnId }) => columnId === id),
+        ),
       },
     }));
     setForms(current);
@@ -238,9 +242,10 @@ export function FormsControl({
                 ))}
             </select>
           </label>
-          {slackChannels && (
+          {/* A form that posts to Slack can still be told to stop while Slack is disconnected. */}
+          {(slackChannels || draft.slack) && (
             <FormSlackSettings
-              channels={slackChannels}
+              channels={slackChannels ?? []}
               columns={columns}
               fields={draft.fields}
               value={draft.slack}

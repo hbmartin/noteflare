@@ -120,6 +120,15 @@ const response = async () => {
   const table = await queryTable(runtime(), owner, "table");
   return table.rows.find((row) => row.id === post!.row_id)?.cells;
 };
+/** Changes the table's D1 copy directly, which only its projection may do. */
+const project = (...statements: D1PreparedStatement[]) =>
+  env.DB.batch([
+    env.DB.prepare(
+      `INSERT OR REPLACE INTO table_projection_context (page_id, generation) SELECT page_id, generation FROM table_authority`,
+    ),
+    ...statements,
+    env.DB.prepare(`DELETE FROM table_projection_context`),
+  ]);
 const notices = () => sent("chat.postEphemeral").map((call) => call.payload);
 
 beforeEach(async () => {
@@ -197,6 +206,18 @@ describe("posting form responses", () => {
       elements: [{ elements: [{ text: "What is wrong?\n" }, { type: "text", text: "Broken <!channel> link\n" }] }],
     });
     expect(await posts()).toMatchObject([{ state: "sent", last_error: null }]);
+  });
+
+  it("shows a question that is also the status only once", async () => {
+    const { columns } = await queryTable(runtime(), owner, "table", "limit=1");
+    await env.DB.prepare(`UPDATE public_forms SET fields_json = ?`)
+      .bind(JSON.stringify(formFields([{ columnId: "stage", label: "How bad is it?" }], columns)))
+      .run();
+    await setSlack({ ...settings, visibleColumnIds: ["stage"] });
+    await submit("submission-0000001", { topic: undefined, email: undefined, stage: "open" });
+    await work();
+    expect(shown()).toContain("*Open*");
+    expect(shown()).not.toContain("How bad is it?");
   });
 
   it("saves responses without Slack when the form has no channel or Slack is disconnected", async () => {
@@ -277,12 +298,7 @@ describe("clearing responses that may no longer be shown", () => {
   });
 
   it("clears the message when the table is deleted for good, then forgets it", async () => {
-    await env.DB.batch([
-      env.DB.prepare(
-        `INSERT OR REPLACE INTO table_projection_context (page_id, generation) SELECT page_id, generation FROM table_authority`,
-      ),
-      env.DB.prepare(`DELETE FROM pages WHERE id = 'table'`),
-    ]);
+    await project(env.DB.prepare(`DELETE FROM pages WHERE id = 'table'`));
     expect(await posts()).toMatchObject([{ state: "sent" }]);
     await work();
     expect(shown()).toContain("no longer shared here");
@@ -455,6 +471,39 @@ describe("working on a response in Slack", () => {
     expect(shown()).toContain("Claimed by Owner");
     expect(shown()).toContain("*Open*");
   });
+
+  it.each(["already", "not yet"])(
+    "never writes a status into a property that became text (%s saved in D1)",
+    async (d1) => {
+      await click("UVIEWER", "status", "done");
+      await work();
+      const saved = () =>
+        env.DB.prepare(`SELECT cell_revision FROM table_cells WHERE column_id = 'stage'`).first<number>(
+          "cell_revision",
+        );
+      const before = await saved();
+      const stage = (await queryTable(runtime(), owner, "table")).columns.find(({ id }) => id === "stage")!;
+      const { result } = await command("prepare_type", { columnId: "stage", type: "text", revision: stage.revision });
+      const { id: conversionId } = result.conversion as { id: string };
+      await command("commit_type", { columnId: "stage", conversionId });
+      if (d1 === "not yet")
+        await project(
+          env.DB.prepare(`UPDATE table_columns SET type = 'select' WHERE id = 'stage'`),
+          env.DB.prepare(
+            `UPDATE table_cells SET cell_revision = ?, json_value = '"done"' WHERE column_id = 'stage'`,
+          ).bind(before),
+        );
+
+      await click("UVIEWER", "status", "open");
+      await work();
+      const cell = await runInDurableObject(env.TABLE.getByName("table"), (_instance, state) =>
+        state.storage.sql.exec(`SELECT value FROM cells WHERE column_id = 'stage'`).one(),
+      );
+      expect(cell).toEqual({ value: '"Done & dusted"' });
+      expect(notices()).toMatchObject([{ text: expect.stringMatching(/so nothing changed/) }]);
+      expect(JSON.stringify(buttons()).includes("noteflare_triage_status")).toBe(d1 === "not yet");
+    },
+  );
 
   it("explains a locked table", async () => {
     await env.DB.prepare(`UPDATE pages SET locked_at = 1 WHERE id = 'table'`).run();

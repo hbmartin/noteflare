@@ -36,6 +36,7 @@ describe("triageBlocks", () => {
     expect(menu!.options).toHaveLength(100);
     expect(menu!.options[0]!.text.text).toHaveLength(75);
     expect(menu!.initial_option).toEqual(menu!.options[1]);
+    expect(actions(response({ status: { current: "o110", options } }))[0]).not.toHaveProperty("initial_option");
     const long = JSON.stringify(triageBlocks(response({ answers: [{ label: "Topic", value: "y".repeat(10_000) }] })));
     expect(long.length).toBeLessThan(1_500);
   });

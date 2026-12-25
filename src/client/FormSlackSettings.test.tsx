@@ -105,7 +105,12 @@ describe("Slack settings of a form", () => {
 
   it("stops showing an answer whose field is removed, and drops deleted properties", async () => {
     respond({
-      slack: { channelId: "C1", personColumnId: "deleted", statusColumnId: "stage", visibleColumnIds: ["topic"] },
+      slack: {
+        channelId: "C1",
+        personColumnId: "deleted",
+        statusColumnId: "stage",
+        visibleColumnIds: ["topic", "removed-elsewhere"],
+      },
     });
     await open();
     await userEvent.click(screen.getAllByRole("button", { name: "Remove field" })[0]!);
@@ -126,6 +131,26 @@ describe("Slack settings of a form", () => {
     await open();
     expect(screen.getByText("The last response was not posted.")).toBeTruthy();
     expect(screen.getByRole("option", { name: "A channel that is no longer mapped" })).toBeTruthy();
+    await userEvent.selectOptions(screen.getByLabelText("Post new responses to"), "");
+    await userEvent.click(screen.getByRole("button", { name: "Save form" }));
+    expect(saved().slack).toBeNull();
+  });
+
+  it("says that the channel sees a question that is also the status", async () => {
+    respond({
+      fields: [field("stage", "How bad is it?"), field("topic", "What is wrong?")],
+      slack: { channelId: "C1", personColumnId: null, statusColumnId: "stage", visibleColumnIds: [] },
+    });
+    await open();
+    const box = () => screen.getByLabelText<HTMLInputElement>("Show “How bad is it?” in Slack");
+    expect([box().checked, box().disabled]).toEqual([true, true]);
+    await userEvent.selectOptions(screen.getByLabelText("Status menu sets"), "");
+    expect([box().checked, box().disabled]).toEqual([false, false]);
+  });
+
+  it("can stop posting while Slack is disconnected", async () => {
+    respond({ slack: { channelId: "C1", personColumnId: null, statusColumnId: null, visibleColumnIds: [] } }, null);
+    await open();
     await userEvent.selectOptions(screen.getByLabelText("Post new responses to"), "");
     await userEvent.click(screen.getByRole("button", { name: "Save form" }));
     expect(saved().slack).toBeNull();

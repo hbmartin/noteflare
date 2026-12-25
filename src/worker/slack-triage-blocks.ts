@@ -35,6 +35,7 @@ const choice = (option: { id: string; label: string }) => ({
 export function triageBlocks(response: TriageResponse) {
   const { claimedBy, status } = response;
   const current = status?.options.find((option) => option.id === status.current);
+  const menu = status?.options.slice(0, 100) ?? [];
   const details = [
     `Received ${slackDate(response.receivedAt, "time")}`,
     ...(claimedBy
@@ -44,14 +45,15 @@ export function triageBlocks(response: TriageResponse) {
   ];
   const actions = [
     ...(claimedBy?.length === 0 ? [{ ...button(TRIAGE_CLAIM, "Claim", "claim"), style: "primary" }] : []),
-    ...(status?.options.length
+    ...(menu.length
       ? [
           {
             type: "static_select",
             action_id: TRIAGE_STATUS,
             placeholder: plain("Set status"),
-            options: status.options.slice(0, 100).map(choice),
-            ...(current ? { initial_option: choice(current) } : {}),
+            options: menu.map(choice),
+            // Slack rejects the message when the selected option is not in the menu.
+            ...(current && menu.includes(current) ? { initial_option: choice(current) } : {}),
           },
         ]
       : []),

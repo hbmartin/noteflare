@@ -95,17 +95,19 @@ export function FormSlackSettings({
             onChange={(statusColumnId) => onChange({ ...value, statusColumnId })}
           />
           <p>
-            Answers stay in NoteFlare unless you select them here. Everyone in the channel can read the ones you select.
-            Messages already in Slack keep their answers until their response changes.
+            Answers stay in NoteFlare unless you select them here. Everyone in the channel can read the ones you select,
+            and the properties that Claim and Status set. Messages already in Slack keep their answers until their
+            response changes.
           </p>
           {fields.map((field) => {
-            const checked = visible.includes(field.columnId);
+            const control = field.columnId === value.statusColumnId;
+            const checked = control || visible.includes(field.columnId);
             return (
               <label key={field.columnId}>
                 <input
                   type="checkbox"
                   checked={checked}
-                  disabled={!checked && visible.length >= FORM_SLACK_ANSWERS}
+                  disabled={control || (!checked && visible.length >= FORM_SLACK_ANSWERS)}
                   onChange={() =>
                     onChange({
                       ...value,
