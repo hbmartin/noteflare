@@ -340,7 +340,8 @@ any other mirror. This covers links that members post and pages shared by the bo
 - A message that links to two or more different pages starts nothing, even if some of them are archived or private.
 - The person who posted the link does not need a NoteFlare account. NoteFlare notes which messages in mapped channels have
   a link, in `slack_linked_messages`, for 90 days. When a reply arrives it reads that message from Slack, so an edited
-  message counts as it reads now. Replies under other messages are ignored without being saved.
+  message counts as it reads now. Replies under other messages are ignored without being saved. The text of a reply that
+  may start a thread is also read from Slack at that time, and is not kept while it waits.
 
 Turning the switch off stops new threads. Threads that already started keep syncing until mirroring is turned off.
 

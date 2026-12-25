@@ -392,6 +392,19 @@ describe("keeping a posted table current", () => {
     expect(await row()).toMatchObject({ state: "retired", last_error: "slack_channel_unmapped" });
   });
 
+  it("remembers to clear a view that is made personal while Slack is unavailable", async () => {
+    await posted();
+    await command("save_view", { id: VIEW, revision: 1, personal: true });
+    slack.replies["conversations.info"] = { ok: false, error: "internal_error" };
+    slack.replies["chat.update"] = { ok: false, error: "internal_error" };
+    await expect(deliverSlackPost(runtime(), post)).rejects.toMatchObject({ code: "internal_error" });
+    await giveUpOnSlackPost(runtime(), post);
+    slack.replies = {};
+    expect(await deliverSlackPost(runtime(), post)).toBe("done");
+    expect(shown("chat.update")).toContain("no longer shared here");
+    expect(await row()).toMatchObject({ state: "retired" });
+  });
+
   it("shows an edit that Slack refused while the connection was lost", async () => {
     await posted();
     await edit("Write the plan");

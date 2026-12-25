@@ -73,10 +73,11 @@ export const tablePosts: PostKind = {
     const page = await pageForMember(env, member, post.page_id);
     await requireMappedChannel(env, installation.id, page, post.channel_id, first);
     if (first) requirePageEditor(page);
+    // Everything NoteFlare can answer itself comes first, so that a Slack outage cannot hide a reason to clear the message.
+    const table = await savedView(env, member, page.id, input.viewId, SLACK_TABLE_ROWS);
     // Saved validation can be out of date. A channel that is now shared outside the company must not get new rows.
     await validateChannel(env, installation, post.channel_id);
     if (first) await requireChannelMember(env, installation, post.channel_id, input.identity.slackUserId);
-    const table = await savedView(env, member, page.id, input.viewId, SLACK_TABLE_ROWS);
     const authorize = first ? slackAccessAuthorization(env, installation, input.identity, undefined, true) : undefined;
     return {
       ...tableBlocks(table, { title: page.title, url: slackPageUrl(env, page.id), updatedAt: Date.now() }),

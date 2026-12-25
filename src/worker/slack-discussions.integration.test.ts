@@ -91,21 +91,18 @@ async function postLinks(...paths: string[]) {
   slack.history = [...slack.history.filter((message) => message.ts !== ROOT), { ts: ROOT, user: author, text }];
 }
 let clock = 0;
-const reply = (text: string, user = "UOWNER") =>
-  acceptSlackReply(runtime(), {
+async function reply(text: string, user = "UOWNER") {
+  clock += 1;
+  const message = { user, ts: `17000001${String(clock).padStart(2, "0")}.000100`, thread_ts: ROOT, text };
+  slack.history.push(message);
+  await acceptSlackReply(runtime(), {
     type: "event_callback",
     team_id: "T123",
-    event_id: `Ev${(clock += 1)}`,
-    event: {
-      type: "message",
-      channel: "C123",
-      channel_type: "channel",
-      user,
-      ts: `17000001${String(clock).padStart(2, "0")}.000100`,
-      thread_ts: ROOT,
-      text,
-    },
+    event_id: `Ev${clock}`,
+    event: { type: "message", channel: "C123", channel_type: "channel", ...message },
   });
+}
+const stored = () => env.DB.prepare(`SELECT payload_json FROM slack_inbound_receipts`).first<string>("payload_json");
 const consume = (outboxId: string) =>
   consumeDeliveryMessage(runtime(), { body: {}, attempts: 1, ack: vi.fn(), retry: vi.fn() } as never, { outboxId });
 /** Delivers the queued Slack work, then what that work queued. Finished work ignores a repeat. */
@@ -192,6 +189,14 @@ describe("starting a discussion from a Slack reply", () => {
     });
     await deliver();
     expect((await threads())[0]!.resolvedAt).not.toBeNull();
+  });
+
+  it("reads the reply from Slack, and keeps its text out of the waiting receipt", async () => {
+    await reply("Between us");
+    expect(await stored()).not.toContain("Between us");
+    slack.history.at(-1)!.text = "Between us, edited";
+    await deliver();
+    expect(await said()).toEqual([["Between us, edited"]]);
   });
 
   it("keeps two first replies in one thread", async () => {
@@ -326,6 +331,19 @@ describe("replies that stay in Slack", () => {
     slack.history = [];
     await reply("Hello again");
     expect(await outcome()).toEqual(nothing);
+  });
+
+  it("drops a reply quietly when it was deleted before it was read, also in a new thread", async () => {
+    await reply("Oops");
+    slack.history.pop();
+    expect(await outcome()).toEqual(nothing);
+
+    await reply("First");
+    await reply("Second");
+    slack.history.pop();
+    await deliver();
+    expect(await said()).toEqual([["First"]]);
+    expect(sent("chat.postEphemeral")).toEqual([]);
   });
 
   it("drops a reply quietly when its author can no longer see the page", async () => {

@@ -514,17 +514,19 @@ export async function acceptSlackReply(env: Env, payload: SlackEventPayload) {
   // People can chat under a link without NoteFlare. Only a connected member's reply starts a discussion.
   if (!link && !identity) return true;
   const broadcast = event.subtype === "thread_broadcast";
-  const textTooLarge = !broadcast && new TextEncoder().encode(event.text).length > 16 * 1024;
+  const textTooLarge = new TextEncoder().encode(event.text).length > 16 * 1024;
   const input: Input = {
     installationId: installation.id,
     generation: installation.generation,
     linkId: link?.id ?? crypto.randomUUID(),
-    ...(link ? {} : { discussion: true }),
     channelId: event.channel,
     threadTs: event.thread_ts,
     slackUserId: event.user,
     identity,
-    ...(broadcast ? { broadcast: true } : textTooLarge ? { textTooLarge: true } : { text: event.text }),
+    // The text stays in Slack until it is known whether this reply starts a discussion.
+    ...(link ? {} : { discussion: true }),
+    ...(broadcast ? { broadcast: true } : {}),
+    ...(link && !broadcast ? (textTooLarge ? { textTooLarge: true } : { text: event.text }) : {}),
   };
   const id = crypto.randomUUID();
   await env.DB.batch([
@@ -637,7 +639,8 @@ async function mentionSlackId(env: Env, installation: SlackInstallation, userId:
   return link && (await mentionMember(env, installation, link.slack_user_id, pageId)) ? link.slack_user_id : null;
 }
 
-async function broadcastReplyText(env: Env, installation: SlackInstallation, input: Input, messageTs: string) {
+/** Reads a reply whose text was not kept when it arrived. */
+async function slackReplyText(env: Env, installation: SlackInstallation, input: Input, messageTs: string) {
   let cursor: string | undefined;
   for (let page = 0; page < 3; page++) {
     let result: Awaited<ReturnType<typeof slackApi<"conversations.replies">>>;
@@ -678,7 +681,7 @@ async function replyContent(
   pageId: string,
 ) {
   if (!messageTs || !TS.test(messageTs)) throw new HttpError(422, "invalid_slack_timestamp", CONTENT_ERROR);
-  const text = input.broadcast ? await broadcastReplyText(env, installation, input, messageTs) : (input.text ?? "");
+  const text = input.textTooLarge ? "" : (input.text ?? (await slackReplyText(env, installation, input, messageTs)));
   if (input.textTooLarge || new TextEncoder().encode(text).length > 16 * 1024)
     throw new HttpError(413, "slack_comment_too_large", CONTENT_ERROR);
   const body = await slackReplyBody(text, (id) => mentionMember(env, installation, id, pageId));
@@ -841,8 +844,10 @@ export async function deliverSlackMutation(env: Env, receiptId: string, action: 
         : error instanceof HttpError && error.code === "slack_action_expired"
           ? EXPIRED_ACTION
           : DENIED;
+    // Members may delete a reply before it is read. Nobody needs a notice about that.
+    const deleted = !input.broadcast && error instanceof HttpError && error.code === "slack_broadcast_unavailable";
     // A reply that only might have started a discussion is dropped quietly, unless its text was the problem.
-    const silent = input.discussion && !contentError;
+    const silent = deleted || (input.discussion && !contentError);
     const installation = silent
       ? null
       : await env.DB.prepare(`SELECT workspace_id FROM slack_installations WHERE id = ?`)

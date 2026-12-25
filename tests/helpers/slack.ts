@@ -37,7 +37,8 @@ export async function mockSlack(input: RequestInfo | URL, init?: RequestInit) {
     });
   if (method === "users.conversations") return Response.json({ ok: true, channels: [] });
   if (method === "conversations.members") return Response.json({ ok: true, members: ["UOWNER", "UVIEWER"] });
-  if (method === "conversations.history") return Response.json({ ok: true, messages: slack.history });
+  if (["conversations.history", "conversations.replies"].includes(method))
+    return Response.json({ ok: true, messages: slack.history });
   if (method === "chat.postMessage")
     return Response.json({ ok: true, channel: payload.channel, ts: slack.history.at(-1)!.ts });
   if (method === "chat.update") return Response.json({ ok: true, channel: payload.channel, ts: payload.ts });
