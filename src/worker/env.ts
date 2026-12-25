@@ -68,6 +68,7 @@ export interface AppBindings {
   SLACK_CHANNEL_VALIDATION_ENABLED?: "true" | "false";
   SLACK_SHARE_REFRESH_ENABLED?: "true" | "false";
   SLACK_RICH_DIGESTS_ENABLED?: "true" | "false";
+  SLACK_WORK_OBJECTS_ENABLED?: "true" | "false";
   SLACK_DIGEST_DEFAULT_TIMEZONE?: string;
   OBSERVABILITY_PROBE_TOKEN?: string;
   COST_REPORTING_ENABLED?: "true" | "false";
@@ -147,6 +148,7 @@ declare global {
       | "SLACK_CHANNEL_VALIDATION_ENABLED"
       | "SLACK_SHARE_REFRESH_ENABLED"
       | "SLACK_RICH_DIGESTS_ENABLED"
+      | "SLACK_WORK_OBJECTS_ENABLED"
       | "SLACK_DIGEST_DEFAULT_TIMEZONE"
       | "PLATFORM"
       | "AUTH_MODE"

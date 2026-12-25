@@ -31,8 +31,10 @@ import { HttpError } from "./http";
 import { DeliveryInProgressError } from "./delivery-claim";
 import { publishSlackOutbox } from "./slack-outbox";
 import { pageCardBlocks, sharedPageBlocks } from "./slack-blocks";
+import { slackEntity, type SlackEntity, type SlackUserField } from "./slack-entity-metadata";
 import { pruneLinkedMessagesStatement, rememberLinkedMessage } from "./slack-linked-messages";
-import { slackPageCardWithAccess } from "./slack-page-card";
+import { slackPageCardWithAccess, slackPageUrl, slackPageWithAccess } from "./slack-page-card";
+import type { SlackRichText } from "./slack-rich-text";
 import { currentObservabilityContext, logger, recordMetric, traced } from "./observability";
 
 import {
@@ -99,6 +101,11 @@ export type SlackEventPayload = {
     channel_type?: unknown;
     source?: unknown;
     links?: Array<{ url?: unknown }>;
+    external_ref?: { id?: unknown };
+    trigger_id?: unknown;
+    cursor?: unknown;
+    limit?: unknown;
+    thread_root_id?: unknown;
   };
   is_ext_shared_channel?: unknown;
 };
@@ -118,15 +125,25 @@ export type SlackInteractionPayload = {
     selected_option?: { value?: unknown };
   }>;
   team?: { id?: unknown };
-  user?: { id?: unknown };
+  user?: { id?: unknown; team_id?: unknown };
   view?: {
     id?: unknown;
+    type?: unknown;
     hash?: unknown;
     private_metadata?: unknown;
     callback_id?: unknown;
     state?: { values?: unknown };
+    external_ref?: { id?: unknown };
+    external_id?: unknown;
+    thread_root_id?: unknown;
   };
-  container?: { channel_id?: unknown; message_ts?: unknown; app_unfurl_url?: unknown };
+  container?: {
+    type?: unknown;
+    channel_id?: unknown;
+    message_ts?: unknown;
+    app_unfurl_url?: unknown;
+    external_ref?: { id?: unknown };
+  };
   app_unfurl?: { app_unfurl_url?: unknown };
   value?: unknown;
   action_id?: unknown;
@@ -271,6 +288,22 @@ export type SlackUser = {
   profile?: { display_name?: string; real_name?: string };
 };
 
+/** One comment in the comments tab of a Work Object. Times are in seconds. */
+export type SlackEntityComment = {
+  id: string;
+  sender: SlackUserField;
+  timestamp: number;
+  comment: { blocks: SlackRichText };
+  can_edit?: boolean;
+  can_delete?: boolean;
+  can_reply?: boolean;
+  reply_count?: number;
+  reply_users?: SlackUserField[];
+  latest_reply_ts?: number;
+  last_edit_ts?: number;
+  thread_root_id?: string;
+};
+
 export type SlackApiContracts = {
   "chat.getPermalink": { input: { channel: string; message_ts: string }; output: { permalink: string } };
   "conversations.info": {
@@ -366,13 +399,29 @@ export type SlackApiContracts = {
     output: { channel: string; ts: string; message?: { ts?: string } };
   };
   "chat.unfurl": {
-    input: {
-      channel: string;
-      ts: string;
-      unfurls: Record<string, unknown>;
-      user_auth_required?: boolean;
-      user_auth_message?: string;
-    };
+    input: { channel: string; ts: string } & (
+      | { unfurls: Record<string, unknown>; user_auth_required?: boolean; user_auth_message?: string }
+      | { metadata: { entities: SlackEntity[] } }
+    );
+    output: Record<string, never>;
+  };
+  "entity.presentDetails": {
+    input: { trigger_id: string } & (
+      | { metadata: SlackEntity }
+      | { user_auth_required: true; user_auth_url: string }
+      | { error: { status: string; custom_title?: string; custom_message?: string } }
+    );
+    output: Record<string, never>;
+  };
+  "entity.presentComments": {
+    input: { trigger_id: string } & (
+      | { comments: SlackEntityComment[]; can_post_comment: boolean; delete_action_id?: string; cursor?: string }
+      | { user_auth_required: true; user_auth_url: string }
+    );
+    output: Record<string, never>;
+  };
+  "entity.acknowledgeCommentAction": {
+    input: { trigger_id: string; comment?: SlackEntityComment; error?: string };
     output: Record<string, never>;
   };
   "views.open": {
@@ -1915,6 +1964,54 @@ export async function slackApi<Method extends SlackApiMethod>(
   return body as SlackApiContracts[Method]["output"];
 }
 
+/** Slack's answers when it does not accept a Work Object. The same link can still have an ordinary preview. */
+const REJECTED_ENTITY = new Set([
+  "cannot_unfurl_url",
+  "feature_not_enabled",
+  "invalid_arguments",
+  "invalid_metadata",
+  "invalid_metadata_format",
+  "invalid_metadata_schema",
+  "missing_unfurls",
+]);
+
+export type SlackPreview = { url: string; blocks: unknown[]; entity?: SlackEntity | undefined };
+
+/**
+ * Shows previews under one message. Work Objects need a setting in the Slack app that NoteFlare cannot read, so
+ * when Slack turns one down, its page is shown as an ordinary card instead.
+ */
+export async function sendSlackPreviews(
+  env: Env,
+  installation: SlackInstallation,
+  message: { channel: string; ts: string },
+  previews: readonly SlackPreview[],
+  options: SlackApiOptions<"chat.unfurl"> = {},
+) {
+  let cards = previews;
+  const entities = previews.flatMap(({ entity }) => entity ?? []);
+  if (entities.length) {
+    try {
+      await slackApi(env, installation, "chat.unfurl", { ...message, metadata: { entities } }, options);
+      cards = previews.filter(({ entity }) => !entity);
+    } catch (error) {
+      if (!(definiteSlackRejection(error) && REJECTED_ENTITY.has(error.code))) throw error;
+      logger.warn("slack.work_object.rejected", "slack", "Slack did not accept a Work Object, so a card was sent.", {
+        installationId: installation.id,
+        code: error.code,
+      });
+    }
+  }
+  if (cards.length)
+    await slackApi(
+      env,
+      installation,
+      "chat.unfurl",
+      { ...message, unfurls: Object.fromEntries(cards.map(({ url, blocks }) => [url, { blocks }])) },
+      options,
+    );
+}
+
 export type VerifiedSlackIdentity = {
   installationGeneration: number;
   installationId: string;
@@ -2918,8 +3015,8 @@ export async function deliverSlackUnfurl(env: Env, unfurlId: string, outboxId: s
     await retireSlackUnfurl(env, unfurlId, "slack_identity_revoked", outboxId);
     return;
   }
-  const stored = JSON.parse(row.unfurls_json) as Record<string, unknown>;
-  const unfurls: Record<string, unknown> = {};
+  const stored = JSON.parse(row.unfurls_json) as Record<string, { blocks: unknown[] }>;
+  const previews: SlackPreview[] = [];
   for (const [url, value] of Object.entries(stored)) {
     if (env.SLACK_SHARE_REFRESH_ENABLED === "true") {
       // Tracked attachments are rendered and serialized through the refresh queue.
@@ -2938,8 +3035,11 @@ export async function deliverSlackUnfurl(env: Env, unfurlId: string, outboxId: s
       // Ignore a malformed stored URL rather than allowing one bad link to block the event.
     }
     if (!pageId) continue;
-    const access = await env.DB.prepare(
-      `SELECT s.visibility,
+    const { page, access: checked } = await slackPageWithAccess(
+      env,
+      { installationId: row.id, workspaceId: row.workspace_id, pageId },
+      env.DB.prepare(
+        `SELECT s.visibility,
               ${spaceVisibleSql("wm.role")} accessible,
               EXISTS (SELECT 1 FROM slack_channel_subscriptions subscription
                 WHERE subscription.installation_id = ? AND subscription.channel_id = ?
@@ -2951,15 +3051,21 @@ export async function deliverSlackUnfurl(env: Env, unfurlId: string, outboxId: s
          LEFT JOIN space_members sm ON sm.space_id = s.id AND sm.user_id = wm.user_id
         WHERE p.id = ? AND p.workspace_id = ?
           AND ${pageStateSql({ templates: "exclude" })}`,
-    )
-      .bind(row.id, row.channel_id, row.user_id, pageId, row.workspace_id)
-      .first<{ visibility: "workspace" | "private"; accessible: number; mapped: number }>();
+      ).bind(row.id, row.channel_id, row.user_id, pageId, row.workspace_id),
+    );
+    const access = checked as { visibility: "workspace" | "private"; accessible: number; mapped: number } | null;
     if (!access?.accessible || (access.visibility === "private" && !row.channel_id.startsWith("D") && !access.mapped)) {
       continue;
     }
-    unfurls[url] = value;
+    previews.push({
+      url,
+      blocks: value.blocks,
+      ...(page && env.SLACK_WORK_OBJECTS_ENABLED === "true"
+        ? { entity: slackEntity(page, { url: slackPageUrl(env, pageId), postedUrl: url }) }
+        : {}),
+    });
   }
-  if (Object.keys(unfurls).length) {
+  if (previews.length) {
     const claim = await claimSlackRows(env, "slack_unfurls", [unfurlId]);
     if (!claim.ids.length) {
       const live = await env.DB.prepare(
@@ -2971,13 +3077,9 @@ export async function deliverSlackUnfurl(env: Env, unfurlId: string, outboxId: s
       return;
     }
     try {
-      await slackApi(
-        env,
-        row,
-        "chat.unfurl",
-        { channel: row.channel_id, ts: row.message_ts, unfurls },
-        { beforeDispatch: slackAccessAuthorization(env, row, { userId: row.user_id }, row.created_at) },
-      );
+      await sendSlackPreviews(env, row, { channel: row.channel_id, ts: row.message_ts }, previews, {
+        beforeDispatch: slackAccessAuthorization(env, row, { userId: row.user_id }, row.created_at),
+      });
     } catch (error) {
       await releaseSlackClaims(env, "slack_unfurls", [unfurlId], claim.token);
       if (error instanceof SlackApiError && slackInstallationError(error))

@@ -164,7 +164,7 @@ function commentPlainText(value: unknown) {
   return parts.join(" ").replace(/\s+/g, " ").trim();
 }
 
-function commentMentionUserIds(value: unknown) {
+export function commentMentionUserIds(value: unknown) {
   const ids = new Set<string>();
   const visit = (node: unknown) => {
     if (!node || typeof node !== "object") return;
@@ -608,6 +608,8 @@ export async function updateComment(
   threadId: string,
   commentId: string,
   bodyValue: unknown,
+  /** Aborts the change if the person lost access in the meantime. */
+  guard?: D1PreparedStatement,
 ) {
   await threadRow(env, page, threadId);
   const existing = await env.DB.prepare(
@@ -625,6 +627,7 @@ export async function updateComment(
   const previousMentionIds = new Set(commentMentionUserIds(parseBody(existing.body_json)));
   const newMentionIds = commentMentionUserIds(body.body).filter((id) => !previousMentionIds.has(id));
   await env.DB.batch([
+    ...(guard ? [guard] : []),
     env.DB.prepare(`UPDATE comments SET body_json = ?, plain_text = ?, updated_at = ? WHERE id = ?`).bind(
       body.json,
       body.plainText,
@@ -666,6 +669,8 @@ export async function softDeleteComment(
   page: CommentPage,
   threadId: string,
   commentId: string,
+  /** Aborts the change if the person lost access in the meantime. */
+  guard?: D1PreparedStatement,
 ) {
   await threadRow(env, page, threadId);
   const existing = await env.DB.prepare(`SELECT user_id, deleted_at FROM comments WHERE id = ? AND thread_id = ?`)
@@ -677,6 +682,7 @@ export async function softDeleteComment(
   }
   const timestamp = existing.deleted_at ?? Date.now();
   await env.DB.batch([
+    ...(guard ? [guard] : []),
     env.DB.prepare(
       `UPDATE comments SET body_json = 'null', plain_text = '', deleted_at = COALESCE(deleted_at, ?), updated_at = ?
         WHERE id = ?`,
@@ -867,6 +873,11 @@ export async function migrateLegacyComments(env: Env, page: CommentPage) {
     );
 }
 
+/** The comment that an operation creates. Its caller can look for it in the returned thread. */
+export async function operationCommentId(userId: string, operationId: string) {
+  return `comment-${await sha256Hex(`${userId}:${operationId}`)}`;
+}
+
 /** A lost response can be retried explicitly without creating another comment or external fanout. */
 export async function commentOperation(
   env: Env,
@@ -908,13 +919,13 @@ export async function commentOperation(
   };
   const previous = await read();
   if (previous) return previous;
-  const identity = await sha256Hex(`${member.user.id}:${operationId}`),
-    targetThread = threadId ?? `thread-${identity}`;
+  const commentId = await operationCommentId(member.user.id, operationId);
+  const targetThread = threadId ?? commentId.replace("comment-", "thread-");
   const receipt = env.DB.prepare(
     "INSERT INTO comment_operations(user_id,operation_id,page_id,content_epoch,thread_id,request_hash) VALUES(?,?,?,?,?,?)",
   ).bind(member.user.id, operationId, page.id, page.content_epoch, targetThread, hash);
   try {
-    return await create({ threadId: targetThread, commentId: `comment-${identity}`, receipt });
+    return await create({ threadId: targetThread, commentId, receipt });
   } catch (error) {
     const committed = await read();
     if (committed) return committed;

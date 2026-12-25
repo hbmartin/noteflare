@@ -381,6 +381,25 @@ someone without a connected account posts a NoteFlare page link, Slack privately
 week. The invitation reads the same whether or not the page exists, and is not sent to guests, bots, or people in
 channels shared with another organization.
 
+### Tasks and pages as Slack Work Objects
+
+With `SLACK_WORK_OBJECTS_ENABLED` on, a page link becomes a
+[Slack Work Object](https://docs.slack.dev/messaging/work-objects-implementation). Selecting its preview opens a panel
+with the page's details and comments. The Slack app needs **Work Object Previews** turned on, which the manifest from
+Slack Settings does. No new permission is needed. If Slack does not accept a Work Object, the ordinary preview is sent
+and `slack.work_object.rejected` is logged.
+
+- NoteFlare checks the viewer's connected account and page access each time Slack asks for the panel. A page they cannot
+  open and a page that does not exist give the same answer. Slack may show a panel again for up to ten minutes without
+  asking.
+- People who can edit a task can change its title, status, assignee and due date. If someone else changed the same field
+  in the meantime, the form names their value and asks before replacing it. Changes to other fields are kept.
+- The Comments tab shows open discussions, newest first. Members can comment, reply, and edit or delete their own
+  comments. A comment with formatting that Slack cannot show can be edited only in NoteFlare. Resolved discussions stay
+  in NoteFlare.
+- A person mentioned in Slack is notified if they have connected their account and can open the page. Otherwise the
+  comment says “@Slack member.”
+
 ### Live tables in Slack
 
 Editors of a table can choose **Post to Slack** on a saved view that is not personal. The channel must be mapped to the

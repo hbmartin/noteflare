@@ -105,6 +105,7 @@ const features = {
   forms: "FORMS_ENABLED",
   tables: "TABLE_AUTHORITY_ENABLED",
   costs: "COST_REPORTING_ENABLED",
+  "slack-work-objects": "SLACK_WORK_OBJECTS_ENABLED",
 };
 const publicFlags = new Set([
   features.images,

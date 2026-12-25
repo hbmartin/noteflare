@@ -78,6 +78,93 @@ export async function slackPageCardWithAccess(
   return { card: row ? cardFrom(row) : null, access: checked!.results[0] ?? null };
 }
 
+/** What a Work Object shows about a page beyond its preview card. */
+export type SlackPageDetails = {
+  pageId: string;
+  createdAt: number;
+  /** When the page, or its row in a task list, last changed. */
+  changedAt: number;
+  creatorName: string | null;
+  creatorSlackId: string | null;
+  editorSlackId: string | null;
+  assigneeSlackId: string | null;
+  comments: { count: number; latestAt: number | null };
+  task: { rowId: string; listId: string } | null;
+};
+
+type DetailsRow = {
+  id: string;
+  created_at: number;
+  updated_at: number;
+  creator_name: string | null;
+  creator_slack_id: string | null;
+  editor_slack_id: string | null;
+  assignee_slack_id: string | null;
+  comment_count: number;
+  comment_latest: number | null;
+  row_id: string | null;
+  row_updated_at: number | null;
+  list_id: string | null;
+};
+
+const slackIdSql = (user: string) =>
+  `(SELECT link.slack_user_id FROM slack_authorized_user_links link WHERE link.installation_id = ?1 AND link.user_id = ${user})`;
+/** Counts what the Comments tab lists: comments in open discussions. */
+const openCommentsSql = (value: string) =>
+  `(SELECT ${value} FROM comments c JOIN comment_threads thread ON thread.id = c.thread_id
+      WHERE thread.page_id = p.id AND thread.resolved_at IS NULL AND c.deleted_at IS NULL)`;
+
+function detailsStatement(env: Env, installationId: string, workspaceId: string, pageId: string) {
+  return env.DB.prepare(
+    `SELECT p.id, p.created_at, p.updated_at, creator.name creator_name,
+        ${slackIdSql("p.created_by")} creator_slack_id, ${slackIdSql("p.updated_by")} editor_slack_id,
+        ${slackIdSql("assigned.text_value")} assignee_slack_id,
+        ${openCommentsSql("count(*)")} comment_count, ${openCommentsSql("max(c.created_at)")} comment_latest,
+        task_row.id row_id, task_row.updated_at row_updated_at, task_list.id list_id
+       FROM pages p LEFT JOIN user creator ON creator.id = p.created_by
+       LEFT JOIN table_row_pages detail ON detail.page_id = p.id
+       LEFT JOIN table_rows task_row ON task_row.id = detail.row_id
+       LEFT JOIN pages task_list ON task_list.id = task_row.page_id AND task_list.is_task_list = 1
+        AND task_list.space_id = p.space_id
+       LEFT JOIN table_cells assigned ON assigned.row_id = task_row.id AND assigned.column_id = task_list.id || '-assignee'
+      WHERE p.id = ?2 AND p.workspace_id = ?3`,
+  ).bind(installationId, pageId, workspaceId);
+}
+
+function detailsFrom(row: DetailsRow): SlackPageDetails {
+  const task = row.row_id && row.list_id ? { rowId: row.row_id, listId: row.list_id } : null;
+  return {
+    pageId: row.id,
+    createdAt: row.created_at,
+    changedAt: Math.max(row.updated_at, (task && row.row_updated_at) || 0),
+    creatorName: row.creator_name,
+    creatorSlackId: row.creator_slack_id,
+    editorSlackId: row.editor_slack_id,
+    assigneeSlackId: row.assignee_slack_id,
+    comments: { count: row.comment_count, latestAt: row.comment_latest },
+    task,
+  };
+}
+
+/** Loads the card, the Work Object details and the caller's access check from the same moment. */
+export async function slackPageWithAccess(
+  env: Env,
+  target: { installationId: string; workspaceId: string; pageId: string },
+  access: D1PreparedStatement,
+): Promise<{ page: { card: SlackPageCard; details: SlackPageDetails } | null; access: unknown }> {
+  const [card, details, checked] = await env.DB.batch<unknown>([
+    cardStatement(env, target.workspaceId, target.pageId),
+    detailsStatement(env, target.installationId, target.workspaceId, target.pageId),
+    access,
+  ]);
+  const cardRow = card!.results[0] as CardRow | undefined;
+  const detailsRow = details!.results[0] as DetailsRow | undefined;
+  return {
+    page: cardRow && detailsRow ? { card: cardFrom(cardRow), details: detailsFrom(detailsRow) } : null,
+    access: checked!.results[0] ?? null,
+  };
+}
+
 export function slackPageUrl(env: Env, pageId: string) {
   return `${new URL(env.BETTER_AUTH_URL).origin}/?page=${encodeURIComponent(pageId)}`;
 }

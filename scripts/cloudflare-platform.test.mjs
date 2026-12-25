@@ -300,7 +300,7 @@ describe("Cloudflare platform provisioning", () => {
         FORMS_DAILY_LIMIT: "22",
         CANONICAL_REDIRECTS_ENABLED: "false",
       },
-      enable: parseActivation("--enable= semantic, ,costs, semantic "),
+      enable: parseActivation("--enable= semantic, ,costs, semantic, slack-work-objects "),
     });
     expect(stage.application.vars).toMatchObject({
       AUTH_MODE: "access_required",
@@ -310,6 +310,7 @@ describe("Cloudflare platform provisioning", () => {
       BETTER_AUTH_URL: platformProfile("staging").appOrigin,
       SEMANTIC_SEARCH_ENABLED: "true",
       COST_REPORTING_ENABLED: "true",
+      SLACK_WORK_OBJECTS_ENABLED: "true",
       FORMS_ENABLED: "false",
       CANONICAL_REDIRECTS_ENABLED: "false",
     });
@@ -319,6 +320,7 @@ describe("Cloudflare platform provisioning", () => {
       COST_REPORTING_ENABLED: "true",
       CANONICAL_REDIRECTS_ENABLED: "false",
     });
+    expect(stage.publicWorker.vars).not.toHaveProperty("SLACK_WORK_OBJECTS_ENABLED");
     // Without redirects, workers.dev would serve the Workers outside the zone's edge rules.
     expect([stage.application.workers_dev, stage.publicWorker.workers_dev]).toEqual([false, false]);
     for (const worker of ["application", "publicWorker"]) {
