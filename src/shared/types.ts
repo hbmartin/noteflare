@@ -74,6 +74,8 @@ export type ClientMemberContext = Omit<MemberContext, "session"> & {
     expandedEmbeds: boolean;
     offlineEditing?: boolean;
     workspaceActivity?: boolean;
+    /** This installation has a Slack app. The workspace may still have to connect to it. */
+    slack?: boolean;
     blockLinks?: boolean;
     liveDiagramEmbeds?: boolean;
     editorBlocksV2?: boolean;
@@ -289,6 +291,8 @@ export type SlackChannelSubscription = {
   validationError?: string | null;
   botIsMember?: boolean | null;
   mirrorEnabled?: boolean;
+  /** Replies under a link to one page start a comment thread there. */
+  discussionsEnabled?: boolean;
   blockedDeliveries?: number;
   waitingDeliveries?: number;
   failedDeliveries?: number;
@@ -336,6 +340,21 @@ export type SlackStatus = {
     required: boolean;
     available: boolean;
   };
+};
+
+/** One saved view shown in a Slack channel. */
+export type SlackTablePost = {
+  id: string;
+  viewId: string;
+  channelName: string;
+  state: "posting" | "live" | "stopping" | "failed";
+  problem: string | null;
+  canStop: boolean;
+};
+export type SlackTables = {
+  status: "unavailable" | "disconnected" | "ready";
+  channels: Array<{ id: string; name: string }>;
+  posts: SlackTablePost[];
 };
 
 export type SlackCleanupHealth = {

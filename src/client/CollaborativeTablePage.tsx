@@ -1,4 +1,5 @@
 import { FormsControl } from "./FormsControl";
+import { SlackTableControl } from "./SlackTableControl";
 import {
   captureTableViewSubmission,
   acknowledgeTableViewSubmission,
@@ -1472,6 +1473,9 @@ export function CollaborativeTablePage({
         )}
         {member.role === "owner" && !page.taskList && !embedded && (
           <FormsControl pageId={page.id} title={page.title} columns={data.columns} />
+        )}
+        {member.features?.slack && !embedded && !queryBase && (
+          <SlackTableControl pageId={page.id} canPost={data.canEdit !== false} view={data.view} views={data.views} />
         )}
         <div className="table-toolbar">
           <select

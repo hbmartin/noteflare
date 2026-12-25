@@ -31,6 +31,7 @@ import { HttpError } from "./http";
 import { DeliveryInProgressError } from "./delivery-claim";
 import { publishSlackOutbox } from "./slack-outbox";
 import { pageCardBlocks, sharedPageBlocks } from "./slack-blocks";
+import { pruneLinkedMessagesStatement, rememberLinkedMessage } from "./slack-linked-messages";
 import { slackPageCardWithAccess } from "./slack-page-card";
 import { currentObservabilityContext, logger, recordMetric, traced } from "./observability";
 
@@ -308,6 +309,10 @@ export type SlackApiContracts = {
     input: { files: Array<{ id: string; title: string }> };
     output: { files: Array<{ id: string; title?: string }> };
   };
+  "users.conversations": {
+    input: { user: string; types: string; exclude_archived: boolean; limit: number; cursor?: string };
+    output: { channels: Array<{ id: string }>; response_metadata?: { next_cursor?: string } };
+  };
   "conversations.members": {
     input: { channel: string; cursor?: string; limit: number };
     output: { members: string[]; response_metadata?: { next_cursor?: string } };
@@ -411,6 +416,7 @@ const SLACK_READ_METHODS = new Set<SlackApiMethod>([
   "conversations.members",
   "conversations.history",
   "conversations.replies",
+  "users.conversations",
   "users.info",
 ]);
 
@@ -932,6 +938,7 @@ export async function listSlackChannelSubscriptions(
             subscription.digest_time,subscription.digest_timezone,subscription.digest_open_work,subscription.digest_not_before,
             subscription.channel_type, subscription.validation_state, subscription.validated_at,
             subscription.validation_error, subscription.bot_is_member, subscription.mirror_enabled,
+            subscription.discussions_enabled,
             subscription.muted_at, subscription.snoozed_until,
             subscription.notification_blocked_at, subscription.notification_error, subscription.controls_error,
             (SELECT COUNT(*) FROM slack_thread_deliveries d JOIN slack_thread_links l ON l.id=d.link_id
@@ -977,6 +984,7 @@ export async function listSlackChannelSubscriptions(
       validation_error: string | null;
       bot_is_member: number | null;
       mirror_enabled: number;
+      discussions_enabled: number;
       blocked_deliveries: number;
       waiting_deliveries: number;
       failed_deliveries: number;
@@ -1014,6 +1022,7 @@ export async function listSlackChannelSubscriptions(
     validationError: row.validation_error,
     botIsMember: row.bot_is_member === null ? null : Boolean(row.bot_is_member),
     mirrorEnabled: Boolean(row.mirror_enabled),
+    discussionsEnabled: Boolean(row.discussions_enabled),
     blockedDeliveries: row.blocked_deliveries,
     waitingDeliveries: row.waiting_deliveries,
     failedDeliveries: row.failed_deliveries,
@@ -2509,6 +2518,7 @@ export async function handleSlackEvent(env: Env, payload: SlackEventPayload) {
   const member = await linkedMember(env, payload.team_id, payload.event.user);
   const installation = await activeInstallation(env, payload.team_id);
   if (!installation) return { ok: true };
+  await rememberLinkedMessage(env, installation.id, payload.event.channel, payload.event.message_ts);
   if (!member) {
     if (payload.is_ext_shared_channel !== true)
       await queueSlackConnectPrompt(env, installation, {
@@ -2992,6 +3002,7 @@ export async function pruneSlackSecurityRecords(env: Env, timestamp = Date.now()
     env.DB.prepare(`DELETE FROM slack_oauth_states WHERE expires_at < ?`).bind(timestamp),
     env.DB.prepare(`DELETE FROM slack_request_replays WHERE expires_at < ?`).bind(timestamp),
     env.DB.prepare(`DELETE FROM slack_primary_factor_proofs WHERE expires_at < ?`).bind(timestamp),
+    pruneLinkedMessagesStatement(env, timestamp),
   ]);
 }
 

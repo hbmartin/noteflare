@@ -116,6 +116,10 @@ const PROJECTION_INSERT_SQL = {
 
 const COMPUTED_DELETE_SQL =
   "DELETE FROM table_computed_cells WHERE row_id IN (SELECT value FROM json_each(?)) AND row_id IN (SELECT id FROM table_rows WHERE page_id=?)";
+// A trigger queues this row for the first change since a posted table was last refreshed.
+const OUTDATED_SLACK_TABLE_SQL = `SELECT 1 FROM slack_posts post
+  JOIN outbox ON outbox.id = 'outbox:slack-post:' || post.id || ':' || (post.shown_revision + 1)
+  WHERE post.page_id = ? AND post.kind = 'table' AND post.state = 'sent' AND outbox.enqueued_at IS NULL LIMIT 1`;
 type Prerequisite = { table: string; columns: string[]; binds: ProjectionStatement["binds"] };
 type PendingEvent = {
   revision: number;
@@ -3792,7 +3796,7 @@ export class TableAuthority extends DurableObject<Env> {
     const meta = this.meta();
     const nextRevision = (column: string) => (repairRevision === undefined ? "?" : `max(${column},?)`);
     try {
-      await this.env.DB.batch([
+      const results = await this.env.DB.batch([
         this.projectionGuard(repairRevision),
         this.env.DB.prepare("INSERT OR REPLACE INTO table_projection_context VALUES(?,?)").bind(
           meta.pageId,
@@ -3814,11 +3818,22 @@ export class TableAuthority extends DurableObject<Env> {
           : []),
         this.env.DB.prepare("DELETE FROM table_publication_guards WHERE page_id=?").bind(meta.pageId),
         this.env.DB.prepare("DELETE FROM table_projection_context WHERE page_id=?").bind(meta.pageId),
+        this.env.DB.prepare(OUTDATED_SLACK_TABLE_SQL).bind(meta.pageId),
       ]);
+      // The new revision made a table posted in Slack out of date. Nothing else may happen here to send it.
+      if (results.at(-1)!.results.length) this.ctx.waitUntil(this.sweepOutbox());
     } catch (error) {
       await this.classifyProjectionFailure(error, repairRevision);
     }
     this.requireActive();
+  }
+  private async sweepOutbox() {
+    try {
+      await this.env.DELIVERY_QUEUE.send({ sweep: true });
+    } catch (error) {
+      // The scheduled sweep picks the work up later.
+      logger.warn("table.outbox_sweep.enqueue_failed", "tables", "Could not request an outbox sweep.", {}, error);
+    }
   }
   /** Guard recovery upserts and their foreign keys inside the same D1 transaction. */
   private async applyOwnedProjection(

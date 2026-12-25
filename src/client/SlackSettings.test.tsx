@@ -382,6 +382,7 @@ describe("SlackSettings", () => {
 describe("Slack thread mirror controls", () => {
   function setupMirror(identity = "verified", mirrorEnabled = false, blockedDeliveries = 0) {
     let enabled = mirrorEnabled;
+    let discussionsEnabled = false;
     let mutedAt: number | null = null;
     let snoozedUntil: number | null = null;
     vi.mocked(api).mockImplementation(async (path, init) => {
@@ -405,6 +406,10 @@ describe("Slack thread mirror controls", () => {
         enabled = (JSON.parse(String(init.body)) as { mirrorEnabled: boolean }).mirrorEnabled;
         return {};
       }
+      if (path === "/api/slack/channels/mapping/discussions" && init?.method === "PATCH") {
+        ({ discussionsEnabled } = JSON.parse(String(init.body)) as { discussionsEnabled: boolean });
+        return {};
+      }
       if (path === "/api/slack/channels/mapping/pause" && init?.method === "PATCH") {
         const input = JSON.parse(String(init.body)) as { mode: string; hours?: number };
         mutedAt = input.mode === "mute" ? Date.now() : null;
@@ -423,6 +428,7 @@ describe("Slack thread mirror controls", () => {
               eventTypes: ["reply"],
               cadence: "immediate",
               mirrorEnabled: enabled,
+              discussionsEnabled,
               blockedDeliveries,
               mutedAt,
               snoozedUntil,
@@ -450,6 +456,27 @@ describe("Slack thread mirror controls", () => {
         expect.objectContaining({ method: "PATCH", body: JSON.stringify({ mirrorEnabled: false }) }),
       ),
     );
+  });
+  it("lets the owner save replies under links once the channel is mirrored", async () => {
+    setupMirror();
+    render(<SlackSettings owner spaces={[space]} pages={[page]} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Validate and enable mirror for #product" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Save replies under links in #product" }));
+    expect(await screen.findByText("Replies under a page link are saved as comments on that page.")).toBeVisible();
+    expect(api).toHaveBeenCalledWith(
+      "/api/slack/channels/mapping/discussions",
+      expect.objectContaining({ method: "PATCH", body: JSON.stringify({ discussionsEnabled: true }) }),
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Stop saving replies under links in #product" }));
+    expect(
+      await screen.findByText("Replies under new page links stay in Slack. Threads that already started keep syncing."),
+    ).toBeVisible();
+  });
+  it("offers no reply saving in a channel without mirroring", async () => {
+    setupMirror();
+    render(<SlackSettings owner spaces={[space]} pages={[page]} />);
+    await screen.findByRole("button", { name: "Validate and enable mirror for #product" });
+    expect(screen.queryByRole("button", { name: /replies under links/ })).not.toBeInTheDocument();
   });
   it("keeps enabling disabled for unlinked identities", async () => {
     setupMirror("unlinked");

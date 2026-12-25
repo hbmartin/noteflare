@@ -192,6 +192,34 @@ export function threadRootBlocks(input: {
   ];
 }
 
+/** The one reply that tells people their thread is saved, and lets them resolve it. */
+export function discussionNotice(input: { title: string; url: string; linkId: string; resolved: boolean }) {
+  const page = digestLink(input.url, input.title);
+  const text = input.resolved
+    ? `This thread is resolved on ${page}. New replies are still saved there.`
+    : `Replies in this thread are saved as comments on ${page}. Comments added there appear here too.`;
+  return {
+    text,
+    blocks: [
+      { type: "section", text: { type: "mrkdwn", verbatim: true, text } },
+      {
+        type: "context",
+        elements: [plain("Only replies from people who have connected their NoteFlare account are saved.")],
+      },
+      {
+        type: "actions",
+        elements: [
+          button(
+            input.resolved ? "noteflare_thread_reopen" : "noteflare_thread_resolve",
+            input.resolved ? "Reopen" : "Resolve",
+            input.linkId,
+          ),
+        ],
+      },
+    ],
+  };
+}
+
 export type SlackPageCard = {
   title: string;
   kind: string;
@@ -205,8 +233,9 @@ export type SlackPageCard = {
 const PAGE_KIND_LABELS: Record<string, string> = { document: "Document", table: "Table", diagram: "Diagram" };
 
 /** Slack renders the date in each viewer's own time zone. */
-function slackDate(milliseconds: number) {
-  return `<!date^${Math.floor(milliseconds / 1000)}^{date_short_pretty}|${new Date(milliseconds).toISOString().slice(0, 10)}>`;
+/** A date each reader sees in their own timezone. */
+export function slackDate(milliseconds: number, precision: "date" | "time" = "date") {
+  return `<!date^${Math.floor(milliseconds / 1000)}^{date_short_pretty}${precision === "time" ? " at {time}" : ""}|${new Date(milliseconds).toISOString().slice(0, 10)}>`;
 }
 
 /** The one preview of a NoteFlare page in Slack: link previews, refreshed previews and shared posts. */

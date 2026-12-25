@@ -56,9 +56,10 @@ import { channelDirectory, syncRound2Configuration, revalidateMappings } from ".
 import { acceptSlackProductInteraction, openSlackProduct } from "./slack-product";
 import { authorizeSlackCaptureJobRetry } from "./slack-capture";
 import { taskListStatements, listTasks, mutateTask, requireTaskProjectionReady, taskAssignees } from "./tasks";
-import { acceptSlackReply, acceptSlackThreadAction, setSlackMirror } from "./slack-threads";
+import { acceptSlackReply, acceptSlackThreadAction, setSlackDiscussions, setSlackMirror } from "./slack-threads";
 import { acceptSlackDmInteraction } from "./slack-dm-actions";
 import { acceptSlackPostInteraction } from "./slack-posts";
+import { postSlackTable, slackTables, stopSlackTable } from "./slack-tables";
 import { acceptSlackWorkspaceInteraction, openSlackSearch, purgeExpiredSlackSearchSessions } from "./slack-workspace";
 import {
   editableSpaceForMember,
@@ -1695,6 +1696,7 @@ app.get("/api/me", async (c) => {
       tableTimeline: c.env.TABLE_TIMELINE_ENABLED === "true",
       diffDigests: c.env.DIFF_DIGESTS_ENABLED === "true",
       workspaceActivity: c.env.WORKSPACE_ACTIVITY_ENABLED === "true",
+      slack: slackConfigurationStatus(c.env).available,
     },
   };
   return c.json(context);
@@ -3397,6 +3399,43 @@ app.patch("/api/slack/channels/:id/mirror", async (c) => {
   return c.json({
     subscription: (await listSlackChannelSubscriptions(c.env, member)).find((s) => s.id === c.req.param("id")),
   });
+});
+
+app.patch("/api/slack/channels/:id/discussions", async (c) => {
+  const member = await requireMember(c.req.raw, c.env);
+  requireOwner(member);
+  const body = await jsonBody(c.req.raw);
+  if (typeof body.discussionsEnabled !== "boolean")
+    throw new HttpError(422, "invalid_slack_discussions", "Choose whether replies start comment threads.");
+  await setSlackDiscussions(c.env, member, c.req.param("id"), body.discussionsEnabled);
+  return c.json({
+    subscription: (await listSlackChannelSubscriptions(c.env, member)).find((s) => s.id === c.req.param("id")),
+  });
+});
+
+app.get("/api/pages/:id/slack-tables", async (c) => {
+  const member = await requireMember(c.req.raw, c.env);
+  c.header("Cache-Control", "private, no-store");
+  return c.json(await slackTables(c.env, member, c.req.param("id")));
+});
+
+app.post("/api/pages/:id/slack-tables", async (c) => {
+  const member = await requireMember(c.req.raw, c.env);
+  const body = await jsonBody(c.req.raw);
+  await postSlackTable(c.env, member, c.req.param("id"), {
+    id: body.id,
+    viewId: body.viewId,
+    channelId: body.channelId,
+  });
+  backgroundUsage(c.executionCtx, c.env, "outbox.sweep", {}, sweepOutbox);
+  return c.json(await slackTables(c.env, member, c.req.param("id")), 202);
+});
+
+app.delete("/api/pages/:id/slack-tables/:postId", async (c) => {
+  const member = await requireMember(c.req.raw, c.env);
+  await stopSlackTable(c.env, member, c.req.param("id"), c.req.param("postId"));
+  backgroundUsage(c.executionCtx, c.env, "outbox.sweep", {}, sweepOutbox);
+  return c.json(await slackTables(c.env, member, c.req.param("id")), 202);
 });
 
 app.patch("/api/slack/channels/:id/pause", async (c) => {
