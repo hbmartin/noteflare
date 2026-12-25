@@ -613,7 +613,9 @@ describe("Snooze", () => {
     await press(id, "snooze", { choice: "hour", at: slackTime() });
     // The snooze is handled first, and the reply again after it.
     await env.DB.prepare(`UPDATE outbox SET enqueued_at = NULL WHERE topic = 'slack_dm_action'`).run();
+    slack.calls = [];
     await deliver("slack_dm_action", runtime(), "DESC");
+    expect(sent("chat.update")).toHaveLength(2);
     expect(await comments()).toHaveLength(2);
     expect(await readAt(id)).toBeNull();
     await wake();
