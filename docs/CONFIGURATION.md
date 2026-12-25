@@ -374,9 +374,11 @@ message shows the comment it is about and offers only what that member can do at
 and runs once from the `slack_dm_action` topic. It works only for the recipient, rechecks their Slack identity and page
 access in the transaction that makes the change, and is dropped after ten minutes. The message then updates to show the
 result; if the member has lost access, its text is removed. **Snooze** sends the message again after an hour, at 9:00 the
-next morning, or at 9:00 on the next Monday, in the time zone from the member's notification preferences. A snoozed
-message is not sent if the notification was read, the thread or task was finished, access was lost, or Slack messages
-were turned off in the meantime.
+next morning, or at 9:00 on the next Monday, in the time zone from the member's notification preferences. The last choice
+counts, and it counts from the press. A snoozed message is not sent if, after the press, the notification was read, the
+thread or task was finished, the date reminder was removed or moved, access was lost, or Slack messages were turned off.
+Changing from immediate messages to a digest does not cancel it. If Slack cannot update a message after a press, the
+update is retried with other Slack work for up to 24 hours.
 
 Captured threads use Slack display names and the capturing member's time zone. NoteFlare reads up to 50 profiles per
 capture through `users:read`; any it cannot read appear as “Slack member.”

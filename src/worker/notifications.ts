@@ -804,27 +804,46 @@ export async function deliverNotification(env: Env, notificationId: string, outb
     }
   }
   if (slackMode(row) === "immediate") {
-    const message = await personalSlackMessage(env, row, copy);
-    if (message && !(await deliverPersonalSlack(env, row, outboxId, message))) deferred = true;
+    if (!(await deliverPersonalSlack(env, row, outboxId, () => personalSlackMessage(env, row, copy)))) deferred = true;
   }
   // Another consumer holds a live claim; let the queue redeliver once it settles or goes stale.
   if (deferred) throw new DeliveryInProgressError();
 }
 
-/** Returns false while another consumer holds this delivery. */
+/**
+ * Sends the message that `read` returns, unless it returns null. The message is read again just before Slack
+ * receives it, so text that the member can no longer see is not sent. Returns false while another consumer
+ * holds this delivery.
+ */
 async function deliverPersonalSlack(
   env: Env,
   row: DeliveryRow,
   outboxId: string,
-  message: { text: string; blocks: unknown[] },
+  read: () => Promise<{ text: string; blocks: unknown[] } | null>,
 ) {
+  const message = await read();
+  if (!message) return true;
   const claim = await claimDelivery(env, outboxId, "slack");
   if (claim.state !== "claimed") return claim.state === "settled";
+  let withdrawn = false;
   try {
-    const sent = await sendPersonalSlackNotification(env, row.user_id, row.workspace_id, message.text, row.page_id, {
-      escaped: true,
-      blocks: message.blocks,
-    });
+    const sent = await sendPersonalSlackNotification(
+      env,
+      row.user_id,
+      row.workspace_id,
+      message.text,
+      row.page_id,
+      { escaped: true, blocks: message.blocks },
+      {
+        current: async () => {
+          const current = await read();
+          withdrawn = !current;
+          if (!current)
+            throw new HttpError(404, "notification_unavailable", "This notification is no longer available.");
+          return { text: current.text, blocks: current.blocks };
+        },
+      },
+    );
     if (!sent) await finishClaimedDelivery(env, outboxId, "slack", claim.token, "failed", "unavailable");
     else if ((await finishClaimedDelivery(env, outboxId, "slack", claim.token, "sent")).meta.changes)
       await env.DB.prepare(`UPDATE notifications SET slack_at = COALESCE(slack_at, ?) WHERE id = ?`)
@@ -837,29 +856,71 @@ async function deliverPersonalSlack(
       "slack",
       claim.token,
       "failed",
-      safeTelemetryErrorMessage(error, "Slack delivery failed."),
+      withdrawn ? "unavailable" : safeTelemetryErrorMessage(error, "Slack delivery failed."),
     );
-    throw error;
+    if (!withdrawn) throw error;
   }
   return true;
 }
 
-export function snoozeOutboxId(notificationId: string) {
+export type SnoozePayload = { notificationId: string; wakeAt: number; snoozedAt: number };
+
+function snoozeOutboxPrefix(notificationId: string) {
   return `outbox:slack-snooze:${notificationId}`;
 }
 
-export type SnoozePayload = { notificationId: string; wakeAt: number };
+/** Schedules one snooze. Each press has its own row, so a late delivery of an older press replaces nothing. */
+export function snoozeStatement(env: Env, workspaceId: string, receiptId: string, payload: SnoozePayload) {
+  return env.DB.prepare(
+    `INSERT OR IGNORE INTO outbox (id, workspace_id, topic, payload_json, available_at, created_at)
+      VALUES (?, ?, 'slack_notification_snooze', ?, ?, ?)`,
+  ).bind(
+    `${snoozeOutboxPrefix(payload.notificationId)}:${receiptId}`,
+    workspaceId,
+    JSON.stringify(payload),
+    payload.wakeAt,
+    Date.now(),
+  );
+}
+
+/** The snooze the member chose last, whichever order the presses were processed in. */
+export async function latestSnooze(env: Env, notificationId: string) {
+  const prefix = snoozeOutboxPrefix(notificationId);
+  // The first release saved one row per notification, without the time of the press.
+  return env.DB.prepare(
+    `SELECT id, json_extract(payload_json, '$.wakeAt') wakeAt,
+        coalesce(json_extract(payload_json, '$.snoozedAt'), created_at) snoozedAt
+       FROM outbox WHERE id >= ? AND id < ? AND json_extract(payload_json, '$.notificationId') = ?
+      ORDER BY snoozedAt DESC, id DESC LIMIT 1`,
+  )
+    .bind(prefix, `${prefix};`, notificationId)
+    .first<{ id: string; wakeAt: number; snoozedAt: number }>();
+}
 
 /** Sends a snoozed notification again, unless there is nothing left to do or the member can no longer see it. */
 export async function deliverSnoozedNotification(env: Env, outboxId: string, payload: Record<string, unknown>) {
-  if (typeof payload.notificationId !== "string" || typeof payload.wakeAt !== "number") return;
-  // A later snooze reuses this outbox row. Its own enqueue delivers the message at the new time.
-  if (payload.wakeAt > Date.now()) return;
-  const row = await notificationForDelivery(env, payload.notificationId);
-  if (!row || row.read_at !== null || row.archived_at !== null || slackMode(row) === "off") return;
-  const message = await personalSlackMessage(env, row, notificationCopy(row), { status: "You snoozed this message." });
-  if (!message || message.settled) return;
-  if (!(await deliverPersonalSlack(env, row, outboxId, message))) throw new DeliveryInProgressError();
+  const { notificationId, wakeAt } = payload;
+  if (typeof notificationId !== "string" || typeof wakeAt !== "number" || wakeAt > Date.now()) return;
+  const row = await notificationForDelivery(env, notificationId);
+  // The member asked for this message, so a later change from immediate messages to a digest does not cancel it.
+  if (!row || slackMode(row) === "off") return;
+  const sent = await deliverPersonalSlack(env, row, outboxId, async () => {
+    const [snooze, state] = await Promise.all([
+      latestSnooze(env, notificationId),
+      env.DB.prepare(
+        `SELECT max(coalesce(read_at, 0), coalesce(archived_at, 0)) handled_at FROM notifications WHERE id = ?`,
+      )
+        .bind(notificationId)
+        .first<{ handled_at: number }>(),
+    ]);
+    // A message that was already read can still be snoozed. Reading it afterwards cancels the reminder.
+    if (snooze?.id !== outboxId || !state || state.handled_at > snooze.snoozedAt) return null;
+    const message = await personalSlackMessage(env, row, notificationCopy(row), {
+      status: "You snoozed this message.",
+    });
+    return message?.settled ? null : message;
+  });
+  if (!sent) throw new DeliveryInProgressError();
 }
 
 // Reserve refresh, recovery, finalization and cleanup costs before dispatch.

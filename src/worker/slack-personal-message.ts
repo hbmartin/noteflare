@@ -30,6 +30,9 @@ export async function personalSlackMessage(
     `SELECT wm.role, s.visibility, sm.role space_role, n.user_id, thread.id thread_id, thread.created_by thread_author,
         thread.resolved_at, comment.plain_text comment_text, task_list.id task_list_id,
         coalesce(status.select_value, task_list.id || '-todo') task_status, list_space.visibility list_visibility,
+        EXISTS(SELECT 1 FROM date_reminders reminder WHERE n.event_type = 'reminder' AND reminder.page_id = p.id
+          AND reminder.user_id = n.user_id AND reminder.token_id = json_extract(n.data_json, '$.tokenId')
+          AND (reminder.state = 'canceled' OR reminder.due_at <> json_extract(n.data_json, '$.dueAt'))) reminder_replaced,
         list_member.role list_role
        FROM notifications n JOIN pages p ON p.id = n.page_id JOIN spaces s ON s.id = p.space_id
        JOIN workspace_members wm ON wm.workspace_id = n.workspace_id AND wm.user_id = n.user_id
@@ -58,6 +61,7 @@ export async function personalSlackMessage(
       comment_text: string | null;
       task_list_id: string | null;
       task_status: string | null;
+      reminder_replaced: number;
       list_visibility: "workspace" | "private" | null;
       list_role: Exclude<Role, "owner"> | null;
     }>();
@@ -65,7 +69,8 @@ export async function personalSlackMessage(
   const conversation = ["mention", "reply"].includes(row.event_type) && context.thread_id !== null;
   const settled = conversation
     ? context.resolved_at !== null
-    : context.task_list_id !== null && context.task_status === `${context.task_list_id}-done`;
+    : context.reminder_replaced === 1 ||
+      (context.task_list_id !== null && context.task_status === `${context.task_list_id}-done`);
   const pageRole = effectiveSpaceRole(context.role, context.visibility, context.space_role);
   const listRole = context.list_visibility
     ? effectiveSpaceRole(context.role, context.list_visibility, context.list_role)

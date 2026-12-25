@@ -1,13 +1,15 @@
 import { applyD1Migrations, env, reset } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterD1 } from "../../tests/helpers/d1-races";
 import { seedSlackWorkspace, sent, slack } from "../../tests/helpers/slack";
 import { createCommentThread, setThreadResolved, type CommentPage } from "./comments";
 import type { Env, MemberContext } from "./env";
 import { consumeDeliveryMessage, redriveStaleSlackOutbox } from "./jobs";
-import { deliverNotification, snoozeOutboxId } from "./notifications";
+import { deliverNotification, latestSnooze } from "./notifications";
 import { encryptSlackToken } from "./slack";
 import { acceptSlackDmInteraction } from "./slack-dm-actions";
 import { nextMorning } from "./slack-schedule";
+import { enableTableAuthority } from "./table-service";
 import { taskListStatements } from "./tasks";
 
 const TS = "1700000000.000100";
@@ -26,6 +28,9 @@ const first = <T>(sql: string, ...binds: unknown[]) =>
     .first<T>();
 const readAt = (id: string) =>
   env.DB.prepare(`SELECT read_at FROM notifications WHERE id = ?`).bind(id).first<number>("read_at");
+/** A Slack timestamp for a press made this many milliseconds from now. */
+const slackTime = (offset = 0) => ((Date.now() + offset) / 1000).toFixed(6);
+const makePrivate = () => env.DB.prepare(`UPDATE pages SET space_id = 'private' WHERE id = 'page'`).run();
 const lastView = (method: string) => JSON.stringify(sent(method).at(-1)?.payload ?? null);
 
 const runtime = (overrides: Partial<Env> = {}) =>
@@ -98,7 +103,7 @@ async function mention(user = "viewer") {
   const id = await notify("mention", { user, thread: thread.id, comment: thread.comments[0]!.id });
   return { id, threadId: thread.id };
 }
-async function assignTask() {
+async function assignTask(live = false) {
   await env.DB.batch([
     env.DB.prepare(
       `INSERT INTO pages (id,workspace_id,space_id,kind,position,title,is_task_list,created_by,created_at,updated_at)
@@ -115,6 +120,7 @@ async function assignTask() {
       `INSERT INTO table_cells (row_id,column_id,text_value,updated_at) VALUES ('row','tasks-title','Launch *plan*',1), ('row','tasks-assignee','owner',1)`,
     ),
   ]);
+  if (live) await enableTableAuthority(runtime(), owner, "tasks");
   return notify("task_assigned", { user: "owner" });
 }
 const taskStatus = () =>
@@ -172,6 +178,13 @@ async function deliver(topic = "slack_dm_action", bindings: Env = runtime()) {
     });
   return rows.results.length;
 }
+/** Runs a competing change right after the matching read, before the action commits. */
+const racing = (matches: (sql: string) => boolean, compete: () => Promise<unknown>) =>
+  runtime({
+    DB: afterD1(env.DB, matches, async () => {
+      await compete();
+    }) as Env["DB"],
+  });
 const receipt = () =>
   first<{ outcome: string; payload_json: string | null }>(
     `SELECT outcome, payload_json FROM slack_interaction_receipts ORDER BY rowid DESC LIMIT 1`,
@@ -217,6 +230,17 @@ describe("personal Slack messages", () => {
     await deliverNotification(runtime(), id, `outbox:${id}`);
     expect(buttons()).toEqual([]);
   });
+
+  it("sends nothing when access is lost while the message is being prepared", async () => {
+    const { id } = await mention();
+    const bindings = racing((sql) => sql.includes("comment.plain_text comment_text"), makePrivate);
+    await deliverNotification(bindings, id, `outbox:${id}`);
+    expect(sent("chat.postMessage")).toHaveLength(0);
+    expect(await first(`SELECT status, last_error FROM deliveries WHERE channel = 'slack'`)).toEqual({
+      status: "failed",
+      last_error: "unavailable",
+    });
+  });
 });
 
 describe("Reply", () => {
@@ -254,7 +278,10 @@ describe("Reply", () => {
     });
     await env.DB.prepare(`UPDATE pages SET space_id = 'private' WHERE id = 'page'`).run();
     expect(JSON.stringify((await sendReply(id, "Friday")).response)).toContain("no longer available to you");
-    expect(await deliver()).toBe(0);
+    // The message behind the form loses the text and buttons it no longer has a right to.
+    expect(await deliver()).toBe(1);
+    expect(lastView("chat.update")).toContain("no longer available to you");
+    expect(await comments()).toHaveLength(1);
   });
 
   it("does not reply after access is lost, and removes the old text", async () => {
@@ -303,8 +330,97 @@ describe("Resolve and Mark done", () => {
     expect(lastView("chat.update")).toContain("You no longer have permission");
   });
 
-  it("completes the task once, even if the first delivery is repeated", async () => {
-    const id = await assignTask();
+  it("does not resolve a thread for an editor who has just become a viewer", async () => {
+    const role = (value: string) =>
+      env.DB.prepare(`UPDATE workspace_members SET role = ? WHERE user_id = 'viewer'`).bind(value).run();
+    await role("editor");
+    const { id, threadId } = await mention();
+    await press(id, "resolve");
+    await deliver(
+      "slack_dm_action",
+      racing(
+        (sql) => sql.includes("FROM comment_threads WHERE id = ?"),
+        () => role("viewer"),
+      ),
+    );
+    expect(await first(`SELECT resolved_at FROM comment_threads WHERE id = ?`, threadId)).toEqual({
+      resolved_at: null,
+    });
+    expect(await receipt()).toMatchObject({ outcome: "denied" });
+  });
+
+  it("shows the result of the delivery that finished first", async () => {
+    const { id } = await mention();
+    await press(id, "resolve");
+    let reads = 0;
+    const bindings = racing(
+      (sql) => sql.includes("SELECT payload_json, received_at") && ++reads === 2,
+      () => env.DB.prepare(`UPDATE slack_interaction_receipts SET processed_at = 1, outcome = 'accepted'`).run(),
+    );
+    await deliver("slack_dm_action", bindings);
+    expect(await receipt()).toMatchObject({ outcome: "accepted" });
+    expect(lastView("chat.update")).not.toContain("You no longer have permission");
+  });
+
+  it.each([false, true])(
+    "leaves the task alone when the press expires while it is handled (live: %s)",
+    async (live) => {
+      const id = await assignTask(live);
+      await press(id, "done", { user: "UOWNER" });
+      await deliver(
+        "slack_dm_action",
+        racing(
+          (sql) => sql.includes("SELECT payload_json, received_at"),
+          () => env.DB.prepare(`UPDATE slack_interaction_receipts SET received_at = received_at - 660000`).run(),
+        ),
+      );
+      expect(await taskStatus()).toBeNull();
+      expect((await receipt())!.outcome).not.toBe("accepted");
+    },
+  );
+
+  it.each([false, true])("reports a saved task as done, even if that was not recorded (live: %s)", async (live) => {
+    const id = await assignTask(live);
+    await press(id, "done", { user: "UOWNER" });
+    const { payload_json: pressed } = (await receipt())!;
+    await deliver();
+    expect(await taskStatus()).toEqual({ select_value: "tasks-done" });
+    // The Worker stopped between saving the task and recording the press, and access changed before the retry.
+    await env.DB.batch([
+      env.DB.prepare(
+        `UPDATE slack_interaction_receipts SET processed_at = NULL, outcome = NULL, payload_json = ?, received_at = received_at - 660000`,
+      ).bind(pressed),
+      env.DB.prepare(`DELETE FROM slack_action_commits`),
+    ]);
+    await deliver();
+    expect(await receipt()).toEqual({ outcome: "accepted", payload_json: null });
+    expect(lastView("chat.update")).toContain("This task is done.");
+  });
+
+  it("updates the message later when Slack stays unavailable", async () => {
+    const { id } = await mention("owner");
+    await press(id, "resolve", { user: "UOWNER" });
+    slack.replies["chat.update"] = "busy";
+    await expect(deliver()).rejects.toMatchObject({ method: "chat.update" });
+    const abandon = () =>
+      env.DB.batch([
+        env.DB.prepare(`DELETE FROM slack_method_cooldowns`),
+        env.DB.prepare(`UPDATE outbox SET enqueued_at = 1, slack_redrive_due_at = 1 WHERE topic = 'slack_dm_action'`),
+      ]);
+    // The queue gave up on the message. The action itself was already saved.
+    await abandon();
+    expect(await receipt()).toMatchObject({ outcome: "accepted" });
+    expect(await redriveStaleSlackOutbox(runtime())).toBe(1);
+    delete slack.replies["chat.update"];
+    await env.DB.prepare(`UPDATE outbox SET available_at = 1 WHERE topic = 'slack_dm_action'`).run();
+    await deliver();
+    expect(lastView("chat.update")).toContain("This thread is resolved.");
+    await abandon();
+    expect(await redriveStaleSlackOutbox(runtime())).toBe(0);
+  });
+
+  it.each([false, true])("completes the task once, even if the delivery is repeated (live: %s)", async (live) => {
+    const id = await assignTask(live);
     await press(id, "done", { user: "UOWNER" });
     slack.replies["chat.update"] = "busy";
     await expect(deliver()).rejects.toMatchObject({ method: "chat.update" });
@@ -334,62 +450,135 @@ describe("Resolve and Mark done", () => {
 });
 
 describe("Snooze", () => {
-  const snooze = (id: string) =>
-    first<{ available_at: number; enqueued_at: number | null }>(
-      `SELECT available_at, enqueued_at FROM outbox WHERE id = ?`,
-      snoozeOutboxId(id),
-    );
-  const wake = async (id: string) => {
+  /** Makes every scheduled reminder due, then delivers them all. */
+  const wake = async () => {
     await env.DB.prepare(
-      `UPDATE outbox SET available_at = 1, payload_json = json_set(payload_json, '$.wakeAt', 1) WHERE id = ?`,
-    )
-      .bind(snoozeOutboxId(id))
-      .run();
+      `UPDATE outbox SET available_at = 1, payload_json = json_set(payload_json, '$.wakeAt', 1)
+        WHERE topic = 'slack_notification_snooze'`,
+    ).run();
     await deliver("slack_notification_snooze");
+  };
+  const remind = async () => {
+    const id = await notify("reminder");
+    await env.DB.batch([
+      env.DB.prepare(`UPDATE notifications SET data_json = '{"tokenId":"token","dueAt":5}' WHERE id = ?`).bind(id),
+      env.DB.prepare(
+        `INSERT INTO date_reminders (id,workspace_id,page_id,content_epoch,token_id,user_id,token_revision,timezone,choice_json,due_at,state,checked_at,created_at,updated_at)
+          VALUES ('date','workspace','page',1,'token','viewer','1','UTC','{}',5,'delivered',1,1,1)`,
+      ),
+    ]);
+    return id;
   };
 
   it("sends the message again at the chosen time, and moves it when asked again", async () => {
     const { id } = await mention();
-    const before = Date.now();
-    await press(id, "snooze", { choice: "hour" });
+    // An hour counts from the press, not from when it was handled.
+    const pressedAt = slackTime(-120_000);
+    await press(id, "snooze", { choice: "hour", at: pressedAt });
     await deliver();
-    const hour = (await snooze(id))!.available_at;
-    expect(hour - before).toBeGreaterThanOrEqual(3_600_000);
+    expect((await latestSnooze(runtime(), id))!.wakeAt).toBeCloseTo(Number(pressedAt) * 1000 + 3_600_000, 0);
     expect(lastView("chat.update")).toContain("Snoozed until <!date^");
     expect(lastView("chat.update")).toContain("noteflare_dm_snooze");
     expect(await readAt(id)).toBeNull();
 
-    await press(id, "snooze", { choice: "tomorrow", at: "1700000900.000002" });
+    await press(id, "snooze", { choice: "tomorrow", at: slackTime(-60_000) });
     await deliver();
-    expect((await snooze(id))!.available_at).toBe(nextMorning(Date.now(), "tomorrow", "America/Los_Angeles"));
-    // A message queued for the earlier time finds that it was moved.
+    expect((await latestSnooze(runtime(), id))!.wakeAt).toBe(
+      nextMorning(Date.now() - 60_000, "tomorrow", "America/Los_Angeles"),
+    );
     await deliver("slack_notification_snooze");
     expect(sent("chat.postMessage")).toHaveLength(0);
 
-    await wake(id);
-    await wake(id);
+    // Both reminders come due, and only the one the member chose last is sent.
+    await wake();
+    await wake();
     expect(sent("chat.postMessage")).toHaveLength(1);
     expect(lastView("chat.postMessage")).toContain("You snoozed this message.");
     expect(lastView("chat.postMessage")).toContain("noteflare_dm_reply");
 
     // The second message can be snoozed as well.
-    await press(id, "snooze", { choice: "hour", at: "1700000900.000003" });
+    await press(id, "snooze", { choice: "hour", at: slackTime() });
     await deliver();
-    await wake(id);
+    await wake();
     expect(sent("chat.postMessage")).toHaveLength(2);
   });
 
+  it("keeps the member's last choice when the presses are handled out of order", async () => {
+    const { id } = await mention();
+    const [earlier, later] = [slackTime(-60_000), slackTime(-30_000)];
+    await press(id, "snooze", { choice: "tomorrow", at: later });
+    await deliver();
+    await press(id, "snooze", { choice: "hour", at: earlier });
+    await deliver();
+    expect((await latestSnooze(runtime(), id))!.wakeAt).toBe(
+      nextMorning(Number(later) * 1000, "tomorrow", "America/Los_Angeles"),
+    );
+  });
+
+  it("does not send the old reminder when the member snoozes again as it goes out", async () => {
+    const { id } = await mention();
+    await press(id, "snooze", { choice: "hour", at: slackTime(-60_000) });
+    await deliver();
+    await env.DB.prepare(
+      `UPDATE outbox SET available_at = 1, payload_json = json_set(payload_json, '$.wakeAt', 1) WHERE topic = 'slack_notification_snooze'`,
+    ).run();
+    const bindings = racing(
+      (sql) => sql.includes("comment.plain_text comment_text"),
+      async () => {
+        await press(id, "snooze", { choice: "tomorrow", at: slackTime() });
+        await deliver();
+      },
+    );
+    await deliver("slack_notification_snooze", bindings);
+    expect(sent("chat.postMessage")).toHaveLength(0);
+    await wake();
+    expect(sent("chat.postMessage")).toHaveLength(1);
+  });
+
+  it("reminds a member who snoozed a message after reading it", async () => {
+    const { id } = await mention();
+    await env.DB.prepare(`UPDATE notifications SET read_at = ?`)
+      .bind(Date.now() - 60_000)
+      .run();
+    await press(id, "snooze", { choice: "hour", at: slackTime() });
+    await deliver();
+    await wake();
+    expect(sent("chat.postMessage")).toHaveLength(1);
+  });
+
+  it("says so when there is nothing left to snooze", async () => {
+    const { id, threadId } = await mention();
+    await setThreadResolved(runtime(), owner, page, threadId, true);
+    await press(id, "snooze", { choice: "hour", at: slackTime() });
+    await deliver();
+    expect(await latestSnooze(runtime(), id)).toBeNull();
+    expect(lastView("chat.update")).toContain("nothing to snooze");
+  });
+
   it.each([
-    ["it was read in NoteFlare", `UPDATE notifications SET read_at = 1`],
+    ["is still set", "SELECT 1", 1],
+    ["was removed", `UPDATE date_reminders SET state = 'canceled'`, 0],
+    ["was moved to another time", `UPDATE date_reminders SET state = 'active', due_at = 9`, 0],
+  ])("handles a snoozed date reminder that %s", async (_case, change, messages) => {
+    const id = await remind();
+    await press(id, "snooze", { choice: "hour", at: slackTime() });
+    await deliver();
+    await env.DB.prepare(change).run();
+    await wake();
+    expect(sent("chat.postMessage")).toHaveLength(messages);
+  });
+
+  it.each([
+    ["it was read in NoteFlare", `UPDATE notifications SET read_at = unixepoch() * 1000 + 5000`],
     ["access was lost", `UPDATE pages SET space_id = 'private' WHERE id = 'page'`],
     ["the thread was resolved", `UPDATE comment_threads SET resolved_at = 1`],
     ["Slack messages were turned off", `UPDATE notification_preferences SET slack = 'off'`],
   ])("stays quiet when %s", async (_reason, change) => {
     const { id } = await mention();
-    await press(id, "snooze", { choice: "hour" });
+    await press(id, "snooze", { choice: "hour", at: slackTime() });
     await deliver();
     await env.DB.prepare(change).run();
-    await wake(id);
+    await wake();
     expect(sent("chat.postMessage")).toHaveLength(0);
   });
 
@@ -431,7 +620,9 @@ describe("who can act", () => {
       env.DB.prepare(`UPDATE slack_user_links SET installation_generation = installation_generation + 1`),
     ]);
     await deliver();
-    expect(sent("chat.update")).toHaveLength(0);
+    // The press is closed, and the message asks for a new one.
+    expect(await receipt()).toEqual({ outcome: "expired", payload_json: null });
+    expect(lastView("chat.update")).toContain("nothing changed. Try again.");
     expect(await first(`SELECT resolved_at FROM comment_threads WHERE id = ?`, threadId)).toEqual({
       resolved_at: null,
     });

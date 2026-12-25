@@ -2281,7 +2281,11 @@ async function redriveNonReceiptSlackOutbox(env: Env) {
                   : row.topic === "slack_share_response"
                     ? `SELECT response_delivery_state state FROM slack_interaction_receipts WHERE id=? AND outcome='accepted'
                     AND denial_sent_at IS NULL AND (response_delivery_state IS NULL OR response_delivery_state IN ('pending','sending'))`
-                    : `SELECT 1 FROM ${row.topic === "slack_inbound_reply" ? "slack_inbound_receipts" : "slack_interaction_receipts"}
+                    : row.topic === "slack_dm_action"
+                      ? // The action is saved before its message is redrawn, and the redraw may still be owed.
+                        `SELECT 1 FROM slack_interaction_receipts
+                          WHERE id = ? AND (processed_at IS NULL OR response_delivery_state = 'pending')`
+                      : `SELECT 1 FROM ${row.topic === "slack_inbound_reply" ? "slack_inbound_receipts" : "slack_interaction_receipts"}
              WHERE id = ? AND processed_at IS NULL`,
             )
               .bind(key)

@@ -2334,7 +2334,12 @@ export async function sendPersonalSlackNotification(
   text: string,
   pageId: string,
   presentation?: { escaped: boolean; sections?: string[]; blocks?: unknown[] },
-  options: { tokenRefreshMode?: TokenRefreshMode; prepared?: PreparedPersonalSlackNotification } = {},
+  options: {
+    tokenRefreshMode?: TokenRefreshMode;
+    prepared?: PreparedPersonalSlackNotification;
+    /** Reads the message again just before it is sent. Throws when the member may no longer see it. */
+    current?: () => Promise<{ text: string; blocks: unknown[] }>;
+  } = {},
 ) {
   const prepared = options.prepared ?? (await preparePersonalSlackNotification(env, userId, workspaceId, options));
   if (prepared && (prepared.userId !== userId || prepared.installation.workspace_id !== workspaceId))
@@ -2388,6 +2393,7 @@ export async function sendPersonalSlackNotification(
         ...(prepared ? { preparedToken: prepared.token } : {}),
         beforeDispatch: async () => {
           ({ messageFailedAt: earlierFailure } = await checkAccess());
+          return options.current ? { channel: row.slack_user_id, ...(await options.current()) } : undefined;
         },
       },
     );
