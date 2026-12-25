@@ -96,6 +96,7 @@ export function FormSlackSettings({
           />
           <p>
             Answers stay in NoteFlare unless you select them here. Everyone in the channel can read the ones you select.
+            Messages already in Slack keep their answers until their response changes.
           </p>
           {fields.map((field) => {
             const checked = visible.includes(field.columnId);

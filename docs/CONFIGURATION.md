@@ -423,7 +423,8 @@ a channel, or a disconnected Slack app, never keeps a response from being saved.
 
 Removing the channel mapping, archiving the table, or choosing **Nowhere** stops new posts and disables the buttons on
 earlier ones. Earlier messages keep the answers they already show until their response changes or someone clicks a
-button, which clears them. Delete them in Slack to remove them at once.
+button, which clears them. In the same way, an answer that is no longer selected stays in earlier messages until then.
+Delete those messages in Slack to remove the answers at once.
 
 The settings are in `public_forms.slack_json`, the posts are in `slack_posts` with kind `triage`, and clicks are saved
 in `slack_interaction_receipts` and applied from the `slack_triage_action` topic.
