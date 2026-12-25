@@ -49,6 +49,10 @@ const queued = async () =>
     .length;
 /** Lets the next refresh start at once instead of a minute after the last one. */
 const minuteLater = () => env.DB.prepare(`UPDATE slack_posts SET refreshed_at = refreshed_at - 60000`).run();
+const externallyShared = {
+  ok: true,
+  channel: { id: "CLAUNCH", name: "launch", is_channel: true, is_member: true, is_ext_shared: true },
+};
 const shown = (method: "chat.postMessage" | "chat.update") => JSON.stringify(sent(method).at(-1)!.payload.blocks);
 /** Deletes for good, which also needs permission to delete the table's own data. */
 const purge = (sql: string) =>
@@ -342,10 +346,7 @@ describe("keeping a posted table current", () => {
   it("clears the message instead of updating it once the channel is shared outside the company", async () => {
     await posted();
     await edit("For our eyes only");
-    slack.replies["conversations.info"] = {
-      ok: true,
-      channel: { id: "CLAUNCH", name: "launch", is_channel: true, is_member: true, is_ext_shared: true },
-    };
+    slack.replies["conversations.info"] = externallyShared;
     expect(await deliverSlackPost(runtime(), post)).toBe("done");
     expect(sent("chat.update")).toHaveLength(1);
     expect(shown("chat.update")).toContain("no longer shared here");
@@ -461,6 +462,15 @@ describe("keeping a posted table current", () => {
     await command("delete_view", { viewId: VIEW });
     expect(await deliverSlackPost(runtime(), post)).toBe("done");
     expect(shown("chat.update")).toContain("no longer shared here");
+  });
+
+  it("clears a view that needs repair once its channel is shared outside the company", async () => {
+    await posted();
+    await command("delete_column", { columnId: "stage" });
+    slack.replies["conversations.info"] = externallyShared;
+    expect(await deliverSlackPost(runtime(), post)).toBe("done");
+    expect(shown("chat.update")).toContain("no longer shared here");
+    expect(await row()).toMatchObject({ state: "retired", last_error: "slack_channel_invalid" });
   });
 
   it("gives up on a message Slack no longer has, and waits out a rate limit", async () => {

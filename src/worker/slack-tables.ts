@@ -25,14 +25,17 @@ type TablePayload = { viewId: string; channelName: string; identity: Identity };
 
 const denied = () => new HttpError(403, "slack_channel_unmapped", "This table is not mapped to that Slack channel.");
 
-async function savedView(env: Env, member: MemberContext, pageId: string, viewId: string, limit: number) {
+async function sharedView(env: Env, member: MemberContext, pageId: string, viewId: string, limit: number) {
   const table = await queryTable(env, member, pageId, new URLSearchParams({ viewId, limit: String(limit) }).toString());
   if (table.view?.id !== viewId || table.view.ownerId !== null)
     throw new HttpError(404, "view_not_found", "Choose a saved view that everyone with access to the table can see.");
-  // A broken view shows every row, including those its filter was meant to leave out.
+  return table;
+}
+
+/** A broken view shows every row, including those its filter was meant to leave out. */
+function requireWorkingView(table: { invalidView: boolean }) {
   if (table.invalidView)
     throw new HttpError(422, "table_view_invalid", "This view uses a removed or changed property. Repair it first.");
-  return table;
 }
 
 /** A live table keeps publishing, so an owner must have mapped the channel to its space or page. */
@@ -73,10 +76,12 @@ export const tablePosts: PostKind = {
     const page = await pageForMember(env, member, post.page_id);
     await requireMappedChannel(env, installation.id, page, post.channel_id, first);
     if (first) requirePageEditor(page);
-    // Everything NoteFlare can answer itself comes first, so that a Slack outage cannot hide a reason to clear the message.
-    const table = await savedView(env, member, page.id, input.viewId, SLACK_TABLE_ROWS);
+    // NoteFlare's own reasons to clear the message come first, so that a Slack outage cannot hide them.
+    const table = await sharedView(env, member, page.id, input.viewId, SLACK_TABLE_ROWS);
     // Saved validation can be out of date. A channel that is now shared outside the company must not get new rows.
     await validateChannel(env, installation, post.channel_id);
+    // This only pauses the message, so it must not hide a reason to clear it.
+    requireWorkingView(table);
     if (first) await requireChannelMember(env, installation, post.channel_id, input.identity.slackUserId);
     const authorize = first ? slackAccessAuthorization(env, installation, input.identity, undefined, true) : undefined;
     return {
@@ -84,7 +89,7 @@ export const tablePosts: PostKind = {
       async authorize() {
         await authorize?.();
         // The view may have been made personal or deleted since it was read.
-        await savedView(env, member, page.id, input.viewId, 1);
+        requireWorkingView(await sharedView(env, member, page.id, input.viewId, 1));
         const current = await pageForMember(env, member, page.id, false, "live");
         if (first) requirePageEditor(current);
         await requireMappedChannel(env, installation.id, current, post.channel_id, first);
@@ -253,7 +258,7 @@ export async function postSlackTable(
   if (!installation || !identity)
     throw new HttpError(403, "slack_identity_required", "Connect your Slack account in Settings first.");
   await requireMappedChannel(env, installation.id, page, channelId, true);
-  await savedView(env, member, page.id, viewId, 1);
+  requireWorkingView(await sharedView(env, member, page.id, viewId, 1));
   const channel = await env.DB.prepare(
     `SELECT channel_name, channel_type FROM slack_channel_subscriptions WHERE ${COVERS_PAGE_SQL} AND channel_id = ?`,
   )

@@ -199,6 +199,24 @@ describe("starting a discussion from a Slack reply", () => {
     expect(await said()).toEqual([["Between us, edited"]]);
   });
 
+  it.each(["next", ""])("tries again when Slack has more to show than it returned (cursor %j)", async (next_cursor) => {
+    await reply("Still here");
+    slack.replies["conversations.replies"] = {
+      ok: true,
+      messages: [],
+      has_more: true,
+      response_metadata: { next_cursor },
+    };
+    await expect(deliver()).rejects.toMatchObject({ code: "slack_reply_lookup_incomplete" });
+    expect(await said()).toEqual([]);
+    const { ts } = slack.history.at(-1)!;
+    expect(sent("conversations.replies")[0]!.payload).toMatchObject({ ts: ROOT, oldest: ts, latest: ts });
+
+    slack.replies = {};
+    await deliver();
+    expect(await said()).toEqual([["Still here"]]);
+  });
+
   it("keeps two first replies in one thread", async () => {
     await reply("First");
     await reply("Second", "UVIEWER");

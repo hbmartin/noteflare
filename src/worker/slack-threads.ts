@@ -648,7 +648,9 @@ async function slackReplyText(env: Env, installation: SlackInstallation, input: 
       result = await slackApi(env, installation, "conversations.replies", {
         channel: input.channelId,
         ts: input.threadTs,
-        oldest: String(Math.max(0, Number(messageTs.split(".")[0]) - 5)),
+        oldest: messageTs,
+        latest: messageTs,
+        inclusive: true,
         limit: 100,
         include_all_metadata: true,
         ...(cursor ? { cursor } : {}),
@@ -668,9 +670,11 @@ async function slackReplyText(env: Env, installation: SlackInstallation, input: 
     );
     if (reply && typeof reply.text === "string") return reply.text;
     cursor = result.response_metadata?.next_cursor;
+    if (!cursor && !result.has_more) throw new HttpError(422, "slack_broadcast_unavailable", BROADCAST_MISSING);
     if (!cursor) break;
   }
-  throw new HttpError(422, "slack_broadcast_unavailable", BROADCAST_MISSING);
+  // Slack has more to show, so the reply may still exist. The queue tries again.
+  throw new HttpError(503, "slack_reply_lookup_incomplete", "Slack did not return the whole thread.");
 }
 
 async function replyContent(
