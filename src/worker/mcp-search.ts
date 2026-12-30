@@ -64,46 +64,61 @@ async function searchPosition(
   }
 }
 
-type ContributorMatch = { id: string; name: string; matchedBy: "id" | "name" | "partial" };
+type WorkspaceMember = { id: string; name: string };
 
 /** No other tool lists members, so an error that asks for a member ID has to supply the candidates. */
-function contributorCandidates(matches: ContributorMatch[]) {
-  const listed = matches.slice(0, CONTRIBUTOR_CANDIDATES).map(({ id, name }) => `${JSON.stringify(name)} (${id})`);
+function contributorCandidates(members: WorkspaceMember[]) {
+  const listed = members.slice(0, CONTRIBUTOR_CANDIDATES).map(({ id, name }) => `${JSON.stringify(name)} (${id})`);
   const more =
-    matches.length > CONTRIBUTOR_CANDIDATES ? " More members match, so use a fuller name to narrow them." : "";
-  return `Search again with one of these member IDs as contributor: ${listed.join(", ")}.${more}`;
+    members.length > CONTRIBUTOR_CANDIDATES ? " More members match, so use a fuller name to narrow them." : "";
+  return ` Search again with one of these member IDs as contributor: ${listed.join(", ")}.${more}`;
+}
+
+/** Lowercase words without accents. SQLite folds ASCII letters only, so partial names are compared here. */
+function nameWords(name: string) {
+  const folded = name.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase();
+  return (folded.match(/[\p{L}\p{N}]+/gu) ?? []).map((word) => ` ${word}`).join("");
+}
+
+async function partialContributors(env: Env, workspaceId: string, typed: string) {
+  const words = nameWords(typed);
+  if (!words) return [];
+  const members = await env.DB.prepare(
+    `SELECT u.id, u.name FROM workspace_members wm JOIN user u ON u.id=wm.user_id
+      WHERE wm.workspace_id=? ORDER BY lower(u.name), u.id`,
+  )
+    .bind(workspaceId)
+    .all<WorkspaceMember>();
+  return members.results.filter(({ name }) => nameWords(name).includes(words));
 }
 
 async function searchContributor(env: Env, workspaceId: string, nameOrId: string) {
   const [members, tracking] = await Promise.all([
     env.DB.prepare(
-      `SELECT u.id, u.name,
-              CASE WHEN u.id=?2 THEN 'id' WHEN u.name=?2 COLLATE NOCASE THEN 'name' ELSE 'partial' END matchedBy
-         FROM workspace_members wm JOIN user u ON u.id=wm.user_id
-        WHERE wm.workspace_id=?1
-          AND (u.id=?2 OR u.name=?2 COLLATE NOCASE OR instr(' ' || lower(u.name), ' ' || lower(?2)) > 0)
-        ORDER BY CASE matchedBy WHEN 'id' THEN 0 WHEN 'name' THEN 1 ELSE 2 END, lower(u.name), u.id LIMIT ?3`,
+      `SELECT u.id, u.name FROM workspace_members wm JOIN user u ON u.id=wm.user_id
+        WHERE wm.workspace_id=?1 AND (u.id=?2 OR u.name=?2 COLLATE NOCASE)
+        ORDER BY (u.id=?2) DESC, u.id LIMIT ?3`,
     )
       .bind(workspaceId, nameOrId, CONTRIBUTOR_CANDIDATES + 1)
-      .all<ContributorMatch>(),
+      .all<WorkspaceMember>(),
     env.DB.prepare("SELECT started_at FROM contributor_tracking WHERE id=1").first<{ started_at: number }>(),
   ]);
-  const matches = members.results;
-  const named = matches.filter(({ matchedBy }) => matchedBy === "name");
-  const member = matches[0]?.matchedBy === "id" ? matches[0] : named[0];
-  if (!member)
+  const member = members.results[0];
+  if (!member) {
+    const partial = await partialContributors(env, workspaceId, nameOrId);
     throw new HttpError(
       404,
       "contributor_not_found",
-      `No current workspace member has that exact name or ID.${matches.length ? ` ${contributorCandidates(matches)}` : ""}`,
+      `No current workspace member has that exact name or ID.${partial.length ? contributorCandidates(partial) : ""}`,
     );
-  if (member.matchedBy === "name" && named.length > 1)
+  }
+  if (member.id !== nameOrId && members.results.length > 1)
     throw new HttpError(
       422,
       "ambiguous_contributor",
-      `More than one workspace member has that name. ${contributorCandidates(named)}`,
+      `More than one workspace member has that name.${contributorCandidates(members.results)}`,
     );
-  return { id: member.id, name: member.name, historySince: tracking?.started_at ?? null };
+  return { ...member, historySince: tracking?.started_at ?? null };
 }
 
 async function recentPages(

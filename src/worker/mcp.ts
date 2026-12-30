@@ -759,9 +759,7 @@ async function requireUsableProposal(env: Env, access: McpAccess, id: string) {
 
 async function prepareReviewedSave(request: Request, env: Env, channel: ReviewChannel, change: ReviewedSaveInput) {
   const access = await saveReviewAccess(request, env, channel);
-  let replayed = true;
   const prepared = await storeSidebarSave(env, access.grantId, channel, change, async () => {
-    replayed = false;
     requireMarkdownWrites(env);
     if (change.kind === "create") {
       await writableDestination(env, access, change.input.space_id, change.input.parent_id ?? null);
@@ -774,7 +772,8 @@ async function prepareReviewedSave(request: Request, env: Env, channel: ReviewCh
     }
     await saveReviewAccess(request, env, channel);
   });
-  if (replayed && channel === "conversation") await requireUsableProposal(env, access, prepared.approvalId);
+  // This also covers a request that lost the race to store the same operation.
+  if (channel === "conversation") await requireUsableProposal(env, access, prepared.approvalId);
   return prepared;
 }
 

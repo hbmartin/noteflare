@@ -3225,6 +3225,16 @@ describe("ChatGPT plugin contracts", () => {
     expect(partial.content[0]!.text).not.toContain(unrelated);
     expect((await search(jones)).structuredContent).toMatchObject({ contributor: { id: jones, name: "Kat Jones" } });
 
+    const marie = await addMember("Anne-Marie Dupont");
+    const elodie = await addMember("Élodie Durand");
+    for (const [typed, id] of [
+      ["Marie", marie],
+      ["anne marie", marie],
+      ["élod", elodie],
+      ["Elodie", elodie],
+    ] as const)
+      expect((await search(typed)).content[0]!.text).toContain(`(${id})`);
+
     const kats = [await addMember("Kat"), await addMember("Kat")];
     const ambiguous = await search("Kat");
     expect(ambiguous.structuredContent).toMatchObject({ error: { code: "ambiguous_contributor" } });
@@ -3258,6 +3268,16 @@ describe("ChatGPT plugin contracts", () => {
     const declined = await open("declined");
     await SELF.fetch(`${declined.reviewUrl}?decision=decline`, { method: "POST", headers: { cookie, origin: ORIGIN } });
     expect((await propose("declined")).structuredContent).toMatchObject({ error: { code: "proposal_declined" } });
+
+    const raced = await toolCall(
+      connection.token,
+      "propose_create_page",
+      { ...input, operation_id: "raced" },
+      afterDatabaseRead("FROM mcp_sidebar_saves WHERE grant_id=? AND operation_id=?", async () => {
+        await update("state='declined',draft_sealed=NULL", (await open("raced")).approvalId);
+      }),
+    );
+    expect(raced.result.structuredContent).toMatchObject({ error: { code: "proposal_declined" } });
 
     const failed = await open("failed");
     await update("state='failed',error_code='too_many_blocks'", failed.approvalId);
