@@ -373,6 +373,12 @@ type CreatePageInput = {
   operation_id: string;
 };
 
+function createdPageChildren(markdown: string) {
+  const children = parseWritableMarkdown(markdown);
+  if (children.length > 100) throw new HttpError(413, "too_many_blocks", "Create up to 100 Markdown blocks at a time.");
+  return children;
+}
+
 async function createPageTool(
   authorized: () => Promise<McpAccess>,
   env: Env,
@@ -388,9 +394,7 @@ async function createPageTool(
   if (receipt && (receipt as { status?: unknown }).status !== "staged") return creationResult(receipt);
   requireMarkdownWrites(env);
   if (!receipt) {
-    const children = parseWritableMarkdown(input.markdown);
-    if (children.length > 100)
-      throw new HttpError(413, "too_many_blocks", "Create up to 100 Markdown blocks at a time.");
+    const children = createdPageChildren(input.markdown);
     const pageId = crypto.randomUUID();
     const stageId = `mcp:create:${pageId}`;
     const previous = await env.DB.prepare(
@@ -735,6 +739,8 @@ async function prepareReviewedSave(request: Request, env: Env, channel: ReviewCh
     requireMarkdownWrites(env);
     if (change.kind === "create") {
       await writableDestination(env, access, change.input.space_id, change.input.parent_id ?? null);
+      // Reject a draft that could never be saved before the member is asked to approve it.
+      createdPageChildren(change.input.markdown);
     } else {
       await reviewedUpdateTarget(env, access, change.input);
       if (change.kind === "append" && !parseWritableMarkdown(change.input.command.insert_content.content).length)
