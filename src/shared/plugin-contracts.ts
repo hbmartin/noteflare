@@ -153,6 +153,8 @@ const markdownCommandSchema = z.discriminatedUnion("type", [
 ]);
 
 const OPERATION_ID = /^[A-Za-z0-9:_-]{1,128}$/;
+// March 1973 in milliseconds, or the year 5138 in seconds: any current Unix time in seconds falls below it.
+const EARLIEST_MILLISECONDS = 100_000_000_000;
 const createPageInput = z.object({
   space_id: z.string().regex(ID_PATTERN),
   parent_id: z.string().regex(ID_PATTERN).nullable().optional(),
@@ -330,7 +332,13 @@ export const pluginToolContracts = {
       query: z.string().trim().max(200).optional(),
       space_id: z.string().regex(ID_PATTERN).optional(),
       kind: z.enum(["document", "diagram", "table"]).optional(),
-      updated_since: z.union([z.iso.datetime({ offset: true }), z.number().int().nonnegative()]).optional(),
+      updated_since: z
+        .union([
+          z.iso.datetime({ offset: true }),
+          z.number().int().min(EARLIEST_MILLISECONDS, "Use Unix time in milliseconds, not seconds."),
+        ])
+        .describe("ISO 8601 timestamp with a UTC offset, or Unix time in milliseconds (not seconds).")
+        .optional(),
       sort: z.enum(["relevance", "recent"]).optional(),
       contributor: z.string().trim().min(1).max(255).optional(),
       cursor: z.string().max(2048).optional(),
@@ -400,13 +408,13 @@ export const pluginToolContracts = {
   },
   propose_create_page: {
     description:
-      "Propose a new Markdown document for signed-in review in NoteFlare. Use an explicit space and parent (null for the space root). Share reviewUrl and reuse the same operation_id and arguments if preparation is uncertain.",
+      "Propose a new Markdown document for signed-in review in NoteFlare. Use an explicit space and parent (null for the space root). Share reviewUrl and reuse the same operation_id and arguments if preparation is uncertain. A proposal that expired, was declined, or failed needs a new operation_id.",
     inputSchema: createPageInput,
     outputSchema: reviewedSaveResult,
   },
   propose_append_page: {
     description:
-      "Propose Markdown to append to a document for signed-in review in NoteFlare. Pass revision and contentEpoch from fetch_page. Share reviewUrl and reuse the same operation_id and arguments if preparation is uncertain.",
+      "Propose Markdown to append to a document for signed-in review in NoteFlare. Pass revision and contentEpoch from fetch_page. Share reviewUrl and reuse the same operation_id and arguments if preparation is uncertain. A proposal that expired, was declined, or failed needs a new operation_id.",
     inputSchema: z.object({ ...guardedUpdateFields, markdown: z.string().min(1).max(64_000) }),
     outputSchema: reviewedSaveResult,
   },

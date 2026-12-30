@@ -6,6 +6,7 @@ import { ACCEPTED_PAGE_DELETION_SQL, acceptedPageDeletionSql } from "./deletion-
 import type { Env } from "./env";
 import { HttpError } from "./http";
 import type { McpAccess } from "./oauth";
+import { EXCLUDE_ROW_DETAIL_PAGES_SQL } from "./page-access";
 import { memberPageVisibleSql, pageStateSql } from "./page-visibility";
 import { parseSearchRequest, searchPages } from "./search";
 
@@ -15,6 +16,7 @@ const SEARCH_LIMIT = 20;
 const MAX_OFFSET = 1_000;
 const BREADCRUMB_LIMIT = 12;
 const CURSOR_PREFIX = "v2.";
+const CONTRIBUTOR_CANDIDATES = 10;
 
 type SearchPage = {
   id: string;
@@ -62,22 +64,60 @@ async function searchPosition(
   }
 }
 
+type WorkspaceMember = { id: string; name: string };
+
+/** No other tool lists members, so an error that asks for a member ID has to supply the candidates. */
+function contributorCandidates(members: WorkspaceMember[]) {
+  const listed = members.slice(0, CONTRIBUTOR_CANDIDATES).map(({ id, name }) => `${JSON.stringify(name)} (${id})`);
+  const more =
+    members.length > CONTRIBUTOR_CANDIDATES ? " More members match, so use a fuller name to narrow them." : "";
+  return ` Search again with one of these member IDs as contributor: ${listed.join(", ")}.${more}`;
+}
+
+/** Lowercase words without accents. SQLite folds ASCII letters only, so partial names are compared here. */
+function nameWords(name: string) {
+  const folded = name.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase();
+  return (folded.match(/[\p{L}\p{N}]+/gu) ?? []).map((word) => ` ${word}`).join("");
+}
+
+async function partialContributors(env: Env, workspaceId: string, typed: string) {
+  const words = nameWords(typed);
+  if (!words) return [];
+  const members = await env.DB.prepare(
+    `SELECT u.id, u.name FROM workspace_members wm JOIN user u ON u.id=wm.user_id
+      WHERE wm.workspace_id=? ORDER BY lower(u.name), u.id`,
+  )
+    .bind(workspaceId)
+    .all<WorkspaceMember>();
+  return members.results.filter(({ name }) => nameWords(name).includes(words));
+}
+
 async function searchContributor(env: Env, workspaceId: string, nameOrId: string) {
   const [members, tracking] = await Promise.all([
     env.DB.prepare(
       `SELECT u.id, u.name FROM workspace_members wm JOIN user u ON u.id=wm.user_id
-       WHERE wm.workspace_id=?1 AND (u.id=?2 OR u.name=?2 COLLATE NOCASE)
-       ORDER BY (u.id=?2) DESC, u.id LIMIT 2`,
+        WHERE wm.workspace_id=?1 AND (u.id=?2 OR u.name=?2 COLLATE NOCASE)
+        ORDER BY (u.id=?2) DESC, u.id LIMIT ?3`,
     )
-      .bind(workspaceId, nameOrId)
-      .all<{ id: string; name: string }>(),
+      .bind(workspaceId, nameOrId, CONTRIBUTOR_CANDIDATES + 1)
+      .all<WorkspaceMember>(),
     env.DB.prepare("SELECT started_at FROM contributor_tracking WHERE id=1").first<{ started_at: number }>(),
   ]);
   const member = members.results[0];
-  if (!member)
-    throw new HttpError(404, "contributor_not_found", "No current workspace member matches that contributor.");
+  if (!member) {
+    const partial = await partialContributors(env, workspaceId, nameOrId);
+    throw new HttpError(
+      404,
+      "contributor_not_found",
+      `No current workspace member has that exact name or ID.${partial.length ? contributorCandidates(partial) : ""}`,
+    );
+  }
   if (member.id !== nameOrId && members.results.length > 1)
-    throw new HttpError(422, "ambiguous_contributor", "More than one workspace member has that name. Use a member ID.");
+    throw new HttpError(
+      422,
+      "ambiguous_contributor",
+      `More than one workspace member has that name.${contributorCandidates(members.results)}`,
+    );
   return { ...member, historySince: tracking?.started_at ?? null };
 }
 
@@ -96,6 +136,7 @@ async function recentPages(
        ${input.contributorId ? "JOIN page_contributors c ON c.page_id=p.id AND c.user_id=?2" : ""}
       WHERE p.workspace_id=?3 AND ${memberPageVisibleSql({ role: "wm.role", templates: "exclude" })}
         AND NOT ${ACCEPTED_PAGE_DELETION_SQL}
+        AND ${EXCLUDE_ROW_DETAIL_PAGES_SQL}
         AND (?4 IS NULL OR p.space_id=?4) AND (?5 IS NULL OR p.kind=?5)
         AND (?6 IS NULL OR ${activity}>=?6)
         AND (?7 IS NULL OR ${activity}<?7 OR (${activity}=?7 AND p.id>?8))
