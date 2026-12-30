@@ -91,11 +91,12 @@ export async function receiptFor(env: Env, grantId: string, operationId: string,
 
 /** App-only bootstrap metadata. No drafts, receipt details or operation inputs. */
 export async function openSidebarReviews(env: Env, access: McpAccess) {
-  const rows = await env.DB.prepare(`SELECT id,page_id,content_epoch FROM mcp_sidebar_saves WHERE grant_id=?
+  const rows =
+    await env.DB.prepare(`SELECT id,page_id,content_epoch FROM mcp_sidebar_saves WHERE grant_id=? AND channel='sidebar'
  AND ((state='pending' AND expires_at>?) OR (state='approved' AND expires_at>?))
  ORDER BY expires_at DESC,id LIMIT 10`)
-    .bind(access.grantId, Date.now(), Date.now() - 120000)
-    .all<{ id: string; page_id: string | null; content_epoch: number | null }>();
+      .bind(access.grantId, Date.now(), Date.now() - 120000)
+      .all<{ id: string; page_id: string | null; content_epoch: number | null }>();
   const reviews = [];
   for (const row of rows.results) {
     if (row.page_id !== null) {

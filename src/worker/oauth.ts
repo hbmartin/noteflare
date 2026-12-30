@@ -81,6 +81,7 @@ function mcpResource(env: Env) {
 
 export const MCP_DISCOVERY_SCOPES = ["pages:read"] as const;
 export const MCP_SIDEBAR_SCOPES = ["pages:read", "pages:write:sidebar"] as const;
+export const MCP_PROPOSAL_SCOPES = ["pages:read", "pages:propose"] as const;
 
 function json(value: unknown, status = 200) {
   return Response.json(value, { status, headers: { "cache-control": "no-store" } });
@@ -162,7 +163,12 @@ export async function mcpTokenGrantScopes(request: Request, env: Env) {
   return row ? knownScopes(row.scopes) : null;
 }
 
-export async function sidebarGrantForMember(env: Env, grantId: string, member: MemberContext) {
+export async function reviewGrantForMember(
+  env: Env,
+  grantId: string,
+  member: MemberContext,
+  required: readonly McpScope[],
+) {
   const row = await env.DB.prepare(
     `SELECT grant.client_id, grant.scopes, client.name
        FROM oauth_grants grant
@@ -177,7 +183,7 @@ export async function sidebarGrantForMember(env: Env, grantId: string, member: M
     .bind(grantId, member.user.id, member.workspace.id)
     .first<{ client_id: string; scopes: string; name: string }>();
   const scopes = new Set(knownScopes(row?.scopes ?? ""));
-  if (!row || !MCP_SIDEBAR_SCOPES.every((scope) => scopes.has(scope)))
+  if (!row || !required.every((scope) => scopes.has(scope)))
     throw new HttpError(404, "save_unavailable", "This save request is unavailable.");
   return { grantId, clientId: row.client_id, clientName: row.name, scopes, member };
 }

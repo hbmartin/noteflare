@@ -49,7 +49,7 @@ describe("synthetic tool-selection scoring", () => {
     },
   );
 
-  it.each([null, {}, { query: 12 }])("rejects schema-invalid arguments: %j", (args) => {
+  it.each([null, { kind: "unknown" }, { query: 12 }])("rejects schema-invalid arguments: %j", (args) => {
     expect(scoreCase(search, selected("search_pages", args))).toMatchObject({
       passed: false,
       failureReason: "invalid_tool_arguments",
@@ -204,6 +204,8 @@ describe("synthetic evaluation reporting", () => {
         markdown: "Ready",
         operation_id: "create-operation",
       },
+      propose_create_page: { markdown: "Ready for launch", operation_id: "propose-create-operation" },
+      propose_append_page: { operation_id: "propose-append-operation" },
       update_page: {
         page_id: "test-document",
         command: { type: "insert_content", insert_content: { content: "Review complete", position: { type: "end" } } },
@@ -222,8 +224,9 @@ describe("synthetic evaluation reporting", () => {
       expect(body.tools.map(({ name }) => name)).not.toContain("search_noteflare_mentions");
       const example = cases[index++];
       const name = example.expected[0];
+      const defaults = example.arguments?.contributor ? {} : argumentsByTool[name];
       return Response.json(
-        name ? selected(name, { ...argumentsByTool[name], ...example.arguments }) : { status: "completed", output: [] },
+        name ? selected(name, { ...defaults, ...example.arguments }) : { status: "completed", output: [] },
       );
     });
     expect(await main({ apiKey: "offline-test-key", fetchImpl, resultsUrl, log })).toBe(0);

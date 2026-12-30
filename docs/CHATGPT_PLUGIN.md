@@ -31,6 +31,10 @@ After an uncertain save, preserve the editor's recovery state and retry the same
 
 Copying text does not grant access to another page. Markdown HTML is displayed as escaped source, image previews are placeholders, and external links open after a click. Only page identity and explicitly selected text enter model context; the remaining editor draft stays in the active UI and can be lost when the host closes it.
 
+## Save from a conversation
+
+If you granted conversation proposals, ask ChatGPT to create a note in a specific space or append a paragraph to a document. Open the review link, sign in with the NoteFlare account that connected ChatGPT, and review the exact change. Approve it within ten minutes. Return to chat and ask ChatGPT to check status and share the saved document link. If the target changed before approval, reread it and review a new proposal.
+
 ## Catch up on notifications
 
 When the connection is granted the notification permissions, ask ChatGPT what needs your attention. It can list your NoteFlare inbox (mentions, replies, resolved threads, page edits, reminders and task assignments, with comment excerpts) and mark items read or archived. It sees only notifications on pages you can still read. Connections made before these permissions existed must reconnect and approve them.

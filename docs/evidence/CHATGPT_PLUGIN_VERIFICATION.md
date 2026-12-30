@@ -1,5 +1,11 @@
 # ChatGPT plugin verification — 8 October 2026
 
+## Conversation proposal pilot — 20 December 2026
+
+The installed connector baseline exposed six tools: `search_pages`, `fetch_page`, `fetch_table`, `fetch_diagram`, `list_pages`, and `list_spaces`. Local Worker fixtures exercise the proposed OAuth consent and model-facing discovery, signed-in review, stale append handling, and same-grant receipt recovery. The search fixtures cover title and content matches, contribution history after a later edit, and access changes between cursor pages.
+
+Installed-client acceptance requires the pilot Worker with migration `0129`, followed by connector enrollment with `pages:read pages:propose`. Task completion and call counts for that release are pending the [private pilot](../OPERATIONS.md#chatgpt-plugin-setup). The new synthetic tool-selection cases have local scoring coverage. The hosted model evaluation remains separate.
+
 ## Selector and plugin follow-up — 3 December 2026
 
 Installed ChatGPT acceptance is pending for startup links, repeated citation clicks, and composer removal notifications. This environment has ChatGPT Desktop `26.1120.50957`, and computer-use access to it was denied. Plugin discovery found no NoteFlare installation, and the local Worker configuration has no plugin ID. The local Chromium host suite provides coverage of the application bridge.
