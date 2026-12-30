@@ -90,10 +90,11 @@ export async function storeSidebarSave(
     draftContext({ id, grant_id: grantId, input_hash: hash }),
     change,
   );
+  // Each channel has its own limit: the sidebar cannot show or clear proposals made in chat.
   const inserted = await env.DB.prepare(
     `INSERT INTO mcp_sidebar_saves (id,grant_id,operation_id,tool_name,input_hash,page_id,content_epoch,draft_sealed,expires_at,channel)
      SELECT ?,?,?,?,?,?,?,?,?,? WHERE
-       (SELECT COUNT(*) FROM mcp_sidebar_saves WHERE grant_id=? AND expires_at>? AND state IN ('pending','approved')) < ?
+       (SELECT COUNT(*) FROM mcp_sidebar_saves WHERE grant_id=? AND channel=? AND expires_at>? AND state IN ('pending','approved')) < ?
      ON CONFLICT(grant_id,operation_id) DO NOTHING RETURNING id,tool_name,input_hash,expires_at,channel`,
   )
     .bind(
@@ -108,6 +109,7 @@ export async function storeSidebarSave(
       now + APPROVAL_TTL,
       channel,
       grantId,
+      channel,
       now,
       MAX_OUTSTANDING_SAVES,
     )

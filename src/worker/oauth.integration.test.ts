@@ -3040,6 +3040,7 @@ describe("ChatGPT plugin contracts", () => {
     const privatePage = crypto.randomUUID();
     const privateFirst = crypto.randomUUID();
     const { workspace, user, page } = connection;
+    const since = (milliseconds: number) => new Date(milliseconds).toISOString();
     const insertMember = (id: string, email: string, name = "Kat", role = "editor") => [
       env.DB.prepare("INSERT INTO user(id,name,email,createdAt,updatedAt) VALUES (?,?,?,1,1)").bind(id, name, email),
       env.DB.prepare("INSERT INTO workspace_members(workspace_id,user_id,role,created_at) VALUES (?,?,?,1)").bind(
@@ -3094,7 +3095,7 @@ describe("ChatGPT plugin contracts", () => {
       query: "renewal walkthrough",
       kind: "document",
       space_id: page.spaceId,
-      updated_since: 150,
+      updated_since: since(150),
     });
     expect(concept.pages).toEqual([
       expect.objectContaining({
@@ -3106,11 +3107,10 @@ describe("ChatGPT plugin contracts", () => {
         breadcrumbs: [expect.objectContaining({ id: page.id })],
       }),
     ]);
-    expect((await find({ query: "Sales", sort: "recent", updated_since: 100 })).pages.map((row) => row.id)).toEqual([
-      decoy,
-      playbook,
-    ]);
-    const recent = await find({ contributor: "Kat", updated_since: 100 });
+    expect(
+      (await find({ query: "Sales", sort: "recent", updated_since: since(100) })).pages.map((row) => row.id),
+    ).toEqual([decoy, playbook]);
+    const recent = await find({ contributor: "Kat", updated_since: since(100) });
     expect(recent.contributor).toEqual({ id: kat, name: "Kat", historySince: expect.any(Number) });
     expect(recent.pages).toEqual([
       expect.objectContaining({ id: playbook, updatedAt: 200, contributorLastEditedAt: 110 }),
@@ -3119,7 +3119,9 @@ describe("ChatGPT plugin contracts", () => {
     expect(
       (await toolCall(connection.token, "search_pages", { contributor: "Kat" })).result.structuredContent,
     ).toMatchObject({ error: { code: "ambiguous_contributor" } });
-    expect((await find({ contributor: kat, updated_since: 100 })).pages.map((row) => row.id)).toEqual([playbook]);
+    expect((await find({ contributor: kat, updated_since: since(100) })).pages.map((row) => row.id)).toEqual([
+      playbook,
+    ]);
 
     await env.DB.batch([
       env.DB.prepare("INSERT INTO space_members(space_id,user_id,role,created_at) VALUES (?,?,'viewer',1)").bind(
@@ -3131,21 +3133,175 @@ describe("ChatGPT plugin contracts", () => {
         insertPage(crypto.randomUUID(), page.spaceId, null, `Recent fixture ${i}`, 400 + i),
       ),
     ]);
-    const first = await find({ updated_since: 100 });
+    const first = await find({ updated_since: since(100) });
     expect(first.pages).toHaveLength(20);
     expect(first.pages.map((row) => row.id)).toContain(privateFirst);
     expect(first.nextCursor).toEqual(expect.any(String));
-    const visibleBefore = (await find({ updated_since: 100, cursor: first.nextCursor })).pages.map((row) => row.id);
+    const visibleBefore = (await find({ updated_since: since(100), cursor: first.nextCursor })).pages.map(
+      (row) => row.id,
+    );
     expect(visibleBefore).toContain(privatePage);
     await env.DB.prepare("DELETE FROM space_members WHERE space_id=? AND user_id=?").bind(privateSpace, user.id).run();
-    const next = await find({ updated_since: 100, cursor: first.nextCursor });
+    const next = await find({ updated_since: since(100), cursor: first.nextCursor });
     expect(next.pages.map((row) => row.id)).toEqual(visibleBefore.filter((id) => id !== privatePage));
     expect(
-      (await toolCall(connection.token, "search_pages", { updated_since: 200, cursor: first.nextCursor })).result
+      (await toolCall(connection.token, "search_pages", { updated_since: since(200), cursor: first.nextCursor })).result
         .structuredContent,
     ).toMatchObject({ error: { code: "invalid_cursor" } });
     const legacy = btoa(JSON.stringify({ query: "Sales", offset: 1 }));
     expect((await find({ query: "Sales", cursor: legacy })).pages).toHaveLength(1);
+  });
+
+  it("rejects a modification date in seconds and accepts the same date in milliseconds or ISO form", async () => {
+    const connection = await connect(await bootstrap(), "pages:read");
+    const tomorrow = Date.now() + 86_400_000;
+    const search = async (updated_since: string | number) =>
+      (await toolCall(connection.token, "search_pages", { updated_since })).result;
+    const seconds = await search(Math.floor(tomorrow / 1000));
+    expect(seconds.isError).toBe(true);
+    expect(seconds.content[0]!.text).toContain("Use Unix time in milliseconds, not seconds.");
+    for (const value of [tomorrow, new Date(tomorrow).toISOString()])
+      expect((await search(value)).structuredContent).toMatchObject({ pages: [] });
+    expect((await search(tomorrow - 2 * 86_400_000)).structuredContent).toMatchObject({
+      pages: [{ id: connection.page.id }],
+    });
+  });
+
+  it("leaves table row detail pages out of recent and contributor searches", async () => {
+    const connection = await connect(await bootstrap(), "pages:read");
+    const { workspace, user, page } = connection;
+    const [table, row, linkedDetail, importedDetail, edited] = Array.from({ length: 5 }, () => crypto.randomUUID());
+    const insertPage = (id: string, parentId: string | null, kind: string, title: string, updatedAt: number) =>
+      env.DB.prepare(
+        `INSERT INTO pages(id,workspace_id,space_id,parent_id,kind,position,title,created_by,updated_by,created_at,updated_at)
+         VALUES (?,?,?,?,?,'a0',?,?,?,?,?)`,
+      ).bind(id, workspace.id, page.spaceId, parentId, kind, title, user.id, user.id, updatedAt, updatedAt);
+    const later = Date.now() + 1_000;
+    await env.DB.batch([
+      insertPage(table!, null, "table", "Imported table", later),
+      insertPage(edited!, null, "document", "Edited document", later + 1),
+      insertPage(linkedDetail!, table!, "document", "Linked row", later + 2),
+      insertPage(importedDetail!, table!, "document", "Imported row", later + 3),
+      env.DB.prepare("INSERT INTO table_state(page_id,revision) VALUES (?,1)").bind(table!),
+      env.DB.prepare(
+        "INSERT INTO table_rows(id,page_id,position,created_by,created_at,updated_at) VALUES (?,?,0,?,1,1)",
+      ).bind(row!, table!, user.id),
+      env.DB.prepare("INSERT INTO table_row_pages(row_id,page_id,created_at) VALUES (?,?,1)").bind(row!, linkedDetail!),
+      env.DB.prepare(
+        "INSERT INTO page_import_sources(page_id,source_path,source_role,created_at) VALUES (?,'row.md','table_row_detail',1)",
+      ).bind(importedDetail!),
+    ]);
+    for (const args of [{}, { contributor: user.id }]) {
+      const found = pluginToolContracts.search_pages.outputSchema.parse(
+        (await toolCall(connection.token, "search_pages", { ...args, updated_since: later })).result.structuredContent,
+      );
+      expect(found.pages.map(({ id }) => id)).toEqual([edited, table]);
+    }
+  });
+
+  it("lists matching member IDs when a contributor name is ambiguous or partial", async () => {
+    const connection = await connect(await bootstrap(), "pages:read");
+    const addMember = async (name: string) => {
+      const id = crypto.randomUUID();
+      await env.DB.batch([
+        env.DB.prepare("INSERT INTO user(id,name,email,createdAt,updatedAt) VALUES (?,?,?,1,1)").bind(
+          id,
+          name,
+          `${id}@example.test`,
+        ),
+        env.DB.prepare(
+          "INSERT INTO workspace_members(workspace_id,user_id,role,created_at) VALUES (?,?,'editor',1)",
+        ).bind(connection.workspace.id, id),
+      ]);
+      return id;
+    };
+    const search = async (contributor: string) =>
+      (await toolCall(connection.token, "search_pages", { contributor })).result;
+    const jones = await addMember("Kat Jones");
+    const unrelated = await addMember("Skat Player");
+    const partial = await search("kat");
+    expect(partial.structuredContent).toMatchObject({ error: { code: "contributor_not_found" } });
+    expect(partial.content[0]!.text).toContain(`"Kat Jones" (${jones})`);
+    expect(partial.content[0]!.text).not.toContain(unrelated);
+    expect((await search(jones)).structuredContent).toMatchObject({ contributor: { id: jones, name: "Kat Jones" } });
+
+    const kats = [await addMember("Kat"), await addMember("Kat")];
+    const ambiguous = await search("Kat");
+    expect(ambiguous.structuredContent).toMatchObject({ error: { code: "ambiguous_contributor" } });
+    for (const id of kats) expect(ambiguous.content[0]!.text).toContain(`"Kat" (${id})`);
+    expect(ambiguous.content[0]!.text).not.toContain(jones);
+    expect((await search("nobody")).content[0]!.text).toBe("No current workspace member has that exact name or ID.");
+    for (let index = 0; index < 11; index += 1) await addMember(`Sam ${index}`);
+    const crowded = (await search("Sam")).content[0]!.text;
+    expect(crowded.match(/"Sam \d+"/g)).toHaveLength(10);
+    expect(crowded).toContain("More members match");
+  });
+
+  it("asks for a new operation ID instead of returning the link of a settled proposal", async () => {
+    const cookie = await bootstrap();
+    const connection = await connect(cookie, "pages:read pages:propose");
+    const input = { space_id: connection.page.spaceId, parent_id: null, title: "Settled", markdown: "Draft" };
+    const propose = async (operation_id: string) =>
+      (await toolCall(connection.token, "propose_create_page", { ...input, operation_id })).result;
+    const open = async (operation_id: string) =>
+      pluginToolContracts.propose_create_page.outputSchema.parse((await propose(operation_id)).structuredContent);
+    const update = (assignment: string, id: string) =>
+      env.DB.prepare(`UPDATE mcp_sidebar_saves SET ${assignment} WHERE id=?`).bind(id).run();
+
+    const expired = await open("expired");
+    expect(await open("expired")).toEqual(expired);
+    await update("expires_at=1", expired.approvalId);
+    const repeated = await propose("expired");
+    expect(repeated.structuredContent).toMatchObject({ error: { code: "proposal_expired", retryable: false } });
+    expect(repeated.content[0]!.text).toContain("new operation_id");
+
+    const declined = await open("declined");
+    await SELF.fetch(`${declined.reviewUrl}?decision=decline`, { method: "POST", headers: { cookie, origin: ORIGIN } });
+    expect((await propose("declined")).structuredContent).toMatchObject({ error: { code: "proposal_declined" } });
+
+    const failed = await open("failed");
+    await update("state='failed',error_code='too_many_blocks'", failed.approvalId);
+    const rejected = await propose("failed");
+    expect(rejected.structuredContent).toMatchObject({ error: { code: "proposal_failed" } });
+    expect(rejected.content[0]!.text).toContain("too_many_blocks");
+
+    // The write may have landed, so the caller keeps the approval ID it needs to check.
+    const unconfirmed = await open("unconfirmed");
+    await update("state='approved',expires_at=1", unconfirmed.approvalId);
+    expect(await open("unconfirmed")).toEqual({ ...unconfirmed, expiresAt: 1 });
+
+    expect((await open("fresh")).approvalId).not.toBe(expired.approvalId);
+  });
+
+  it("counts open chat proposals and sidebar saves against separate limits", async () => {
+    const connection = await connect(await bootstrap(), "pages:read pages:write:sidebar pages:propose");
+    const input = (operation_id: string) => ({
+      space_id: connection.page.spaceId,
+      parent_id: null,
+      title: "Limited",
+      markdown: "Draft",
+      operation_id,
+    });
+    const propose = async (id: string) =>
+      (await toolCall(connection.token, "propose_create_page", input(id))).result.structuredContent;
+    const prepare = async (id: string) =>
+      (
+        await toolCall(
+          connection.token,
+          PREPARE_SIDEBAR_SAVE,
+          { change: { kind: "create", input: input(id) } },
+          env,
+          APPS_UI_CAPABILITIES,
+        )
+      ).result.structuredContent;
+    for (const [create, prefix] of [
+      [propose, "chat"],
+      [prepare, "sidebar"],
+    ] as const) {
+      for (let index = 0; index < 10; index += 1)
+        expect(await create(`${prefix}-${index}`)).toMatchObject({ approvalId: expect.any(String) });
+      expect(await create(`${prefix}-10`)).toMatchObject({ error: { code: "too_many_pending_saves" } });
+    }
   });
 
   it("creates and appends from chat only after review and recovers the original receipt", async () => {

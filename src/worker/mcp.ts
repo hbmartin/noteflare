@@ -733,9 +733,35 @@ async function reviewedUpdateTarget(
   return { page, envelope };
 }
 
+/** Repeating a proposal recovers its review link while it is open or saved. A settled one can never be approved. */
+async function requireUsableProposal(env: Env, access: McpAccess, id: string) {
+  const { state, errorCode } = await sidebarSaveStatus(env, access, await readSidebarSave(env, id));
+  if (state === "expired")
+    throw new HttpError(
+      409,
+      "proposal_expired",
+      "This proposal expired before it was approved, so nothing was saved. Propose it again with a new operation_id.",
+    );
+  if (state === "declined")
+    throw new HttpError(
+      409,
+      "proposal_declined",
+      "The member declined this proposal. If they ask for it again, use a new operation_id.",
+    );
+  // An unconfirmed outcome may have saved. Its status check is the safe way to find out, not a second proposal.
+  if (state === "failed" && errorCode !== "operation_receipt_unverifiable")
+    throw new HttpError(
+      409,
+      "proposal_failed",
+      `This proposal was not saved (${errorCode}). Resolve the cause, then propose it again with a new operation_id.`,
+    );
+}
+
 async function prepareReviewedSave(request: Request, env: Env, channel: ReviewChannel, change: ReviewedSaveInput) {
   const access = await saveReviewAccess(request, env, channel);
-  return storeSidebarSave(env, access.grantId, channel, change, async () => {
+  let replayed = true;
+  const prepared = await storeSidebarSave(env, access.grantId, channel, change, async () => {
+    replayed = false;
     requireMarkdownWrites(env);
     if (change.kind === "create") {
       await writableDestination(env, access, change.input.space_id, change.input.parent_id ?? null);
@@ -748,6 +774,8 @@ async function prepareReviewedSave(request: Request, env: Env, channel: ReviewCh
     }
     await saveReviewAccess(request, env, channel);
   });
+  if (replayed && channel === "conversation") await requireUsableProposal(env, access, prepared.approvalId);
+  return prepared;
 }
 
 function sidebarSaveStatus(env: Env, access: McpAccess, save: SidebarSave) {

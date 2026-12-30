@@ -119,6 +119,12 @@ export const SIDEBAR_HIDDEN_ANCESTORS_SQL = `FROM ancestors
   LEFT JOIN page_import_sources source ON source.page_id=ancestors.id
   WHERE row_detail.page_id IS NOT NULL OR source.source_role='table_row_detail'`;
 
+/** Leaves table-row detail pages out of a listing of pages `p`. Their own subpages stay listed. */
+export const EXCLUDE_ROW_DETAIL_PAGES_SQL = `NOT EXISTS (SELECT 1 FROM table_row_pages r WHERE r.page_id = p.id)
+        AND NOT EXISTS (
+          SELECT 1 FROM page_import_sources src WHERE src.page_id = p.id AND src.source_role = 'table_row_detail'
+        )`;
+
 export async function sidebarHiddenPageIds(database: ReadDatabase, workspaceId: string, pageIds: readonly string[]) {
   if (!pageIds.length) return [];
   const hidden = await database

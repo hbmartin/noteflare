@@ -3,7 +3,7 @@
 import { parsePageListConfig, type PageListItem } from "../shared/page-lists";
 import type { Env, MemberContext } from "./env";
 import { HttpError } from "./http";
-import { pageForMember } from "./page-access";
+import { EXCLUDE_ROW_DETAIL_PAGES_SQL, pageForMember } from "./page-access";
 import { pageStateSql, spaceVisibleSql } from "./page-visibility";
 
 type PageListRow = {
@@ -65,10 +65,7 @@ export async function queryPageList(env: Env, member: MemberContext, body: Recor
        LEFT JOIN user u ON u.id = p.updated_by
       WHERE p.workspace_id = ? AND p.id <> ? AND ${pageStateSql({ templates: "exclude" })}
         AND ${spaceVisibleSql()}
-        AND NOT EXISTS (SELECT 1 FROM table_row_pages r WHERE r.page_id = p.id)
-        AND NOT EXISTS (
-          SELECT 1 FROM page_import_sources src WHERE src.page_id = p.id AND src.source_role = 'table_row_detail'
-        )
+        AND ${EXCLUDE_ROW_DETAIL_PAGES_SQL}
         ${filters.join("\n        ")}
       ORDER BY ${config.sort === "title" ? "lower(p.title), p.id" : "p.updated_at DESC, p.id DESC"}
       LIMIT ?`,
